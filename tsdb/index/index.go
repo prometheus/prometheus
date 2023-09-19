@@ -1850,6 +1850,9 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 			if earlyLimit && hints.StartAfter != "" && k <= hints.StartAfter {
 				continue
 			}
+			if hints != nil && hints.ValueFilter != nil && hints.ValueFilter(k) == false {
+				continue
+			}
 			values = append(values, k)
 		}
 		if !earlyLimit {
@@ -1883,6 +1886,9 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 	}
 
 	valuesLength := (len(e) - start) * symbolFactor
+	if hints != nil && hints.ValueFilter != nil {
+		valuesLength = 0 // Don't know what proportion of values will match.
+	}
 	if hints != nil && hints.Limit > 0 && valuesLength > hints.Limit {
 		valuesLength = hints.Limit
 	}
@@ -1892,7 +1898,9 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 		if hints != nil && hints.Limit > 0 && len(values) >= hints.Limit {
 			return false, nil
 		}
-		values = append(values, val)
+		if hints == nil || hints.ValueFilter == nil || hints.ValueFilter(val) {
+			values = append(values, val)
+		}
 		return val != lastVal, nil
 	}
 	// The skip runs in its own callback, so a read without startAfter does

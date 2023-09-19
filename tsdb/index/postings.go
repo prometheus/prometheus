@@ -173,6 +173,30 @@ func (p *MemPostings) LabelValues(ctx context.Context, name string, hints *stora
 	values := p.lvs[name]
 	p.mtx.RUnlock()
 
+	// Pre-filter the values, if we can.
+	if hints != nil && hints.ValueFilter != nil && !hints.LimitSmallest {
+		var filteredValues []string // Not preallocated because we don't know what proportion of values will match.
+		count := 1
+		for _, v := range values {
+			if count%checkContextEveryNIterations == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			count++
+			if hints.StartAfter != "" && v <= hints.StartAfter {
+				continue
+			}
+			if !hints.ValueFilter(v) {
+				continue
+			}
+			filteredValues = append(filteredValues, v)
+			if hints.Limit > 0 && len(filteredValues) > hints.Limit {
+				break
+			}
+		}
+		values = filteredValues
+		return values, nil
+	}
+
 	// The values are not held in order, so keeping the leading Limit of them
 	// returns an arbitrary subset. ApplyLimit selects the smallest values when
 	// the caller needs them.

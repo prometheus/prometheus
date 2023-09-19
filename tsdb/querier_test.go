@@ -2554,6 +2554,9 @@ func (m mockIndex) LabelValues(_ context.Context, name string, hints *storage.La
 	if len(matchers) == 0 {
 		for l := range m.postings {
 			if l.Name == name {
+				if hints != nil && hints.ValueFilter != nil && hints.ValueFilter(l.Value) == false {
+					continue
+				}
 				values = append(values, l.Value)
 				if hints != nil && hints.Limit > 0 && len(values) >= hints.Limit {
 					break
@@ -2571,8 +2574,12 @@ func (m mockIndex) LabelValues(_ context.Context, name string, hints *storage.La
 				break
 			}
 		}
-		if matches && !slices.Contains(values, series.l.Get(name)) {
-			values = append(values, series.l.Get(name))
+		value := series.l.Get(name)
+		if hints != nil && hints.ValueFilter != nil && hints.ValueFilter(value) == false {
+			continue
+		}
+		if matches && !slices.Contains(values, value) {
+			values = append(values, value)
 		}
 		if hints != nil && hints.Limit > 0 && len(values) >= hints.Limit {
 			break
