@@ -16,10 +16,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -76,4 +79,41 @@ Loop:
 	if stoppedErr != nil {
 		require.EqualError(t, stoppedErr, "signal: interrupt", "prometheus exit")
 	}
+}
+
+func TestUnixSocketWithExternalURL(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	socketPath := filepath.Join(t.TempDir(), "prometheus-test.sock")
+
+	prom := commandWithLogging(t, nil, promPath,
+		"-test.main",
+		"--config.file="+promConfig,
+		"--storage.tsdb.path="+t.TempDir(),
+		"--web.listen-address=unix://"+socketPath,
+		"--web.external-url=http://example.com/",
+	)
+	require.NoError(t, prom.Start())
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+			},
+		},
+	}
+
+	require.Eventually(t, func() bool {
+		resp, err := client.Get("http://unix/-/ready")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+
+		return resp.StatusCode == http.StatusOK
+	}, readyTimeout, 500*time.Millisecond,
+		"Prometheus didn't become ready on Unix socket in time")
 }
