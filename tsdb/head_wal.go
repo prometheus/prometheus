@@ -79,6 +79,17 @@ func counterAddNonZero(v *prometheus.CounterVec, value float64, lvs ...string) {
 	}
 }
 
+// updateLastSeriesID advances lastSeriesID to at least id. It is safe for
+// concurrent use by replay workers.
+func (h *Head) updateLastSeriesID(id chunks.HeadSeriesRef) {
+	for {
+		last := h.lastSeriesID.Load()
+		if last >= uint64(id) || h.lastSeriesID.CompareAndSwap(last, uint64(id)) {
+			return
+		}
+	}
+}
+
 func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
 	// Track number of missing series records that were referenced by other records.
 	unknownSeriesRefs := &seriesRefSet{refs: make(map[chunks.HeadSeriesRef]struct{}), mtx: sync.Mutex{}}
@@ -267,20 +278,25 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 
 	// The records are always replayed from the oldest to the newest.
 	missingSeries := make(map[chunks.HeadSeriesRef]struct{})
+	dupLabelsSeen := make(map[string]struct{}, 32)
 Outer:
 	for d := range decoded {
 		switch v := d.(type) {
 		case []record.RefSeries:
 			for _, walSeries := range v {
+				if dupName, hasDup := walSeries.Labels.HasAnyDuplicateLabelNames(dupLabelsSeen); hasDup {
+					h.logger.Warn("skipping series with corrupted labels during WAL replay", "ref", walSeries.Ref, "duplicate_label", dupName)
+					h.metrics.replayCorruptedSeriesTotal.Inc()
+					h.updateLastSeriesID(walSeries.Ref)
+					continue
+				}
 				mSeries, created, err := h.getOrCreateWithOptionalID(walSeries.Ref, walSeries.Labels.Hash(), walSeries.Labels, false)
 				if err != nil {
 					seriesCreationErr = err
 					break Outer
 				}
 
-				if chunks.HeadSeriesRef(h.lastSeriesID.Load()) < walSeries.Ref {
-					h.lastSeriesID.Store(uint64(walSeries.Ref))
-				}
+				h.updateLastSeriesID(walSeries.Ref)
 				if !created {
 					multiRef[walSeries.Ref] = mSeries.ref
 				}
@@ -333,9 +349,7 @@ Outer:
 			for _, s := range v {
 				// A tombstone means this ref was previously allocated, even if its series record is no
 				// longer in the WAL. Advance lastSeriesID so the ref is not reissued.
-				if h.lastSeriesID.Load() < uint64(s.Ref) {
-					h.lastSeriesID.Store(uint64(s.Ref))
-				}
+				h.updateLastSeriesID(chunks.HeadSeriesRef(s.Ref))
 				if len(s.Intervals) == 1 && s.Intervals[0].Mint == math.MinInt64 && s.Intervals[0].Maxt == math.MaxInt64 {
 					// This series was fully deleted at this point. This record is only done for stale series at the moment.
 					ref := chunks.HeadSeriesRef(s.Ref)
@@ -1824,21 +1838,22 @@ func (h *Head) loadChunkSnapshot() (int, int, map[chunks.HeadSeriesRef]*memSerie
 
 			shardedRefSeries[idx] = make(map[chunks.HeadSeriesRef]*memSeries)
 			localRefSeries := shardedRefSeries[idx]
+			dupLabelsSeen := make(map[string]struct{}, 32)
 
 			for csr := range rc {
+				if dupName, hasDup := csr.lset.HasAnyDuplicateLabelNames(dupLabelsSeen); hasDup {
+					h.logger.Warn("skipping series with corrupted labels during chunk snapshot replay", "ref", csr.ref, "duplicate_label", dupName)
+					h.metrics.replayCorruptedSeriesTotal.Inc()
+					h.updateLastSeriesID(csr.ref)
+					continue
+				}
 				series, _, err := h.getOrCreateWithOptionalID(csr.ref, csr.lset.Hash(), csr.lset, false)
 				if err != nil {
 					errChan <- err
 					return
 				}
 				localRefSeries[csr.ref] = series
-				for {
-					seriesID := uint64(series.ref)
-					lastSeriesID := h.lastSeriesID.Load()
-					if lastSeriesID >= seriesID || h.lastSeriesID.CompareAndSwap(lastSeriesID, seriesID) {
-						break
-					}
-				}
+				h.updateLastSeriesID(series.ref)
 
 				if csr.mc == nil {
 					continue
