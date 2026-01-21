@@ -751,7 +751,7 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 		}, []string{"type"}),
 		replayCorruptedSeriesTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_replay_corrupted_series_total",
-			Help: "Total number of corrupted series encountered during WAL or chunk snapshot replay, skipped due to duplicate label names.",
+			Help: "Total number of corrupted series encountered during WAL or chunk snapshot replay, skipped due to out-of-order or duplicate label names.",
 		}),
 	}
 

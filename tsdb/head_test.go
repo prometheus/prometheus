@@ -2654,6 +2654,10 @@ func TestWALReplay_CorruptedSeries(t *testing.T) {
 			name:          "duplicate label names",
 			corruptLabels: makeUnsortedLabels("__name__", "corrupted_metric", "job", "test", "__name__", "duplicate"),
 		},
+		{
+			name:          "out-of-order label names",
+			corruptLabels: makeUnsortedLabels("__name__", "corrupted_metric", "job", "test", "instance", "localhost"),
+		},
 	}
 
 	for _, tc := range tests {
@@ -2746,6 +2750,10 @@ func TestChunkSnapshotReplay_CorruptedSeries(t *testing.T) {
 		{
 			name:       "duplicate label names",
 			labelPairs: []string{"__name__", "corrupted_metric", "job", "test", "__name__", "duplicate"},
+		},
+		{
+			name:       "out-of-order label names",
+			labelPairs: []string{"__name__", "corrupted_metric", "job", "test", "instance", "localhost"},
 		},
 	}
 
