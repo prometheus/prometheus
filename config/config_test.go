@@ -2321,6 +2321,7 @@ func TestLoadConfig(t *testing.T) {
 		cmpopts.IgnoreUnexported(stackit.SDConfig{}),
 		cmpopts.IgnoreUnexported(regexp.Regexp{}),
 		cmpopts.IgnoreUnexported(hetzner.SDConfig{}),
+		cmpopts.IgnoreUnexported(GlobalConfig{}),
 		cmpopts.IgnoreUnexported(Config{}),
 		cmpopts.IgnoreUnexported(ScrapeConfig{}),
 	})

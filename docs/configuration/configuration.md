@@ -238,6 +238,74 @@ global:
   # This option can be overridden per scrape config.
   [ extra_scrape_metrics: <boolean> | default = false ]
 
+  # Default HTTP client settings applied to every scrape config. Any setting
+  # explicitly configured in a scrape config takes precedence over the value
+  # set here. The authentication options (basic_auth, authorization, oauth2,
+  # bearer_token, bearer_token_file) are inherited as a single group: a scrape
+  # config that configures any of them does not inherit the global
+  # authentication settings. The proxy options (proxy_url, no_proxy,
+  # proxy_from_environment, proxy_connect_header) are likewise inherited as a
+  # single group.
+  #
+  # follow_redirects and enable_http2 are NOT supported here and must be
+  # configured per scrape config. They default to true, and a false value is
+  # indistinguishable from an explicitly configured false, so a scrape config
+  # could not reliably override a global value. Setting either to false in this
+  # block is rejected at load time.
+  scrape_http_client_config:
+    # Sets the `Authorization` header on every request with the
+    # configured username and password.
+    # username and username_file are mutually exclusive.
+    # password and password_file are mutually exclusive.
+    [ basic_auth:
+      [ username: <string> ]
+      [ username_file: <string> ]
+      [ password: <secret> ]
+      [ password_file: <string> ] ]
+
+    # Sets the `Authorization` header on every request with
+    # the configured credentials.
+    [ authorization:
+      # Sets the authentication type of the request.
+      [ type: <string> | default: Bearer ]
+      # Sets the credentials of the request. It is mutually exclusive with
+      # `credentials_file`.
+      [ credentials: <secret> ]
+      # Sets the credentials of the request with the credentials read from the
+      # configured file. It is mutually exclusive with `credentials`.
+      [ credentials_file: <filename> ] ]
+
+    # Optional OAuth 2.0 configuration.
+    # Cannot be used at the same time as basic_auth or authorization.
+    [ oauth2: <oauth2> ]
+
+    # Configures the request's TLS settings.
+    [ tls_config: <tls_config> ]
+
+    # Optional proxy URL.
+    [ proxy_url: <string> ]
+    # Comma-separated string that can contain IPs, CIDR notation, domain names
+    # that should be excluded from proxying. IP and domain names can
+    # contain port numbers.
+    [ no_proxy: <string> ]
+    # Use proxy URL indicated by environment variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY, and their lowercase versions)
+    [ proxy_from_environment: <boolean> | default: false ]
+    # Specifies headers to send to proxies during CONNECT requests.
+    [ proxy_connect_header:
+      [ <string>: [<secret>, ...] ] ]
+
+    # Custom HTTP headers to be sent along with each request.
+    # Headers that are set by Prometheus itself can't be overwritten.
+    [ http_headers:
+      # Header name.
+      [ <string>:
+        # Header values.
+        [ values: [<string>, ...] ]
+        # Headers values. Hidden in configuration page.
+        [ secrets: [<secret>, ...] ]
+        # Files to read header values from.
+        [ files: [<string>, ...] ] ] ]
+
 runtime:
   # The minimum severity of messages emitted by the process logger.
   # This setting can be changed by reloading the configuration.
