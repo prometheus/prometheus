@@ -14,6 +14,7 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -58,6 +59,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/util/features"
+	"github.com/prometheus/prometheus/util/notifications"
 	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/prometheus/prometheus/util/testutil"
 )
@@ -559,6 +561,360 @@ func TestShutdownWithStaleConnection(t *testing.T) {
 	case <-closed:
 	case <-time.After(timeout + 5*time.Second):
 		require.FailNow(t, "Server still running after read timeout.")
+	}
+}
+
+// TestGracefulShutdownWaitsForActiveRequests verifies that when the context is
+// cancelled, Shutdown waits for in-flight requests to complete rather than
+// immediately terminating them.
+func TestGracefulShutdownWaitsForActiveRequests(t *testing.T) {
+	port := fmt.Sprintf(":%d", testutil.RandomUnprivilegedPort(t))
+
+	opts := &Options{
+		ListenAddresses: []string{port},
+		ReadTimeout:     30 * time.Second,
+		ShutdownTimeout: 30 * time.Second,
+		MaxConnections:  512,
+		RoutePrefix:     "/",
+		ExternalURL: &url.URL{
+			Scheme: "http",
+			Host:   "localhost" + port,
+			Path:   "/",
+		},
+	}
+	webHandler := New(nil, opts)
+	webHandler.config = &config.Config{}
+	webHandler.notifier = &notifier.Manager{}
+
+	// Block the handler on a release channel so a request is provably in
+	// flight when the context is cancelled.
+	requestStarted := make(chan struct{})
+	release := make(chan struct{})
+	webHandler.router.Get("/slow", func(w http.ResponseWriter, _ *http.Request) {
+		close(requestStarted)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	})
+
+	l, err := webHandler.Listeners()
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	closed := make(chan struct{})
+	go func() {
+		webHandler.Run(ctx, l, "")
+		close(closed)
+	}()
+
+	baseURL := "http://localhost" + port
+	waitForServerReady(t, baseURL, 5*time.Second)
+
+	requestDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(baseURL + "/slow")
+		if err != nil {
+			requestDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			requestDone <- fmt.Errorf("unexpected status code %d", resp.StatusCode)
+			return
+		}
+		requestDone <- nil
+	}()
+
+	// Wait until the handler is executing, then cancel the context.
+	select {
+	case <-requestStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not start within 5s")
+	}
+
+	cancel()
+
+	// Run() must stay blocked while the request is in flight. With the bug,
+	// Shutdown(ctx) returns immediately because ctx is already cancelled.
+	select {
+	case <-closed:
+		t.Fatal("Run() returned while a request was still in flight")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case err := <-requestDone:
+		require.NoError(t, err, "in-flight request did not complete successfully")
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight request did not complete within 5s")
+	}
+
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run() did not return within 5s after the request completed")
+	}
+}
+
+// TestGracefulShutdownTimeoutForceClosesConnections verifies that when the
+// shutdown timeout expires, active connections are force-closed so their
+// request contexts are cancelled and dependent actors can stop.
+func TestGracefulShutdownTimeoutForceClosesConnections(t *testing.T) {
+	port := fmt.Sprintf(":%d", testutil.RandomUnprivilegedPort(t))
+
+	opts := &Options{
+		ListenAddresses: []string{port},
+		ReadTimeout:     30 * time.Second,
+		ShutdownTimeout: 200 * time.Millisecond,
+		MaxConnections:  512,
+		RoutePrefix:     "/",
+		ExternalURL: &url.URL{
+			Scheme: "http",
+			Host:   "localhost" + port,
+			Path:   "/",
+		},
+	}
+	webHandler := New(nil, opts)
+	webHandler.config = &config.Config{}
+	webHandler.notifier = &notifier.Manager{}
+
+	requestStarted := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	webHandler.router.Get("/blocked", func(w http.ResponseWriter, _ *http.Request) {
+		close(requestStarted)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	})
+
+	l, err := webHandler.Listeners()
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	closed := make(chan struct{})
+	go func() {
+		webHandler.Run(ctx, l, "")
+		close(closed)
+	}()
+
+	baseURL := "http://localhost" + port
+	waitForServerReady(t, baseURL, 5*time.Second)
+
+	requestDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(baseURL + "/blocked")
+		if err != nil {
+			requestDone <- err
+			return
+		}
+		resp.Body.Close()
+		requestDone <- nil
+	}()
+
+	select {
+	case <-requestStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not start within 5s")
+	}
+
+	cancel()
+
+	// Run() returns once the shutdown timeout expires.
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run() did not return within 5s after the shutdown timeout")
+	}
+
+	// The still-blocked request must be terminated, not left open.
+	select {
+	case err := <-requestDone:
+		require.Error(t, err, "blocked request should fail when the server force-closes it")
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked request was not terminated after the shutdown timeout")
+	}
+}
+
+// TestNotificationsSSEClosesOnShutdown verifies that the live notifications
+// stream terminates when shutdown begins, so it does not hold up graceful
+// shutdown for the full timeout.
+func TestNotificationsSSEClosesOnShutdown(t *testing.T) {
+	port := fmt.Sprintf(":%d", testutil.RandomUnprivilegedPort(t))
+
+	notifs := notifications.NewNotifications(16, nil)
+	opts := &Options{
+		ListenAddresses:     []string{port},
+		ReadTimeout:         30 * time.Second,
+		ShutdownTimeout:     30 * time.Second,
+		MaxConnections:      512,
+		RoutePrefix:         "/",
+		NotificationsSub:    notifs.Sub,
+		NotificationsGetter: notifs.Get,
+		ExternalURL: &url.URL{
+			Scheme: "http",
+			Host:   "localhost" + port,
+			Path:   "/",
+		},
+	}
+	webHandler := New(nil, opts)
+	webHandler.config = &config.Config{}
+	webHandler.notifier = &notifier.Manager{}
+
+	l, err := webHandler.Listeners()
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	closed := make(chan struct{})
+	go func() {
+		webHandler.Run(ctx, l, "")
+		close(closed)
+	}()
+
+	baseURL := "http://localhost" + port
+	waitForServerReady(t, baseURL, 5*time.Second)
+
+	ready := make(chan struct{})
+	streamDone := make(chan struct{})
+	streamErr := make(chan error, 1)
+	var received []string
+	go func() {
+		resp, err := http.Get(baseURL + "/api/v1/notifications/live")
+		if err != nil {
+			streamErr <- err
+			close(streamDone)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			streamErr <- fmt.Errorf("unexpected status code %d", resp.StatusCode)
+			close(streamDone)
+			return
+		}
+		// Headers arrive after the handler has subscribed and flushed.
+		close(ready)
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			received = append(received, scanner.Text())
+		}
+		close(streamDone)
+	}()
+
+	select {
+	case <-ready:
+	case err := <-streamErr:
+		require.NoError(t, err, "SSE stream request failed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("notifications stream did not open within 5s")
+	}
+
+	notifs.AddNotification(notifications.ShuttingDown)
+
+	select {
+	case <-streamDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("notifications stream stayed open after the shutdown notification")
+	}
+
+	var sawShutdown bool
+	for _, line := range received {
+		if strings.Contains(line, notifications.ShuttingDown) {
+			sawShutdown = true
+		}
+	}
+	require.True(t, sawShutdown, "stream should forward the shutdown notification before closing")
+
+	cancel()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run() did not return within 5s after cancel")
+	}
+}
+
+// TestNotificationsSSEClosesOnShutdownSignal verifies that the live notifications
+// stream terminates when shutdown begins even if no shutdown notification is
+// delivered (e.g. the subscriber buffer was full and it was dropped).
+func TestNotificationsSSEClosesOnShutdownSignal(t *testing.T) {
+	port := fmt.Sprintf(":%d", testutil.RandomUnprivilegedPort(t))
+
+	notifs := notifications.NewNotifications(16, nil)
+	opts := &Options{
+		ListenAddresses:     []string{port},
+		ReadTimeout:         30 * time.Second,
+		ShutdownTimeout:     30 * time.Second,
+		MaxConnections:      512,
+		RoutePrefix:         "/",
+		NotificationsSub:    notifs.Sub,
+		NotificationsGetter: notifs.Get,
+		ExternalURL: &url.URL{
+			Scheme: "http",
+			Host:   "localhost" + port,
+			Path:   "/",
+		},
+	}
+	webHandler := New(nil, opts)
+	webHandler.config = &config.Config{}
+	webHandler.notifier = &notifier.Manager{}
+
+	l, err := webHandler.Listeners()
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	closed := make(chan struct{})
+	go func() {
+		webHandler.Run(ctx, l, "")
+		close(closed)
+	}()
+
+	baseURL := "http://localhost" + port
+	waitForServerReady(t, baseURL, 5*time.Second)
+
+	ready := make(chan struct{})
+	streamDone := make(chan struct{})
+	streamErr := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(baseURL + "/api/v1/notifications/live")
+		if err != nil {
+			streamErr <- err
+			close(streamDone)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			streamErr <- fmt.Errorf("unexpected status code %d", resp.StatusCode)
+			close(streamDone)
+			return
+		}
+		close(ready)
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+		}
+		close(streamDone)
+	}()
+
+	select {
+	case <-ready:
+	case err := <-streamErr:
+		require.NoError(t, err, "SSE stream request failed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("notifications stream did not open within 5s")
+	}
+
+	// Begin shutdown without delivering any shutdown notification. The stream
+	// must still exit promptly via the shutdown signal, not wait the timeout.
+	cancel()
+
+	select {
+	case <-streamDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("notifications stream stayed open after shutdown began")
+	}
+
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run() did not return within 5s after shutdown began")
 	}
 }
 

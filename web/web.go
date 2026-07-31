@@ -237,16 +237,18 @@ type Handler struct {
 
 	apiV1 *api_v1.API
 
-	router      *route.Router
-	quitCh      chan struct{}
-	quitOnce    sync.Once
-	reloadCh    chan chan error
-	options     *Options
-	config      *config.Config
-	versionInfo *PrometheusVersion
-	birth       time.Time
-	cwd         string
-	flagsMap    map[string]string
+	router       *route.Router
+	quitCh       chan struct{}
+	quitOnce     sync.Once
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+	reloadCh     chan chan error
+	options      *Options
+	config       *config.Config
+	versionInfo  *PrometheusVersion
+	birth        time.Time
+	cwd          string
+	flagsMap     map[string]string
 
 	mtx sync.RWMutex
 	now func() model.Time
@@ -290,9 +292,11 @@ type Options struct {
 	NotificationsSub      func() (<-chan notifications.Notification, func(), bool)
 	Flags                 map[string]string
 
-	ListenAddresses                  []string
-	CORSOrigin                       *regexp.Regexp
-	ReadTimeout                      time.Duration
+	ListenAddresses []string
+	CORSOrigin      *regexp.Regexp
+	ReadTimeout     time.Duration
+	// ShutdownTimeout bounds graceful draining of in-flight requests. <=0 closes immediately.
+	ShutdownTimeout                  time.Duration
 	MaxConnections                   int
 	ExternalURL                      *url.URL
 	RoutePrefix                      string
@@ -358,6 +362,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 
 		router:      router,
 		quitCh:      make(chan struct{}),
+		shutdownCh:  make(chan struct{}),
 		reloadCh:    make(chan chan error),
 		options:     o,
 		versionInfo: o.Version,
@@ -447,6 +452,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		o.QueryTimeout,
 		o.MetadataDefaultTimeRange,
 	)
+	h.apiV1.SetShutdownCh(h.shutdownCh)
 
 	if r := o.FeatureRegistry; r != nil {
 		// Set dynamic API features (based on configuration).
@@ -803,7 +809,21 @@ func (h *Handler) Run(ctx context.Context, listeners []net.Listener, webConfig s
 	case e := <-errCh:
 		return e
 	case <-ctx.Done():
-		httpSrv.Shutdown(ctx)
+		// Signal long-lived streams (e.g. notifications SSE) to exit now, so
+		// they do not hold up shutdown even if a notification is dropped.
+		h.shutdownOnce.Do(func() { close(h.shutdownCh) })
+		// Use a fresh context for shutdown so that Shutdown can actually wait
+		// for in-flight requests to drain. The original ctx is already cancelled.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), h.options.ShutdownTimeout)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			h.logger.Error("Error gracefully shutting down web server", "err", err)
+			// Force-close active connections so their request contexts are
+			// cancelled and dependent actors (e.g. storage) can stop safely.
+			if err := httpSrv.Close(); err != nil {
+				h.logger.Error("Error force-closing web server", "err", err)
+			}
+		}
 		return nil
 	}
 }
