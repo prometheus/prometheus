@@ -88,10 +88,11 @@ func NewStorage(l *slog.Logger, reg prometheus.Registerer, stCallback startTimeC
 	return s
 }
 
-// SetFloatEncoding sets the encoding used for the float chunks encoded from the
-// samples read from the configured remote read endpoints, in chunk queries. See
-// storage.FloatEncodingFunc. It takes effect on the queries that follow,
-// including on queryables that ApplyConfig has already built.
+// SetFloatEncoding sets the encoding used for float chunks produced in memory
+// by chunk queries: both chunks encoded from samples read from the configured
+// remote read endpoints and chunks re-encoded when merging overlaps across
+// endpoints. See storage.FloatEncodingFunc. It takes effect on the queries that
+// follow, including on queryables that ApplyConfig has already built.
 func (s *Storage) SetFloatEncoding(f storage.FloatEncodingFunc) {
 	if f == nil {
 		s.floatEncoding.Store(nil)
@@ -100,10 +101,11 @@ func (s *Storage) SetFloatEncoding(f storage.FloatEncodingFunc) {
 	s.floatEncoding.Store(&f)
 }
 
-// floatEncodingNow returns the encoding the float chunks encoded from remote
-// read samples currently use. It is a storage.FloatEncodingFunc, so that the
-// read path follows SetFloatEncoding instead of capturing whichever getter was
-// set when ApplyConfig built it.
+// floatEncodingNow returns the encoding used for float chunks encoded from
+// remote read samples or re-encoded while merging overlapping remote read
+// chunks. It is a storage.FloatEncodingFunc, so that the read path follows
+// SetFloatEncoding instead of capturing whichever getter was set when
+// ApplyConfig built it.
 func (s *Storage) floatEncodingNow() chunkenc.Encoding {
 	if f := s.floatEncoding.Load(); f != nil {
 		return (*f)()
@@ -233,7 +235,7 @@ func (s *Storage) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
 		}
 		queriers = append(queriers, q)
 	}
-	return storage.NewMergeChunkQuerier(nil, queriers, storage.NewCompactingChunkSeriesMerger(storage.ChainedSeriesMerge)), nil
+	return storage.NewMergeChunkQuerier(nil, queriers, storage.NewCompactingChunkSeriesMergerWithFloatEncoding(storage.ChainedSeriesMerge, func() chunkenc.Encoding { return enc })), nil
 }
 
 // Appender implements storage.Storage.
