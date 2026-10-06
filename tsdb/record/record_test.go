@@ -374,22 +374,51 @@ func TestRecord_EncodeDecode(t *testing.T) {
 		})
 	}
 
-	// When all histograms are custom-bucket, V1 HistogramSamples must return an
-	// empty buffer (buf.Reset path) and pass every sample through as custom.
+	// When all histograms are custom-bucket, V1 HistogramSamples must discard only
+	// the new record, preserving any caller prefix, and pass every sample through as custom.
+	allCustomPrefixes := []struct {
+		name      string
+		newPrefix func() []byte
+		want      []byte
+	}{
+		{
+			name:      "nil",
+			newPrefix: func() []byte { return nil },
+		},
+		{
+			name:      "tight prefix",
+			newPrefix: func() []byte { return []byte{0xca, 0xfe} },
+			want:      []byte{0xca, 0xfe},
+		},
+		{
+			name:      "spare capacity prefix",
+			newPrefix: func() []byte { return append(make([]byte, 0, 2+17), 0xca, 0xfe) },
+			want:      []byte{0xca, 0xfe},
+		},
+	}
+
 	t.Run("V1 int-histogram all custom bucket", func(t *testing.T) {
 		encV1 := Encoder{}
 		allCustom := []RefHistogramSample{
 			{Ref: 56, T: 1234, H: histograms[2].H},
 			{Ref: 67, T: 5678, H: histograms[2].H},
 		}
-		histBuf, customBuckets := encV1.HistogramSamples(allCustom, nil)
-		require.Empty(t, histBuf, "regular histogram buffer must be empty when all samples are custom bucket")
-		require.Equal(t, allCustom, customBuckets)
+		for _, tc := range allCustomPrefixes {
+			t.Run(tc.name, func(t *testing.T) {
+				histBuf, customBuckets := encV1.HistogramSamples(allCustom, tc.newPrefix())
+				if len(tc.want) == 0 {
+					require.Empty(t, histBuf, "regular histogram buffer must be empty when all samples are custom bucket")
+				} else {
+					require.Equal(t, tc.want, histBuf, "caller prefix must be preserved when all samples are custom bucket")
+				}
+				require.Equal(t, allCustom, customBuckets)
 
-		customBuf := encV1.CustomBucketsHistogramSamples(customBuckets, nil)
-		decoded, err := dec.HistogramSamples(customBuf, nil)
-		require.NoError(t, err)
-		require.Equal(t, allCustom, decoded)
+				customBuf := encV1.CustomBucketsHistogramSamples(customBuckets, nil)
+				decoded, err := dec.HistogramSamples(customBuf, nil)
+				require.NoError(t, err)
+				require.Equal(t, allCustom, decoded)
+			})
+		}
 	})
 
 	t.Run("V1 float-histogram all custom bucket", func(t *testing.T) {
@@ -398,14 +427,22 @@ func TestRecord_EncodeDecode(t *testing.T) {
 			{Ref: 56, T: 1234, FH: histograms[2].H.ToFloat(nil)},
 			{Ref: 67, T: 5678, FH: histograms[2].H.ToFloat(nil)},
 		}
-		floatBuf, customBucketsFloat := encV1.FloatHistogramSamples(allCustomFloat, nil)
-		require.Empty(t, floatBuf, "regular float histogram buffer must be empty when all samples are custom bucket")
-		require.Equal(t, allCustomFloat, customBucketsFloat)
+		for _, tc := range allCustomPrefixes {
+			t.Run(tc.name, func(t *testing.T) {
+				floatBuf, customBucketsFloat := encV1.FloatHistogramSamples(allCustomFloat, tc.newPrefix())
+				if len(tc.want) == 0 {
+					require.Empty(t, floatBuf, "regular float histogram buffer must be empty when all samples are custom bucket")
+				} else {
+					require.Equal(t, tc.want, floatBuf, "caller prefix must be preserved when all samples are custom bucket")
+				}
+				require.Equal(t, allCustomFloat, customBucketsFloat)
 
-		customFloatBuf := encV1.CustomBucketsFloatHistogramSamples(customBucketsFloat, nil)
-		decoded, err := dec.FloatHistogramSamples(customFloatBuf, nil)
-		require.NoError(t, err)
-		require.Equal(t, allCustomFloat, decoded)
+				customFloatBuf := encV1.CustomBucketsFloatHistogramSamples(customBucketsFloat, nil)
+				decoded, err := dec.FloatHistogramSamples(customFloatBuf, nil)
+				require.NoError(t, err)
+				require.Equal(t, allCustomFloat, decoded)
+			})
+		}
 	})
 
 	// Backward compat: V1-encoded histograms decode with ST=0.
