@@ -2264,7 +2264,7 @@ func TestSearchBatchSize(t *testing.T) {
 			api.maxSearchLimit = tc.maxLimit
 			params := url.Values{"batch_size": {tc.batchSize}, "limit": {tc.limit}}
 			req := httptest.NewRequest(http.MethodGet, "/search/metric_names?"+params.Encode(), http.NoBody)
-			sp, err := api.parseSearchParams(req)
+			sp, err := api.parseSearchParams(req, true)
 			require.Nil(t, err)
 			require.Equal(t, tc.wantBatch, sp.batchSize)
 			require.Equal(t, tc.wantLimit, sp.limit)
@@ -2275,7 +2275,7 @@ func TestSearchBatchSize(t *testing.T) {
 		t.Run("invalid batch "+value, func(t *testing.T) {
 			params := url.Values{"batch_size": {value}}
 			req := httptest.NewRequest(http.MethodGet, "/search/metric_names?"+params.Encode(), http.NoBody)
-			_, err := minimalSearchAPI().parseSearchParams(req)
+			_, err := minimalSearchAPI().parseSearchParams(req, true)
 			require.NotNil(t, err)
 			require.Equal(t, errorBadData, err.typ)
 		})
@@ -2335,7 +2335,7 @@ func TestSearchParamsDefaultTimeRange(t *testing.T) {
 			api := newSearchTestAPI(t)
 			api.metadataDefaultTimeRange = tc.defaultTR
 			req := httptest.NewRequest(http.MethodGet, "/search/metric_names?"+tc.params.Encode(), http.NoBody)
-			sp, apiErr := api.parseSearchParams(req)
+			sp, apiErr := api.parseSearchParams(req, true)
 			require.Nil(t, apiErr)
 			require.True(t, tc.wantStart.Equal(sp.start), "start: want %s, got %s", tc.wantStart, sp.start)
 			require.True(t, tc.wantEnd.Equal(sp.end), "end: want %s, got %s", tc.wantEnd, sp.end)
