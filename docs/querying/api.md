@@ -840,7 +840,8 @@ Common URL query parameters:
 - `match[]=<series_selector>`: Repeated series selector used to scope the
   search. Optional.
 - `search[]=<string>`: Repeated search string matched against names or values.
-  Multiple values use OR semantics. Optional.
+  Multiple values use OR semantics. At most 32 values, adding up to at most
+  1024 bytes in total. Optional.
 - `search_expr=<string>`: Boolean search expression matched against names or
   values. Optional. You cannot use it together with a non-empty `search[]`
   value. Prometheus treats an empty value as absent. A value with only spaces
