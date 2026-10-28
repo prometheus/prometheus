@@ -1206,8 +1206,11 @@ func TestMetricsUpdate(t *testing.T) {
 		}
 
 		cases := []struct {
-			files   []string
-			metrics int
+			files []string
+			// A case with unload calls UnloadGroups with these keys in place of Update.
+			unload   []string
+			unloaded int
+			metrics  int
 		}{
 			{
 				files:   files,
@@ -1225,11 +1228,40 @@ func TestMetricsUpdate(t *testing.T) {
 				files:   files[1:],
 				metrics: 11,
 			},
+			{
+				files:   files,
+				metrics: 22,
+			},
+			{
+				// Unloading one group should delete only its metrics. UnloadGroups should ignore a
+				// duplicate key and an unknown key.
+				unload:   []string{GroupKey("fixtures/rules.yaml", "test"), GroupKey("fixtures/rules.yaml", "test"), "unknown"},
+				unloaded: 1,
+				metrics:  11,
+			},
+			{
+				unload:   []string{GroupKey("fixtures/rules2.yaml", "test_2")},
+				unloaded: 1,
+				metrics:  0,
+			},
+			{
+				files:   files,
+				metrics: 22,
+			},
+			{
+				unload:   []string{GroupKey("fixtures/rules.yaml", "test"), GroupKey("fixtures/rules2.yaml", "test_2")},
+				unloaded: 2,
+				metrics:  0,
+			},
 		}
 
 		for i, c := range cases {
-			err := ruleManager.Update(time.Second, c.files, labels.EmptyLabels(), "", nil)
-			require.NoError(t, err)
+			if c.unload != nil {
+				require.Equal(t, c.unloaded, ruleManager.UnloadGroups(c.unload...), "test %d: invalid count of unloaded groups", i)
+			} else {
+				err := ruleManager.Update(time.Second, c.files, labels.EmptyLabels(), "", nil)
+				require.NoError(t, err)
+			}
 			time.Sleep(2 * time.Second)
 			require.Equal(t, c.metrics, countMetrics(), "test %d: invalid count of metrics", i)
 		}
@@ -1271,7 +1303,9 @@ func TestGroupStalenessOnRemoval(t *testing.T) {
 		}()
 
 		cases := []struct {
-			files    []string
+			files []string
+			// A case with unload calls UnloadGroups with these keys in place of Update.
+			unload   []string
 			staleNaN int
 		}{
 			{
@@ -1296,6 +1330,33 @@ func TestGroupStalenessOnRemoval(t *testing.T) {
 				staleNaN: 1,
 			},
 			{
+				// Load the groups again. The next case unloads them.
+				files:    files,
+				staleNaN: 0,
+			},
+			{
+				// Unloading the groups stands for a hand-off to another evaluator. So it should not
+				// produce staleness markers.
+				unload:   []string{GroupKey("fixtures/rules2.yaml", "test_2")},
+				staleNaN: 0,
+			},
+			{
+				// The groups are unloaded already. So removing the files should not produce
+				// staleness markers.
+				files:    files[:0],
+				staleNaN: 0,
+			},
+			{
+				// Loading the same groups again stands for a move back to this evaluator.
+				files:    files,
+				staleNaN: 0,
+			},
+			{
+				// The groups that are loaded again should produce a staleness marker on removal.
+				files:    files[:0],
+				staleNaN: 1,
+			},
+			{
 				// Add rules back so we have rules loaded when we stop the manager
 				// and check for the absence of staleness markers.
 				files:    sameFiles,
@@ -1305,8 +1366,12 @@ func TestGroupStalenessOnRemoval(t *testing.T) {
 
 		var totalStaleNaN int
 		for i, c := range cases {
-			err := ruleManager.Update(time.Second, c.files, labels.EmptyLabels(), "", nil)
-			require.NoError(t, err)
+			if c.unload != nil {
+				require.Equal(t, len(c.unload), ruleManager.UnloadGroups(c.unload...), "test %d: invalid count of unloaded groups", i)
+			} else {
+				err := ruleManager.Update(time.Second, c.files, labels.EmptyLabels(), "", nil)
+				require.NoError(t, err)
+			}
 			time.Sleep(3 * time.Second)
 			totalStaleNaN += c.staleNaN
 			require.Equal(t, totalStaleNaN, countStaleNaN(t, storage), "test %d/%q: invalid count of staleness markers", i, c.files)
@@ -1314,6 +1379,62 @@ func TestGroupStalenessOnRemoval(t *testing.T) {
 		ruleManager.Stop()
 		stopped = true
 		require.Equal(t, totalStaleNaN, countStaleNaN(t, storage), "invalid count of staleness markers after stopping the engine")
+
+		// Unloading groups from a stopped manager should do nothing.
+		require.Zero(t, ruleManager.UnloadGroups(GroupKey("fixtures/rules2_copy.yaml", "test_2 copy")))
+		require.Len(t, ruleManager.RuleGroups(), 1)
+	})
+}
+
+func TestUnloadGroupsWaitsForGroupStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		evaluating := make(chan struct{}, 10)
+		release := make(chan struct{})
+		storage := teststorage.New(t)
+		registry := prometheus.NewRegistry()
+		ruleManager := NewManager(&ManagerOptions{
+			AppendableV2: storage,
+			Queryable:    storage,
+			QueryFunc: func(context.Context, string, time.Time) (promql.Vector, error) {
+				evaluating <- struct{}{}
+				<-release
+				return promql.Vector{}, nil
+			},
+			Context:    context.Background(),
+			Logger:     promslog.NewNopLogger(),
+			Registerer: registry,
+		})
+		ruleManager.start()
+		defer ruleManager.Stop()
+
+		require.NoError(t, ruleManager.Update(time.Second, []string{"fixtures/rules.yaml"}, labels.EmptyLabels(), "", nil))
+		<-evaluating
+
+		unloaded := make(chan int, 1)
+		go func() {
+			unloaded <- ruleManager.UnloadGroups(GroupKey("fixtures/rules.yaml", "test"))
+		}()
+		// The group waits in a query. So UnloadGroups should not return yet.
+		synctest.Wait()
+		if len(unloaded) != 0 {
+			t.Error("UnloadGroups returned before the group stopped")
+		}
+
+		close(release)
+		require.Equal(t, 1, <-unloaded)
+
+		// The group finished an evaluation while UnloadGroups waited. Its metrics should still be gone.
+		mfs, err := registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range mfs {
+			for _, m := range mf.GetMetric() {
+				for _, l := range m.GetLabel() {
+					if l.GetName() == "rule_group" {
+						t.Errorf("metric %s has a series for the unloaded group %s", mf.GetName(), l.GetValue())
+					}
+				}
+			}
+		}
 	})
 }
 
@@ -1360,6 +1481,48 @@ func TestMetricsStalenessOnManagerShutdown(t *testing.T) {
 	require.Less(t, time.Since(start), 1*time.Second, "rule manager does not stop early")
 	time.Sleep(5 * time.Second)
 	require.Equal(t, 0, countStaleNaN(t, storage), "invalid count of staleness markers after stopping the engine")
+}
+
+func TestUnloadGroupsWritesPendingStaleMarkers(t *testing.T) {
+	// An Update that removes a rule from a group leaves the staleness markers of the rule pending
+	// until the next full evaluation of the group.
+	for _, unload := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unload=%t", unload), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				file := filepath.Join(t.TempDir(), "rules.yaml")
+				writeRules := func(rules string) {
+					require.NoError(t, os.WriteFile(file, []byte("groups:\n  - name: test\n    rules:\n"+rules), 0o644))
+				}
+				const keep = "      - record: test\n        expr: vector(1)\n"
+				writeRules(keep + "      - record: test_2\n        expr: vector(2)\n")
+
+				storage := teststorage.New(t)
+				engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{MaxSamples: 10, Timeout: 10 * time.Second})
+				ruleManager := NewManager(&ManagerOptions{
+					AppendableV2: storage,
+					Queryable:    storage,
+					QueryFunc:    EngineQueryFunc(engine, storage),
+					Context:      context.Background(),
+					Logger:       promslog.NewNopLogger(),
+				})
+				ruleManager.start()
+				defer ruleManager.Stop()
+
+				require.NoError(t, ruleManager.Update(time.Second, []string{file}, labels.EmptyLabels(), "", nil))
+				time.Sleep(3 * time.Second)
+
+				writeRules(keep)
+				require.NoError(t, ruleManager.Update(time.Second, []string{file}, labels.EmptyLabels(), "", nil))
+				if unload {
+					// The group has not evaluated since the Update, so the markers are still pending.
+					require.Equal(t, 1, ruleManager.UnloadGroups(GroupKey(file, "test")))
+				}
+				time.Sleep(3 * time.Second)
+
+				require.Equal(t, 1, countStaleNaN(t, storage), "invalid count of staleness markers for the removed rule")
+			})
+		})
+	}
 }
 
 func countStaleNaN(t *testing.T, st storage.Storage) int {

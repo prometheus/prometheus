@@ -351,7 +351,63 @@ func (m *Manager) Update(interval time.Duration, files []string, externalLabels 
 	return nil
 }
 
-// stopRemovedGroup stops a group that leaves the manager and deletes its metrics.
+// UnloadGroups stops the rule groups with the given keys and deletes them from the manager. It
+// does not write the staleness markers that Update writes for a removed group. It writes only the
+// pending staleness markers of the rules that an earlier Update removed from a group. Use it when
+// another rule evaluator takes over the groups. A key is GroupKey(file, name), with the file name
+// that Update got for the group. UnloadGroups ignores unknown keys. Like Update, it deletes the
+// metrics of the groups. It returns the number of groups that it stopped.
+//
+// Call UnloadGroups before the Update that no longer has the groups. Otherwise that Update stops
+// the groups with staleness markers. If the rule files still have a group, a later Update loads
+// it again as a new group, without the state of the unloaded group. The new group restores the
+// `for` state of its alerts only if RestoreNewRuleGroups is set.
+//
+// UnloadGroups waits until each group stops, and holds the manager lock while it waits. A group
+// stops when its current evaluation returns. That evaluation skips the rules that it has not
+// started. A group that is in its `for` state restore, or in the evaluation just before the
+// restore, stops after the restore. Like Update, UnloadGroups blocks until Run if the groups
+// have not started yet. If the manager is stopped, UnloadGroups does nothing and returns 0.
+//
+// NOTE: This method is not used by Prometheus itself. Its primary consumer is Mimir. Ask the
+// Mimir maintainers before you change it.
+func (m *Manager) UnloadGroups(keys ...string) int {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+
+	select {
+	case <-m.done:
+		return 0
+	default:
+	}
+
+	var (
+		wg       sync.WaitGroup
+		unloaded int
+	)
+	for _, key := range keys {
+		g, ok := m.groups[key]
+		if !ok {
+			continue
+		}
+		delete(m.groups, key)
+		unloaded++
+
+		wg.Go(func() {
+			stopRemovedGroup(key, g)
+			// Only a full evaluation writes the pending staleness markers of the rules that an earlier
+			// Update removed. The group has stopped, so write them here.
+			g.cleanupStaleSeries(m.opts.Context, time.Now())
+		})
+	}
+	wg.Wait()
+
+	return unloaded
+}
+
+// stopRemovedGroup stops a group that leaves the manager and deletes its metrics. If the caller
+// sets g.markStale before the call, the group writes staleness markers for its series two
+// intervals after it stops, unless the manager stops first.
 func stopRemovedGroup(key string, g *Group) {
 	g.stop()
 	if m := g.metrics; m != nil {
