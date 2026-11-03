@@ -372,7 +372,7 @@ func TestQueueManagerShardByLabelsSeriesReset(t *testing.T) {
 		require.Len(t, m.shardGroups, 50)
 
 		m.SeriesReset(2)
-		require.Len(t, m.seriesLabels, 40)
+		require.Equal(t, 40, m.series.activeLen())
 		require.Len(t, m.seriesShardKeys, 40)
 		// Only the 10 surviving jobs + 20 surviving ephemeral groups from segments 2 and 3 remain.
 		require.Len(t, m.shardGroups, 30)
@@ -926,10 +926,8 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 				// then slice each shard into MaxSamplesPerSend batches.
 				shardBuckets := make([][]timeSeries, numShards)
 				for _, s := range series {
-					m.seriesMtx.Lock()
 					sk := m.shardKey(s.Ref)
-					lbls := m.seriesLabels[s.Ref]
-					m.seriesMtx.Unlock()
+					lbls := m.series.lookup(s.Ref).labels
 					idx := sk % numShards
 					shardBuckets[idx] = append(shardBuckets[idx], timeSeries{
 						seriesLabels: lbls,
