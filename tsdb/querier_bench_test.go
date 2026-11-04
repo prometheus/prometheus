@@ -14,7 +14,6 @@
 package tsdb
 
 import (
-	"context"
 	"fmt"
 	"math/rand/v2"
 	"strconv"
@@ -44,7 +43,7 @@ func BenchmarkQuerier(b *testing.B) {
 		require.NoError(b, h.Close())
 	}()
 
-	app := h.AppenderV2(context.Background())
+	app := h.AppenderV2(b.Context())
 	addSeries := func(l labels.Labels) {
 		app.Append(0, l, 0, 0, 0, nil, nil, storage.AOptions{})
 	}
@@ -60,7 +59,7 @@ func BenchmarkQuerier(b *testing.B) {
 			addSeries(labels.FromStrings("i", strconv.Itoa(i)+postingsBenchSuffix, "n", "2_"+strconv.Itoa(n)+postingsBenchSuffix, "j", "foo"))
 		}
 		require.NoError(b, app.Commit())
-		app = h.AppenderV2(context.Background())
+		app = h.AppenderV2(b.Context())
 	}
 	require.NoError(b, app.Commit())
 
@@ -103,7 +102,7 @@ func BenchmarkQuerier(b *testing.B) {
 }
 
 func benchmarkPostingsForMatchers(b *testing.B, ir IndexReader) {
-	ctx := context.Background()
+	ctx := b.Context()
 
 	a1 := labels.MustNewMatcher(labels.MatchEqual, "a", "1"+postingsBenchSuffix)
 	n1 := labels.MustNewMatcher(labels.MatchEqual, "n", "1"+postingsBenchSuffix)
@@ -234,7 +233,7 @@ func benchmarkLabelValuesWithMatchers(b *testing.B, ir IndexReader) {
 	nX := labels.MustNewMatcher(labels.MatchNotEqual, "n", "X"+postingsBenchSuffix)
 	nPlus := labels.MustNewMatcher(labels.MatchRegexp, "n", ".+")
 
-	ctx := context.Background()
+	ctx := b.Context()
 
 	cases := []struct {
 		name      string
@@ -307,7 +306,7 @@ func createHeadForBenchmarkSelect(b *testing.B, numSeries int, addSeries func(ap
 	})
 	h := db.Head()
 
-	app := h.AppenderV2(context.Background())
+	app := h.AppenderV2(b.Context())
 	for i := range numSeries {
 		addSeries(app, i)
 		app = commitIfBatchIsFull(b, h, app, int64(i)+1, 1000)
@@ -326,7 +325,7 @@ func benchmarkSelect(b *testing.B, queryable storage.Queryable, numSeries int, s
 
 			b.ResetTimer()
 			for b.Loop() {
-				ctx := context.Background()
+				ctx := b.Context()
 				if failAfter > 0 {
 					ctx = &testutil.MockContextErrAfter{FailAfter: failAfter}
 				}

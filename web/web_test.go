@@ -534,7 +534,7 @@ func TestShutdownWithStaleConnection(t *testing.T) {
 
 	closed := make(chan struct{})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	go func() {
 		err := webHandler.Run(ctx, l, "")
 		if err != nil {
@@ -584,7 +584,7 @@ func TestHandleMultipleQuitRequests(t *testing.T) {
 	if err != nil {
 		panic(fmt.Sprintf("Unable to start web listeners: %s", err))
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	closed := make(chan struct{})
 	go func() {
 		err := webHandler.Run(ctx, l, "")
@@ -1106,12 +1106,12 @@ func TestUnixSocketListenerCleanup(t *testing.T) {
 
 	newSocketPath := func(t *testing.T) string {
 		t.Helper()
-		dir, err := os.MkdirTemp("", "prom-uds-*")
+		dir, err := os.MkdirTemp("", "prom-uds-*") //nolint:usetesting // t.TempDir can exceed the Unix socket path length limit.
 		require.NoError(t, err)
 		sock := filepath.Join(dir, "s")
 		if len(sock) >= 100 && runtime.GOOS != "windows" {
 			_ = os.RemoveAll(dir)
-			dir, err = os.MkdirTemp("/tmp", "prom-uds-*")
+			dir, err = os.MkdirTemp("/tmp", "prom-uds-*") //nolint:usetesting // t.TempDir can exceed the Unix socket path length limit.
 			require.NoError(t, err)
 			sock = filepath.Join(dir, "s")
 		}

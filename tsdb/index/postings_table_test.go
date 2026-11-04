@@ -35,7 +35,7 @@ import (
 func writeFormatFixture(tb testing.TB, version int, series []labels.Labels) string {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "index")
-	w, err := NewWriterWithOptions(context.Background(), path, WriterOptions{FormatVersion: version})
+	w, err := NewWriterWithOptions(tb.Context(), path, WriterOptions{FormatVersion: version})
 	require.NoError(tb, err)
 	symbols := map[string]struct{}{}
 	for _, ls := range series {
@@ -61,7 +61,7 @@ func writeFormatFixture(tb testing.TB, version int, series []labels.Labels) stri
 }
 
 func TestIndexV4(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	var series []labels.Labels
 	for i := range 513 {
 		series = append(series, labels.FromStrings("__name__", "m", "instance", fmt.Sprintf("prefix-%06d", i), "zone", strconv.Itoa(i%7)))
@@ -333,7 +333,7 @@ func TestIndexV4Corruption(t *testing.T) {
 			r, err := NewReader(realByteSlice(bad), DecodePostingsRaw)
 			if at == toc.PostingsTable+pagedTableHeaderSize {
 				require.NoError(t, err)
-				_, err = r.Postings(context.Background(), "", "")
+				_, err = r.Postings(t.Context(), "", "")
 				require.Error(t, err)
 				require.NoError(t, r.Close())
 			} else {
@@ -399,7 +399,7 @@ func TestIndexV4Corruption(t *testing.T) {
 		binary.BigEndian.PutUint32(bad[page+size-4:], crc32.Checksum(bad[page:page+size-4], castagnoliTable))
 		r, err := NewReader(realByteSlice(bad), DecodePostingsRaw)
 		require.NoError(t, err)
-		_, err = r.Postings(context.Background(), "", "")
+		_, err = r.Postings(t.Context(), "", "")
 		require.Error(t, err)
 		require.NoError(t, r.Close())
 	}
@@ -673,12 +673,12 @@ func TestIndexV4Compatibility(t *testing.T) {
 	data[4] = FormatV3
 	r, err := NewReader(realByteSlice(data), DecodePostingsRaw)
 	require.NoError(t, err)
-	p, err := r.Postings(context.Background(), "a", "b")
+	p, err := r.Postings(t.Context(), "a", "b")
 	require.NoError(t, err)
 	require.True(t, p.Next())
 	require.NoError(t, r.Close())
 	for _, version := range []int{FormatV1, FormatV3, 5} {
-		_, err := NewWriterWithOptions(context.Background(), path, WriterOptions{FormatVersion: version})
+		_, err := NewWriterWithOptions(t.Context(), path, WriterOptions{FormatVersion: version})
 		require.Error(t, err)
 	}
 	unchanged, err := os.ReadFile(path)
@@ -688,7 +688,7 @@ func TestIndexV4Compatibility(t *testing.T) {
 
 func TestIndexV4CustomPostingsDecoder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index")
-	w, err := NewWriterWithOptions(context.Background(), path, WriterOptions{FormatVersion: FormatV4, PostingsEncoder: func(e *encoding.Encbuf, refs []uint32) error { e.PutByte(42); return EncodePostingsRaw(e, refs) }})
+	w, err := NewWriterWithOptions(t.Context(), path, WriterOptions{FormatVersion: FormatV4, PostingsEncoder: func(e *encoding.Encbuf, refs []uint32) error { e.PutByte(42); return EncodePostingsRaw(e, refs) }})
 	require.NoError(t, err)
 	require.NoError(t, w.AddSymbol("a"))
 	require.NoError(t, w.AddSymbol("b"))
@@ -702,7 +702,7 @@ func TestIndexV4CustomPostingsDecoder(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer r.Close()
-	p, err := r.Postings(context.Background(), "a", "b")
+	p, err := r.Postings(t.Context(), "a", "b")
 	require.NoError(t, err)
 	require.True(t, p.Next())
 	require.NoError(t, p.Err())
@@ -767,7 +767,7 @@ func TestIndexV4LargeTables(t *testing.T) {
 	prefix := strings.Repeat("x", 65520)
 	value := func(i int) string { return fmt.Sprintf("%s%016x", prefix, i) }
 	path := filepath.Join(t.TempDir(), "index")
-	w, err := NewWriterWithOptions(context.Background(), path, WriterOptions{FormatVersion: FormatV4})
+	w, err := NewWriterWithOptions(t.Context(), path, WriterOptions{FormatVersion: FormatV4})
 	require.NoError(t, err)
 	require.NoError(t, w.AddSymbol("x"))
 	for i := range count {
@@ -796,7 +796,7 @@ func TestIndexV4LargeTables(t *testing.T) {
 	require.NoError(t, err)
 	defer r.Close()
 	for _, i := range []int{0, 32768, 65999} {
-		p, err := r.Postings(context.Background(), "x", value(i))
+		p, err := r.Postings(t.Context(), "x", value(i))
 		require.NoError(t, err)
 		require.True(t, p.Next())
 		var sb labels.ScratchBuilder
@@ -805,7 +805,7 @@ func TestIndexV4LargeTables(t *testing.T) {
 		require.False(t, p.Next())
 		require.NoError(t, p.Err())
 	}
-	values, err := r.LabelValues(context.Background(), "x", nil)
+	values, err := r.LabelValues(t.Context(), "x", nil)
 	require.NoError(t, err)
 	require.Len(t, values, count)
 	require.Equal(t, value(count-1), values[count-1])
@@ -832,7 +832,7 @@ func TestIndexV4ConcurrentFirstRead(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			<-start
-			p, err := r.Postings(context.Background(), "x", "v00128")
+			p, err := r.Postings(t.Context(), "x", "v00128")
 			if err != nil {
 				t.Error(err)
 				return

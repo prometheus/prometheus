@@ -7,7 +7,6 @@
 package index
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -29,7 +28,7 @@ import (
 )
 
 func BenchmarkIndexFormats(b *testing.B) {
-	ctx := context.Background()
+	ctx := b.Context()
 	for _, workload := range []string{"sequential", "random", "urls"} {
 		b.Run("workload="+workload, func(b *testing.B) {
 			values, series := indexBenchmarkSeries(workload)

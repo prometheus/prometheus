@@ -14,7 +14,6 @@
 package tsdb
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"os"
@@ -283,7 +282,7 @@ func TestHead_WALReplay_ExemplarsBeforeFullRangeTombstone(t *testing.T) {
 	require.Zero(t, cb.missing.Load(), "series must not be deleted before their exemplars are replayed")
 	require.Zero(t, prom_testutil.ToFloat64(head.metrics.walReplayUnknownRefsTotal.WithLabelValues("exemplars")))
 
-	q, err := head.ExemplarQuerier(context.Background())
+	q, err := head.ExemplarQuerier(t.Context())
 	require.NoError(t, err)
 	res, err := q.Select(0, 100, []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "a", ".+")})
 	require.NoError(t, err)

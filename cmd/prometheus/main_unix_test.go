@@ -91,12 +91,12 @@ func TestUnixSocketWithExternalURL(t *testing.T) {
 	// (104 bytes on macOS, 108 bytes on Linux) when $TMPDIR is long.
 	newSocketPath := func(t *testing.T) string {
 		t.Helper()
-		dir, err := os.MkdirTemp("", "prom-uds-*")
+		dir, err := os.MkdirTemp("", "prom-uds-*") //nolint:usetesting // t.TempDir can exceed the Unix socket path length limit.
 		require.NoError(t, err)
 		sock := filepath.Join(dir, "s")
 		if len(sock) >= 100 {
 			_ = os.RemoveAll(dir)
-			dir, err = os.MkdirTemp("/tmp", "prom-uds-*")
+			dir, err = os.MkdirTemp("/tmp", "prom-uds-*") //nolint:usetesting // t.TempDir can exceed the Unix socket path length limit.
 			require.NoError(t, err)
 			sock = filepath.Join(dir, "s")
 		}

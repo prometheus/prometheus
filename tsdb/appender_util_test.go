@@ -14,7 +14,6 @@
 package tsdb
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -42,5 +41,5 @@ func commitIfBatchIsFull(
 	}
 
 	require.NoError(tb, app.Commit())
-	return db.AppenderV2(context.Background())
+	return db.AppenderV2(tb.Context())
 }
