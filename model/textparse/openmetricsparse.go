@@ -106,6 +106,9 @@ type OpenMetricsParser struct {
 	stHashSet uint64
 	// stBuf is reused across StartTimestamp calls when hashing series labels.
 	stBuf []byte
+	// mfHasNoST is true when a lookahead scan reached the end of the current
+	// metric family without finding any _created series.
+	mfHasNoST bool
 	// ignoreExemplar instructs the parser to not overwrite exemplars (to keep them while peeking ahead).
 	ignoreExemplar bool
 	// visitedMFName is the metric family name of the last visited metric when peeking ahead
@@ -294,6 +297,9 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		p.stHashSet = 0 // Use stHashSet as a single way of telling "empty cache"
 		return 0
 	}
+	if p.mfHasNoST {
+		return 0
+	}
 
 	var currName []byte
 	if len(p.series) > 1 && p.series[0] == '{' && p.series[1] == '"' {
@@ -305,7 +311,7 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 
 	currHash := p.seriesHash(&p.stBuf, currName)
 	// Check cache, perhaps we fetched something already.
-	if currHash == p.stHashSet && p.st > 0 {
+	if p.stHashSet != 0 && currHash == p.stHashSet {
 		return p.st
 	}
 
@@ -330,11 +336,13 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 			// This might result in partial scrape with wrong/missing ST, but only
 			// spec improvement would help.
 			// TODO: Make sure OM 1.1/2.0 pass ST via metadata or exemplar-like to avoid this.
+			p.mfHasNoST = true
 			p.resetSTParseValues()
 			return 0
 		}
 		if eType != EntrySeries {
 			// Assume we hit different family, no ST line found.
+			p.mfHasNoST = true
 			p.resetSTParseValues()
 			return 0
 		}
@@ -349,7 +357,7 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		peekedHash := p.seriesHash(&p.stBuf, peekedName[:len(peekedName)-8])
 		if peekedHash != currHash {
 			// Found ST line for a different series, for our series no ST.
-			p.resetSTParseValues()
+			p.setSTParseValues(0, currHash, currName, true)
 			return 0
 		}
 
@@ -457,6 +465,10 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 		case tEOF:
 			return EntryInvalid, errors.New("data does not end with # EOF")
 		case tHelp, tType, tUnit:
+			if !p.ignoreExemplar {
+				p.mfHasNoST = false
+				p.stHashSet = 0
+			}
 			switch t2 := p.nextToken(); t2 {
 			case tMName:
 				mStart := p.l.start
