@@ -964,7 +964,7 @@ func TestRangeBinaryEvalMatchesInstantQueries(t *testing.T) {
 			_, err = app.Append(0, rhsEarly, 0, ts, 1, nil, nil, storage.AOptions{})
 			require.NoError(t, err)
 		} else if step == 5 {
-			_, err = app.Append(0, rhsEarly, 0, ts, math.Float64frombits(0x7ff0000000000002), nil, nil, storage.AOptions{})
+			_, err = app.Append(0, rhsEarly, 0, ts, math.Float64frombits(value.StaleNaN), nil, nil, storage.AOptions{})
 			require.NoError(t, err)
 		}
 		if step >= 6 {
