@@ -39,6 +39,7 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
@@ -863,6 +864,9 @@ func formatSeriesSetOpenMetrics(ss storage.SeriesSet) error {
 		it := series.Iterator(nil)
 		for it.Next() == chunkenc.ValFloat {
 			ts, val := it.At()
+			if value.IsStaleNaN(val) {
+				continue
+			}
 			fmt.Printf("%s %g %.3f\n", CondensedString(metricName, lbs), val, float64(ts)/1000)
 		}
 		if it.Err() != nil {
