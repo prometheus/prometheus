@@ -62,6 +62,51 @@ const (
 	defaultLookbackDelta = 5 * time.Minute
 )
 
+// ErrInvalidLabels is returned when OTLP attributes do not form a valid
+// Prometheus label set. It is wrapped in the error returned by FromMetrics so
+// that callers can tell input that no retry can make acceptable apart from a
+// server-side failure.
+var ErrInvalidLabels = errors.New("invalid labels")
+
+// validateLabelName returns an error if name cannot be stored as a label name.
+// Only names that bypass buildLabelName need this, the sanitized ones are valid
+// by construction.
+func validateLabelName(name string) error {
+	if !model.UTF8Validation.IsValidLabelName(name) {
+		return fmt.Errorf("%w: invalid label name %q", ErrInvalidLabels, name)
+	}
+	return nil
+}
+
+// validateLabelValue returns an error if value cannot be stored as the value of
+// the label name. No path in this package sanitizes values, so every value that
+// reaches the builder has to be checked.
+func validateLabelValue(name, value string) error {
+	if name == model.MetricNameLabel {
+		if !model.UTF8Validation.IsValidMetricName(value) {
+			return fmt.Errorf("%w: invalid metric name %q", ErrInvalidLabels, value)
+		}
+		return nil
+	}
+	if !model.LabelValue(value).IsValid() {
+		return fmt.Errorf("%w: invalid value %q for label %q", ErrInvalidLabels, value, name)
+	}
+	return nil
+}
+
+// validateLabels returns an error if ls cannot be part of the label set of a
+// series. It is meant for label sets that are built once per resource or per
+// scope, where the cost of walking the whole set is spread over the datapoints
+// they are merged into.
+func validateLabels(ls labels.Labels) error {
+	return ls.Validate(func(l labels.Label) error {
+		if err := validateLabelName(l.Name); err != nil {
+			return err
+		}
+		return validateLabelValue(l.Name, l.Value)
+	})
+}
+
 // reservedLabelNames contains label names that should be filtered from
 // OTLP attributes because they are set separately (via extras parameter).
 // Allowing these through could create duplicate labels.
@@ -145,11 +190,23 @@ func (c *PrometheusConverter) addLabelOps(settings Settings, logOnOverwrite bool
 	for _, l := range c.sortedAttrs {
 		// With UTF-8, names are not sanitized, so they can't collide.
 		name := l.Name
-		if !settings.AllowUTF8 {
+		if settings.AllowUTF8 {
+			// When UTF-8 is allowed the key becomes the label name
+			// unchanged, bypassing buildLabelName, so it has to be a valid
+			// label name on its own. A blank one in particular breaks the
+			// labels.Labels invariants, so it is rejected here, before the
+			// name reaches the builder.
+			if err := validateLabelName(name); err != nil {
+				return err
+			}
+		} else {
 			var err error
 			if name, err = c.buildLabelName(l.Name); err != nil {
 				return err
 			}
+		}
+		if err := validateLabelValue(l.Name, l.Value); err != nil {
+			return err
 		}
 		c.addLabelOp(name, l.Value, labelOpJoin)
 	}
@@ -188,7 +245,11 @@ func (c *PrometheusConverter) addLabelOps(settings Settings, logOnOverwrite bool
 			c.addLabelOp(model.MetricTypeLabel, strings.ToLower(string(meta.Type)), labelOpOverwrite)
 		}
 		if meta.Unit != "" {
-			c.addLabelOp(model.MetricUnitLabel, unitNamer.Build(meta.Unit), labelOpOverwrite)
+			unit := unitNamer.Build(meta.Unit)
+			if err := validateLabelValue(model.MetricUnitLabel, unit); err != nil {
+				return err
+			}
+			c.addLabelOp(model.MetricUnitLabel, unit, labelOpOverwrite)
 		}
 	}
 
@@ -209,6 +270,9 @@ func (c *PrometheusConverter) addLabelOps(settings Settings, logOnOverwrite bool
 			if err != nil {
 				return err
 			}
+		}
+		if err := validateLabelValue(name, extras[i+1]); err != nil {
+			return err
 		}
 		c.addLabelOp(name, extras[i+1], extrasKind)
 	}
