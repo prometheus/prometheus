@@ -522,6 +522,11 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 			expectedError: `invalid label name ""`,
 		},
 		{
+			name:          "Empty attribute key is rejected when UTF-8 is not allowed",
+			attrs:         emptyNameAttrs,
+			expectedError: `invalid label name ""`,
+		},
+		{
 			name:          "Attribute key that is not valid UTF-8 is rejected when UTF-8 is allowed",
 			attrs:         invalidNameAttrs,
 			allowUTF8:     true,
@@ -781,7 +786,7 @@ func TestPrometheusConverter_createAttributes_Precedence(t *testing.T) {
 		{
 			name:        "empty attribute name fails",
 			attrs:       []string{"", "1"},
-			expectedErr: "label name is empty",
+			expectedErr: `invalid labels: invalid label name ""`,
 		},
 		{
 			name:        "attribute name that sanitizes to underscores fails",
