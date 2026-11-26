@@ -24,7 +24,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -362,6 +364,77 @@ func TestInitialUpdate(t *testing.T) {
 
 			// Verify that we receive the initial target groups.
 			runner.requireUpdate(time.Time{}, validTg(sdFile))
+		})
+	}
+}
+
+// Regression test for https://github.com/prometheus/prometheus/issues/20593.
+// The file mtime metric must only be removed once the file itself is gone, not
+// when the file still exists with fewer target groups.
+func TestTimestampNotDeletedOnTargetGroupShrink(t *testing.T) {
+	t.Parallel()
+
+	runner := newTestRunner(t)
+	f := filepath.Join(runner.dir, "targets.json")
+	runner.writeString(f, `[{"targets":["a:1"]},{"targets":["b:2"]}]`)
+
+	reg := prometheus.NewRegistry()
+	conf := &SDConfig{Files: []string{f}, RefreshInterval: model.Duration(time.Hour)}
+	m := conf.NewDiscovererMetrics(reg, discovery.NewRefreshMetrics(reg))
+	require.NoError(t, m.Register())
+	defer m.Unregister()
+
+	d, err := NewDiscovery(conf, nil, m)
+	require.NoError(t, err)
+	d.watcher, err = fsnotify.NewWatcher()
+	require.NoError(t, err)
+	defer d.watcher.Close()
+
+	fm := m.(*fileMetrics)
+	ch := make(chan []*targetgroup.Group, 10)
+
+	d.refresh(t.Context(), ch)
+	require.Equal(t, 1, testutil.CollectAndCount(fm.fileSDTimeStamp), "2 groups")
+
+	runner.writeString(f, `[{"targets":["a:1"]}]`)
+	d.refresh(t.Context(), ch)
+	require.Equal(t, 1, testutil.CollectAndCount(fm.fileSDTimeStamp), "shrunk to 1 group")
+
+	runner.writeString(f, `[]`)
+	d.refresh(t.Context(), ch)
+	require.Equal(t, 1, testutil.CollectAndCount(fm.fileSDTimeStamp), "shrunk to 0 groups")
+
+	require.NoError(t, os.Remove(f))
+	d.refresh(t.Context(), ch)
+	require.Equal(t, 0, testutil.CollectAndCount(fm.fileSDTimeStamp), "file deleted")
+}
+
+func TestTimestampValue(t *testing.T) {
+	for _, ext := range []string{"json", "yml"} {
+		t.Run(ext, func(t *testing.T) {
+			t.Parallel()
+
+			runner := newTestRunner(t)
+			f := filepath.Join(runner.dir, "targets."+ext)
+			runner.writeString(f, `[{"targets":["a:1"]}]`)
+			mtime := time.Unix(12345, 0)
+			require.NoError(t, os.Chtimes(f, mtime, mtime))
+
+			reg := prometheus.NewRegistry()
+			conf := &SDConfig{Files: []string{f}, RefreshInterval: model.Duration(time.Hour)}
+			m := conf.NewDiscovererMetrics(reg, discovery.NewRefreshMetrics(reg))
+			require.NoError(t, m.Register())
+			defer m.Unregister()
+
+			d, err := NewDiscovery(conf, nil, m)
+			require.NoError(t, err)
+			d.watcher, err = fsnotify.NewWatcher()
+			require.NoError(t, err)
+			defer d.watcher.Close()
+
+			d.refresh(t.Context(), make(chan []*targetgroup.Group, 1))
+
+			require.Equal(t, float64(mtime.Unix()), testutil.ToFloat64(m.(*fileMetrics).fileSDTimeStamp))
 		})
 	}
 }
