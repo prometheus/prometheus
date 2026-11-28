@@ -759,11 +759,11 @@ after_eof 1 2
 
 func TestBackfillDuplicateSamplesContinuesAfterConflict(t *testing.T) {
 	input := `# TYPE test_metric gauge
-test_metric{host="A"} 12 1000
-test_metric{host="B"} 20 1001
-test_metric{host="A"} 11 1000
-test_metric{host="C"} 30 1002
-# EOF
+				test_metric{host="A"} 12 1000
+				test_metric{host="B"} 20 1001
+				test_metric{host="A"} 11 1000
+				test_metric{host="C"} 30 1002
+			# EOF
 `
 
 	outputDir := t.TempDir()
