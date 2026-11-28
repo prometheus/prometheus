@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -23,8 +24,11 @@ import (
 )
 
 const (
-	pagedTableMagic      = "PPOT0002"
-	pagedTableHeaderSize = 28
+	pagedTableMagic          = "PPOT0002"
+	pagedTableHeaderSize     = 28
+	defaultPostingsPageLimit = 32
+	maxPostingsPageEntries   = 128
+	postingsPageTargetBytes  = 64 << 10
 )
 
 type (
@@ -54,8 +58,11 @@ type (
 	}
 )
 
-func newPostingsTableBuilder(f *FileWriter) (*postingsTableBuilder, error) {
-	b := &postingsTableBuilder{file: f, start: f.pos, pos: f.pos, limit: 32, target: 64 << 10}
+func newPostingsTableBuilder(f *FileWriter, limit int) (*postingsTableBuilder, error) {
+	if limit <= 0 || limit > maxPostingsPageEntries {
+		return nil, fmt.Errorf("postings page limit %d outside [1, %d]", limit, maxPostingsPageEntries)
+	}
+	b := &postingsTableBuilder{file: f, start: f.pos, pos: f.pos, limit: limit, target: postingsPageTargetBytes}
 	return b, b.write(make([]byte, pagedTableHeaderSize))
 }
 
@@ -285,7 +292,7 @@ func readPagedPostingsTable(bs ByteSlice, start, end, postingsStart uint64) (*pa
 			po, ps, count := d.Be64(), d.Be32(), d.Be32()
 			firstPosting := d.Be64()
 			fence := d.UvarintStr()
-			if d.Err() != nil || po != nextPage || po > off || uint64(ps) > off-po || ps < 33 || count == 0 || count > 128 || j > 0 && fence <= lastEnd {
+			if d.Err() != nil || po != nextPage || po > off || uint64(ps) > off-po || ps < 33 || count == 0 || count > maxPostingsPageEntries || j > 0 && fence <= lastEnd {
 				return nil, errors.New("invalid postings page descriptor")
 			}
 			if uint64(g.count)+uint64(count) > uint64(math.MaxInt) {
@@ -473,7 +480,7 @@ func (w *Writer) writePagedPostingsOffsetTable() error {
 			f.Close()
 		}
 	}()
-	b, err := newPostingsTableBuilder(w.f)
+	b, err := newPostingsTableBuilder(w.f, w.postingsPageLimit)
 	if err != nil {
 		return err
 	}

@@ -705,3 +705,111 @@ func TestWriter_V4SeriesAndPostingsMembership(t *testing.T) {
 	}))
 	require.Equal(t, expected, actual)
 }
+
+func TestIndexV4PostingsPageLimit(t *testing.T) {
+	ctx := t.Context()
+
+	// Exercise the maximum reader-accepted page size (128 entries), which the default
+	// 32-entry writer does not emit, across multiple full pages plus a partial tail page.
+	t.Run("max-entries-roundtrip", func(t *testing.T) {
+		const count = 300
+		want := make([]string, count)
+		series := make([]labels.Labels, count)
+		for i := range count {
+			v := fmt.Sprintf("pod-%04d", i)
+			want[i] = v
+			series[i] = labels.FromStrings("cluster", "prod", "pod", v)
+		}
+
+		path := filepath.Join(t.TempDir(), "index")
+		w, err := NewWriterWithOptions(ctx, path, WriterOptions{FormatVersion: FormatV4})
+		require.NoError(t, err)
+		w.postingsPageLimit = maxPostingsPageEntries
+		symbols := append([]string{"cluster", "pod", "prod"}, want...)
+		slices.Sort(symbols)
+		for _, sym := range symbols {
+			require.NoError(t, w.AddSymbol(sym))
+		}
+		for i, ls := range series {
+			require.NoError(t, w.AddSeries(storage.SeriesRef(i), ls, chunks.Meta{Ref: chunks.ChunkRef(i + 1), MinTime: 1, MaxTime: 2}))
+		}
+		require.NoError(t, w.Close())
+
+		r, err := NewFileReader(path, DecodePostingsRaw)
+		require.NoError(t, err)
+		defer r.Close()
+
+		pages := r.paged.groups["pod"].pages
+		require.Len(t, pages, 3)
+		require.Equal(t, []int{128, 128, 44}, []int{pages[0].count, pages[1].count, pages[2].count})
+
+		// Verify hits on both sides of every page boundary and misses inside and just past each page.
+		at := 0
+		for _, page := range pages {
+			for _, v := range []string{want[at], want[at+page.count-1]} {
+				p, err := r.Postings(ctx, "pod", v)
+				require.NoError(t, err)
+				require.True(t, p.Next())
+				var sb labels.ScratchBuilder
+				require.NoError(t, r.Series(p.At(), &sb, nil))
+				require.Equal(t, v, sb.Labels().Get("pod"))
+				require.False(t, p.Next())
+				require.NoError(t, p.Err())
+			}
+			for _, missing := range []string{want[at] + "~missing", want[at+page.count-1] + "~missing"} {
+				p, err := r.Postings(ctx, "pod", missing)
+				require.NoError(t, err)
+				require.False(t, p.Next())
+				require.NoError(t, p.Err())
+			}
+			at += page.count
+		}
+		require.Equal(t, len(want), at)
+
+		got, err := r.LabelValues(ctx, "pod", nil)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+
+		ranges, err := r.PostingsRanges()
+		require.NoError(t, err)
+		previousEnd := uint64(0)
+		for _, name := range []string{"", "cluster", "pod"} {
+			for pi, page := range r.paged.groups[name].pages {
+				if previousEnd != 0 {
+					require.Equal(t, previousEnd, page.postingsStart)
+				}
+				loaded, err := r.paged.load(r.paged.groups[name], pi)
+				require.NoError(t, err)
+				first := ranges[labels.Label{Name: name, Value: loaded.value(0)}]
+				last := ranges[labels.Label{Name: name, Value: loaded.value(loaded.count - 1)}]
+				require.Equal(t, uint64(first.Start)-4, page.postingsStart)
+				require.Equal(t, uint64(last.End)+4, page.postingsEnd)
+				previousEnd = page.postingsEnd
+			}
+		}
+		require.Equal(t, r.toc.PostingsTable, previousEnd)
+	})
+
+	// Reject out-of-range writer limits before writing pages so callers cannot silently emit
+	// degenerate 1-entry pages (limit <= 0) or pages that readPagedPostingsTable rejects (> 128).
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{name: "zero", limit: 0},
+		{name: "negative", limit: -1},
+		{name: "above-reader-max", limit: maxPostingsPageEntries + 1},
+	} {
+		t.Run("invalid-limit/"+tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "index")
+			w, err := NewWriterWithOptions(ctx, path, WriterOptions{FormatVersion: FormatV4})
+			require.NoError(t, err)
+			w.postingsPageLimit = tc.limit
+			require.NoError(t, w.AddSymbol("a"))
+			require.NoError(t, w.AddSymbol("b"))
+			require.NoError(t, w.AddSeries(0, labels.FromStrings("a", "b")))
+			wantErr := fmt.Sprintf("postings page limit %d outside [1, %d]", tc.limit, maxPostingsPageEntries)
+			require.ErrorContains(t, w.Close(), wantErr)
+		})
+	}
+}
