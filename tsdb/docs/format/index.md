@@ -263,8 +263,31 @@ continue to emit V2. See [the proposal](index-v4-proposal.md) for motivation and
 rollout requirements.
 
 All fixed-width integers below are unsigned and big-endian. CRCs use CRC32C
-(Castagnoli). File offsets are absolute. Padding may separate top-level
-sections, but pages inside the postings-offset table are contiguous.
+(Castagnoli). File offsets are absolute. Zero padding may separate top-level
+sections, except that the symbol sample directory ends directly at `Series`;
+pages inside the postings-offset table are contiguous.
+
+V4 omits the legacy label indices and their offset table. Unlike the general
+TOC rule above, V4 does not allow zero TOC offsets:
+`5 ≤ Symbols ≤ Series ≤ Postings ≤ PostingsTable ≤ TOC start` (where `5` is
+the magic-and-version header and `TOC start` is `file size − 52`), with
+`LabelIndices == Postings` and `LabelIndicesTable == PostingsTable`.
+
+Each series record lies entirely within `[Series, Postings)` and begins on a
+16-byte boundary; its series reference is its start offset divided by 16. Any
+bytes in `[Series, Postings)` outside series records (before the first record,
+between records, or after the final record) are zero padding bytes.
+Prometheus's writer aligns each record up to a 16-byte boundary with 0–15
+zero bytes and adds no trailing padding before `Postings`.
+
+When the index contains at least one series, the internal all-series postings
+list `("", "")` contains exactly the references of all series records in
+strictly increasing order. When the index contains zero series, the directory
+may omit `("", "")` (zero groups) or store an empty all-series list.
+Excluding `("", "")`, a label pair appears in the postings-offset table if
+and only if at least one series carries that pair (unused pairs must not
+appear), and its list contains exactly the references of those series in
+strictly increasing order.
 
 ### V4 symbol table
 
@@ -369,11 +392,12 @@ The first postings offset is the absolute start of the first postings list in
 that page, including its length field. Postings offsets are strictly increasing
 in directory and value order. The next page's first postings offset, including
 across label groups, is the exclusive upper bound for the current page's lists.
-For the final page, the postings-offset table start supplies that bound. These
-spans include list framing and any alignment padding. They allow conservative
-postings-byte estimates without loading value pages, and avoid loading a
-neighboring page to find the end of a boundary entry. They do not describe
-matcher selectivity or the bytes of the corresponding series.
+For the final page, `PostingsTable` supplies that bound.
+The last list ends after its declared payload and CRC. Any number of zero padding
+bytes may follow it before `PostingsTable`. These spans include list framing and
+padding. They allow conservative postings-byte estimates without loading value
+pages, and avoid loading a neighboring page to find the end of a boundary entry.
+They do not describe matcher selectivity or the bytes of the corresponding series.
 
 This experimental layout uses `PPOT0002`; readers reject the earlier
 `PPOT0001` layout rather than interpreting its descriptors as this format.

@@ -1280,8 +1280,16 @@ func newReader(b ByteSlice, c io.Closer, postingsDecoder PostingsDecoder) (*Read
 
 	if r.version == FormatV4 {
 		end := uint64(r.b.Len() - indexTOCLen)
-		if r.toc.Symbols < HeaderLen || r.toc.Symbols > r.toc.Series || r.toc.Series > r.toc.LabelIndices || r.toc.LabelIndices > r.toc.Postings || r.toc.Postings > r.toc.PostingsTable || r.toc.PostingsTable > end {
+		if r.toc.Symbols < HeaderLen || r.toc.Symbols > r.toc.Series || r.toc.Series > r.toc.Postings || r.toc.Postings > r.toc.PostingsTable || r.toc.PostingsTable > end {
 			return nil, errors.New("invalid V4 section bounds")
+		}
+		// V4 omits the legacy label-index sections while retaining the six-offset TOC;
+		// aliasing the following section keeps section spans unambiguous and matches V2 writers.
+		if r.toc.LabelIndices != r.toc.Postings {
+			return nil, errors.New("invalid V4 label indices offset")
+		}
+		if r.toc.LabelIndicesTable != r.toc.PostingsTable {
+			return nil, errors.New("invalid V4 label indices table offset")
 		}
 		h, err := checkedRange(r.b, r.toc.Symbols, 8)
 		if err != nil {
@@ -1401,7 +1409,12 @@ func (r *Reader) PostingsRanges() (map[labels.Label]Range, error) {
 		if err != nil {
 			return err
 		}
-		d := encoding.NewDecbufAt(r.b, postingsOff, castagnoliTable)
+		var d encoding.Decbuf
+		if r.version == FormatV4 {
+			d = r.pagedPostingsDecbuf(off)
+		} else {
+			d = encoding.NewDecbufAt(r.b, postingsOff, castagnoliTable)
+		}
 		if d.Err() != nil {
 			return d.Err()
 		}

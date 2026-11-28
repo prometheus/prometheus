@@ -574,16 +574,26 @@ func (r *Reader) pagedLabelValues(ctx context.Context, name string, hints *stora
 	return values, nil
 }
 
-func (r *Reader) decodePagedPostings(off uint64) (Postings, error) {
+func (r *Reader) pagedPostingsDecbuf(off uint64) encoding.Decbuf {
+	if off < r.toc.Postings || off > r.toc.PostingsTable || r.toc.PostingsTable-off < 8 {
+		return encoding.Decbuf{E: encoding.ErrInvalidSize}
+	}
 	h, err := checkedRange(r.b, off, 4)
 	if err != nil {
-		return nil, err
+		return encoding.Decbuf{E: err}
 	}
-	size := uint64(binary.BigEndian.Uint32(h))
-	if off > r.toc.PostingsTable || r.toc.PostingsTable-off < 8 || size > r.toc.PostingsTable-off-8 {
-		return nil, encoding.ErrInvalidSize
+	if uint64(binary.BigEndian.Uint32(h)) > r.toc.PostingsTable-off-8 {
+		return encoding.Decbuf{E: encoding.ErrInvalidSize}
 	}
-	_, p, err := r.dec.DecodePostings(encoding.NewDecbufAt(r.b, int(off), castagnoliTable))
+	return encoding.NewDecbufAt(r.b, int(off), castagnoliTable)
+}
+
+func (r *Reader) decodePagedPostings(off uint64) (Postings, error) {
+	d := r.pagedPostingsDecbuf(off)
+	if d.Err() != nil {
+		return nil, d.Err()
+	}
+	_, p, err := r.dec.DecodePostings(d)
 	return p, err
 }
 
