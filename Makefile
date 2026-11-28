@@ -67,24 +67,15 @@ test-scripts:
 ui-bump-version:
 	version=$$(./scripts/get_module_version.sh) && ./scripts/ui_release.sh --bump-version "$${version}"
 	cd web/ui && pnpm install
-	cd web/ui/react-app && pnpm install
-	git add "./web/ui/pnpm-lock.yaml" "./web/ui/react-app/pnpm-lock.yaml" "./**/package.json"
+	git add "./web/ui/pnpm-lock.yaml" "./**/package.json"
 
 .PHONY: ui-install
 ui-install:
 	cd $(UI_PATH) && pnpm install
-	# The old React app has been separated from the npm workspaces setup to avoid
-	# issues with conflicting dependencies. This is a temporary solution until the
-	# new Mantine-based UI is fully integrated and the old app can be removed.
-	cd $(UI_PATH)/react-app && pnpm install
 
 .PHONY: ui-build
 ui-build:
-ifeq ($(BUILD_UI),mantine)
-	cd $(UI_PATH) && CI="" pnpm run build:mantine-ui
-else
 	cd $(UI_PATH) && CI="" pnpm run build
-endif
 
 .PHONY: ui-build-module
 ui-build-module:
@@ -93,18 +84,10 @@ ui-build-module:
 .PHONY: ui-test
 ui-test: ui-build-module
 	cd $(UI_PATH) && CI=true pnpm run test
-	# The old React app has been separated from the npm workspaces setup to avoid
-	# issues with conflicting dependencies. This is a temporary solution until the
-	# new Mantine-based UI is fully integrated and the old app can be removed.
-	cd $(UI_PATH)/react-app && CI=true pnpm run test
 
 .PHONY: ui-lint
 ui-lint:
 	cd $(UI_PATH) && pnpm run lint
-	# The old React app has been separated from the npm workspaces setup to avoid
-	# issues with conflicting dependencies. This is a temporary solution until the
-	# new Mantine-based UI is fully integrated and the old app can be removed.
-	cd $(UI_PATH)/react-app && pnpm run lint
 
 .PHONY: generate-promql-functions
 generate-promql-functions: ui-install
