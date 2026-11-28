@@ -108,7 +108,9 @@ func (s indexWriterStage) String() string {
 // would exceed 4 bytes (table would exceed the 4GB limit).
 var ErrPostingsOffsetTableTooLarge = errors.New("length size exceeds 4 bytes")
 
-// ErrIndexExceeds64GiB is returned when the index file would exceed the 64GiB limit.
+// ErrIndexExceeds64GiB is returned when a V2 index file would exceed the 64GiB
+// limit or when a V4 series record starts past the 64GiB - 16 byte addressable
+// series-reference limit.
 var ErrIndexExceeds64GiB = errors.New("exceeding max size of 64GiB")
 
 // ErrSymbolTableTooLarge is returned when the symbol table size exceeds 4 bytes (4GiB limit).
@@ -259,17 +261,17 @@ func NewWriterWithOptions(ctx context.Context, fn string, opts WriterOptions) (*
 	}
 
 	// Main index file we are building.
-	f, err := NewFileWriter(fn)
+	f, err := newFileWriter(fn, version)
 	if err != nil {
 		return nil, err
 	}
 	// Temporary file for postings.
-	fP, err := NewFileWriter(fn + "_tmp_p")
+	fP, err := newFileWriter(fn+"_tmp_p", version)
 	if err != nil {
 		return nil, errors.Join(err, closeAndRemoveFileWriters(f))
 	}
 	// Temporary file for posting offset table.
-	fPO, err := NewFileWriter(fn + "_tmp_po")
+	fPO, err := newFileWriter(fn+"_tmp_po", version)
 	if err != nil {
 		return nil, errors.Join(err, closeAndRemoveFileWriters(f, fP))
 	}
@@ -319,22 +321,28 @@ func (w *Writer) addPadding(size int) error {
 }
 
 type FileWriter struct {
-	f    *os.File
-	fbuf *bufio.Writer
-	pos  uint64
-	name string
+	f          *os.File
+	fbuf       *bufio.Writer
+	pos        uint64
+	name       string
+	allowLarge bool // V4 bounds series starts independently of the final file size.
 }
 
 func NewFileWriter(name string) (*FileWriter, error) {
+	return newFileWriter(name, FormatV2)
+}
+
+func newFileWriter(name string, version int) (*FileWriter, error) {
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o666)
 	if err != nil {
 		return nil, err
 	}
 	return &FileWriter{
-		f:    f,
-		fbuf: bufio.NewWriterSize(f, 1<<22),
-		pos:  0,
-		name: name,
+		f:          f,
+		fbuf:       bufio.NewWriterSize(f, 1<<22),
+		pos:        0,
+		name:       name,
+		allowLarge: version == FormatV4,
 	}, nil
 }
 
@@ -346,19 +354,45 @@ func (fw *FileWriter) Write(bufs ...[]byte) error {
 	if fw.f == nil {
 		return os.ErrClosed
 	}
+	var total uint64
+	for _, b := range bufs {
+		n := uint64(len(b))
+		if n > math.MaxUint64-total {
+			return fw.sizeLimitError()
+		}
+		total += n
+	}
+	if err := fw.checkAdd(total); err != nil {
+		return err
+	}
 	for _, b := range bufs {
 		n, err := fw.fbuf.Write(b)
 		fw.pos += uint64(n)
 		if err != nil {
 			return err
 		}
-		// For now the index file must not grow beyond 64GiB. Some of the fixed-sized
-		// offset references in v1 are only 4 bytes large.
-		// Once we move to compressed/varint representations in those areas, this limitation
-		// can be lifted.
-		if fw.pos > 16*math.MaxUint32 {
-			return fmt.Errorf("%q %w", fw.name, ErrIndexExceeds64GiB)
-		}
+	}
+	return nil
+}
+
+func (fw *FileWriter) maxSize() uint64 {
+	if fw.allowLarge {
+		return math.MaxInt
+	}
+	return seriesByteAlign * math.MaxUint32
+}
+
+func (fw *FileWriter) sizeLimitError() error {
+	if fw.allowLarge {
+		return fmt.Errorf("%q exceeds addressable index size", fw.name)
+	}
+	return fmt.Errorf("%q %w", fw.name, ErrIndexExceeds64GiB)
+}
+
+func (fw *FileWriter) checkAdd(n uint64) error {
+	limit := fw.maxSize()
+	if fw.pos > limit || n > limit-fw.pos {
+		return fw.sizeLimitError()
 	}
 	return nil
 }
@@ -520,6 +554,25 @@ func (w *Writer) writeMeta() error {
 	return w.write(w.buf1.Get())
 }
 
+// alignSeriesOffset rounds pos up to the next seriesByteAlign-byte boundary.
+func alignSeriesOffset(pos uint64) uint64 {
+	if rem := pos % seriesByteAlign; rem != 0 {
+		return pos + (seriesByteAlign - rem)
+	}
+	return pos
+}
+
+// seriesRefForOffset converts an absolute, aligned series start into a postings reference.
+func seriesRefForOffset(start uint64) (uint32, error) {
+	if start%seriesByteAlign != 0 {
+		return 0, fmt.Errorf("series not %d-byte aligned at %d", seriesByteAlign, start)
+	}
+	if start/seriesByteAlign > math.MaxUint32 {
+		return 0, fmt.Errorf("series start %d exceeds maximum representable offset %d: %w", start, uint64(seriesByteAlign)*math.MaxUint32, ErrIndexExceeds64GiB)
+	}
+	return uint32(start / seriesByteAlign), nil
+}
+
 // AddSeries adds the series one at a time along with its chunks.
 func (w *Writer) AddSeries(ref storage.SeriesRef, lset labels.Labels, chunks ...chunks.Meta) error {
 	if err := w.ensureStage(idxStageSeries); err != nil {
@@ -552,12 +605,11 @@ func (w *Writer) AddSeries(ref storage.SeriesRef, lset labels.Labels, chunks ...
 
 	// We add padding to 16 bytes to increase the addressable space we get through 4 byte
 	// series references.
+	if _, err := seriesRefForOffset(alignSeriesOffset(w.f.pos)); err != nil {
+		return err
+	}
 	if err := w.addPadding(seriesByteAlign); err != nil {
 		return fmt.Errorf("failed to write padding bytes: %w", err)
-	}
-
-	if w.f.pos%seriesByteAlign != 0 {
-		return fmt.Errorf("series write not 16-byte aligned at %d", w.f.pos)
 	}
 
 	w.buf2.Reset()
@@ -849,10 +901,11 @@ func (w *Writer) writePostingsToTmpFiles() error {
 	for d.Len() > 0 {
 		d.ConsumePadding()
 		startPos := w.toc.LabelIndices - uint64(d.Len())
-		if startPos%seriesByteAlign != 0 {
-			return fmt.Errorf("series not 16-byte aligned at %d", startPos)
+		ref, err := seriesRefForOffset(startPos)
+		if err != nil {
+			return err
 		}
-		offsets = append(offsets, uint32(startPos/seriesByteAlign))
+		offsets = append(offsets, ref)
 		// Skip to next series.
 		x := d.Uvarint()
 		d.Skip(x + crc32.Size)
@@ -898,6 +951,10 @@ func (w *Writer) writePostingsToTmpFiles() error {
 		for d.Len() > 0 {
 			d.ConsumePadding()
 			startPos := w.toc.LabelIndices - uint64(d.Len())
+			ref, err := seriesRefForOffset(startPos)
+			if err != nil {
+				return err
+			}
 			l := d.Uvarint() // Length of this series in bytes.
 			startLen := d.Len()
 
@@ -911,7 +968,7 @@ func (w *Writer) writePostingsToTmpFiles() error {
 					if _, ok := postings[lno]; !ok {
 						postings[lno] = map[uint32][]uint32{}
 					}
-					postings[lno][lvo] = append(postings[lno][lvo], uint32(startPos/seriesByteAlign))
+					postings[lno][lvo] = append(postings[lno][lvo], ref)
 				}
 			}
 			// Skip to next series.
@@ -1005,6 +1062,11 @@ func (w *Writer) writePostings() error {
 		return err
 	}
 	w.postingsStart = w.f.pos
+
+	// The direct copy below bypasses FileWriter.Write. Check its final size first.
+	if err := w.f.checkAdd(w.fP.pos); err != nil {
+		return err
+	}
 
 	// Copy temporary file into main index.
 	if err := w.fP.Flush(); err != nil {
