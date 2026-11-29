@@ -566,13 +566,27 @@ func (c *PrometheusConverter) getPromExemplars(ctx context.Context, exemplars pm
 		// Only append filtered attributes if it does not cause exemplar
 		// labels to exceed the max number of runes.
 		if exemplarRunes <= maxExemplarRunes {
+			var attrErr error
 			attrs.Range(func(key string, value pcommon.Value) bool {
 				if isOverriddenByTraceContext(key, hasTraceID, hasSpanID) {
 					return true
 				}
-				c.exemplarBuilder.Add(key, value.AsString())
+				// Filtered attributes become exemplar labels unchanged under
+				// every strategy, keys included, so both have to be checked
+				// here.
+				if attrErr = validateLabelName(key); attrErr != nil {
+					return false
+				}
+				v := value.AsString()
+				if attrErr = validateLabelValue(key, v); attrErr != nil {
+					return false
+				}
+				c.exemplarBuilder.Add(key, v)
 				return true
 			})
+			if attrErr != nil {
+				return nil, attrErr
+			}
 		}
 		c.exemplarBuilder.Sort()
 		newExemplar.Labels = c.exemplarBuilder.Labels()
