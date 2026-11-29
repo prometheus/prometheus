@@ -4490,6 +4490,35 @@ func TestDBOpen_CorruptedCheckpoint(t *testing.T) {
 		require.Positive(t, db.Head().NumSeries())
 	})
 
+	t.Run("empty checkpoint is reported without resetting head", func(t *testing.T) {
+		dir, cpDir, _ := setupDir(t)
+
+		entries, err := os.ReadDir(cpDir)
+		require.NoError(t, err)
+		for _, e := range entries {
+			require.NoError(t, os.RemoveAll(filepath.Join(cpDir, e.Name())))
+		}
+
+		opts := DefaultOptions()
+		opts.WALSegmentSize = walSegmentSize
+		opts.OutOfOrderTimeWindow = oooWindow
+
+		db, err := Open(dir, nil, nil, opts, nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		require.Equal(t, 1.0, prom_testutil.ToFloat64(db.head.metrics.walCorruptionsTotal))
+
+		// The head was not reset: the checkpoint and main WAL segments are untouched.
+		walDir := filepath.Join(dir, "wal")
+		_, cpIdx, err := wlog.LastCheckpoint(walDir)
+		require.NoError(t, err)
+		require.Equal(t, 1, cpIdx)
+		first, last, err := wlog.Segments(walDir)
+		require.NoError(t, err)
+		require.Equal(t, 2, first)
+		require.GreaterOrEqual(t, last, 3)
+	})
+
 	t.Run("main WAL corruption after valid checkpoint still repairs main WAL", func(t *testing.T) {
 		dir, _, _ := setupDir(t)
 		walDir := filepath.Join(dir, "wal")

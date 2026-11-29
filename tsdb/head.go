@@ -1025,6 +1025,14 @@ func (h *Head) Init(minValidTime int64) error {
 	syms := labels.NewSymbolTable() // One table for the whole WAL.
 	multiRef := map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{}
 	if err == nil && startFrom >= snapIdx {
+		// A finished checkpoint always holds at least one segment. An empty one
+		// means the data it covered is gone. Replay can still go on from the
+		// next WAL segment, so report the loss instead of failing or resetting
+		// the whole head.
+		if first, _, serr := wlog.Segments(dir); serr == nil && first < 0 {
+			h.logger.Warn("WAL checkpoint has no segments, the data it covered is lost", "dir", dir)
+			h.metrics.walCorruptionsTotal.Inc()
+		}
 		sr, err := wlog.NewSegmentsReader(dir)
 		if err != nil {
 			return &errLoadCheckpoint{err: fmt.Errorf("open checkpoint: %w", err)}
