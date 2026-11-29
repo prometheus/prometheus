@@ -180,7 +180,7 @@ func (*OpenMetricsParser) Histogram() ([]byte, *int64, *histogram.Histogram, *hi
 // Must only be called after Next returned a help entry.
 // The returned byte slices become invalid after the next call to Next.
 func (p *OpenMetricsParser) Help() ([]byte, []byte) {
-	m := p.l.b[p.offsets[0]:p.offsets[1]]
+	m := unreplaceBytes(p.l.b[p.offsets[0]:p.offsets[1]])
 
 	// Replacer causes allocations. Replace only when necessary.
 	if bytes.IndexByte(p.text, byte('\\')) >= 0 {
@@ -194,14 +194,14 @@ func (p *OpenMetricsParser) Help() ([]byte, []byte) {
 // Must only be called after Next returned a type entry.
 // The returned byte slices become invalid after the next call to Next.
 func (p *OpenMetricsParser) Type() ([]byte, model.MetricType) {
-	return p.l.b[p.offsets[0]:p.offsets[1]], p.mtype
+	return unreplaceBytes(p.l.b[p.offsets[0]:p.offsets[1]]), p.mtype
 }
 
 // Unit returns the metric name and unit in the current entry.
 // Must only be called after Next returned a unit entry.
 // The returned byte slices become invalid after the next call to Next.
 func (p *OpenMetricsParser) Unit() ([]byte, []byte) {
-	return p.l.b[p.offsets[0]:p.offsets[1]], []byte(p.unit)
+	return unreplaceBytes(p.l.b[p.offsets[0]:p.offsets[1]]), []byte(p.unit)
 }
 
 // Comment returns the text of the current comment.

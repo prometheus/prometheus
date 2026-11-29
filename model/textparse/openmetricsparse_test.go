@@ -729,6 +729,9 @@ func TestOpenMetricsParse_UTF8(t *testing.T) {
 quotedexemplar_count 1 # {"id.thing"="histogram-count-test"} 4
 quotedexemplar2_count 1 # {"id.thing"="histogram-count-test",other="hello"} 4
 escapedexemplar_count 1 # {"id\"thing"="a\nb\"c\\d"} 4
+# HELP "escaped\"name_seconds" Help for a quoted name holding an escape.
+# TYPE "escaped\"name_seconds" counter
+# UNIT "escaped\"name_seconds" seconds
 `
 
 	input += "# EOF\n"
@@ -799,6 +802,15 @@ choices}`, "strange©™\n'quoted' \"name\"", "6"),
 			es: []exemplar.Exemplar{
 				{Labels: labels.FromStrings("id\"thing", "a\nb\"c\\d"), Value: 4},
 			},
+		}, {
+			m:    `escaped"name_seconds`,
+			help: "Help for a quoted name holding an escape.",
+		}, {
+			m:   `escaped"name_seconds`,
+			typ: model.MetricTypeCounter,
+		}, {
+			m:    `escaped"name_seconds`,
+			unit: "seconds",
 		},
 	}
 
