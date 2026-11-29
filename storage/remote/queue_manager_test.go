@@ -3605,6 +3605,72 @@ func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
 		require.Equal(t, float64(5), pendingData[0].Exemplars[0].Value)
 		require.Len(t, seriesIdx, 1)
 	})
+
+	t.Run("reusing pendingData across batches and age filtering keeps exemplar labels intact", func(t *testing.T) {
+		symbolTable := writev2.NewSymbolTable()
+		pendingData := make([]writev2.TimeSeries, 3)
+		// The age filter drops exemplars older than 5000ms, as on a send retry.
+		filter := isV2TimeSeriesOldFilter(newQueueManagerMetrics(nil, "", ""), time.UnixMilli(10_000), 5*time.Second, remoteapi.WriteModeNone)
+		ex := func(ts int64, lbls ...string) exemplar.Exemplar {
+			return exemplar.Exemplar{Labels: labels.FromStrings(lbls...), Value: float64(ts), Ts: ts, HasTs: true}
+		}
+		in := func(series labels.Labels, e exemplar.Exemplar) timeSeries {
+			return timeSeries{sType: tExemplar, seriesLabels: series, exemplarLabels: e.Labels, value: e.Value, timestamp: e.Ts}
+		}
+		sample := timeSeries{sType: tSample, seriesLabels: sHist, value: 1, timestamp: 9000}
+		for i, tc := range []struct {
+			batch []timeSeries
+			want  [][]exemplar.Exemplar
+		}{
+			{
+				// The filter shifts the attached exemplars left and clears the last slot.
+				batch: []timeSeries{
+					sample,
+					in(sHist, ex(1000, "span_id", "s1", "trace_id", "a1")),
+					in(sHist, ex(6000, "span_id", "s2", "trace_id", "a2")),
+					in(sHist, ex(6001, "span_id", "s3", "trace_id", "a3")),
+					in(sDetached, ex(6002, "span_id", "s4", "trace_id", "a4", "user", "u4")),
+				},
+				want: [][]exemplar.Exemplar{
+					{ex(6000, "span_id", "s2", "trace_id", "a2"), ex(6001, "span_id", "s3", "trace_id", "a3")},
+					{ex(6002, "span_id", "s4", "trace_id", "a4", "user", "u4")},
+				},
+			},
+			{
+				// Shorter and longer label sets reuse the slots left by the previous batch.
+				batch: []timeSeries{
+					sample,
+					in(sHist, ex(6003, "trace_id", "b1")),
+					in(sHist, ex(6004, "trace_id", "b2")),
+					in(sHist, ex(6005, "span_id", "s3", "trace_id", "b3")),
+					in(sStaleOnly, ex(6006, "span_id", "s4", "trace_id", "b4", "user", "u4", "zone", "z4")),
+					in(sDetached, ex(6007, "trace_id", "b5")),
+				},
+				want: [][]exemplar.Exemplar{
+					{ex(6003, "trace_id", "b1"), ex(6004, "trace_id", "b2"), ex(6005, "span_id", "s3", "trace_id", "b3")},
+					{ex(6006, "span_id", "s4", "trace_id", "b4", "user", "u4", "zone", "z4")},
+					{ex(6007, "trace_id", "b5")},
+				},
+			},
+		} {
+			symbolTable.Reset()
+			nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, tc.batch, pendingData, nil, true, true, false, remoteapi.WriteModeNone)
+			kept, _ := buildV2TimeSeries(pendingData[:nSeries], filter)
+
+			var got [][]exemplar.Exemplar
+			b := labels.NewScratchBuilder(0)
+			for _, ts := range kept {
+				var exemplars []exemplar.Exemplar
+				for _, e := range ts.Exemplars {
+					gotEx, err := e.ToExemplar(&b, symbolTable.Symbols())
+					require.NoError(t, err)
+					exemplars = append(exemplars, gotEx)
+				}
+				got = append(got, exemplars)
+			}
+			testutil.RequireEqual(t, tc.want, got, "batch %d", i)
+		}
+	})
 }
 
 func TestHighestTimestampOnAppend(t *testing.T) {

@@ -2624,11 +2624,7 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 			}
 		}
 		if attachedIdx >= 0 {
-			pendingData[attachedIdx].Exemplars = append(pendingData[attachedIdx].Exemplars, writev2.Exemplar{
-				LabelsRefs: symbolTable.SymbolizeLabels(d.exemplarLabels, nil), // TODO(bwplotka): Reuse Exemplar.LabelsRefs slice across batches.
-				Value:      d.value,
-				Timestamp:  d.timestamp,
-			})
+			pendingData[attachedIdx].Exemplars = appendV2Exemplar(symbolTable, pendingData[attachedIdx].Exemplars, d)
 			nPendingExemplars++
 			continue
 		}
@@ -2642,11 +2638,7 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 			ts.Histograms = ts.Histograms[:0]
 		}
 		ts.LabelsRefs = symbolTable.SymbolizeLabels(d.seriesLabels, ts.LabelsRefs)
-		ts.Exemplars = append(ts.Exemplars[:0], writev2.Exemplar{
-			LabelsRefs: symbolTable.SymbolizeLabels(d.exemplarLabels, nil), // TODO(bwplotka): Reuse Exemplar.LabelsRefs slice across batches.
-			Value:      d.value,
-			Timestamp:  d.timestamp,
-		})
+		ts.Exemplars = appendV2Exemplar(symbolTable, ts.Exemplars[:0], d)
 		if !enableTypeAndUnitLabels && metadata.IsZeroHandle(d.metadata) {
 			ts.Metadata = writev2.Metadata{}
 		} else {
@@ -2657,6 +2649,21 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 	}
 
 	return nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars
+}
+
+// appendV2Exemplar appends the exemplar in d to exemplars, reusing the
+// LabelsRefs slice that a previous batch left in the appended slot. Code that
+// removes exemplars must zero the vacated slots, as slices.DeleteFunc does, so
+// that no two slots share a LabelsRefs backing array.
+func appendV2Exemplar(symbolTable *writev2.SymbolsTable, exemplars []writev2.Exemplar, d *timeSeries) []writev2.Exemplar {
+	n := len(exemplars)
+	exemplars = slices.Grow(exemplars, 1)[:n+1]
+	exemplars[n] = writev2.Exemplar{
+		LabelsRefs: symbolTable.SymbolizeLabels(d.exemplarLabels, exemplars[n].LabelsRefs),
+		Value:      d.value,
+		Timestamp:  d.timestamp,
+	}
+	return exemplars
 }
 
 func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt func(int) error, onRetry func()) error {
