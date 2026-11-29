@@ -249,8 +249,9 @@ var (
 		BatchSendDeadline: model.Duration(5 * time.Second),
 
 		// Backoff times for retrying a batch of samples on recoverable errors.
-		MinBackoff: model.Duration(30 * time.Millisecond),
-		MaxBackoff: model.Duration(5 * time.Second),
+		MinBackoff:       model.Duration(30 * time.Millisecond),
+		MaxBackoff:       model.Duration(5 * time.Second),
+		RetryOnRateLimit: true,
 	}
 
 	// DefaultMetadataConfig is the default metadata configuration for a remote write endpoint.
@@ -1693,7 +1694,7 @@ type QueueConfig struct {
 	// On recoverable errors, backoff exponentially.
 	MinBackoff       model.Duration `yaml:"min_backoff,omitempty"`
 	MaxBackoff       model.Duration `yaml:"max_backoff,omitempty"`
-	RetryOnRateLimit bool           `yaml:"retry_on_http_429,omitempty"`
+	RetryOnRateLimit bool           `yaml:"retry_on_http_429"`
 
 	// Samples older than the limit will be dropped.
 	SampleAgeLimit model.Duration `yaml:"sample_age_limit,omitempty"`
