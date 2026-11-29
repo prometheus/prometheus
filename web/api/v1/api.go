@@ -220,6 +220,28 @@ type apiFuncResult struct {
 
 type apiFunc func(r *http.Request) apiFuncResult
 
+type finalizingResponseWriter struct {
+	http.ResponseWriter
+	finalizer func()
+}
+
+func (w *finalizingResponseWriter) finalize() {
+	if finalize := w.finalizer; finalize != nil {
+		w.finalizer = nil
+		finalize()
+	}
+}
+
+func (w *finalizingResponseWriter) WriteHeader(code int) {
+	w.finalize()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *finalizingResponseWriter) Write(b []byte) (int, error) {
+	w.finalize()
+	return w.ResponseWriter.Write(b)
+}
+
 // TSDBAdminStats defines the tsdb interfaces used by the v1 API for admin operations as well as statistics.
 type TSDBAdminStats interface {
 	CleanTombstones() error
@@ -454,7 +476,11 @@ func (api *API) Register(r *route.Router) {
 			httputil.SetCORS(w, api.CORSOrigin, r)
 			result := setUnavailStatusOnTSDBNotReady(f(r))
 			if result.finalizer != nil {
-				defer result.finalizer()
+				// Responses are encoded before the first write. Release the resources
+				// used by the encoder before writing to a potentially slow client.
+				writer := &finalizingResponseWriter{ResponseWriter: w, finalizer: result.finalizer}
+				defer writer.finalize()
+				w = writer
 			}
 			if result.err != nil {
 				api.respondError(w, result.err, result.data)
