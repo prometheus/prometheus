@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 
@@ -731,6 +732,86 @@ func TestWALReset(t *testing.T) {
 
 	count := 0
 	r = NewReader(sr)
+	for r.Next() {
+		count++
+	}
+	require.NoError(t, r.Err())
+	require.Equal(t, 1, count)
+}
+
+// TestWALResetCheckpointDeletionFailure checks that a checkpoint Reset fails to
+// delete never stays visible once segments are gone. A visible checkpoint.N
+// next to fresh segments would make the next replay start at segment N+1 and
+// silently skip every segment written after the reset.
+func TestWALResetCheckpointDeletionFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions do not block deletion on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions do not apply to root")
+	}
+
+	dir := t.TempDir()
+	logger := promslog.NewNopLogger()
+
+	w, err := NewSize(logger, nil, dir, pageSize, compression.None)
+	require.NoError(t, err)
+
+	var enc record.Encoder
+	for i := range 3 {
+		b := enc.Series([]record.RefSeries{
+			{Ref: chunks.HeadSeriesRef(i + 1), Labels: labels.FromStrings("lbl", fmt.Sprintf("val%d", i))},
+		}, nil)
+		require.NoError(t, w.Log(b))
+		if i < 2 {
+			_, err := w.NextSegmentSync()
+			require.NoError(t, err)
+		}
+	}
+	_, err = Checkpoint(logger, w, 0, 1, func(chunks.HeadSeriesRef) bool { return true }, 1, false)
+	require.NoError(t, err)
+	require.NoError(t, w.Truncate(2))
+
+	cpdir, _, err := LastCheckpoint(dir)
+	require.NoError(t, err)
+	hidden := cpdir + CheckpointTempFileSuffix
+
+	// A read-only checkpoint directory can be renamed, but its files cannot be
+	// removed, so deleting the checkpoint fails part way through Reset.
+	require.NoError(t, os.Chmod(cpdir, 0o555))
+	t.Cleanup(func() {
+		for _, d := range []string{cpdir, hidden} {
+			if _, err := os.Stat(d); err == nil {
+				require.NoError(t, os.Chmod(d, 0o755))
+			}
+		}
+	})
+
+	// The checkpoint is hidden before any segment is deleted, so the leftover
+	// directory is skipped on replay and Reset still completes.
+	require.NoError(t, w.Reset())
+
+	_, _, err = LastCheckpoint(dir)
+	require.ErrorIs(t, err, record.ErrNotFound, "a checkpoint that could not be deleted must not stay visible")
+	segs, err := listSegments(dir)
+	require.NoError(t, err)
+	require.Len(t, segs, 1)
+	require.Equal(t, 0, segs[0].index)
+
+	// Records written after the reset must be replayed from segment 0.
+	b := enc.Series([]record.RefSeries{
+		{Ref: 1, Labels: labels.FromStrings("lbl", "after-reset")},
+	}, nil)
+	require.NoError(t, w.Log(b))
+	require.NoError(t, w.Close())
+
+	_, _, err = LastCheckpoint(dir)
+	require.ErrorIs(t, err, record.ErrNotFound)
+	sr, err := NewSegmentsReader(dir)
+	require.NoError(t, err)
+	defer sr.Close()
+	count := 0
+	r := NewReader(sr)
 	for r.Next() {
 		count++
 	}

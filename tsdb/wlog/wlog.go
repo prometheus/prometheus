@@ -22,7 +22,6 @@ import (
 	"hash/crc32"
 	"io"
 	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -534,6 +533,29 @@ func (w *WL) Reset() error {
 		w.page.reset()
 	}
 
+	// Hide every checkpoint before deleting any segment. Renaming a checkpoint
+	// to the temporary suffix is atomic and makes it invisible to
+	// LastCheckpoint. Deleting it in place is not atomic: if Reset is
+	// interrupted, or os.RemoveAll fails part way, a stale or partially
+	// deleted checkpoint.N would be left next to the fresh segments created
+	// below. The next replay would then start at segment N+1 and silently skip
+	// segments 0..N written after the reset.
+	if err := DeleteTempCheckpoints(w.logger, w.Dir()); err != nil {
+		return fmt.Errorf("delete temp checkpoints: %w", err)
+	}
+	checkpoints, err := listCheckpoints(w.Dir())
+	if err != nil {
+		return fmt.Errorf("list checkpoints: %w", err)
+	}
+	// Hide the oldest first so that an interruption can only leave the newest
+	// checkpoint visible, alongside the segments that follow it.
+	for _, cp := range checkpoints {
+		cpdir := filepath.Join(w.Dir(), cp.name)
+		if err := fileutil.Rename(cpdir, cpdir+CheckpointTempFileSuffix); err != nil {
+			return fmt.Errorf("hide checkpoint %d: %w", cp.index, err)
+		}
+	}
+
 	segs, err := listSegments(w.Dir())
 	if err != nil {
 		return fmt.Errorf("list segments: %w", err)
@@ -560,11 +582,8 @@ func (w *WL) Reset() error {
 		}
 	}
 
-	if err := DeleteCheckpoints(w.Dir(), math.MaxInt); err != nil {
-		return fmt.Errorf("delete checkpoints: %w", err)
-	}
 	if err := DeleteTempCheckpoints(w.logger, w.Dir()); err != nil {
-		return fmt.Errorf("delete temp checkpoints: %w", err)
+		return fmt.Errorf("delete hidden checkpoints: %w", err)
 	}
 
 	s, err := CreateSegment(w.Dir(), 0)

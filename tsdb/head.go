@@ -1027,7 +1027,7 @@ func (h *Head) Init(minValidTime int64) error {
 	if err == nil && startFrom >= snapIdx {
 		sr, err := wlog.NewSegmentsReader(dir)
 		if err != nil {
-			return fmt.Errorf("open checkpoint: %w", err)
+			return &errLoadCheckpoint{err: fmt.Errorf("open checkpoint: %w", err)}
 		}
 		defer func() {
 			if err := sr.Close(); err != nil {
