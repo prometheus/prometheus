@@ -329,6 +329,14 @@ func TestLabels_WithoutEmpty(t *testing.T) {
 				"job", "check",
 			),
 		},
+		{
+			input:    FromStrings("__name__", "test", "hostname", "", "job", ""),
+			expected: FromStrings("__name__", "test"),
+		},
+		{
+			input:    FromStrings("__name__", "test", "bar", "", "hostname", "localhost", "job", ""),
+			expected: FromStrings("__name__", "test", "hostname", "localhost"),
+		},
 	} {
 		t.Run("", func(t *testing.T) {
 			require.True(t, Equal(test.expected, test.input.WithoutEmpty()))

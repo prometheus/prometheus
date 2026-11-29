@@ -401,19 +401,24 @@ func (ls Labels) WithoutEmpty() Labels {
 			continue
 		}
 		// Do not copy the slice until it's necessary.
-		// TODO: could optimise the case where all blanks are at the end.
-		// Note: we size the new buffer on the assumption there is exactly one blank value.
-		buf := make([]byte, pos, pos+(len(ls.data)-newPos))
-		copy(buf, ls.data[:pos]) // copy the initial non-blank labels
-		pos = newPos             // move past the first blank value
+		// Note: we size the new buffer on the assumption there are no more blank values.
+		var buf []byte
+		kept := pos  // End of the initial non-blank labels.
+		pos = newPos // Move past the first blank value.
 		for pos < len(ls.data) {
 			var newPos int
 			_, newPos = decodeVarint(ls.data, pos)
 			lValue, newPos = decodeVarint(ls.data, newPos)
 			if lValue != blank {
+				if buf == nil {
+					buf = append(make([]byte, 0, kept+(len(ls.data)-pos)), ls.data[:kept]...)
+				}
 				buf = append(buf, ls.data[pos:newPos]...)
 			}
 			pos = newPos
+		}
+		if buf == nil { // All blanks are at the end, so no copy is needed.
+			return Labels{syms: ls.syms, data: ls.data[:kept]}
 		}
 		return Labels{syms: ls.syms, data: yoloString(buf)}
 	}
