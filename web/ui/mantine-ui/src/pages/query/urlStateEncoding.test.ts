@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import {
   parseTime,
   formatTime,
@@ -43,6 +44,10 @@ describe("parseTime and formatTime roundtrip", () => {
 });
 
 describe("decodePanelOptionsFromURLParams", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   test("returns empty array for empty query string", () => {
     expect(decodePanelOptionsFromURLParams("")).toEqual([]);
   });
@@ -87,6 +92,14 @@ describe("decodePanelOptionsFromURLParams", () => {
   });
 
   describe("tab parameter", () => {
+    test("keeps the default tab for an unknown value without logging", () => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const panels = decodePanelOptionsFromURLParams("?g0.expr=up&g0.tab=2");
+      expect(panels[0].expr).toBe("up");
+      expect(panels[0].visualizer.activeTab).toBe("table");
+      expect(log).not.toHaveBeenCalled();
+    });
+
     test("decodes numeric tab value 0 as graph", () => {
       const panels = decodePanelOptionsFromURLParams("g0.expr=up&g0.tab=0");
       expect(panels[0].visualizer.activeTab).toBe("graph");
@@ -218,6 +231,21 @@ describe("decodePanelOptionsFromURLParams", () => {
   });
 
   describe("resolution parameters", () => {
+    test.each([
+      ["default", "", { type: "auto", density: "medium" }],
+      ["legacy", "&g0.step_input=15", { type: "custom", step: 15000 }],
+    ])(
+      "keeps %s resolution for an unknown type without logging",
+      (_, legacy, expected) => {
+        const log = vi.spyOn(console, "log").mockImplementation(() => {});
+        const panels = decodePanelOptionsFromURLParams(
+          `?g0.expr=up&g0.res_type=unknown${legacy}`
+        );
+        expect(panels[0].visualizer.resolution).toEqual(expected);
+        expect(log).not.toHaveBeenCalled();
+      }
+    );
+
     test("decodes auto resolution with low density", () => {
       const panels = decodePanelOptionsFromURLParams(
         "g0.expr=up&g0.res_type=auto&g0.res_density=low"
