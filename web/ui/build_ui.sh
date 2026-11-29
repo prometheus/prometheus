@@ -30,14 +30,6 @@ function buildModule() {
   done
 }
 
-function buildReactApp() {
-  echo "build react-app"
-  (cd react-app && pnpm run build)
-  mkdir -p ${assetsDir}
-  rm -rf ${assetsDir}/react-app
-  mv ./react-app/build ${assetsDir}/react-app
-}
-
 function buildMantineUI() {
   echo "build mantine-ui"
   pnpm --filter @prometheus-io/mantine-ui run build
@@ -48,19 +40,13 @@ function buildMantineUI() {
 
 for i in "$@"; do
   case ${i} in
-  --all)
+  --all|--mantine-ui)
     buildModule
-    buildReactApp
     buildMantineUI
     shift
     ;;
   --build-module)
     buildModule
-    shift
-    ;;
-  --mantine-ui)
-    buildModule
-    buildMantineUI
     shift
     ;;
   esac

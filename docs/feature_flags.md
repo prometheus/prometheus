@@ -141,7 +141,7 @@ The number of concurrent rule evaluations can be configured with `--rules.max-co
 
 ## Serve old Prometheus UI
 
-Fall back to serving the old (Prometheus 2.x) web UI instead of the new UI. The new UI that was released as part of Prometheus 3.0 is a complete rewrite and aims to be cleaner, less cluttered, and more modern under the hood. However, it is not fully feature complete and battle-tested yet, so some users may still prefer using the old UI.
+Deprecated in Prometheus 4.0 and a no-op; the old React UI has been removed.
 
 `--enable-feature=old-ui`
 
