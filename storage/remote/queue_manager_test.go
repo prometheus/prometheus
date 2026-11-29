@@ -2349,6 +2349,18 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 			timestamp:      1000,
 		})
 	}
+	// Detached exemplars reference series that have no sample in the batch.
+	nDetached := len(hundredBatch) / 5
+	hundredWithDetachedExemplars := slices.Clone(hundredBatch[nDetached:])
+	for i, ts := range hundredBatch[:nDetached] {
+		hundredWithDetachedExemplars = append(hundredWithDetachedExemplars, timeSeries{
+			sType:          tExemplar,
+			seriesLabels:   ts.seriesLabels,
+			exemplarLabels: labels.FromStrings("trace_id", fmt.Sprintf("%016x", i)),
+			value:          ts.value,
+			timestamp:      1000,
+		})
+	}
 
 	b.Run("2 instances", func(b *testing.B) {
 		bench(b, twoBatch)
@@ -2368,6 +2380,10 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 
 	b.Run("1k instances with exemplars", func(b *testing.B) {
 		bench(b, hundredWithExemplars)
+	})
+
+	b.Run("1k instances with detached exemplars", func(b *testing.B) {
+		bench(b, hundredWithDetachedExemplars)
 	})
 }
 
