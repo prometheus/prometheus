@@ -321,6 +321,15 @@ func (c *PrometheusConverter) FromMetrics(ctx context.Context, md pmetric.Metric
 					errs = errors.Join(errs, err)
 					continue
 				}
+				// The name is kept as it is when UTF-8 is allowed, so it has
+				// to be a valid metric name on its own. It is checked here
+				// rather than where the series are built, because addLabels
+				// derives the __name__ of classic histogram and summary series
+				// from it without going through extras.
+				if err := validateMetricName(promName); err != nil {
+					errs = errors.Join(errs, err)
+					continue
+				}
 
 				appOpts := storage.AOptions{
 					Metadata: metadata.Metadata{
