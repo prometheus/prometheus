@@ -194,6 +194,17 @@ func (c *PrometheusConverter) buildLabelName(label string) (string, error) {
 	return sanitized, nil
 }
 
+// buildPromotedLabelName is buildLabelName with a blank attribute key rejected
+// up front. The name builder rejects a blank key with an error that does not
+// identify the input as the cause, which answers the request with 500 rather
+// than 400.
+func (c *PrometheusConverter) buildPromotedLabelName(label string) (string, error) {
+	if label == "" {
+		return "", validateLabelName(label)
+	}
+	return c.buildLabelName(label)
+}
+
 func TranslatorMetricFromOtelMetric(metric pmetric.Metric) otlptranslator.Metric {
 	m := otlptranslator.Metric{
 		Name: metric.Name(),
@@ -519,7 +530,7 @@ func (c *PrometheusConverter) setResourceContext(resource pcommon.Resource, sett
 
 	if settings.PromoteResourceAttributes != nil {
 		c.builder.Reset(labels.EmptyLabels())
-		if err := settings.PromoteResourceAttributes.addPromotedAttributes(c.builder, resourceAttrs, c.buildLabelName); err != nil {
+		if err := settings.PromoteResourceAttributes.addPromotedAttributes(c.builder, resourceAttrs, c.buildPromotedLabelName); err != nil {
 			c.clearResourceContext()
 			return err
 		}

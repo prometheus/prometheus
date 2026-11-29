@@ -422,11 +422,13 @@ func TestOTLPWriteHandler(t *testing.T) {
 
 	t.Run("attributes that are not a valid label set are rejected as a bad request", func(t *testing.T) {
 		for _, tc := range []struct {
-			name     string
-			strategy otlptranslator.TranslationStrategyOption
-			key      string
-			value    string
-			expected string
+			name       string
+			strategy   otlptranslator.TranslationStrategyOption
+			key        string
+			value      string
+			onResource bool
+			promoteAll bool
+			expected   string
 		}{
 			{
 				name:     "empty attribute key",
@@ -456,15 +458,30 @@ func TestOTLPWriteHandler(t *testing.T) {
 				value:    "bad\xff\xfevalue",
 				expected: `invalid value "bad\xff\xfevalue" for label "okname"`,
 			},
+			{
+				name:       "empty promoted resource attribute key with the default strategy",
+				strategy:   otlptranslator.UnderscoreEscapingWithSuffixes,
+				key:        "",
+				value:      "v",
+				onResource: true,
+				promoteAll: true,
+				expected:   `invalid label name ""`,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				request := pmetricotlp.NewExportRequest()
-				m := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+				rm := request.Metrics().ResourceMetrics().AppendEmpty()
+				m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 				m.SetName("test_gauge")
 				dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
 				dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
 				dp.SetIntValue(1)
-				dp.Attributes().PutStr(tc.key, tc.value)
+				if tc.onResource {
+					rm.Resource().Attributes().PutStr("service.name", "svc")
+					rm.Resource().Attributes().PutStr(tc.key, tc.value)
+				} else {
+					dp.Attributes().PutStr(tc.key, tc.value)
+				}
 
 				buf, err := request.MarshalProto()
 				require.NoError(t, err)
@@ -474,7 +491,10 @@ func TestOTLPWriteHandler(t *testing.T) {
 
 				appendable := teststorage.NewAppendable()
 				handler := NewOTLPWriteHandler(slog.New(slog.DiscardHandler), nil, appendable, func() config.Config {
-					return config.Config{OTLPConfig: config.OTLPConfig{TranslationStrategy: tc.strategy}}
+					return config.Config{OTLPConfig: config.OTLPConfig{
+						TranslationStrategy:          tc.strategy,
+						PromoteAllResourceAttributes: tc.promoteAll,
+					}}
 				}, OTLPOptions{})
 				recorder := httptest.NewRecorder()
 				handler.ServeHTTP(recorder, req)
