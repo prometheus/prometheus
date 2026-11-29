@@ -219,6 +219,68 @@ func TestSampledReadEndpoint(t *testing.T) {
 			}},
 		}, resp)
 	})
+
+	t.Run("disable trimming", func(t *testing.T) {
+		store := promqltest.LoadedStorage(t, `
+	load 1m
+		test_metric1{foo="bar"} 0+100x119
+	`)
+		defer store.Close()
+		addNativeHistogramsToTestSuite(t, store, 25)
+
+		const start, end = int64(10 * time.Minute / time.Millisecond), int64(20 * time.Minute / time.Millisecond)
+		matcher, err := labels.NewMatcher(labels.MatchRegexp, "__name__", "test_metric1|test_histogram_metric1")
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			disableTrimming bool
+			// Expected count, first and last timestamp per metric name.
+			expected map[string][3]int64
+		}{
+			{
+				disableTrimming: false,
+				expected: map[string][3]int64{
+					"test_metric1":           {11, start, end},
+					"test_histogram_metric1": {11, start, end},
+				},
+			},
+			{
+				disableTrimming: true,
+				expected: map[string][3]int64{
+					"test_metric1":           {120, 0, 7140000},
+					"test_histogram_metric1": {25, 0, 1440000},
+				},
+			},
+		} {
+			t.Run(fmt.Sprintf("disableTrimming=%t", tc.disableTrimming), func(t *testing.T) {
+				query, err := ToQuery(start, end, []*labels.Matcher{matcher}, &storage.SelectHints{
+					Start: start, End: end, DisableTrimming: tc.disableTrimming,
+				})
+				require.NoError(t, err)
+
+				statusCode, resp := executeSampledRead(t, store, func() config.Config {
+					return config.Config{}
+				}, &prompb.ReadRequest{Queries: []*prompb.Query{query}})
+				require.Equal(t, http.StatusOK, statusCode)
+				require.Len(t, resp.Results, 1)
+
+				b := labels.NewScratchBuilder(0)
+				got := map[string][3]int64{}
+				for _, ts := range resp.Results[0].Timeseries {
+					var timestamps []int64
+					for _, s := range ts.Samples {
+						timestamps = append(timestamps, s.Timestamp)
+					}
+					for _, h := range ts.Histograms {
+						timestamps = append(timestamps, h.Timestamp)
+					}
+					require.NotEmpty(t, timestamps)
+					got[ts.ToLabels(&b, nil).Get("__name__")] = [3]int64{int64(len(timestamps)), timestamps[0], timestamps[len(timestamps)-1]}
+				}
+				require.Equal(t, tc.expected, got)
+			})
+		}
+	})
 }
 
 func BenchmarkSampledReadEndpointWithoutExternalLabels(b *testing.B) {
@@ -341,6 +403,87 @@ func BenchmarkStreamReadEndpoint(b *testing.B) {
 		}
 
 		require.Len(b, results, 6, "Expected 6 results.")
+	}
+}
+
+func BenchmarkStreamReadEndpointTrimming(b *testing.B) {
+	const (
+		seriesCount = 100
+		samples     = 120
+		interval    = int64(15 * time.Second / time.Millisecond)
+		queryRange  = int64(5 * time.Minute / time.Millisecond)
+	)
+	// Mimics a recording rule reading the last 5m of series whose open head chunk started earlier.
+	end := (samples - 1) * interval
+	start := end - queryRange
+
+	store := teststorage.New(b)
+	app := store.AppenderV2(b.Context())
+	for i := range seriesCount {
+		floatLbls := labels.FromStrings("__name__", "test_float", "series", strconv.Itoa(i))
+		histLbls := labels.FromStrings("__name__", "test_histogram", "series", strconv.Itoa(i))
+		for j, h := range tsdbutil.GenerateTestHistograms(samples) {
+			ts := int64(j) * interval
+			_, err := app.Append(0, floatLbls, 0, ts, float64(j), nil, nil, storage.AOptions{})
+			require.NoError(b, err)
+			_, err = app.Append(0, histLbls, 0, ts, 0, h, nil, storage.AOptions{})
+			require.NoError(b, err)
+		}
+	}
+	require.NoError(b, app.Commit())
+
+	api := NewReadHandler(nil, nil, store, func() config.Config { return config.Config{} }, 0, 1, 1<<20)
+
+	for _, metric := range []string{"test_float", "test_histogram"} {
+		for _, disableTrimming := range []bool{false, true} {
+			b.Run(fmt.Sprintf("metric=%s/disableTrimming=%t", metric, disableTrimming), func(b *testing.B) {
+				matcher, err := labels.NewMatcher(labels.MatchEqual, "__name__", metric)
+				require.NoError(b, err)
+				query, err := ToQuery(start, end, []*labels.Matcher{matcher}, &storage.SelectHints{
+					Start: start, End: end, Range: queryRange, Func: "rate", DisableTrimming: disableTrimming,
+				})
+				require.NoError(b, err)
+				data, err := proto.Marshal(&prompb.ReadRequest{
+					Queries:               []*prompb.Query{query},
+					AcceptedResponseTypes: []prompb.ReadRequest_ResponseType{prompb.ReadRequest_STREAMED_XOR_CHUNKS},
+				})
+				require.NoError(b, err)
+				compressed := snappy.Encode(nil, data)
+				request := httptest.NewRequest(http.MethodPost, "/api/v1/read", bytes.NewReader(compressed))
+
+				recorder := httptest.NewRecorder()
+				api.ServeHTTP(recorder, request)
+				require.Equal(b, http.StatusOK, recorder.Code)
+				seen := 0
+				stream := NewChunkedReader(recorder.Result().Body, config.DefaultChunkedReadLimit, nil)
+				for {
+					res := &prompb.ChunkedReadResponse{}
+					err := stream.NextProto(res)
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					require.NoError(b, err)
+					for _, s := range res.ChunkedSeries {
+						seen++
+						if disableTrimming {
+							require.Less(b, s.Chunks[0].MinTimeMs, start)
+						} else {
+							require.Equal(b, start, s.Chunks[0].MinTimeMs)
+						}
+					}
+				}
+				require.Equal(b, seriesCount, seen)
+
+				// A zero failWrite never fails, so the writer discards the response.
+				writer := &failingReadResponseWriter{header: make(http.Header)}
+				b.ReportAllocs()
+				for b.Loop() {
+					request.Body = io.NopCloser(bytes.NewReader(compressed))
+					api.ServeHTTP(writer, request)
+				}
+				require.Equal(b, http.StatusOK, writer.status)
+			})
+		}
 	}
 }
 
@@ -803,6 +946,75 @@ func TestStreamReadEndpoint(t *testing.T) {
 				require.Equal(t, 1, writer.headers)
 				require.Equal(t, tc.failWrite, writer.writes)
 				require.Zero(t, writer.flushes)
+			})
+		}
+	})
+
+	t.Run("disable trimming", func(t *testing.T) {
+		store := promqltest.LoadedStorage(t, `
+		load 1m
+			test_metric1{foo="bar"} 0+100x119
+		`)
+		defer store.Close()
+		addNativeHistogramsToTestSuite(t, store, 25)
+
+		const start, end = int64(10 * time.Minute / time.Millisecond), int64(20 * time.Minute / time.Millisecond)
+		matcher, err := labels.NewMatcher(labels.MatchRegexp, "__name__", "test_metric1|test_histogram_metric1")
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			disableTrimming bool
+			// Expected [MinTimeMs, MaxTimeMs] of the single chunk returned per metric name.
+			expected map[string][2]int64
+		}{
+			{
+				disableTrimming: false,
+				expected: map[string][2]int64{
+					"test_metric1":           {start, end},
+					"test_histogram_metric1": {start, end},
+				},
+			},
+			{
+				disableTrimming: true,
+				expected: map[string][2]int64{
+					"test_metric1":           {0, 7140000},
+					"test_histogram_metric1": {0, 1440000},
+				},
+			},
+		} {
+			t.Run(fmt.Sprintf("disableTrimming=%t", tc.disableTrimming), func(t *testing.T) {
+				query, err := ToQuery(start, end, []*labels.Matcher{matcher}, &storage.SelectHints{
+					Start: start, End: end, DisableTrimming: tc.disableTrimming,
+				})
+				require.NoError(t, err)
+				data, err := proto.Marshal(&prompb.ReadRequest{
+					Queries:               []*prompb.Query{query},
+					AcceptedResponseTypes: []prompb.ReadRequest_ResponseType{prompb.ReadRequest_STREAMED_XOR_CHUNKS},
+				})
+				require.NoError(t, err)
+
+				handler := NewReadHandler(nil, nil, store, func() config.Config { return config.Config{} }, 1e6, 1, 1<<20)
+				request := httptest.NewRequest(http.MethodPost, "/api/v1/read", bytes.NewReader(snappy.Encode(nil, data)))
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				require.Equal(t, http.StatusOK, recorder.Code)
+
+				b := labels.NewScratchBuilder(0)
+				got := map[string][2]int64{}
+				stream := NewChunkedReader(recorder.Result().Body, config.DefaultChunkedReadLimit, nil)
+				for {
+					res := &prompb.ChunkedReadResponse{}
+					err := stream.NextProto(res)
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					require.NoError(t, err)
+					for _, s := range res.ChunkedSeries {
+						require.Len(t, s.Chunks, 1)
+						got[s.ToLabels(&b, nil).Get("__name__")] = [2]int64{s.Chunks[0].MinTimeMs, s.Chunks[0].MaxTimeMs}
+					}
+				}
+				require.Equal(t, tc.expected, got)
 			})
 		}
 	})
