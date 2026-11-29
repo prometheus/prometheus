@@ -336,6 +336,26 @@ func TestLabels_WithoutEmpty(t *testing.T) {
 	}
 }
 
+func BenchmarkLabels_WithoutEmpty(b *testing.B) {
+	for _, tcase := range []struct {
+		name string
+		lbls Labels
+	}{
+		{"no blanks", FromStringsForBenchmark("__name__", "http_requests_total", "instance", "10.0.0.1:9090", "job", "api", "method", "GET", "path", "/api/v1/query")},
+		{"middle blank", FromStringsForBenchmark("__name__", "http_requests_total", "instance", "10.0.0.1:9090", "job", "", "method", "GET", "path", "/api/v1/query")},
+		{"last blank", FromStringsForBenchmark("__name__", "http_requests_total", "instance", "10.0.0.1:9090", "job", "api", "method", "GET", "path", "")},
+		{"last two blank", FromStringsForBenchmark("__name__", "http_requests_total", "instance", "10.0.0.1:9090", "job", "api", "method", "", "path", "")},
+		{"all blank", FromStringsForBenchmark("instance", "", "job", "", "method", "", "path", "")},
+	} {
+		b.Run(tcase.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = tcase.lbls.WithoutEmpty()
+			}
+		})
+	}
+}
+
 func TestLabels_IsValid(t *testing.T) {
 	for _, test := range []struct {
 		input    Labels
