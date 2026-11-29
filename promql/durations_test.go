@@ -314,7 +314,6 @@ func TestCalculateDuration(t *testing.T) {
 	}
 }
 
-
 func TestDurationVisitorMillisecondRounding(t *testing.T) {
 	p := parser.NewParser(parser.Options{EnableExperimentalFunctions: true})
 	cases := []struct {
