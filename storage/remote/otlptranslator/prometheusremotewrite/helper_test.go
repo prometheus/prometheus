@@ -1544,6 +1544,42 @@ func TestGetPromExemplars(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("Exemplars with filtered attributes that are not valid labels", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			attrs         map[string]any
+			expectedError string
+		}{
+			{
+				name:          "empty attribute key",
+				attrs:         map[string]any{"": "v"},
+				expectedError: `invalid label name ""`,
+			},
+			{
+				name:          "attribute key that is not valid UTF-8",
+				attrs:         map[string]any{"bad\xff\xfename": "v"},
+				expectedError: "invalid label name",
+			},
+			{
+				name:          "attribute value that is not valid UTF-8",
+				attrs:         map[string]any{"okname": "bad\xff\xfevalue"},
+				expectedError: `invalid value "bad\xff\xfevalue" for label "okname"`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				es := pmetric.NewExemplarSlice()
+				ex := es.AppendEmpty()
+				ex.SetTimestamp(pcommon.Timestamp(time.Now().UnixNano()))
+				ex.SetDoubleValue(1)
+				require.NoError(t, ex.FilteredAttributes().FromRaw(tc.attrs))
+
+				_, err := c.getPromExemplars(ctx, es)
+				require.ErrorIs(t, err, ErrInvalidLabels)
+				require.ErrorContains(t, err, tc.expectedError)
+			})
+		}
+	})
+
 	t.Run("Exemplars with filtered attributes colliding with trace context", func(t *testing.T) {
 		traceID := pcommon.TraceID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
 		spanID := pcommon.SpanID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
