@@ -1055,10 +1055,17 @@ func withDenseSymbolOffsets(ir IndexReader) (IndexReader, error) {
 	case blockIndexReader:
 		var err error
 		r.ir, err = withDenseSymbolOffsets(r.ir)
-		return r, err
+		return borrowedBlockIndexReader{r}, err
 	case *index.Reader:
 		return r.WithDenseSymbolOffsets()
 	default:
 		return ir, nil
 	}
 }
+
+// borrowedBlockIndexReader leaves the pending-reader reference with its owner.
+type borrowedBlockIndexReader struct {
+	blockIndexReader
+}
+
+func (borrowedBlockIndexReader) Close() error { return nil }

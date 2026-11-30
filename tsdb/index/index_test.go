@@ -970,6 +970,39 @@ func TestSymbolsBoundaryCounts(t *testing.T) {
 	}
 }
 
+func TestSymbolsDenseOffsetsLimit(t *testing.T) {
+	for _, count := range []int{maxDenseSymbolOffsets, maxDenseSymbolOffsets + 1} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			var content, buf encoding.Encbuf
+			content.PutBE32int(count)
+			for i := range count {
+				content.PutUvarintStr(fmt.Sprintf("%06d", i))
+			}
+			buf.PutBE32int(content.Len())
+			buf.PutBytes(content.Get())
+			buf.PutBE32(crc32.Checksum(content.Get(), castagnoliTable))
+			for _, version := range []int{FormatV2, FormatV3} {
+				s, err := newSymbols(realByteSlice(buf.Get()), version, 0, true)
+				require.NoError(t, err)
+				wantSize := (count + symbolFactor - 1) / symbolFactor * 8
+				if count <= maxDenseSymbolOffsets {
+					wantSize += count * 4
+				}
+				require.Equal(t, wantSize, s.Size())
+				for _, i := range []int{0, 31, 32, count - 1} {
+					want := fmt.Sprintf("%06d", i)
+					got, err := s.Lookup(uint32(i))
+					require.NoError(t, err)
+					require.Equal(t, want, got)
+					o, err := s.ReverseLookup(want)
+					require.NoError(t, err)
+					require.Equal(t, uint32(i), o)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkSymbols(b *testing.B) {
 	for _, length := range []int{8, 128} {
 		b.Run(fmt.Sprintf("symbolLength=%d", length), func(b *testing.B) {
