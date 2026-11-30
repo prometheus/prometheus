@@ -350,6 +350,7 @@ func TestTombstoneCleanReloadFail(t *testing.T) {
 	createBlock(t, dir, genSeries(2, 1, 0, 4))
 	db := newTestDB(t, withDir(dir))
 	db.DisableCompactions()
+	original := db.Blocks()[0]
 	require.NoError(t, db.Delete(context.Background(), 0, 4, labels.MustNewMatcher(labels.MatchEqual, defaultLabelName, "0")))
 
 	q, err := db.Querier(0, 4)
@@ -364,10 +365,18 @@ func TestTombstoneCleanReloadFail(t *testing.T) {
 	indexPath := filepath.Join(peer, indexFilename)
 	require.NoError(t, os.Rename(indexPath, indexPath+".bak"))
 	require.ErrorContains(t, db.CleanTombstones(), "reload blocks:")
+	require.Len(t, db.Blocks(), 1)
+	require.Same(t, original, db.Blocks()[0])
+	require.False(t, original.Meta().Compaction.Deletable)
 	require.NoError(t, os.Rename(indexPath+".bak", indexPath))
 
 	// Compacting the head reloads the blocks again, after the peer is readable.
 	require.NoError(t, db.CompactHead(NewRangeHead(db.Head(), 20, 20)))
+	blocks := db.Blocks()
+	require.Len(t, blocks, 2)
+	require.Same(t, original, blocks[0])
+	require.False(t, blocks[0].Meta().Compaction.Deletable)
+	require.Equal(t, peer, blocks[1].Dir())
 
 	q, err = db.Querier(0, 4)
 	require.NoError(t, err)
