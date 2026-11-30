@@ -1845,6 +1845,38 @@ func TestNoGoroutineLeakOnTSDBOpenError(t *testing.T) {
 		require.NoError(t, db.Close())
 		require.NoError(t, db.Close())
 	})
+
+	t.Run("head initialization after block loading", func(t *testing.T) {
+		dir := t.TempDir()
+		createBlock(t, dir, genSeries(1, 2, 0, 10))
+		walDir := filepath.Join(dir, "wal")
+		require.NoError(t, os.MkdirAll(walDir, 0o777))
+		// A checkpoint must be a directory. A regular file makes Head.Init fail.
+		require.NoError(t, os.WriteFile(filepath.Join(walDir, "checkpoint.000000"), nil, 0o666))
+
+		opts := DefaultOptions()
+		var compactor *LeveledCompactor
+		opts.NewCompactorFunc = func(ctx context.Context, r prometheus.Registerer, l *slog.Logger, ranges []int64, pool chunkenc.Pool, _ *Options) (Compactor, error) {
+			c, err := NewLeveledCompactor(ctx, r, l, ranges, pool, nil)
+			compactor = c
+			return c, err
+		}
+		var loaded *Block
+		opts.BlocksToDelete = func(blocks []*Block) map[ulid.ULID]struct{} {
+			require.Len(t, blocks, 1)
+			loaded = blocks[0]
+			return nil
+		}
+
+		db, err := Open(dir, nil, nil, opts, nil)
+		require.ErrorContains(t, err, "checkpoint checkpoint.000000 is not a directory")
+		require.Nil(t, db)
+		require.NotNil(t, loaded)
+		_, err = loaded.Index()
+		require.ErrorIs(t, err, ErrClosing)
+		require.ErrorIs(t, compactor.ctx.Err(), context.Canceled)
+		goleak.VerifyNone(t)
+	})
 }
 
 func TestLockfile(t *testing.T) {

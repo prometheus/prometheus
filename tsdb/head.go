@@ -2284,6 +2284,12 @@ func (h *Head) compactable() bool {
 // Close flushes the WAL and closes the head.
 // It also takes a snapshot of in-memory chunks if enabled.
 func (h *Head) Close() error {
+	return h.close(true)
+}
+
+// close releases head resources. When flush is false, it skips persisting in-memory
+// state, which may be incomplete if startup failed before replay finished.
+func (h *Head) close(flush bool) error {
 	h.closedMtx.Lock()
 	defer h.closedMtx.Unlock()
 	h.closed = true
@@ -2293,13 +2299,17 @@ func (h *Head) Close() error {
 		close(h.seriesStateQuit)
 		h.seriesStateWg.Wait()
 		h.seriesStateQuit = nil
-		// Flush the final clean state.
-		h.writeSeriesState(true)
+		if flush {
+			// Flush the final clean state.
+			h.writeSeriesState(true)
+		}
 	}
 
-	// mmap all but last chunk in case we're performing snapshot since that only
-	// takes samples from most recent head chunk.
-	h.mmapHeadChunks()
+	if flush {
+		// mmap all but last chunk in case we're performing snapshot since that only
+		// takes samples from most recent head chunk.
+		h.mmapHeadChunks()
+	}
 
 	errs := h.chunkDiskMapper.Close()
 	if h.wal != nil {
@@ -2308,7 +2318,7 @@ func (h *Head) Close() error {
 	if h.wbl != nil {
 		errs = errors.Join(errs, h.wbl.Close())
 	}
-	if errs == nil && h.opts.EnableMemorySnapshotOnShutdown {
+	if flush && errs == nil && h.opts.EnableMemorySnapshotOnShutdown {
 		errs = errors.Join(errs, h.performChunkSnapshot())
 	}
 	return errs

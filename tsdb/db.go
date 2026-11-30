@@ -1065,17 +1065,15 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 		for _, b := range db.blocks {
 			returnedErr = errors.Join(returnedErr, b.Close())
 		}
-		// Do not use Head.Close here: replay may not have finished, so persisting
-		// a snapshot or clean shutdown state could discard data on the next startup.
-		// The series state writer only starts after a successful Head.Init.
 		if db.head != nil {
-			returnedErr = errors.Join(returnedErr, db.head.chunkDiskMapper.Close())
-		}
-		if wal != nil {
-			returnedErr = errors.Join(returnedErr, wal.Close())
-		}
-		if wbl != nil {
-			returnedErr = errors.Join(returnedErr, wbl.Close())
+			returnedErr = errors.Join(returnedErr, db.head.close(false))
+		} else {
+			if wal != nil {
+				returnedErr = errors.Join(returnedErr, wal.Close())
+			}
+			if wbl != nil {
+				returnedErr = errors.Join(returnedErr, wbl.Close())
+			}
 		}
 		if db.locker != nil {
 			returnedErr = errors.Join(returnedErr, db.locker.Release())
