@@ -1200,6 +1200,39 @@ func TestPopulateWithTombSeriesIterators(t *testing.T) {
 			expectedMinMaxTimes: []minMaxTimes{{1, 3}},
 		},
 		{
+			name: "histogram chunks with different layouts intersect with deletion intervals",
+			samples: [][]chunks.Sample{
+				{
+					sample{0, 1, 0, tsdbutil.GenerateTestCustomBucketsHistogram(1), nil},
+					sample{0, 2, 0, tsdbutil.GenerateTestCustomBucketsHistogram(2), nil},
+					sample{0, 3, 0, tsdbutil.GenerateTestCustomBucketsHistogram(3), nil},
+				},
+				{
+					sample{0, 7, 0, tsdbutil.GenerateTestHistogram(7), nil},
+					sample{0, 8, 0, tsdbutil.GenerateTestHistogram(8), nil},
+					sample{0, 9, 0, tsdbutil.GenerateTestHistogram(9), nil},
+				},
+			},
+			intervals: tombstones.Intervals{{Mint: 1, Maxt: 1}, {Mint: 7, Maxt: 7}},
+			expected: []chunks.Sample{
+				sample{0, 2, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(2)), nil},
+				sample{0, 3, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(3)), nil},
+				sample{0, 8, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(8)), nil},
+				sample{0, 9, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(9)), nil},
+			},
+			expectedChks: []chunks.Meta{
+				assureChunkFromSamples(t, []chunks.Sample{
+					sample{0, 2, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(2)), nil},
+					sample{0, 3, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(3)), nil},
+				}),
+				assureChunkFromSamples(t, []chunks.Sample{
+					sample{0, 8, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(8)), nil},
+					sample{0, 9, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(9)), nil},
+				}),
+			},
+			expectedMinMaxTimes: []minMaxTimes{{2, 3}, {8, 9}},
+		},
+		{
 			name: "one float histogram chunk",
 			samples: [][]chunks.Sample{
 				{
@@ -3812,6 +3845,76 @@ func BenchmarkHeadChunkQuerier(b *testing.B) {
 		}
 		_ = total
 		require.NoError(b, ss.Err())
+	}
+}
+
+func BenchmarkHeadChunkQuerierReencode(b *testing.B) {
+	const (
+		numSeries  = 100
+		numSamples = 120
+		interval   = int64(15 * time.Second / time.Millisecond)
+		queryRange = int64(5 * time.Minute / time.Millisecond)
+	)
+	// Queries the last 5m of 30m series, so the chunk covering the query start gets trimmed and re-encoded.
+	maxt := (numSamples - 1) * interval
+	mint := maxt - queryRange
+
+	for _, tc := range []struct {
+		name   string
+		append func(app storage.AppenderV2, lbls labels.Labels, i int) error
+	}{
+		{
+			name: "float",
+			append: func(app storage.AppenderV2, lbls labels.Labels, i int) error {
+				_, err := app.Append(0, lbls, 0, int64(i)*interval, float64(i), nil, nil, storage.AOptions{})
+				return err
+			},
+		},
+		{
+			name: "histogram",
+			append: func(app storage.AppenderV2, lbls labels.Labels, i int) error {
+				_, err := app.Append(0, lbls, 0, int64(i)*interval, 0, tsdbutil.GenerateTestHistogram(int64(i)), nil, storage.AOptions{})
+				return err
+			},
+		},
+		{
+			name: "float histogram",
+			append: func(app storage.AppenderV2, lbls labels.Labels, i int) error {
+				_, err := app.Append(0, lbls, 0, int64(i)*interval, 0, nil, tsdbutil.GenerateTestFloatHistogram(int64(i)), storage.AOptions{})
+				return err
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			db := newTestDB(b)
+			app := db.AppenderV2(b.Context())
+			for i := range numSamples {
+				for j := range numSeries {
+					require.NoError(b, tc.append(app, labels.FromStrings("foo", fmt.Sprintf("bar%d", j)), i))
+				}
+			}
+			require.NoError(b, app.Commit())
+
+			querier, err := db.ChunkQuerier(mint, maxt)
+			require.NoError(b, err)
+			b.Cleanup(func() { require.NoError(b, querier.Close()) })
+
+			var it chunks.Iterator
+			b.ReportAllocs()
+			for b.Loop() {
+				ss := querier.Select(b.Context(), false, nil, labels.MustNewMatcher(labels.MatchRegexp, "foo", "bar.*"))
+				total := 0
+				for ss.Next() {
+					it = ss.At().Iterator(it)
+					for it.Next() {
+						total += it.At().Chunk.NumSamples()
+					}
+					require.NoError(b, it.Err())
+				}
+				require.NoError(b, ss.Err())
+				require.Equal(b, numSeries*int(queryRange/interval+1), total)
+			}
+		})
 	}
 }
 
