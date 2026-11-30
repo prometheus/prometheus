@@ -24,6 +24,7 @@ import (
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	common_config "github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/config"
@@ -588,7 +589,7 @@ func TestWriteStorageApplyConfig_ValidateRemoteWriteFeatures(t *testing.T) {
 
 			rwCfg := testRemoteWriteConfig()
 			rwCfg.ProtobufMessage = remoteapi.WriteV2MessageType
-			rwCfg.SetSendNativeHistograms(true)
+			rwCfg.SendNativeHistograms = true
 			rwCfg.Mode = tc.mode
 
 			err := s.ApplyConfig(&config.Config{
@@ -606,97 +607,43 @@ func TestWriteStorageApplyConfig_ValidateRemoteWriteFeatures(t *testing.T) {
 	}
 }
 
-// TestWriteStorageApplyConfig_V2DefaultsToNativeHistograms walks the real
-// configuration path: a remote-write entry using
-// io.prometheus.write.v2.Request with send_native_histograms unset must produce
-// a queue manager that forwards native histograms.
-func TestWriteStorageApplyConfig_V2DefaultsToNativeHistograms(t *testing.T) {
-	dir := t.TempDir()
-
-	rwCfg := &config.RemoteWriteConfig{
-		Name: "v2",
-		URL: &common_config.URL{
-			URL: &url.URL{Scheme: "http", Host: "localhost"},
-		},
-		QueueConfig:     config.DefaultQueueConfig,
-		MetadataConfig:  config.DefaultMetadataConfig,
-		ProtobufMessage: remoteapi.WriteV2MessageType,
-		// SendNativeHistograms left unset: RW2 defaults to true.
+func TestWriteStorageApplyConfig_SendNativeHistograms(t *testing.T) {
+	const yamlPrefix = "remote_write:\n  - url: http://localhost\n    protobuf_message: "
+	type reload struct {
+		option string
+		want   bool
 	}
-
-	hash, err := toHash(rwCfg)
-	require.NoError(t, err)
-
-	s := NewWriteStorage(nil, nil, dir, time.Millisecond, nil, false, false, false)
-	require.NoError(t, s.ApplyConfig(&config.Config{
-		GlobalConfig:       config.DefaultGlobalConfig,
-		RemoteWriteConfigs: []*config.RemoteWriteConfig{rwCfg},
-	}))
-
-	qm, ok := s.queues[hash]
-	require.True(t, ok, "queue manager was not created")
-	require.Equal(t, remoteapi.WriteV2MessageType, qm.protoMsg)
-	require.True(t, qm.sendNativeHistograms,
-		"RW2 must forward native histograms when send_native_histograms is unset")
-
-	require.NoError(t, s.Close())
-}
-
-// An explicit false must override the RW2 default.
-func TestWriteStorageApplyConfig_V2ExplicitFalseDisablesNativeHistograms(t *testing.T) {
-	rwCfg := &config.RemoteWriteConfig{
-		Name: "v2",
-		URL: &common_config.URL{
-			URL: &url.URL{Scheme: "http", Host: "localhost"},
+	for _, tc := range []struct {
+		name    string
+		message remoteapi.WriteMessageType
+		steps   []reload
+	}{
+		{
+			name:    "v1 honors the option",
+			message: remoteapi.WriteV1MessageType,
+			steps:   []reload{{"", false}, {"    send_native_histograms: true\n", true}},
 		},
-		QueueConfig:     config.DefaultQueueConfig,
-		MetadataConfig:  config.DefaultMetadataConfig,
-		ProtobufMessage: remoteapi.WriteV2MessageType,
-	}
-	rwCfg.SetSendNativeHistograms(false)
-
-	hash, err := toHash(rwCfg)
-	require.NoError(t, err)
-
-	s := NewWriteStorage(nil, nil, t.TempDir(), time.Millisecond, nil, false, false, false)
-	require.NoError(t, s.ApplyConfig(&config.Config{
-		GlobalConfig:       config.DefaultGlobalConfig,
-		RemoteWriteConfigs: []*config.RemoteWriteConfig{rwCfg},
-	}))
-
-	qm, ok := s.queues[hash]
-	require.True(t, ok, "queue manager was not created")
-	require.False(t, qm.sendNativeHistograms,
-		"an explicit send_native_histograms: false must disable native histograms for RW2")
-
-	require.NoError(t, s.Close())
-}
-
-// Same configuration with RW1 keeps honouring the option.
-func TestWriteStorageApplyConfig_V1HonoursSendNativeHistograms(t *testing.T) {
-	dir := t.TempDir()
-
-	rwCfg := &config.RemoteWriteConfig{
-		Name: "v1",
-		URL: &common_config.URL{
-			URL: &url.URL{Scheme: "http", Host: "localhost"},
+		{
+			name:    "v2 defaults to true and can opt out on reload",
+			message: remoteapi.WriteV2MessageType,
+			steps:   []reload{{"", true}, {"    send_native_histograms: false\n", false}, {"", true}},
 		},
-		QueueConfig:     config.DefaultQueueConfig,
-		MetadataConfig:  config.DefaultMetadataConfig,
-		ProtobufMessage: remoteapi.WriteV1MessageType,
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewWriteStorage(nil, nil, t.TempDir(), time.Millisecond, nil, false, false, false)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+			var previous *QueueManager
+			for _, step := range tc.steps {
+				cfg, err := config.Load(yamlPrefix+string(tc.message)+"\n"+step.option, promslog.NewNopLogger())
+				require.NoError(t, err)
+				require.NoError(t, s.ApplyConfig(cfg))
+				require.Len(t, s.queues, 1)
+				for _, qm := range s.queues {
+					require.NotSame(t, previous, qm, "a change in send_native_histograms must replace the queue")
+					require.Equal(t, step.want, qm.sendNativeHistograms)
+					previous = qm
+				}
+			}
+		})
 	}
-	hash, err := toHash(rwCfg)
-	require.NoError(t, err)
-
-	s := NewWriteStorage(nil, nil, dir, time.Millisecond, nil, false, false, false)
-	require.NoError(t, s.ApplyConfig(&config.Config{
-		GlobalConfig:       config.DefaultGlobalConfig,
-		RemoteWriteConfigs: []*config.RemoteWriteConfig{rwCfg},
-	}))
-
-	qm, ok := s.queues[hash]
-	require.True(t, ok)
-	require.False(t, qm.sendNativeHistograms, "RW1 must keep honouring send_native_histograms")
-
-	require.NoError(t, s.Close())
 }

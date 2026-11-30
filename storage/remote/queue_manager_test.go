@@ -226,7 +226,7 @@ func TestSampleDelivery(t *testing.T) {
 	writeConfig := baseRemoteWriteConfig("http://test-storage.com")
 	writeConfig.QueueConfig = queueConfig
 	writeConfig.SendExemplars = true
-	writeConfig.SetSendNativeHistograms(true)
+	writeConfig.SendNativeHistograms = true
 
 	conf := &config.Config{
 		GlobalConfig: config.DefaultGlobalConfig,
@@ -3256,37 +3256,8 @@ func TestAppendHistogramsWithStartTimestamp(t *testing.T) {
 	c.waitForExpectedData(t, 30*time.Second)
 }
 
-// TestSendNativeHistogramsEnabled verifies the send_native_histograms
-// resolution: for RW2 the default is true, but an explicit false opts out.
-func TestSendNativeHistogramsEnabled(t *testing.T) {
-	ptr := func(v bool) *bool { return &v }
-	for _, tc := range []struct {
-		name     string
-		msg      remoteapi.WriteMessageType
-		explicit *bool
-		want     bool
-	}{
-		{"v1 default", remoteapi.WriteV1MessageType, nil, false},
-		{"v1 enabled", remoteapi.WriteV1MessageType, ptr(true), true},
-		{"v1 explicit false", remoteapi.WriteV1MessageType, ptr(false), false},
-		{"v2 default", remoteapi.WriteV2MessageType, nil, true},
-		{"v2 explicit false", remoteapi.WriteV2MessageType, ptr(false), false},
-		{"v2 explicit true", remoteapi.WriteV2MessageType, ptr(true), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := &config.RemoteWriteConfig{ProtobufMessage: tc.msg}
-			if tc.explicit != nil {
-				c.SetSendNativeHistograms(*tc.explicit)
-			}
-			require.Equal(t, tc.want, c.SendNativeHistogramsEnabled())
-		})
-	}
-}
-
-// TestV2ReadsNativeHistogramsFromWAL is the WAL-level counterpart of
-// TestSendNativeHistogramsEnabled. The queue manager only receives histograms
-// through its WAL watcher, so the watcher itself must be created with histogram
-// reading enabled; calling AppendHistograms directly bypasses that wiring.
+// TestV2ReadsNativeHistogramsFromWAL exercises the path from config loading to
+// delivery, without bypassing the WAL watcher by calling AppendHistograms.
 func TestV2ReadsNativeHistogramsFromWAL(t *testing.T) {
 	protoMsg := remoteapi.WriteV2MessageType
 	dir := t.TempDir()
@@ -3321,31 +3292,39 @@ func TestV2ReadsNativeHistogramsFromWAL(t *testing.T) {
 	enc := record.Encoder{}
 	require.NoError(t, w.Log(enc.Series(series, nil)))
 
-	cfg := testDefaultQueueConfig()
-	cfg.MaxShards = 1
+	cfg, err := config.Load(`
+remote_write:
+  - url: http://localhost
+    protobuf_message: io.prometheus.write.v2.Request
+    queue_config:
+      max_shards: 1
+      batch_send_deadline: 100ms
+`, promslog.NewNopLogger())
+	require.NoError(t, err)
+	s := NewWriteStorage(nil, nil, dir, time.Second, nil, false, false, false)
+	defer func() { require.NoError(t, s.Close()) }()
+	require.NoError(t, s.ApplyConfig(cfg))
+	hash, err := toHash(cfg.RemoteWriteConfigs[0])
+	require.NoError(t, err)
+	m := s.queues[hash]
+	require.NotNil(t, m)
+	require.True(t, m.sendNativeHistograms)
+
 	c := NewTestWriteClient(protoMsg)
-	m := NewQueueManager(
-		newQueueManagerMetrics(nil, "", ""), wlog.NewWatcherMetrics(nil), wlog.NewLiveReaderMetrics(nil), nil, dir,
-		newEWMARate(ewmaWeight, shardUpdateDuration), cfg, config.DefaultMetadataConfig,
-		labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(),
-		newHighestTimestampMetric(), nil, false, true, false, protoMsg, remoteapi.WriteModeNone,
-		record.NewBuffersPool(), false, false,
-	)
-
 	c.expectHistograms(histograms, series)
-
-	m.Start()
-	defer m.Stop()
-
-	// Let the watcher enter its tail loop before appending, so Notify is not
-	// dropped by the non-blocking send.
-	time.Sleep(100 * time.Millisecond)
+	m.SetClient(c)
 	hs, cbHs := enc.HistogramSamples(histograms, nil)
 	require.Empty(t, cbHs)
 	require.NoError(t, w.Log(hs))
-	m.watcher.Notify()
 
-	c.waitForExpectedData(t, 30*time.Second)
+	// Notify is non-blocking and can be missed while the watcher starts.
+	require.Eventually(t, func() bool {
+		m.watcher.Notify()
+		c.mtx.Lock()
+		defer c.mtx.Unlock()
+		return deepLen(c.receivedHistograms) > 0
+	}, 10*time.Second, 10*time.Millisecond)
+	c.waitForExpectedData(t, time.Second)
 }
 
 type nhcbQueueTestOptions struct {

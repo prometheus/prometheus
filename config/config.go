@@ -1523,17 +1523,11 @@ type RemoteWriteConfig struct {
 	WriteRelabelConfigs []*relabel.Config `yaml:"write_relabel_configs,omitempty"`
 	Name                string            `yaml:"name,omitempty"`
 	SendExemplars       bool              `yaml:"send_exemplars,omitempty"`
-	// SendNativeHistograms controls forwarding of native histograms.
-	// For the io.prometheus.write.v2.Request message histograms are forwarded
-	// by default; set this to false explicitly to opt out.
-	//
-	// Deprecated: for remote write v2 this option is planned for removal. An
-	// explicit false still opts out, and remote write v1 keeps using the value.
-	SendNativeHistograms bool `yaml:"send_native_histograms,omitempty"`
-	// sendNativeHistogramsSet records whether the YAML key was present, so an
-	// explicit false can be told apart from the default.
-	sendNativeHistogramsSet bool
-	RoundRobinDNS           bool `yaml:"round_robin_dns,omitempty"`
+	// SendNativeHistograms controls forwarding of native histograms. YAML
+	// configs default to true for Remote Write 2.0 and false for Remote Write 1.0.
+	// Preserve explicit false when marshaling so that the RW2 opt-out survives reloads.
+	SendNativeHistograms bool `yaml:"send_native_histograms"`
+	RoundRobinDNS        bool `yaml:"round_robin_dns,omitempty"`
 	// ProtobufMessage specifies the protobuf message to use against the remote
 	// receiver as specified in https://prometheus.io/docs/specs/remote_write_spec_2_0/
 	ProtobufMessage remoteapi.WriteMessageType `yaml:"protobuf_message,omitempty"`
@@ -1560,26 +1554,6 @@ type RemoteWriteConfig struct {
 	ConvertNHCBToClassic bool `yaml:"convert_nhcb_to_classic,omitempty"`
 }
 
-// SendNativeHistogramsEnabled reports whether native histograms should be
-// forwarded for this remote write configuration. For the v2 protobuf message
-// the default is true; an explicit false opts out.
-func (c *RemoteWriteConfig) SendNativeHistogramsEnabled() bool {
-	if c.SendNativeHistograms {
-		return true
-	}
-	if c.sendNativeHistogramsSet {
-		return false
-	}
-	return c.ProtobufMessage == remoteapi.WriteV2MessageType
-}
-
-// SetSendNativeHistograms marks the option as explicitly configured. It is for
-// callers that build a RemoteWriteConfig in code rather than from YAML.
-func (c *RemoteWriteConfig) SetSendNativeHistograms(v bool) {
-	c.SendNativeHistograms = v
-	c.sendNativeHistogramsSet = true
-}
-
 // SetDirectory joins any relative file paths with dir.
 func (c *RemoteWriteConfig) SetDirectory(dir string) {
 	c.HTTPClientConfig.SetDirectory(dir)
@@ -1592,11 +1566,15 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err := unmarshal((*plain)(c)); err != nil {
 		return err
 	}
-	var raw map[string]any
-	if err := unmarshal(&raw); err != nil {
-		return err
+	if c.ProtobufMessage == remoteapi.WriteV2MessageType && !c.SendNativeHistograms {
+		// Unmarshal into a typed probe so YAML merges still work in strict mode.
+		// A false value overwrites the default; an absent value leaves it intact.
+		probe := plain{SendNativeHistograms: true}
+		if err := unmarshal(&probe); err != nil {
+			return err
+		}
+		c.SendNativeHistograms = probe.SendNativeHistograms
 	}
-	_, c.sendNativeHistogramsSet = raw["send_native_histograms"]
 	if c.URL == nil {
 		return errors.New("url for remote_write is empty")
 	}
@@ -1620,14 +1598,9 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		if c.ConvertNHCBToClassic {
 			return fmt.Errorf("convert_nhcb_to_classic cannot be enabled when remote_write mode is %q", c.Mode)
 		}
-		var raw map[string]any
-		if err := unmarshal(&raw); err != nil {
-			return err
-		}
-		if _, set := raw["send_native_histograms"]; set && !c.SendNativeHistograms {
+		if !c.SendNativeHistograms {
 			return fmt.Errorf("send_native_histograms cannot be false when remote_write mode is %q", c.Mode)
 		}
-		c.SendNativeHistograms = true
 	}
 
 	// The UnmarshalYAML method of HTTPClientConfig is not being called because it's not a pointer.
