@@ -1544,12 +1544,27 @@ func TestMemPostings_PostingsForLabelMatchingHonorsContextCancel(t *testing.T) {
 	}
 
 	failAfter := uint64(seriesCount / 2 / checkContextEveryNIterations)
-	ctx := &testutil.MockContextErrAfter{FailAfter: failAfter}
-	p := memP.PostingsForLabelMatching(ctx, "__name__", func(string) bool {
-		return true
-	})
-	require.Error(t, p.Err())
-	require.Equal(t, failAfter+1, ctx.Count()) // Plus one for the Err() call that puts the error in the result.
+	for _, tc := range []struct {
+		name       string
+		firstMatch int
+	}{
+		{name: "all", firstMatch: 0},
+		{name: "none", firstMatch: -1},
+		{name: "later", firstMatch: checkContextEveryNIterations + checkContextEveryNIterations/2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &testutil.MockContextErrAfter{FailAfter: failAfter}
+			matchCalls := 0
+			p := memP.PostingsForLabelMatching(ctx, "__name__", func(string) bool {
+				i := matchCalls
+				matchCalls++
+				return tc.firstMatch >= 0 && i >= tc.firstMatch
+			})
+			require.ErrorIs(t, p.Err(), context.Canceled)
+			require.Equal(t, int(failAfter-1)*checkContextEveryNIterations, matchCalls)
+			require.Equal(t, failAfter+1, ctx.Count()) // Plus one for the Err() call that puts the error in the result.
+		})
+	}
 }
 
 func TestMemPostings_LabelValuesLimitSmallest(t *testing.T) {
