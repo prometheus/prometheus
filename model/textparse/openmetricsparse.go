@@ -104,9 +104,13 @@ type OpenMetricsParser struct {
 	hasExemplarTs bool
 
 	// Start timestamp parsing state.
-	st         int64
-	stIdentity []byte // Exact identity for the cached start timestamp.
-	stScratch  []byte // Reusable buffer for current and lookahead identities.
+	st                int64
+	stIdentity        []byte // Exact identity for the cached start timestamp.
+	stScratch         []byte // Reusable buffer for current and lookahead identities.
+	stIdentityStart   int    // Source positions used to reconstruct oversized cached identities.
+	stIdentityEnd     int
+	stIdentityType    model.MetricType
+	stIdentityOffsets []int // Bounded label positions for oversized identities.
 	// ignoreExemplar instructs the parser to not overwrite exemplars (to keep them while peeking ahead).
 	ignoreExemplar bool
 	// visitedMFName is the metric family name of the last visited metric when peeking ahead
@@ -287,9 +291,27 @@ func (p *OpenMetricsParser) Exemplar(e *exemplar.Exemplar) bool {
 	return true
 }
 
+const (
+	maxSTIdentityCapacity = 64 * 1024
+	maxSTIdentityOffsets  = 256
+)
+
 // StartTimestamp returns the start timestamp for a current Metric, or 0 if it does not exist.
 // NOTE(Maniktherana): Might use additional CPU/mem resources due to deep copy of parser required for peeking given 1.0 OM specification on _created series.
+
 func (p *OpenMetricsParser) StartTimestamp() int64 {
+	defer func() {
+		if cap(p.stIdentity) > maxSTIdentityCapacity {
+			p.stIdentity = nil
+		}
+		if cap(p.stScratch) > maxSTIdentityCapacity {
+			p.stScratch = nil
+		}
+		if cap(p.stIdentityOffsets) > maxSTIdentityOffsets {
+			p.stIdentityOffsets = nil
+		}
+	}()
+
 	if !typeRequiresST(p.mtype) {
 		// Not a ST supported metric type, fast path.
 		p.st = 0
@@ -305,6 +327,28 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		currName = p.series[p.offsets[0]-p.start : p.mfNameLen]
 	}
 
+	// Compare oversized cached identities directly from the input instead of
+	// retaining their encoded bytes or allocating them again on every cache hit.
+	if p.st > 0 && len(p.stIdentity) == 0 && bytes.Equal(currName, p.visitedMFName) {
+		cached := OpenMetricsParser{
+			series:  p.l.b[p.stIdentityStart:p.stIdentityEnd],
+			start:   p.stIdentityStart,
+			offsets: p.stIdentityOffsets,
+			mtype:   p.stIdentityType,
+		}
+		if len(cached.offsets) == 0 {
+			// Very large label counts use a call-local parser instead of
+			// retaining an unbounded array of label positions.
+			cached.l = &openMetricsLexer{b: p.l.b, i: p.stIdentityStart, state: sInit}
+			cached.ignoreExemplar = true
+			if entry, err := cached.Next(); err != nil || entry != EntrySeries {
+				p.st = 0
+			}
+		}
+		if p.st > 0 && p.sameSTLabels(&cached) {
+			return p.st
+		}
+	}
 	p.stScratch = p.seriesIdentity(p.stScratch, currName)
 	// Check cache, perhaps we fetched something already.
 	if p.st > 0 && bytes.Equal(p.stScratch, p.stIdentity) {
@@ -314,6 +358,11 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 	// Keep the current identity while reusing the previous cache buffer for lookahead.
 	p.st = 0
 	p.stIdentity, p.stScratch = p.stScratch, p.stIdentity
+	p.stIdentityOffsets = p.stIdentityOffsets[:0]
+	if cap(p.stIdentity) > maxSTIdentityCapacity && len(p.offsets) <= maxSTIdentityOffsets {
+		p.stIdentityOffsets = append(p.stIdentityOffsets, p.offsets...)
+	}
+	identityEnd := p.start + len(p.series)
 
 	// Create a new lexer and other core state details to reset the parser once this function is done executing.
 	resetLexer := &openMetricsLexer{
@@ -372,6 +421,9 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		// All timestamps in OpenMetrics are Unix Epoch in seconds. Convert to milliseconds.
 		// https://github.com/prometheus/OpenMetrics/blob/v1.0.0/specification/OpenMetrics.md#timestamps
 		st := int64(p.val * 1000.0)
+		p.stIdentityStart = resetStart
+		p.stIdentityEnd = identityEnd
+		p.stIdentityType = resetMType
 		p.setSTParseValues(st, currName, true)
 		return st
 	}
@@ -386,6 +438,28 @@ var (
 func (p *OpenMetricsParser) skipSTIdentityLabel(label []byte) bool {
 	return (p.mtype == model.MetricTypeSummary && bytes.Equal(label, quantileBytes)) ||
 		(p.mtype == model.MetricTypeHistogram && bytes.Equal(label, leBytes))
+}
+
+// sameSTLabels compares label tuples without encoding an oversized identity.
+func (p *OpenMetricsParser) sameSTLabels(other *OpenMetricsParser) bool {
+	i, j := 2, 2
+	for {
+		for i < len(p.offsets) && p.skipSTIdentityLabel(p.series[p.offsets[i]-p.start:p.offsets[i+1]-p.start]) {
+			i += 4
+		}
+		for j < len(other.offsets) && other.skipSTIdentityLabel(other.series[other.offsets[j]-other.start:other.offsets[j+1]-other.start]) {
+			j += 4
+		}
+		if i == len(p.offsets) || j == len(other.offsets) {
+			return i == len(p.offsets) && j == len(other.offsets)
+		}
+		if !bytes.Equal(p.series[p.offsets[i]-p.start:p.offsets[i+1]-p.start], other.series[other.offsets[j]-other.start:other.offsets[j+1]-other.start]) ||
+			!bytes.Equal(p.series[p.offsets[i+2]-p.start:p.offsets[i+3]-p.start], other.series[other.offsets[j+2]-other.start:other.offsets[j+3]-other.start]) {
+			return false
+		}
+		i += 4
+		j += 4
+	}
 }
 
 // This helper encodes the family name and each label name/value with explicit lengths.
@@ -590,6 +664,9 @@ func (p *OpenMetricsParser) parseComment() error {
 
 	if p.ignoreExemplar {
 		for t := p.nextToken(); t != tLinebreak; t = p.nextToken() {
+			if t == tInvalid {
+				return p.parseError("invalid token in exemplar", t)
+			}
 			if t == tEOF {
 				return errors.New("data does not end with # EOF")
 			}

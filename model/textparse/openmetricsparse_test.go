@@ -14,9 +14,11 @@
 package textparse
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/common/model"
@@ -1184,6 +1186,83 @@ func TestOMNullByteHandling(t *testing.T) {
 // including cases limited by the current specification or malformed clients.
 // TODO(maniktherana): Make sure OM 1.1/2.0 pass ST via metadata or exemplar-like to avoid this.
 func TestOpenMetricsStartTimestamp(t *testing.T) {
+	t.Run("lookahead stops at invalid exemplar tokens", func(t *testing.T) {
+		p := NewOpenMetricsParser([]byte(`# TYPE c counter
+c_total{a="x",b="by"} 1
+c_created{a="x",b="by"} 100
+c_total{a="xb",b="y"} 2
+c_total 3 # {trace="bad"
+`), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+		entry, err := p.Next()
+		require.NoError(t, err)
+		require.Equal(t, EntryType, entry)
+		for _, want := range []int64{100000, 0} {
+			entry, err = p.Next()
+			require.NoError(t, err)
+			require.Equal(t, EntrySeries, entry)
+			p.Series()
+			var lset labels.Labels
+			p.Labels(&lset)
+			require.Equal(t, want, p.StartTimestamp())
+		}
+		_, err = p.Next()
+		require.ErrorContains(t, err, "expected comma or brace close")
+	})
+
+	t.Run("oversized identities retain bounded scratch and reuse timestamps", func(t *testing.T) {
+		for _, typ := range []string{"histogram", "summary"} {
+			for _, size := range []int{maxSTIdentityCapacity - 64, maxSTIdentityCapacity, 2 * maxSTIdentityCapacity} {
+				for _, labelCount := range []int{1, maxSTIdentityOffsets / 4} {
+					first, second := `h_bucket{%s,le="0.0"} 0`, `h_bucket{%s,le="+Inf"} 1`
+					if typ == "summary" {
+						first, second = `h{%s,quantile="0.5"} 0`, `h{%s,quantile="0.9"} 1`
+					}
+					labelText := fmt.Sprintf("a=%q", strings.Repeat("x", size))
+					for i := 1; i < labelCount; i++ {
+						labelText += fmt.Sprintf(",a%d=\"x\"", i)
+					}
+					input := "# TYPE h " + typ + "\n" + fmt.Sprintf(first, labelText) + "\n" + fmt.Sprintf(`h_created{%s} 100`, labelText) + "\n" + fmt.Sprintf(second, labelText) + "\n" + fmt.Sprintf(`h_count{%s} 1`, labelText) + "\n# TYPE c counter\nc_total 1\nc_created 200\n# TYPE g gauge\ng 1\n# EOF\n"
+					p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped(), WithOMParserTypeAndUnitLabels()).(*OpenMetricsParser)
+					var got []int64
+					for {
+						entry, err := p.Next()
+						if errors.Is(err, io.EOF) {
+							break
+						}
+						require.NoError(t, err)
+						if entry != EntrySeries {
+							continue
+						}
+						p.Series()
+						var lset labels.Labels
+						p.Labels(&lset)
+						got = append(got, p.StartTimestamp())
+						require.LessOrEqual(t, cap(p.stIdentity), maxSTIdentityCapacity)
+						require.LessOrEqual(t, cap(p.stScratch), maxSTIdentityCapacity)
+						require.LessOrEqual(t, cap(p.stIdentityOffsets), maxSTIdentityOffsets)
+					}
+					require.Equal(t, []int64{100000, 100000, 100000, 200000, 0}, got)
+				}
+			}
+		}
+	})
+
+	t.Run("oversized cached labels must match completely", func(t *testing.T) {
+		v := strings.Repeat("x", maxSTIdentityCapacity+1)
+		for _, other := range []string{`a="y"`, `b="` + v + `"`, "", `a="` + v + `",z="v"`} {
+			input := fmt.Sprintf("# TYPE h histogram\nh_bucket{a=%q,le=\"+Inf\"} 1\nh_created{a=%q} 100\nh_count{%s} 2\nh_created{%s} 200\n# EOF\n", v, v, other, other)
+			p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+			got := testParse(t, p)
+			var timestamps []int64
+			for _, entry := range got {
+				if entry.typ == "" {
+					timestamps = append(timestamps, entry.st)
+				}
+			}
+			require.Equal(t, []int64{100000, 200000}, timestamps)
+		}
+	})
+
 	for _, tcase := range []struct {
 		name                    string
 		input                   string
@@ -1360,6 +1439,38 @@ c_count{a="xb",b="y"} 2
 				},
 			},
 			checkValuesAndLabels: true,
+		},
+		{
+			name: "label name boundaries are framed",
+			input: fmt.Sprintf(`# TYPE c counter
+c_total{a="%s"} 1
+c_created{a="%s"} 100
+c_total{ab="%s"} 2
+c_created{ab="%s"} 200
+# EOF
+`, strings.Repeat("a", 98), strings.Repeat("a", 98), strings.Repeat("a", 97), strings.Repeat("a", 97)),
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{m: `c_total{a="` + strings.Repeat("a", 98) + `"}`, st: 100000},
+				{m: `c_total{ab="` + strings.Repeat("a", 97) + `"}`, st: 200000},
+			},
+		},
+		{
+			name: "family boundaries are framed",
+			input: fmt.Sprintf(`# TYPE c counter
+c_total{%s="x"} 1
+c_created{%s="x"} 100
+# TYPE cb counter
+cb_total{%s="x"} 2
+cb_created{%s="x"} 200
+# EOF
+`, strings.Repeat("a", 98), strings.Repeat("a", 98), strings.Repeat("a", 97), strings.Repeat("a", 97)),
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{m: `c_total{` + strings.Repeat("a", 98) + `="x"}`, st: 100000},
+				{m: "cb", typ: model.MetricTypeCounter},
+				{m: `cb_total{` + strings.Repeat("a", 97) + `="x"}`, st: 200000},
+			},
 		},
 		{
 			name: "distinct metric families do not share cached timestamps",
