@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
@@ -132,7 +134,7 @@ func TestHeadAppenderInterruptedWrite(t *testing.T) {
 				if err := reopenedWAL.Repair(initErr); err != nil {
 					t.Fatalf("repair interrupted WAL: %v", err)
 				}
-				verifyReplayedPrefix(t, reopenedHead)
+				verifyReplayedSamples(t, reopenedHead, []record.RefSample{{T: 0, V: 1}})
 
 				postRepairAppender := reopenedHead.AppenderV2(context.Background())
 				if _, err := postRepairAppender.Append(ref, seriesLabels, 0, interruptedWriteSampleCount+2, 3, nil, nil, storage.AOptions{}); err != nil {
@@ -145,61 +147,33 @@ func TestHeadAppenderInterruptedWrite(t *testing.T) {
 					t.Fatalf("close repaired Head: %v", err)
 				}
 				recovered, _ := newInterruptedWriteHead(t, dir, compress)
-				verifyReplayedPrefix(t, recovered)
+				verifyReplayedSamples(t, recovered, []record.RefSample{{T: 0, V: 1}, {T: interruptedWriteSampleCount + 2, V: 3}})
 			})
 		}
 	}
 }
 
-func verifyReplayedPrefix(t *testing.T, head *tsdb.Head) {
+func verifyReplayedSamples(t *testing.T, head *tsdb.Head, expected []record.RefSample) {
 	t.Helper()
-	querier, err := tsdb.NewBlockQuerier(head, 0, 1)
-	if err != nil {
-		t.Fatalf("create prefix querier: %v", err)
-	}
-	defer func() {
-		if err := querier.Close(); err != nil {
-			t.Fatalf("close prefix querier: %v", err)
-		}
-	}()
+	querier, err := tsdb.NewBlockQuerier(head, 0, interruptedWriteSampleCount+3)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, querier.Close()) }()
 
-	seriesSet := querier.Select(context.Background(), false, nil, labels.MustNewMatcher(labels.MatchEqual, "__name__", "prefix"))
-	if !seriesSet.Next() {
-		if err := seriesSet.Err(); err != nil {
-			t.Fatalf("query committed prefix: %v", err)
-		}
-		t.Error("replay did not restore the committed prefix series")
-		return
-	}
+	seriesSet := querier.Select(context.Background(), false, nil, labels.MustNewMatcher(labels.MatchRegexp, "__name__", ".+"))
+	require.True(t, seriesSet.Next(), "replay did not restore the committed prefix series")
+	require.Equal(t, labels.FromStrings("__name__", "prefix"), seriesSet.At().Labels(), "replay returned an unexpected series")
 
+	var samples []record.RefSample
 	iterator := seriesSet.At().Iterator(nil)
-	valueType := iterator.Next()
-	if err := iterator.Err(); err != nil {
-		t.Fatalf("iterate committed prefix: %v", err)
+	for valueType := iterator.Next(); valueType != chunkenc.ValNone; valueType = iterator.Next() {
+		require.Equal(t, chunkenc.ValFloat, valueType)
+		timestamp, value := iterator.At()
+		samples = append(samples, record.RefSample{T: timestamp, V: value})
 	}
-	if valueType != chunkenc.ValFloat {
-		t.Error("replay did not restore the prefix float sample")
-		return
-	}
-	timestamp, value := iterator.At()
-	if timestamp != 0 || value != 1 {
-		t.Errorf("replayed prefix sample changed: got (%d, %v), want (0, 1)", timestamp, value)
-	}
-	if iterator.Next() != chunkenc.ValNone {
-		if err := iterator.Err(); err != nil {
-			t.Fatalf("finish prefix iteration: %v", err)
-		}
-		t.Error("replay returned an unexpected extra prefix sample")
-	}
-	if err := iterator.Err(); err != nil {
-		t.Fatalf("finish prefix iteration: %v", err)
-	}
-	if seriesSet.Next() {
-		t.Error("replay returned a duplicate prefix series")
-	}
-	if err := seriesSet.Err(); err != nil {
-		t.Fatalf("finish prefix query: %v", err)
-	}
+	require.NoError(t, iterator.Err())
+	require.Equal(t, expected, samples, "replayed samples changed")
+	require.False(t, seriesSet.Next(), "replay returned an unexpected series")
+	require.NoError(t, seriesSet.Err())
 }
 
 func newInterruptedWriteHead(t *testing.T, dir string, compress compression.Type) (*tsdb.Head, *wlog.WL) {

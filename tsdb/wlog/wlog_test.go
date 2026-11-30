@@ -364,6 +364,12 @@ func TestClose(t *testing.T) {
 		default:
 			t.Error("Close must drain queued work even when its flush fails")
 		}
+		select {
+		case _, ok := <-w.actorc:
+			require.False(t, ok, "Close must stop the worker even when its flush fails")
+		default:
+			t.Error("Close must stop the worker even when its flush fails")
+		}
 		_, err = faulty.SegmentFile.Write(nil)
 		require.ErrorIs(t, err, os.ErrClosed, "Close must release the segment even when its flush fails")
 		metrics, err := reg.Gather()
@@ -623,8 +629,20 @@ func TestLogPartialWrite(t *testing.T) {
 				faulty.writeFailureAfter = faulty.written
 				drained := make(chan struct{})
 				w.actorc <- func() { close(drained) }
+				pageFlushes := client_testutil.ToFloat64(w.metrics.pageFlushes)
 				require.ErrorIs(t, w.Close(), io.ErrShortWrite)
-				<-drained
+				require.Equal(t, pageFlushes, client_testutil.ToFloat64(w.metrics.pageFlushes), "Close must not flush a halted WAL")
+				select {
+				case <-drained:
+				default:
+					t.Error("Close must drain queued work even when writes still fail")
+				}
+				select {
+				case _, ok := <-w.actorc:
+					require.False(t, ok, "Close must stop the worker even when writes still fail")
+				default:
+					t.Error("Close must stop the worker even when writes still fail")
+				}
 				_, err = faulty.SegmentFile.Write(nil)
 				require.ErrorIs(t, err, os.ErrClosed, "Close must release the segment even when writes still fail")
 				metrics, err := reg.Gather()
