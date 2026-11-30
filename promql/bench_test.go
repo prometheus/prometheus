@@ -413,6 +413,7 @@ func BenchmarkSparseHeadRangeQuery(b *testing.B) {
 		}
 		require.NoError(b, app.Commit())
 	}
+	stor.ForceHeadMMap()
 	engine := promqltest.NewTestEngineWithOpts(b, promql.EngineOpts{
 		MaxSamples:    10000000,
 		Timeout:       time.Minute,
@@ -424,13 +425,21 @@ func BenchmarkSparseHeadRangeQuery(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				qry, err := engine.NewRangeQuery(ctx, stor, nil, "sparse_seek", time.UnixMilli(0), time.UnixMilli((duration - sampleInterval).Milliseconds()), step)
-				require.NoError(b, err)
+				if err != nil {
+					b.Fatal(err)
+				}
 				res := qry.Exec(ctx)
-				require.NoError(b, res.Err)
+				if res.Err != nil {
+					b.Fatal(res.Err)
+				}
 				matrix := res.Value.(promql.Matrix)
-				require.Len(b, matrix, seriesCount)
+				if len(matrix) != seriesCount {
+					b.Fatalf("got %d series, want %d", len(matrix), seriesCount)
+				}
 				for _, series := range matrix {
-					require.Len(b, series.Floats, int((duration-sampleInterval)/step)+1)
+					if want := int((duration-sampleInterval)/step) + 1; len(series.Floats) != want {
+						b.Fatalf("got %d points, want %d", len(series.Floats), want)
+					}
 				}
 				qry.Close()
 			}
