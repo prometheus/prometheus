@@ -3624,6 +3624,8 @@ func getFPointSlice(sz int) []FPoint {
 // floatWindow maintains a sliding window of float points (and optional aligned
 // float start timestamps) over a pooled backing slice so advancing the left
 // boundary avoids shifting the slice on every evaluation step.
+// Callers must pass a consistently nil or non-nil startTimestamps across
+// drop and append calls between reset calls so stBuf stays aligned with buf.
 type floatWindow struct {
 	buf      []FPoint
 	stBuf    []int64
@@ -3640,7 +3642,14 @@ func (w *floatWindow) activeSlice() []FPoint {
 	return w.buf[w.off:]
 }
 
+func (w *floatWindow) checkStartTimestamps(startTimestamps *StartTimestamps) {
+	if (startTimestamps != nil && len(w.stBuf) != len(w.buf)) || (startTimestamps == nil && len(w.stBuf) != 0) {
+		panic("floatWindow: startTimestamps nil-ness must remain constant between reset calls")
+	}
+}
+
 func (w *floatWindow) drop(n int, startTimestamps *StartTimestamps) {
+	w.checkStartTimestamps(startTimestamps)
 	w.off += n
 	w.startSeq += n
 	if startTimestamps != nil {
@@ -3665,6 +3674,7 @@ func (w *floatWindow) reset(startTimestamps *StartTimestamps) {
 }
 
 func (w *floatWindow) append(pt FPoint, st int64, startTimestamps *StartTimestamps) {
+	w.checkStartTimestamps(startTimestamps)
 	if w.buf == nil {
 		w.buf = getFPointSlice(16)
 	}

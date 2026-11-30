@@ -508,6 +508,43 @@ func TestFloatWindowCompactionAndGrowth(t *testing.T) {
 		require.Equal(t, 5000, cap(w.buf), "large pooled w.buf should compact in place without reallocating")
 		require.LessOrEqual(t, cap(w.stBuf), 32, "w.stBuf capacity should stay bounded by active window size")
 	})
+
+	t.Run("inconsistent startTimestamps panics between resets", func(t *testing.T) {
+		sts := &StartTimestamps{}
+
+		var wNilToNonNil floatWindow
+		t.Cleanup(func() { putFPointSlice(wNilToNonNil.buf) })
+		wNilToNonNil.append(FPoint{T: 1000, F: 1}, 0, nil)
+		require.Panics(t, func() {
+			wNilToNonNil.append(FPoint{T: 2000, F: 2}, 500, sts)
+		})
+		require.Panics(t, func() {
+			wNilToNonNil.drop(1, sts)
+		})
+
+		var wNonNilToNil floatWindow
+		t.Cleanup(func() { putFPointSlice(wNonNilToNil.buf) })
+		wNonNilToNil.append(FPoint{T: 1000, F: 1}, 500, sts)
+		require.Panics(t, func() {
+			wNonNilToNil.append(FPoint{T: 2000, F: 2}, 0, nil)
+		})
+		require.Panics(t, func() {
+			wNonNilToNil.drop(1, nil)
+		})
+
+		// Switching nil-ness across reset is safe because both backing slices are cleared.
+		wNilToNonNil.reset(sts)
+		wNilToNonNil.append(FPoint{T: 3000, F: 3}, 1000, sts)
+		wNilToNonNil.append(FPoint{T: 4000, F: 4}, 1000, sts)
+		wNilToNonNil.drop(1, sts)
+		require.Equal(t, []FPoint{{T: 4000, F: 4}}, wNilToNonNil.activeSlice())
+		require.Equal(t, []int64{1000}, sts.Floats)
+
+		wNilToNonNil.reset(nil)
+		wNilToNonNil.append(FPoint{T: 5000, F: 5}, 0, nil)
+		wNilToNonNil.drop(1, nil)
+		require.Empty(t, wNilToNonNil.activeSlice())
+	})
 }
 
 func TestFloatWinScanAppendEvent(t *testing.T) {
