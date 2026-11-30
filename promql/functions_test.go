@@ -795,7 +795,7 @@ func TestRangeSlidingWindowMatchesInstantQueries(t *testing.T) {
 
 			if i == 10 {
 				// Append a dense sub-second burst right after the 10s window begins sliding (off == 2)
-				// so both floatWindow.append and enh.appendWinEvent hit their 0 < off < n/4 growth branches.
+				// so both floatWindow.append and floatWinScan.appendEvent hit their 0 < off < n/4 growth branches.
 				for sub := int64(1); sub <= 9; sub++ {
 					subTS := ts + sub*100
 					if sub%2 == 1 {
