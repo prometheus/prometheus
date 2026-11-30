@@ -1263,6 +1263,20 @@ c_total 3 # {trace="bad"
 		}
 	})
 
+	t.Run("oversized identities from different families do not share timestamps", func(t *testing.T) {
+		v := strings.Repeat("x", 2*maxSTIdentityCapacity)
+		input := fmt.Sprintf("# TYPE h counter\nh_total{a=%q} 1\nh_created{a=%q} 100\n# TYPE c counter\nc_total{a=%q} 2\nc_created{a=%q} 200\n# EOF\n", v, v, v, v)
+		p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+		got := testParse(t, p)
+		var timestamps []int64
+		for _, entry := range got {
+			if entry.typ == "" {
+				timestamps = append(timestamps, entry.st)
+			}
+		}
+		require.Equal(t, []int64{100000, 200000}, timestamps)
+	})
+
 	for _, tcase := range []struct {
 		name                    string
 		input                   string
@@ -1441,6 +1455,27 @@ c_count{a="xb",b="y"} 2
 			checkValuesAndLabels: true,
 		},
 		{
+			name: "counters include bucket and quantile labels in their identity",
+			input: `# TYPE c counter
+c_total{le="x"} 1
+c_created{le="x"} 100
+c_total{le="y"} 2
+c_created{le="y"} 200
+c_total{quantile="x"} 3
+c_created{quantile="x"} 300
+c_total{quantile="y"} 4
+c_created{quantile="y"} 400
+# EOF
+`,
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{m: `c_total{le="x"}`, st: 100000},
+				{m: `c_total{le="y"}`, st: 200000},
+				{m: `c_total{quantile="x"}`, st: 300000},
+				{m: `c_total{quantile="y"}`, st: 400000},
+			},
+		},
+		{
 			name: "label name boundaries are framed",
 			input: fmt.Sprintf(`# TYPE c counter
 c_total{a="%s"} 1
@@ -1453,6 +1488,21 @@ c_created{ab="%s"} 200
 				{m: "c", typ: model.MetricTypeCounter},
 				{m: `c_total{a="` + strings.Repeat("a", 98) + `"}`, st: 100000},
 				{m: `c_total{ab="` + strings.Repeat("a", 97) + `"}`, st: 200000},
+			},
+		},
+		{
+			name: "label value boundaries are framed",
+			input: fmt.Sprintf(`# TYPE c counter
+c_total{a="xb%sy"} 1
+c_created{a="xb%sy"} 100
+c_total{a="x",%s="y"} 2
+c_created{a="x",%s="y"} 200
+# EOF
+`, strings.Repeat("a", 98), strings.Repeat("a", 98), strings.Repeat("a", 98), strings.Repeat("a", 98)),
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{m: `c_total{a="xb` + strings.Repeat("a", 98) + `y"}`, st: 100000},
+				{m: `c_total{a="x",` + strings.Repeat("a", 98) + `="y"}`, st: 200000},
 			},
 		},
 		{
