@@ -5463,6 +5463,7 @@ func canSkipHistogramBuckets(path []parser.Node) bool {
 		case *parser.AggregateExpr:
 			switch p.Op {
 			case parser.SUM, parser.AVG, parser.COUNT, parser.GROUP, parser.LIMITK, parser.LIMIT_RATIO:
+			  // Do nothing.
 			default:
 				// Notably, count_values uses the string
 				// representation of the whole histogram, and the
