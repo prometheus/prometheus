@@ -1837,7 +1837,8 @@ type EvalNodeHelper struct {
 	// StartTimestamps optionally provides sample start timestamps aligned with matrix samples.
 	StartTimestamps *StartTimestamps
 
-	// floatWinScan optionally caches incremental pair scans over a sliding float window.
+	// floatWinScan optionally caches incremental pair scans over a non-anchored,
+	// non-smoothed sliding float window.
 	floatWinScan *floatWinScan
 }
 

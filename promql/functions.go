@@ -2681,18 +2681,6 @@ func pickFirstSampleIndices(floats []FPoint, histograms []HPoint, args parser.Ex
 	}
 }
 
-func isAnchoredSelector(args parser.Expressions) bool {
-	if len(args) == 0 {
-		return false
-	}
-	ms, ok := args[0].(*parser.MatrixSelector)
-	if !ok {
-		return false
-	}
-	vs, ok := ms.VectorSelector.(*parser.VectorSelector)
-	return ok && vs.Anchored
-}
-
 // === resets(Matrix parser.ValueTypeMatrix) (Vector, Annotations) ===
 func funcResets(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 	if len(matrixVal) == 0 {
@@ -2714,7 +2702,7 @@ func funcResets(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eval
 		floatSTs = sts.Floats
 		histogramSTs = sts.Histograms
 	}
-	if s := enh.floatWinScan; s != nil && len(histograms) == 0 && !isAnchoredSelector(args) {
+	if s := enh.floatWinScan; s != nil && len(histograms) == 0 {
 		if fromSeq, toSeq, ok := s.advance(floats); ok {
 			startSeq := s.win.startSeq
 			for seq := fromSeq; seq < toSeq; seq++ {
@@ -2789,7 +2777,7 @@ func funcChanges(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eva
 	if len(floats) == 0 && len(histograms) == 0 {
 		return enh.Out, nil
 	}
-	if s := enh.floatWinScan; s != nil && len(histograms) == 0 && !isAnchoredSelector(args) {
+	if s := enh.floatWinScan; s != nil && len(histograms) == 0 {
 		if fromSeq, toSeq, ok := s.advance(floats); ok {
 			startSeq := s.win.startSeq
 			for seq := fromSeq; seq < toSeq; seq++ {
