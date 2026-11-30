@@ -276,6 +276,46 @@ func (d *Decoder) Series(rec []byte, series []RefSeries) ([]RefSeries, error) {
 	return series, nil
 }
 
+// SeriesRefs appends the series references in rec to refs without decoding or
+// allocating their label sets.
+func (*Decoder) SeriesRefs(rec []byte, refs []chunks.HeadSeriesRef) ([]chunks.HeadSeriesRef, error) {
+	dec := encoding.Decbuf{B: rec}
+
+	if Type(dec.Byte()) != Series {
+		return nil, errors.New("invalid record type")
+	}
+	for len(dec.B) > 0 && dec.Err() == nil {
+		ref := dec.Be64()
+		nLabels := dec.Uvarint64()
+		if dec.Err() != nil {
+			break
+		}
+		// Each encoded label requires at least two 1-byte length varints.
+		if nLabels > uint64(len(dec.B)/2) {
+			dec.E = encoding.ErrInvalidSize
+			break
+		}
+		for range nLabels {
+			dec.UvarintBytes()
+			dec.UvarintBytes()
+			if dec.Err() != nil {
+				break
+			}
+		}
+		if dec.Err() != nil {
+			break
+		}
+		refs = append(refs, chunks.HeadSeriesRef(ref))
+	}
+	if dec.Err() != nil {
+		return nil, dec.Err()
+	}
+	if len(dec.B) > 0 {
+		return nil, fmt.Errorf("unexpected %d bytes left in entry", len(dec.B))
+	}
+	return refs, nil
+}
+
 // MinValidTime decodes a min valid time record.
 func (*Decoder) MinValidTime(rec []byte) (int64, error) {
 	dec := encoding.Decbuf{B: rec}

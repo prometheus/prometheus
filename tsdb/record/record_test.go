@@ -1575,3 +1575,155 @@ func BenchmarkDecodeMetadata(b *testing.B) {
 		}
 	}
 }
+
+func TestDecoder_SeriesRefs(t *testing.T) {
+	var enc Encoder
+	dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+
+	longVal := string(bytes.Repeat([]byte("a"), 300))
+	cases := []struct {
+		name   string
+		series []RefSeries
+	}{
+		{
+			name:   "empty",
+			series: nil,
+		},
+		{
+			name: "single",
+			series: []RefSeries{
+				{Ref: 42, Labels: labels.FromStrings("__name__", "up", "instance", "localhost:9090")},
+			},
+		},
+		{
+			name: "multiple_varied",
+			series: []RefSeries{
+				{Ref: 100, Labels: labels.EmptyLabels()},
+				{Ref: 1, Labels: labels.FromStrings("abc", "def2", "1234", "4567")},
+				{Ref: 435245, Labels: labels.FromStrings("__name__", "long_metric", "big", longVal)},
+				{Ref: math.MaxUint64, Labels: labels.FromStrings("z", "1")},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := enc.Series(tc.series, nil)
+
+			decSeries, err := dec.Series(raw, nil)
+			require.NoError(t, err)
+			var wantRefs []chunks.HeadSeriesRef
+			for _, s := range decSeries {
+				wantRefs = append(wantRefs, s.Ref)
+			}
+
+			gotRefs, err := dec.SeriesRefs(raw, nil)
+			require.NoError(t, err)
+			require.Equal(t, wantRefs, gotRefs)
+		})
+	}
+
+	t.Run("zero_allocs_on_reused_slice", func(t *testing.T) {
+		series := make([]RefSeries, 64)
+		for i := range series {
+			series[i] = RefSeries{
+				Ref:    chunks.HeadSeriesRef(i + 1),
+				Labels: labels.FromStrings("__name__", "http_requests_total", "job", "api", "instance", fmt.Sprintf("10.0.0.%d:8080", i)),
+			}
+		}
+		raw := enc.Series(series, nil)
+		buf := make([]chunks.HeadSeriesRef, 0, len(series))
+		allocs := testing.AllocsPerRun(100, func() {
+			var err error
+			buf, err = dec.SeriesRefs(raw, buf[:0])
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		require.Equal(t, float64(0), allocs)
+		require.Len(t, buf, len(series))
+	})
+
+	t.Run("invalid_records", func(t *testing.T) {
+		validRec := enc.Series([]RefSeries{
+			{Ref: 7, Labels: labels.FromStrings("a", "b", "c", "d")},
+		}, nil)
+
+		// Corrupt record with absurd label count (varint MaxUint64) must fail fast.
+		var hugeCountBuf encoding.Encbuf
+		hugeCountBuf.PutByte(byte(Series))
+		hugeCountBuf.PutBE64(99)
+		hugeCountBuf.PutUvarint64(math.MaxUint64)
+
+		badRecords := []struct {
+			name string
+			rec  []byte
+		}{
+			{name: "empty", rec: nil},
+			{name: "wrong_type", rec: []byte{byte(Samples), 0, 0, 0, 0, 0, 0, 0, 1}},
+			{name: "truncated_ref", rec: validRec[:5]},
+			{name: "truncated_label_count", rec: validRec[:9]},
+			{name: "truncated_label_payload", rec: validRec[:len(validRec)-1]},
+			{name: "huge_label_count", rec: hugeCountBuf.Get()},
+			{name: "trailing_bytes", rec: append(bytes.Clone(validRec), 0x01)},
+		}
+
+		for _, tc := range badRecords {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := dec.SeriesRefs(tc.rec, nil)
+				require.Error(t, err)
+			})
+		}
+	})
+}
+
+func BenchmarkDecodeSeriesVsSeriesRefs(b *testing.B) {
+	const numSeries = 512
+	series := make([]RefSeries, numSeries)
+	for i := range series {
+		series[i] = RefSeries{
+			Ref: chunks.HeadSeriesRef(i + 1),
+			Labels: labels.FromStrings(
+				"__name__", "http_request_duration_seconds_bucket",
+				"app", "avalanche",
+				"container", "avalanche",
+				"endpoint", "metrics",
+				"instance", fmt.Sprintf("10.244.3.%d:9001", i%250),
+				"job", "avalanche-high-churn",
+				"le", strconv.Itoa(i%10),
+				"namespace", "prombench",
+				"pod", fmt.Sprintf("avalanche-high-churn-7f9b8c-%04d", i),
+			),
+		}
+	}
+	var enc Encoder
+	raw := enc.Series(series, nil)
+
+	b.Run("Series", func(b *testing.B) {
+		dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+		buf := make([]RefSeries, 0, numSeries)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			var err error
+			buf, err = dec.Series(raw, buf[:0])
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("SeriesRefs", func(b *testing.B) {
+		var dec Decoder
+		buf := make([]chunks.HeadSeriesRef, 0, numSeries)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			var err error
+			buf, err = dec.SeriesRefs(raw, buf[:0])
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

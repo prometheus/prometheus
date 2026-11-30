@@ -13,12 +13,15 @@
 package wlog
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -918,4 +921,158 @@ func TestRun_AvoidNotifyWhenBehind(t *testing.T) {
 			})
 		}
 	}
+}
+
+type writeToRefsMock struct {
+	*writeToMock
+	refsUpdatedCalls int
+	legacyCalls      int
+}
+
+func (w *writeToRefsMock) UpdateSeriesSegment(series []record.RefSeries, index int) {
+	w.mu.Lock()
+	w.legacyCalls++
+	w.mu.Unlock()
+	w.writeToMock.UpdateSeriesSegment(series, index)
+}
+
+func (w *writeToRefsMock) UpdateSeriesSegmentRefs(refs []chunks.HeadSeriesRef, index int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.refsUpdatedCalls++
+	for _, ref := range refs {
+		w.seriesSegmentIndexes[ref] = index
+	}
+}
+
+func TestWatcher_ReadSegmentForGC_SeriesRefs(t *testing.T) {
+	dir := t.TempDir()
+	wdir := path.Join(dir, "wal")
+	require.NoError(t, os.Mkdir(wdir, 0o777))
+
+	w, err := NewSize(nil, nil, wdir, pageSize, compression.None)
+	require.NoError(t, err)
+	const numSeries = 200
+	require.NoError(t, generateWALRecords(w, 0, numSeries, 0, false))
+	require.NoError(t, w.Close())
+
+	t.Run("uses_UpdateSeriesSegmentRefs_when_supported", func(t *testing.T) {
+		wt := &writeToRefsMock{writeToMock: newWriteToMock(0)}
+		watcher := NewWatcher(wMetrics, nil, nil, "refs-gc-test", wt, dir, false, false, false, nil)
+		watcher.SetMetrics()
+
+		seg, err := OpenReadSegment(SegmentName(wdir, 0))
+		require.NoError(t, err)
+		defer seg.Close()
+
+		r := NewLiveReader(nil, nil, seg)
+		err = watcher.readSegmentForGC(r, 7, true)
+		require.True(t, err == nil || errors.Is(err, io.EOF), "unexpected error: %v", err)
+
+		require.Positive(t, wt.refsUpdatedCalls)
+		require.Zero(t, wt.legacyCalls)
+		require.Equal(t, numSeries, wt.checkNumSeries())
+		for i := range numSeries {
+			require.Equal(t, 7, wt.seriesSegmentIndexes[chunks.HeadSeriesRef(i)])
+		}
+	})
+
+	t.Run("falls_back_to_UpdateSeriesSegment_for_legacy_WriteTo", func(t *testing.T) {
+		wt := newWriteToMock(0)
+		watcher := NewWatcher(wMetrics, nil, nil, "legacy-gc-test", wt, dir, false, false, false, nil)
+		watcher.SetMetrics()
+
+		seg, err := OpenReadSegment(SegmentName(wdir, 0))
+		require.NoError(t, err)
+		defer seg.Close()
+
+		r := NewLiveReader(nil, nil, seg)
+		err = watcher.readSegmentForGC(r, 7, true)
+		require.True(t, err == nil || errors.Is(err, io.EOF), "unexpected error: %v", err)
+
+		require.Equal(t, numSeries, wt.checkNumSeries())
+		for i := range numSeries {
+			require.Equal(t, 7, wt.seriesSegmentIndexes[chunks.HeadSeriesRef(i)])
+		}
+	})
+}
+
+func BenchmarkWatcher_ReadSegmentForGC(b *testing.B) {
+	dir := b.TempDir()
+	wdir := path.Join(dir, "wal")
+	require.NoError(b, os.Mkdir(wdir, 0o777))
+
+	w, err := NewSize(nil, nil, wdir, 32*1024*1024, compression.None)
+	require.NoError(b, err)
+
+	var enc record.Encoder
+	const (
+		batches   = 20
+		batchSize = 500
+		numSeries = batches * batchSize
+	)
+	for batch := range batches {
+		series := make([]record.RefSeries, batchSize)
+		for i := range series {
+			id := batch*batchSize + i + 1
+			series[i] = record.RefSeries{
+				Ref: chunks.HeadSeriesRef(id),
+				Labels: labels.FromStrings(
+					"__name__", "http_request_duration_seconds_bucket",
+					"app", "avalanche",
+					"container", "avalanche",
+					"instance", fmt.Sprintf("10.244.3.%d:9001", id%250),
+					"job", "avalanche-high-churn",
+					"le", strconv.Itoa(id%10),
+					"namespace", "prombench",
+					"pod", fmt.Sprintf("avalanche-high-churn-7f9b8c-%05d", id),
+				),
+			}
+		}
+		require.NoError(b, w.Log(enc.Series(series, nil)))
+	}
+	require.NoError(b, w.Close())
+
+	segName := SegmentName(wdir, 0)
+	bufPool := record.NewBuffersPool()
+
+	b.Run("LegacyUpdateSeriesSegment", func(b *testing.B) {
+		wt := newWriteToMock(0)
+		watcher := NewWatcher(wMetrics, nil, nil, "bench-legacy-gc", wt, dir, false, false, false, bufPool)
+		watcher.SetMetrics()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			seg, err := OpenReadSegment(segName)
+			if err != nil {
+				b.Fatal(err)
+			}
+			r := NewLiveReader(nil, nil, seg)
+			if err := watcher.readSegmentForGC(r, 1, true); err != nil && !errors.Is(err, io.EOF) {
+				seg.Close()
+				b.Fatal(err)
+			}
+			seg.Close()
+		}
+	})
+
+	b.Run("UpdateSeriesSegmentRefs", func(b *testing.B) {
+		wt := &writeToRefsMock{writeToMock: newWriteToMock(0)}
+		watcher := NewWatcher(wMetrics, nil, nil, "bench-refs-gc", wt, dir, false, false, false, bufPool)
+		watcher.SetMetrics()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			seg, err := OpenReadSegment(segName)
+			if err != nil {
+				b.Fatal(err)
+			}
+			r := NewLiveReader(nil, nil, seg)
+			if err := watcher.readSegmentForGC(r, 1, true); err != nil && !errors.Is(err, io.EOF) {
+				seg.Close()
+				b.Fatal(err)
+			}
+			seg.Close()
+		}
+	})
 }

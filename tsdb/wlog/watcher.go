@@ -30,6 +30,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/timestamp"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/record"
 )
 
@@ -70,6 +71,14 @@ type WriteTo interface {
 	// SeriesReset is called to allow the deletion of all series
 	// created in a segment lower than the argument.
 	SeriesReset(int)
+}
+
+// seriesSegmentRefsUpdater is an optional interface that WriteTo
+// implementations can satisfy to receive only series references during
+// checkpoint garbage collection, avoiding decoding and allocating label sets
+// that are immediately discarded.
+type seriesSegmentRefsUpdater interface {
+	UpdateSeriesSegmentRefs([]chunks.HeadSeriesRef, int)
 }
 
 // WriteNotified notifies the watcher that data has been written so that it can read.
@@ -682,8 +691,44 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, onlySeries bool) er
 // Go through all series in a segment updating the segmentNum, so we can delete older series.
 // Used with readCheckpoint - implements segmentReadFn.
 func (w *Watcher) readSegmentForGC(r *LiveReader, segmentNum int, _ bool) error {
+	if updater, ok := w.writer.(seriesSegmentRefsUpdater); ok {
+		refs := w.recordBuf.GetSeriesRefs(512)
+		defer func() {
+			w.recordBuf.PutSeriesRefs(refs)
+		}()
+
+		var dec record.Decoder
+		for r.Next() && !isClosed(w.quit) {
+			rec := r.Record()
+			w.recordsReadMetric.WithLabelValues(dec.Type(rec).String()).Inc()
+
+			switch dec.Type(rec) {
+			case record.Series:
+				var err error
+				refs, err = dec.SeriesRefs(rec, refs[:0])
+				if err != nil {
+					w.recordDecodeFailsMetric.Inc()
+					return err
+				}
+				updater.UpdateSeriesSegmentRefs(refs, segmentNum)
+
+			case record.Unknown:
+				// Could be corruption, or reading from a WAL from a newer Prometheus.
+				w.recordDecodeFailsMetric.Inc()
+
+			default:
+				// We're only interested in series.
+			}
+		}
+		// NOTE: r.Err == io.EOF is a common case when tailing.
+		// Don't wrap error, callers are expected to handle EOF and wrap accordingly.
+		return r.Err()
+	}
+
 	series := w.recordBuf.GetRefSeries(512)
-	defer w.recordBuf.PutRefSeries(series)
+	defer func() {
+		w.recordBuf.PutRefSeries(series)
+	}()
 
 	dec := record.NewDecoder(labels.NewSymbolTable(), w.logger) // Needed for decoding; labels do not outlive this function.
 	for r.Next() && !isClosed(w.quit) {
@@ -692,7 +737,8 @@ func (w *Watcher) readSegmentForGC(r *LiveReader, segmentNum int, _ bool) error 
 
 		switch dec.Type(rec) {
 		case record.Series:
-			series, err := dec.Series(rec, series[:0])
+			var err error
+			series, err = dec.Series(rec, series[:0])
 			if err != nil {
 				w.recordDecodeFailsMetric.Inc()
 				return err
