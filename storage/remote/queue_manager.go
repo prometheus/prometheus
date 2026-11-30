@@ -488,18 +488,15 @@ type QueueManager struct {
 	mode        remoteapi.WriteMode
 	compr       compression.Type
 
-	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, droppedSeries, the NHCB fields and builder.
-	seriesLabels     map[chunks.HeadSeriesRef]labels.Labels
-	seriesMetadata   map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]
-	droppedSeries    map[chunks.HeadSeriesRef]struct{}
+	seriesMtx        sync.Mutex // Covers series (labels, metadata, dropped), the NHCB fields and builder.
+	series           seriesTable
 	nhcbSeriesBounds map[chunks.HeadSeriesRef]*nhcbLayout // Layout of each converted NHCB series.
 	nhcbLayouts      map[string]*nhcbLayout               // Keyed by the encoded bounds.
 	nhcbLayoutKey    []byte                               // Scratch space for layout keys.
 	nhcbCounts       []float64                            // Scratch space for bucket counts.
 	builder          *labels.Builder
 
-	seriesSegmentMtx     sync.Mutex // Covers seriesSegmentIndexes - if you also lock seriesMtx, take seriesMtx first.
-	seriesSegmentIndexes map[chunks.HeadSeriesRef]int
+	seriesSegmentMtx sync.Mutex // Covers segment numbers in series - if you also lock seriesMtx, take seriesMtx first.
 
 	shards      *shards
 	numShards   int
@@ -568,13 +565,10 @@ func NewQueueManager(
 		enableTypeAndUnitLabels: enableTypeAndUnitLabels,
 		failedRequestLogging:    failedRequestLogging,
 
-		seriesLabels:         make(map[chunks.HeadSeriesRef]labels.Labels),
-		seriesMetadata:       make(map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]),
-		seriesSegmentIndexes: make(map[chunks.HeadSeriesRef]int),
-		droppedSeries:        make(map[chunks.HeadSeriesRef]struct{}),
-		nhcbSeriesBounds:     make(map[chunks.HeadSeriesRef]*nhcbLayout),
-		nhcbLayouts:          make(map[string]*nhcbLayout),
-		builder:              labels.NewBuilder(labels.EmptyLabels()),
+		series:           newSeriesTable(),
+		nhcbSeriesBounds: make(map[chunks.HeadSeriesRef]*nhcbLayout),
+		nhcbLayouts:      make(map[string]*nhcbLayout),
+		builder:          labels.NewBuilder(labels.EmptyLabels()),
 
 		numShards:   cfg.MinShards,
 		reshardChan: make(chan int),
@@ -888,10 +882,12 @@ outer:
 			continue
 		}
 		t.seriesMtx.Lock()
-		lbls, ok := t.seriesLabels[s.Ref]
-		if !ok {
+		// TODO(cstyan): Handle or at least log an error if no metadata is found.
+		// See https://github.com/prometheus/prometheus/issues/14405
+		lbls, meta, state := t.series.get(s.Ref)
+		if state != seriesKept {
 			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[s.Ref]; !ok {
+			if state == seriesUnknown {
 				t.logger.Info("Dropped sample for series that was not explicitly dropped via relabelling", "ref", s.Ref)
 				t.metrics.droppedSamplesTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
 			} else {
@@ -900,9 +896,6 @@ outer:
 			t.seriesMtx.Unlock()
 			continue
 		}
-		// TODO(cstyan): Handle or at least log an error if no metadata is found.
-		// See https://github.com/prometheus/prometheus/issues/14405
-		meta := t.seriesMetadata[s.Ref]
 		if t.convertNHCBToClassic {
 			if _, ok := t.nhcbSeriesBounds[s.Ref]; ok {
 				// A float sample for a converted NHCB series is either its stale marker or
@@ -971,11 +964,11 @@ outer:
 			continue
 		}
 		t.seriesMtx.Lock()
-		lbls, ok := t.seriesLabels[e.Ref]
-		if !ok {
+		lbls, meta, state := t.series.get(e.Ref)
+		if state != seriesKept {
 			// Track dropped exemplars in the same EWMA for sharding calc.
 			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[e.Ref]; !ok {
+			if state == seriesUnknown {
 				t.logger.Info("Dropped exemplar for series that was not explicitly dropped via relabelling", "ref", e.Ref)
 				t.metrics.droppedExemplarsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
 			} else {
@@ -1001,7 +994,6 @@ outer:
 				}
 			}
 		}
-		meta := t.seriesMetadata[e.Ref]
 		t.seriesMtx.Unlock()
 		// This will only loop if the queues are being resharded.
 		backoff := t.cfg.MinBackoff
@@ -1242,10 +1234,10 @@ outer:
 			t.logger.Warn("Dropped native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
 			continue
 		}
-		lbls, ok := t.seriesLabels[h.Ref]
-		if !ok {
+		lbls, meta, state := t.series.get(h.Ref)
+		if state != seriesKept {
 			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[h.Ref]; !ok {
+			if state == seriesUnknown {
 				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
 				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
 			} else {
@@ -1254,7 +1246,6 @@ outer:
 			t.seriesMtx.Unlock()
 			continue
 		}
-		meta := t.seriesMetadata[h.Ref]
 		if transition {
 			var replacement *timeSeries
 			if t.sendNativeHistograms {
@@ -1341,10 +1332,10 @@ outer:
 			t.logger.Warn("Dropped float native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
 			continue
 		}
-		lbls, ok := t.seriesLabels[h.Ref]
-		if !ok {
+		lbls, meta, state := t.series.get(h.Ref)
+		if state != seriesKept {
 			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[h.Ref]; !ok {
+			if state == seriesUnknown {
 				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
 				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
 			} else {
@@ -1353,7 +1344,6 @@ outer:
 			t.seriesMtx.Unlock()
 			continue
 		}
-		meta := t.seriesMetadata[h.Ref]
 		if transition {
 			var replacement *timeSeries
 			if t.sendNativeHistograms {
@@ -1458,19 +1448,23 @@ func (t *QueueManager) StoreSeries(series []record.RefSeries, index int) {
 	defer t.seriesMtx.Unlock()
 	t.seriesSegmentMtx.Lock()
 	defer t.seriesSegmentMtx.Unlock()
-	for _, s := range series {
-		// Just make sure all the Refs of Series will insert into seriesSegmentIndexes map for tracking.
-		t.seriesSegmentIndexes[s.Ref] = index
+	seg := clampSeg(index)
+	var lastPageID uint64
+	var lastPage *seriesPage
+	for i, s := range series {
+		pageID := uint64(s.Ref) >> seriesPageShift
+		preferDense := i+seriesPageSparseMax < len(series) &&
+			uint64(series[i+seriesPageSparseMax].Ref)>>seriesPageShift == pageID
 
 		t.builder.Reset(s.Labels)
 		processExternalLabels(t.builder, t.externalLabels)
 		keep := relabel.ProcessBuilder(t.builder, t.relabelConfigs...)
 		if !keep {
-			t.droppedSeries[s.Ref] = struct{}{}
+			t.series.setSeries(s.Ref, labels.EmptyLabels(), true, seg, preferDense, &lastPageID, &lastPage)
 			continue
 		}
 		lbls := t.builder.Labels()
-		t.seriesLabels[s.Ref] = lbls
+		t.series.setSeries(s.Ref, lbls, false, seg, preferDense, &lastPageID, &lastPage)
 	}
 }
 
@@ -1483,11 +1477,12 @@ func (t *QueueManager) StoreMetadata(meta []record.RefMetadata) {
 	t.seriesMtx.Lock()
 	defer t.seriesMtx.Unlock()
 	for _, m := range meta {
-		t.seriesMetadata[m.Ref] = unique.Make(metadata.Metadata{
+		handle := unique.Make(metadata.Metadata{
 			Type: record.ToMetricType(m.Type),
 			Unit: m.Unit,
 			Help: m.Help,
 		})
+		t.series.setMeta(m.Ref, handle, t.seriesSegmentMtx.Lock, t.seriesSegmentMtx.Unlock)
 	}
 }
 
@@ -1496,34 +1491,36 @@ func (t *QueueManager) StoreMetadata(meta []record.RefMetadata) {
 func (t *QueueManager) UpdateSeriesSegment(series []record.RefSeries, index int) {
 	t.seriesSegmentMtx.Lock()
 	defer t.seriesSegmentMtx.Unlock()
-	for _, s := range series {
-		t.seriesSegmentIndexes[s.Ref] = index
-	}
+	t.series.updateSegmentSeries(series, clampSeg(index))
+}
+
+// UpdateSeriesSegmentRefs updates the segment number held against the series
+// references so older series can be trimmed in SeriesReset without decoding
+// label sets from checkpoints.
+func (t *QueueManager) UpdateSeriesSegmentRefs(refs []chunks.HeadSeriesRef, index int) {
+	t.seriesSegmentMtx.Lock()
+	defer t.seriesSegmentMtx.Unlock()
+	t.series.updateSegmentRefs(refs, clampSeg(index))
 }
 
 // SeriesReset is used when reading a checkpoint. WAL Watcher should have
 // stored series records with the checkpoints index number, so we can now
-// delete any ref ID's lower than that # from the two maps.
+// delete any ref ID's lower than that # from the series table.
 func (t *QueueManager) SeriesReset(index int) {
 	t.seriesMtx.Lock()
 	defer t.seriesMtx.Unlock()
 	t.seriesSegmentMtx.Lock()
 	defer t.seriesSegmentMtx.Unlock()
-	// Check for series that are in segments older than the checkpoint
-	// that were not also present in the checkpoint.
-	for k, v := range t.seriesSegmentIndexes {
-		if v >= index {
-			continue
+	var onDelete func(chunks.HeadSeriesRef)
+	if len(t.nhcbSeriesBounds) > 0 {
+		onDelete = func(ref chunks.HeadSeriesRef) {
+			if layout, ok := t.nhcbSeriesBounds[ref]; ok {
+				t.releaseNHCBLayout(layout)
+				delete(t.nhcbSeriesBounds, ref)
+			}
 		}
-		delete(t.seriesSegmentIndexes, k)
-		delete(t.seriesLabels, k)
-		delete(t.seriesMetadata, k)
-		delete(t.droppedSeries, k)
-		if layout, ok := t.nhcbSeriesBounds[k]; ok {
-			t.releaseNHCBLayout(layout)
-		}
-		delete(t.nhcbSeriesBounds, k)
 	}
+	t.series.reset(clampSeg(index), onDelete)
 }
 
 // SetClient updates the client used by a queue. Used when only client specific
