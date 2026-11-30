@@ -1226,6 +1226,15 @@ func TestFindIntersectingPostings(t *testing.T) {
 			limit: 1, err: "postings 0: context canceled",
 		},
 		{
+			name: "candidate error after clean matcher exhaustion",
+			postings: func() (Postings, []Postings) {
+				return NewListPostings([]storage.SeriesRef{10}), []Postings{
+					Merge(context.Background(), ErrPostings(context.Canceled), NewListPostings([]storage.SeriesRef{20})),
+				}
+			},
+			limit: 1, err: "postings 0: context canceled",
+		},
+		{
 			name: "candidate error on successful seek",
 			postings: func() (Postings, []Postings) {
 				return NewListPostings([]storage.SeriesRef{2, 4}), []Postings{

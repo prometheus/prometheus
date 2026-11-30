@@ -3013,7 +3013,7 @@ func TestLabelValuesWithMatchersPropagatesRecordedPostingsErrors(t *testing.T) {
 			name:    "candidate",
 			matcher: func() index.Postings { return index.NewListPostings([]storage.SeriesRef{1, 3}) },
 			candidate: func() index.Postings {
-				return index.Merge(ctx, index.ErrPostings(context.Canceled), index.NewListPostings([]storage.SeriesRef{2}))
+				return index.Merge(ctx, index.ErrPostings(context.Canceled), index.NewListPostings([]storage.SeriesRef{4}))
 			},
 		},
 		{
