@@ -107,8 +107,9 @@ func TestHeadAppenderInterruptedWrite(t *testing.T) {
 				if _, err := newSeriesRollback.Append(0, labels.FromStrings("__name__", "new_series"), 0, 0, 1, nil, nil, storage.AOptions{}); err != nil {
 					t.Fatalf("append new series for rollback: %v", err)
 				}
-				if err := newSeriesRollback.Rollback(); !errors.Is(err, faultErr) {
-					t.Errorf("a new-series Rollback did not return the interrupted WAL error: %v", err)
+				// Rollback discards the new series without writing a WAL record.
+				if err := newSeriesRollback.Rollback(); err != nil {
+					t.Fatalf("rollback new series: %v", err)
 				}
 				if err := head.Close(); !errors.Is(err, faultErr) {
 					t.Errorf("Close did not report the interrupted WAL error: %v", err)
