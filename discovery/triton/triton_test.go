@@ -224,7 +224,7 @@ func TestTritonSDRefreshNon2xxStatus(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = td.refresh(context.Background())
-	require.ErrorContains(t, err, "non 2xx status '500' response during triton service discovery")
+	require.ErrorContains(t, err, "server returned HTTP status 500 Internal Server Error")
 }
 
 func TestTritonSDRefreshCNsUUIDOnly(t *testing.T) {

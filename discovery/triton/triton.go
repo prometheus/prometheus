@@ -227,7 +227,7 @@ func (d *Discovery) refresh(ctx context.Context) ([]*targetgroup.Group, error) {
 	}()
 
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("non 2xx status '%d' response during triton service discovery", resp.StatusCode)
+		return nil, fmt.Errorf("server returned HTTP status %s", resp.Status)
 	}
 
 	data, err := io.ReadAll(resp.Body)
