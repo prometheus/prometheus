@@ -5463,7 +5463,7 @@ func canSkipHistogramBuckets(path []parser.Node) bool {
 		case *parser.AggregateExpr:
 			switch p.Op {
 			case parser.SUM, parser.AVG, parser.COUNT, parser.GROUP, parser.LIMITK, parser.LIMIT_RATIO:
-			  // Do nothing.
+				// Do nothing.
 			default:
 				// Notably, count_values uses the string
 				// representation of the whole histogram, and the
@@ -5474,6 +5474,7 @@ func canSkipHistogramBuckets(path []parser.Node) bool {
 		case *parser.BinaryExpr:
 			switch p.Op {
 			case parser.MUL, parser.DIV, parser.LAND, parser.LOR, parser.LUNLESS:
+				// Do nothing.
 			default:
 				// Notably, == and != compare the buckets, trimming
 				// changes them, and the others drop histograms.
@@ -5485,6 +5486,7 @@ func canSkipHistogramBuckets(path []parser.Node) bool {
 			}
 
 		case *parser.ParenExpr, *parser.UnaryExpr, *parser.StepInvariantExpr, *parser.MatrixSelector:
+			// Do nothing.
 
 		default:
 			return false
