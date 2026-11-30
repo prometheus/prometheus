@@ -2044,6 +2044,35 @@ func TestPopulateWithDelSeriesIterator_SeekOverlappingMetas(t *testing.T) {
 	require.ErrorContains(t, it.Err(), "cannot populate chunk")
 }
 
+func TestPopulateWithDelSeriesIterator_SeekReusedOOO(t *testing.T) {
+	reader, metas := createFakeReaderAndIterables([]chunks.Sample{sample{t: 10}, sample{t: 21}})
+	reader.iterables[metas[0].Ref] = mergedOOOChunks{chunkIterables: []chunkenc.Iterable{
+		&mockIterable{s: []chunks.Sample{sample{t: 10, f: 10}, sample{t: 20, f: 20}}},
+		&mockIterable{s: []chunks.Sample{sample{t: 11, f: 11}, sample{t: 21, f: 21}}},
+	}}
+	entry := &blockSeriesEntry{chunks: reader, seriesData: seriesData{chks: metas}}
+	it := entry.Iterator(nil)
+	require.Equal(t, chunkenc.ValFloat, it.Seek(11))
+
+	// Reuse the deletion wrapper's chain iterator for a new series while its
+	// previous current child still has samples remaining.
+	reader.iterables[metas[0].Ref] = mergedOOOChunks{chunkIterables: []chunkenc.Iterable{
+		&mockIterable{s: []chunks.Sample{sample{t: 1, f: 1}, sample{t: 3, f: 3}}},
+	}}
+	metas[0].MinTime, metas[0].MaxTime = 1, 3
+	it = entry.Iterator(it)
+	require.Equal(t, chunkenc.ValFloat, it.Seek(math.MinInt64))
+	ts, v := it.At()
+	require.Equal(t, int64(1), ts)
+	require.Equal(t, float64(1), v)
+	require.Equal(t, chunkenc.ValFloat, it.Next())
+	ts, v = it.At()
+	require.Equal(t, int64(3), ts)
+	require.Equal(t, float64(3), v)
+	require.Equal(t, chunkenc.ValNone, it.Next())
+	require.NoError(t, it.Err())
+}
+
 func TestPopulateWithDelSeriesIterator_SeekDecodeError(t *testing.T) {
 	for _, validSamples := range []int{0, 1} {
 		for _, prime := range []bool{false, true} {

@@ -1322,6 +1322,24 @@ func TestChainSampleIteratorSeek(t *testing.T) {
 	}
 }
 
+func TestChainSampleIteratorSeekReuse(t *testing.T) {
+	merged := ChainSampleIteratorFromIterators(nil, []chunkenc.Iterator{
+		NewListSeriesIterator(samples{fSample{0, 10, 10}, fSample{0, 20, 20}}),
+		NewListSeriesIterator(samples{fSample{0, 11, 11}, fSample{0, 21, 21}}),
+	})
+	require.Equal(t, chunkenc.ValFloat, merged.Seek(11))
+	// Reuse before exhausting the old input, with the old current child removed.
+	merged = ChainSampleIteratorFromIterators(merged, []chunkenc.Iterator{
+		NewListSeriesIterator(samples{fSample{0, 1, 1}, fSample{0, 3, 3}}),
+	})
+	require.Equal(t, chunkenc.ValFloat, merged.Seek(math.MinInt64))
+	require.Equal(t, int64(1), merged.AtT())
+	require.Equal(t, chunkenc.ValFloat, merged.Next())
+	require.Equal(t, int64(3), merged.AtT())
+	require.Equal(t, chunkenc.ValNone, merged.Next())
+	require.NoError(t, merged.Err())
+}
+
 func TestChainSampleIteratorSeekFailingIterator(t *testing.T) {
 	merged := ChainSampleIteratorFromIterators(nil, []chunkenc.Iterator{
 		NewListSeriesIterator(samples{fSample{0, 0, 0.1}, fSample{0, 1, 1.1}, fSample{0, 2, 2.1}}),
