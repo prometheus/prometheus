@@ -767,7 +767,8 @@ func TestMergeLabels(t *testing.T) {
 		if len(tc.expected) > 0 {
 			require.Equal(t, tc.expected, dst)
 		}
-		if cap(prev) >= len(tc.expected) && cap(prev) > 0 {
+		if cap(prev) >= len(tc.primary)+len(tc.secondary) && cap(prev) > 0 {
+			require.GreaterOrEqual(t, cap(dst), cap(prev))
 			require.Same(t, &prev[:1][0], &dst[:1][0], "expected the backing array to be reused")
 		}
 	}
