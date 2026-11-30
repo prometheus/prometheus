@@ -74,6 +74,10 @@ eval instant at 0m left_vector != fill(30) right_vector
 eval instant at 0m left_vector > fill(25) right_vector
   left_vector{label="c"} 30
 
+# Filtered matches must not be retried with the left fill value.
+eval instant at 0m left_vector > fill_left(500) right_vector
+  {label="d"} 500
+
 # ---------- Comparison operators with bool modifier and fill ----------
 
 # fill with equality comparison and bool.
