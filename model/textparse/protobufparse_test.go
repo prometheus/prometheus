@@ -3758,28 +3758,6 @@ func TestProtobufParse(t *testing.T) {
 					typ: model.MetricTypeHistogram,
 				},
 				{
-					m: "test_float_histogram_with_zerothreshold_zero_count",
-					v: 5,
-					lset: labels.FromStrings(
-						"__name__", "test_float_histogram_with_zerothreshold_zero_count",
-					),
-				},
-				{
-					m: "test_float_histogram_with_zerothreshold_zero_sum",
-					v: 12.1,
-					lset: labels.FromStrings(
-						"__name__", "test_float_histogram_with_zerothreshold_zero_sum",
-					),
-				},
-				{
-					m: "test_float_histogram_with_zerothreshold_zero_bucket\xffle\xff+Inf",
-					v: 5,
-					lset: labels.FromStrings(
-						"__name__", "test_float_histogram_with_zerothreshold_zero_bucket",
-						"le", "+Inf",
-					),
-				},
-				{
 					m:    "rpc_durations_seconds",
 					help: "RPC latency distributions.",
 				},
@@ -3861,28 +3839,6 @@ func TestProtobufParse(t *testing.T) {
 					typ: model.MetricTypeHistogram,
 				},
 				{
-					m: "empty_histogram_count",
-					v: 0,
-					lset: labels.FromStrings(
-						"__name__", "empty_histogram_count",
-					),
-				},
-				{
-					m: "empty_histogram_sum",
-					v: 0,
-					lset: labels.FromStrings(
-						"__name__", "empty_histogram_sum",
-					),
-				},
-				{
-					m: "empty_histogram_bucket\xffle\xff+Inf",
-					v: 0,
-					lset: labels.FromStrings(
-						"__name__", "empty_histogram_bucket",
-						"le", "+Inf",
-					),
-				},
-				{
 					m:    "test_counter_with_createdtimestamp",
 					help: "A counter with a created timestamp.",
 				},
@@ -3931,62 +3887,12 @@ func TestProtobufParse(t *testing.T) {
 					typ: model.MetricTypeHistogram,
 				},
 				{
-					m:  "test_histogram_with_createdtimestamp_count",
-					v:  0,
-					st: 1625851153146,
-					lset: labels.FromStrings(
-						"__name__", "test_histogram_with_createdtimestamp_count",
-					),
-				},
-				{
-					m:  "test_histogram_with_createdtimestamp_sum",
-					v:  0,
-					st: 1625851153146,
-					lset: labels.FromStrings(
-						"__name__", "test_histogram_with_createdtimestamp_sum",
-					),
-				},
-				{
-					m:  "test_histogram_with_createdtimestamp_bucket\xffle\xff+Inf",
-					v:  0,
-					st: 1625851153146,
-					lset: labels.FromStrings(
-						"__name__", "test_histogram_with_createdtimestamp_bucket",
-						"le", "+Inf",
-					),
-				},
-				{
 					m:    "test_gaugehistogram_with_createdtimestamp",
 					help: "A gauge histogram with a created timestamp.",
 				},
 				{
 					m:   "test_gaugehistogram_with_createdtimestamp",
 					typ: model.MetricTypeGaugeHistogram,
-				},
-				{
-					m:  "test_gaugehistogram_with_createdtimestamp_count",
-					v:  0,
-					st: 1625851153146,
-					lset: labels.FromStrings(
-						"__name__", "test_gaugehistogram_with_createdtimestamp_count",
-					),
-				},
-				{
-					m:  "test_gaugehistogram_with_createdtimestamp_sum",
-					v:  0,
-					st: 1625851153146,
-					lset: labels.FromStrings(
-						"__name__", "test_gaugehistogram_with_createdtimestamp_sum",
-					),
-				},
-				{
-					m:  "test_gaugehistogram_with_createdtimestamp_bucket\xffle\xff+Inf",
-					v:  0,
-					st: 1625851153146,
-					lset: labels.FromStrings(
-						"__name__", "test_gaugehistogram_with_createdtimestamp_bucket",
-						"le", "+Inf",
-					),
 				},
 				{
 					m:    "test_histogram_with_native_histogram_exemplars",
@@ -4875,19 +4781,6 @@ metric: <
 					m:   "empty_histogram",
 					typ: model.MetricTypeHistogram,
 				},
-				{
-					m: "empty_histogram",
-					shs: &histogram.Histogram{
-						CounterResetHint: histogram.UnknownCounterReset,
-						Schema:           -53,
-						PositiveSpans:    []histogram.Span{},
-						NegativeSpans:    []histogram.Span{},
-						CustomValues:     []float64{},
-					},
-					lset: labels.FromStrings(
-						"__name__", "empty_histogram",
-					),
-				},
 			},
 		},
 		{
@@ -5202,37 +5095,6 @@ metric: <
 				{
 					m:   "empty_histogram",
 					typ: model.MetricTypeHistogram,
-				},
-				{
-					m: "empty_histogram_count",
-					lset: labels.FromStrings(
-						"__name__", "empty_histogram_count",
-					),
-				},
-				{
-					m: "empty_histogram_sum",
-					lset: labels.FromStrings(
-						"__name__", "empty_histogram_sum",
-					),
-				},
-				{
-					m: "empty_histogram_bucket\xffle\xff+Inf",
-					lset: labels.FromStrings(
-						"__name__", "empty_histogram_bucket",
-						"le", "+Inf",
-					),
-				},
-				{
-					m: "empty_histogram",
-					shs: &histogram.Histogram{
-						CounterResetHint: histogram.UnknownCounterReset,
-						Schema:           -53,
-						PositiveSpans:    []histogram.Span{},
-						NegativeSpans:    []histogram.Span{},
-					},
-					lset: labels.FromStrings(
-						"__name__", "empty_histogram",
-					),
 				},
 			},
 		},

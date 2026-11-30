@@ -477,6 +477,16 @@ func (p *ProtobufParser) Next() (Entry, error) {
 	case EntryType:
 		t := p.dec.GetType()
 		if t == dto.MetricType_HISTOGRAM || t == dto.MetricType_GAUGE_HISTOGRAM {
+			// The first metric was decoded before emitting the family metadata.
+			if p.skipNativeOnlyHistogram() {
+				if err := p.nextMetric(); err != nil {
+					if errors.Is(err, io.EOF) {
+						p.state = EntryInvalid
+						return p.Next()
+					}
+					return EntryInvalid, err
+				}
+			}
 			if p.ignoreNativeHistograms || !isNativeHistogram(p.dec.GetHistogram()) {
 				p.state = EntrySeries
 				p.fieldPos = -3 // We have not returned anything, let p.Next() increment it to -2.
@@ -547,7 +557,7 @@ func (p *ProtobufParser) Next() (Entry, error) {
 		}
 		// Is there another series?
 		if decodeNext {
-			if err := p.dec.NextMetric(); err != nil {
+			if err := p.nextMetric(); err != nil {
 				if errors.Is(err, io.EOF) {
 					p.state = EntryInvalid
 					return p.Next()
@@ -592,7 +602,7 @@ func (p *ProtobufParser) Next() (Entry, error) {
 		}
 
 		// Is there another series?
-		if err := p.dec.NextMetric(); err != nil {
+		if err := p.nextMetric(); err != nil {
 			if errors.Is(err, io.EOF) {
 				p.state = EntryInvalid
 				return p.Next()
@@ -615,6 +625,25 @@ func (p *ProtobufParser) Next() (Entry, error) {
 		return EntryInvalid, fmt.Errorf("invalid protobuf parsing state: %d", p.state)
 	}
 	return p.state, nil
+}
+
+// nextMetric advances within the current family, skipping ignored native-only histograms.
+func (p *ProtobufParser) nextMetric() error {
+	for {
+		if err := p.dec.NextMetric(); err != nil {
+			return err
+		}
+		if !p.skipNativeOnlyHistogram() {
+			return nil
+		}
+	}
+}
+
+func (p *ProtobufParser) skipNativeOnlyHistogram() bool {
+	t := p.dec.GetType()
+	h := p.dec.GetHistogram()
+	return p.ignoreNativeHistograms && (t == dto.MetricType_HISTOGRAM || t == dto.MetricType_GAUGE_HISTOGRAM) &&
+		len(h.GetBucket()) == 0 && isNativeHistogram(h)
 }
 
 // onSeriesOrHistogramUpdate updates internal state before returning

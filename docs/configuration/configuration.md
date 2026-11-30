@@ -182,9 +182,8 @@ global:
 
   # If true, native histograms exposed by a target are recognized during
   # scraping and ingested as such. If false, any native parts of histograms
-  # are ignored and only the classic parts are recognized (possibly as
-  # a classic histogram with only the +Inf buckets if no explicit classic
-  # buckets are part of the histogram).
+  # are ignored and only the classic parts are recognized. Histograms exposed
+  # with native parts but no classic buckets are skipped.
   [ scrape_native_histograms: <boolean> | default = false ]
 
   # Specifies whether to convert scraped classic histograms into native
@@ -210,20 +209,14 @@ global:
   # as a classic histograms or not.
   #
   # CASE 2: A histogram is solely exposed as a native histogram, i.e. it has
-  # no classic buckets except the optional +Inf bucket but it is marked as a
-  # native histogram (by some "native parts", at the very least by a no-op
-  # span). If scrape_native_histograms is false, this case is handled like case
-  # 1, but the resulting classic histogram or NHCB only has a sole bucket, the
-  # +Inf bucket. If scrape_native_histograms is true, however, the histogram is
-  # recognized as a pure native histogram and ingested as such. There will be
-  # no classic histogram ingested, no matter what 
-  # always_scrape_classic_histograms is set to, and there will be no
-  # conversion to an NHCB, no matter what convert_classic_histograms_to_nhcb
-  # is set to.
+  # native parts (such as a no-op span in protobuf) but no classic buckets.
+  # If scrape_native_histograms is false, this histogram is skipped. If true,
+  # it is ingested as a native histogram only, regardless of the settings for
+  # always_scrape_classic_histograms and convert_classic_histograms_to_nhcb.
   #
   # CASE 3: A histogram is exposed as both a native and a classic histogram,
   # i.e. it has "native parts" (at the very least a no-op span) and it has at
-  # least one classic bucket that is not the +Inf bucket. If
+  # least one explicit classic bucket (which can be the +Inf bucket). If
   # scrape_native_histograms is false, this case is handled like case 1. The
   # native parts are ignored, and there will be either a classic histogram, an
   # NHCB, or both. If scrape_native_histograms is true, the histogram is
@@ -694,9 +687,8 @@ metric_relabel_configs:
 
 # If true, native histograms exposed by a target are recognized during
 # scraping and ingested as such. If false, any native parts of histograms
-# are ignored and only the classic parts are recognized (possibly as
-# a classic histogram with only the +Inf buckets if no explicit classic
-# buckets are part of the histogram).
+# are ignored and only the classic parts are recognized. Histograms exposed
+# with native parts but no classic buckets are skipped.
 [ scrape_native_histograms: <boolean> | default = <global.scrape_native_histograms> ]
 
 # Specifies whether to convert classic histograms into native histograms with
