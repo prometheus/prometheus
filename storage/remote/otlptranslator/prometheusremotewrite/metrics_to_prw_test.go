@@ -1645,47 +1645,54 @@ func createOTelEmptyMetricForTranslator(name string) pmetric.Metric {
 func BenchmarkPrometheusConverter_FromMetrics(b *testing.B) {
 	for _, resourceAttributeCount := range []int{0, 5, 50} {
 		b.Run(fmt.Sprintf("resource attribute count: %v", resourceAttributeCount), func(b *testing.B) {
-			for _, metricCount := range []struct {
-				histogramCount    int
-				nonHistogramCount int
-			}{
-				{histogramCount: 0, nonHistogramCount: 1000},
-				{histogramCount: 1000, nonHistogramCount: 0},
-				{histogramCount: 1000, nonHistogramCount: 1000},
-			} {
-				b.Run(fmt.Sprintf("histogram count: %v/non-histogram count: %v", metricCount.histogramCount, metricCount.nonHistogramCount), func(b *testing.B) {
-					for _, labelsPerMetric := range []int{2, 20} {
-						b.Run(fmt.Sprintf("labels per metric: %v", labelsPerMetric), func(b *testing.B) {
-							for _, exemplarsPerSeries := range []int{0, 5, 10} {
-								b.Run(fmt.Sprintf("exemplars per series: %v", exemplarsPerSeries), func(b *testing.B) {
-									settings := Settings{}
-									payload, _ := createExportRequest(
-										resourceAttributeCount,
-										metricCount.histogramCount,
-										metricCount.nonHistogramCount,
-										labelsPerMetric,
-										exemplarsPerSeries,
-										settings,
-										pmetric.AggregationTemporalityCumulative,
-									)
+			for _, promoteResourceAttributes := range []bool{false, true} {
+				b.Run(fmt.Sprintf("promote resource attributes: %v", promoteResourceAttributes), func(b *testing.B) {
+					for _, metricCount := range []struct {
+						histogramCount    int
+						nonHistogramCount int
+					}{
+						{histogramCount: 0, nonHistogramCount: 1000},
+						{histogramCount: 1000, nonHistogramCount: 0},
+						{histogramCount: 1000, nonHistogramCount: 1000},
+					} {
+						b.Run(fmt.Sprintf("histogram count: %v/non-histogram count: %v", metricCount.histogramCount, metricCount.nonHistogramCount), func(b *testing.B) {
+							for _, labelsPerMetric := range []int{2, 20} {
+								b.Run(fmt.Sprintf("labels per metric: %v", labelsPerMetric), func(b *testing.B) {
+									for _, exemplarsPerSeries := range []int{0, 5, 10} {
+										b.Run(fmt.Sprintf("exemplars per series: %v", exemplarsPerSeries), func(b *testing.B) {
+											settings := Settings{}
+											if promoteResourceAttributes {
+												settings.PromoteResourceAttributes = NewPromoteResourceAttributes(config.OTLPConfig{PromoteAllResourceAttributes: true})
+											}
+											payload, _ := createExportRequest(
+												resourceAttributeCount,
+												metricCount.histogramCount,
+												metricCount.nonHistogramCount,
+												labelsPerMetric,
+												exemplarsPerSeries,
+												settings,
+												pmetric.AggregationTemporalityCumulative,
+											)
 
-									b.ResetTimer()
-									for b.Loop() {
-										app := &noOpAppender{}
-										converter := NewPrometheusConverter(app)
-										annots, err := converter.FromMetrics(context.Background(), payload.Metrics(), settings)
-										require.NoError(b, err)
-										require.Empty(b, annots)
+											b.ResetTimer()
+											for b.Loop() {
+												app := &noOpAppender{}
+												converter := NewPrometheusConverter(app)
+												annots, err := converter.FromMetrics(context.Background(), payload.Metrics(), settings)
+												require.NoError(b, err)
+												require.Empty(b, annots)
 
-										// TODO(bwplotka): This should be tested somewhere else, otherwise we benchmark
-										// mock too.
-										if metricCount.histogramCount+metricCount.nonHistogramCount > 0 {
-											require.Positive(b, app.samples+app.histograms)
-											require.Positive(b, app.metadata)
-										} else {
-											require.Zero(b, app.samples+app.histograms)
-											require.Zero(b, app.metadata)
-										}
+												// TODO(bwplotka): This should be tested somewhere else, otherwise we benchmark
+												// mock too.
+												if metricCount.histogramCount+metricCount.nonHistogramCount > 0 {
+													require.Positive(b, app.samples+app.histograms)
+													require.Positive(b, app.metadata)
+												} else {
+													require.Zero(b, app.samples+app.histograms)
+													require.Zero(b, app.metadata)
+												}
+											}
+										})
 									}
 								})
 							}
