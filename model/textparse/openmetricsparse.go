@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -389,27 +390,7 @@ func (p *OpenMetricsParser) skipSTIdentityLabel(label []byte) bool {
 
 // This helper encodes the family name and each label name/value with explicit lengths.
 func (p *OpenMetricsParser) seriesIdentity(identity, metricFamilyName []byte) []byte {
-	identity = identity[:0]
-	var (
-		identityLen int
-		varint      [binary.MaxVarintLen64]byte
-	)
-	identityLen = binary.PutUvarint(varint[:], uint64(len(metricFamilyName))) + len(metricFamilyName)
-	for i := 2; i < len(p.offsets); i += 4 {
-		lStart := p.offsets[i] - p.start
-		lEnd := p.offsets[i+1] - p.start
-		label := p.series[lStart:lEnd]
-		if p.skipSTIdentityLabel(label) {
-			continue
-		}
-		vStart := p.offsets[i+2] - p.start
-		vEnd := p.offsets[i+3] - p.start
-		identityLen += binary.PutUvarint(varint[:], uint64(lEnd-lStart)) + lEnd - lStart
-		identityLen += binary.PutUvarint(varint[:], uint64(vEnd-vStart)) + vEnd - vStart
-	}
-	if cap(identity) < identityLen {
-		identity = make([]byte, 0, identityLen)
-	}
+	identity = slices.Grow(identity[:0], len(p.series))
 
 	identity = binary.AppendUvarint(identity, uint64(len(metricFamilyName)))
 	identity = append(identity, metricFamilyName...)

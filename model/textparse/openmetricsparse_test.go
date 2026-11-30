@@ -1296,6 +1296,72 @@ c_created{a="xb",b="y"} 200
 			checkValuesAndLabels: true,
 		},
 		{
+			name: "labeled histograms reuse only their own start timestamp",
+			input: `# TYPE c histogram
+c_bucket{a="x",b="by",le="0.0"} 0
+c_created{a="x",b="by"} 100
+c_bucket{a="x",b="by",le="+Inf"} 1
+c_sum{a="x",b="by"} 1
+c_count{a="x",b="by"} 1
+c_bucket{a="xb",b="y",le="0.0"} 0
+c_created{a="xb",b="y"} 200
+c_bucket{a="xb",b="y",le="+Inf"} 2
+c_sum{a="xb",b="y"} 2
+c_count{a="xb",b="y"} 2
+# EOF
+`,
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeHistogram},
+				{
+					m:    `c_bucket{a="x",b="by",le="0.0"}`,
+					lset: labels.FromStrings("__name__", "c_bucket", "a", "x", "b", "by", "le", "0.0"),
+					st:   100000,
+				},
+				{
+					m:    `c_bucket{a="x",b="by",le="+Inf"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_bucket", "a", "x", "b", "by", "le", "+Inf"),
+					st:   100000,
+				},
+				{
+					m:    `c_sum{a="x",b="by"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_sum", "a", "x", "b", "by"),
+					st:   100000,
+				},
+				{
+					m:    `c_count{a="x",b="by"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_count", "a", "x", "b", "by"),
+					st:   100000,
+				},
+				{
+					m:    `c_bucket{a="xb",b="y",le="0.0"}`,
+					lset: labels.FromStrings("__name__", "c_bucket", "a", "xb", "b", "y", "le", "0.0"),
+					st:   200000,
+				},
+				{
+					m:    `c_bucket{a="xb",b="y",le="+Inf"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_bucket", "a", "xb", "b", "y", "le", "+Inf"),
+					st:   200000,
+				},
+				{
+					m:    `c_sum{a="xb",b="y"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_sum", "a", "xb", "b", "y"),
+					st:   200000,
+				},
+				{
+					m:    `c_count{a="xb",b="y"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_count", "a", "xb", "b", "y"),
+					st:   200000,
+				},
+			},
+			checkValuesAndLabels: true,
+		},
+		{
 			name: "distinct metric families do not share cached timestamps",
 			input: `# TYPE foo counter
 foo_total{a="bc"} 1
