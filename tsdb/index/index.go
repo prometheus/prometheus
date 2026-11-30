@@ -1460,7 +1460,11 @@ type Symbols struct {
 	denseOffsets []uint32
 }
 
-const symbolFactor = 32
+const (
+	symbolFactor = 32
+	// Limit the additional offset storage per compaction input reader to 1 MiB.
+	maxDenseSymbolOffsets = (1 << 20) / 4
+)
 
 // NewSymbols returns a Symbols object for symbol lookups.
 func NewSymbols(bs ByteSlice, version, off int) (*Symbols, error) {
@@ -1516,7 +1520,7 @@ func (s Symbols) groupRange(group int) (int, int) {
 
 // With dense offsets, the sparse offsets remain shared and immutable for reverse lookup.
 func (s Symbols) withDenseOffsets() (*Symbols, error) {
-	if s.version == FormatV1 || s.denseOffsets != nil {
+	if s.version == FormatV1 || s.denseOffsets != nil || s.seen > maxDenseSymbolOffsets {
 		return &s, nil
 	}
 	// NewSymbols already validated the immutable symbol table and its checksum.
@@ -1835,8 +1839,9 @@ func (r *Reader) lookupSymbol(_ context.Context, o uint32) (string, error) {
 }
 
 // WithDenseSymbolOffsets returns a reader with a dense symbol-offset table for
-// compaction. Its construction and memory cost are paid by the caller, not by
-// ordinary readers. The returned reader borrows the original reader's byte slice:
+// compaction. Tables exceeding 262144 symbols keep sparse offsets to bound the
+// additional offset storage to 1 MiB per reader. Its construction and memory
+// cost are paid by the caller, not by ordinary readers. The returned reader borrows the original reader's byte slice:
 // the original reader must remain open until the returned reader is no longer
 // used. Closing the returned reader does not close the original reader.
 func (r *Reader) WithDenseSymbolOffsets() (*Reader, error) {
