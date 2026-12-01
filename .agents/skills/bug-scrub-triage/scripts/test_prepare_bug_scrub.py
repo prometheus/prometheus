@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Unit tests for prepare_bug_scrub.py."""
+import ast
 import datetime
 import os
+import pathlib
 import sys
 import unittest
 from unittest import mock
@@ -437,6 +439,32 @@ class TestPrepareBugScrub(unittest.TestCase):
         self.assertEqual([n["number"] for n in nodes], [5242, 5300])
         # Full query starts right after c2 (the edge immediately before #5242).
         self.assertEqual(calls[3]["after"], "c2")
+
+    def test_no_backslashes_in_fstring_expressions_and_escapes_pipes(self):
+        script_path = pathlib.Path(__file__).with_name("prepare_bug_scrub.py")
+        src = script_path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        offending = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.JoinedStr):
+                for val in node.values:
+                    if isinstance(val, ast.FormattedValue):
+                        seg = ast.get_source_segment(src, val) or ""
+                        if "\\" in seg:
+                            offending.append((val.lineno, seg))
+        self.assertEqual(offending, [])
+
+        pr_active = make_pr(number=1, updated_at="2026-11-14T00:00:00Z")
+        pr_active["title"] = "promql: handle a|b"
+        pr_stale = make_pr(number=2, updated_at="2026-09-01T00:00:00Z")
+        pr_stale["title"] = "tsdb: fix x|y"
+        items = [
+            pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr_active, 7),
+            pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr_stale, 7),
+        ]
+        md = pbs.render_markdown(["prometheus/prometheus"], self.now, items, "oldest-updated", 7)
+        self.assertIn(r"promql: handle a\|b", md)
+        self.assertIn(r"tsdb: fix x\|y", md)
 
 
 if __name__ == "__main__":
