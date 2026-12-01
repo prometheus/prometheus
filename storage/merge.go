@@ -482,8 +482,11 @@ type SampleTieBreaker interface {
 	// only when a and b are at samples with the same timestamp.
 	//
 	// It must be a strict weak ordering of the samples, otherwise the sample that is kept can depend on the order of
-	// the iterators. It must not move a or b. To get the type of the current sample, use Seek with the current
-	// timestamp, for example a.Seek(a.AtT()), which does not move the iterator.
+	// the iterators. A float value can be NaN, for example a stale marker. NaN is not lower or higher than any value,
+	// so compare NaNs separately, for example by their bits.
+	//
+	// It must not move a or b. To get the type of the current sample, use Seek with the current timestamp, for example
+	// a.Seek(a.AtT()), which does not move the iterator.
 	Prefer(a, b chunkenc.Iterator) bool
 }
 

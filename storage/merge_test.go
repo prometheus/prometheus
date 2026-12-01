@@ -27,6 +27,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
@@ -1323,7 +1324,8 @@ func TestChainSampleIteratorSeek(t *testing.T) {
 }
 
 // testTieBreak prefers a histogram to a float, then the higher value or histogram count, then the later start
-// timestamp. It reads histograms into buffers, to test a tie-break that has state.
+// timestamp. A NaN, for example a stale marker, is lower than any other value, and two NaNs are ordered by their
+// bits. It reads histograms into buffers, to test a tie-break that has state.
 type testTieBreak struct {
 	ah, bh *histogram.Histogram
 }
@@ -1337,7 +1339,16 @@ func (tb *testTieBreak) Prefer(a, b chunkenc.Iterator) bool {
 	case chunkenc.ValFloat:
 		_, av := a.At()
 		_, bv := b.At()
-		if av != bv {
+		// NaN is not lower or higher than any value, so av > bv alone is not a strict weak ordering.
+		aNaN, bNaN := math.IsNaN(av), math.IsNaN(bv)
+		switch {
+		case aNaN && bNaN:
+			if ab, bb := math.Float64bits(av), math.Float64bits(bv); ab != bb {
+				return ab > bb
+			}
+		case aNaN || bNaN:
+			return bNaN
+		case av != bv:
 			return av > bv
 		}
 	case chunkenc.ValHistogram:
@@ -1448,6 +1459,14 @@ func TestChainedSeriesMergeWithTieBreak(t *testing.T) {
 			},
 			expected: []chunks.Sample{fSample{st: 3, t: 5, f: 1}},
 		},
+		"stale marker and floats at the same timestamp": {
+			input: [][]chunks.Sample{
+				{fSample{t: 0, f: 1}},
+				{fSample{t: 0, f: math.Float64frombits(value.StaleNaN)}},
+				{fSample{t: 0, f: 2}},
+			},
+			expected: []chunks.Sample{fSample{t: 0, f: 2}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lbls := labels.FromStrings("foo", "bar")
@@ -1487,6 +1506,14 @@ func TestChainedSeriesMergeWithTieBreak(t *testing.T) {
 				require.Equal(t, 1+len(tc.expected), newTieBreakCalls, "one tie-break for each iterator")
 			}
 			require.Equal(t, 1, newTestTieBreaks, "the tie-break of a reused iterator is reused")
+
+			// A merge without a tie-break must not use the tie-break of the iterator that it reuses.
+			series := make([]Series, 0, len(tc.input))
+			for _, samples := range tc.input {
+				series = append(series, NewListSeries(lbls, samples))
+			}
+			it = ChainedSeriesMerge(series...).Iterator(it)
+			require.Nil(t, it.(*chainSampleIterator).h.tieBreak)
 		})
 	}
 }
