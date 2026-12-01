@@ -302,14 +302,16 @@ def parse_maintainers_md(content):
         return general, specific
 
     mode = None
-    current_prefix = None
+    prefix_stack = []
     for line in content.splitlines():
         low = line.strip().lower()
         if low.startswith("general maintainers") or "core maintainers" in low:
             mode = "general"
+            prefix_stack = []
             continue
         elif low.startswith("maintainers for specific"):
             mode = "specific"
+            prefix_stack = []
             continue
         elif (
             low.startswith("v3 release")
@@ -320,6 +322,7 @@ def parse_maintainers_md(content):
             or low.startswith("## emeritus")
         ):
             mode = None
+            prefix_stack = []
             continue
 
         handles = [h for h in re.findall(r"(?:^|[\s/(\[])@([a-zA-Z0-9-]+)", line)]
@@ -332,14 +335,12 @@ def parse_maintainers_md(content):
             m_code = re.search(r"`([^`]+)`", line)
             if m_code:
                 token = m_code.group(1).strip("/")
-                if indent <= 2:
-                    current_prefix = token
-                    if handles:
-                        specific.append((token, handles))
-                elif current_prefix:
-                    sub = f"{current_prefix}/{token}"
-                    if handles:
-                        specific.append((sub, handles))
+                while prefix_stack and prefix_stack[-1][0] >= indent:
+                    prefix_stack.pop()
+                prefix_stack.append((indent, token))
+                full_path = "/".join(t for _, t in prefix_stack)
+                if handles:
+                    specific.append((full_path, handles))
     return general, specific
 
 
@@ -376,7 +377,68 @@ def match_path(file_path, pattern):
     return fnmatch.fnmatch(file_path, pattern)
 
 
-def build_repo_ownership_model(owner, repo):
+def fetch_recently_active_users(owner, name, now, days=90, max_pages=4):
+    """Return lowercased logins active in merged PRs/reviews over the last N days, or None on error."""
+    query = """
+    query($owner: String!, $name: String!, $after: String) {
+      repository(owner: $owner, name: $name) {
+        pullRequests(states: MERGED, first: 100, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            updatedAt
+            mergedAt
+            author { login }
+            reviews(first: 10) {
+              nodes {
+                author { login }
+                submittedAt
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+    cutoff = (now - datetime.timedelta(days=days)).isoformat().replace("+00:00", "Z")
+    active = set()
+    cursor = None
+    for _ in range(max_pages):
+        res = run_graphql(query, {"owner": owner, "name": name, "after": cursor})
+        if not res:
+            return active if active else None
+        conn = (res.get("data") or {}).get("repository", {}).get("pullRequests")
+        if not conn:
+            return active if active else None
+        nodes = conn.get("nodes") or []
+        min_updated = ""
+        for p in nodes:
+            u = p.get("updatedAt") or ""
+            if u and (not min_updated or u < min_updated):
+                min_updated = u
+            if (p.get("mergedAt") or "") >= cutoff:
+                login = (p.get("author") or {}).get("login")
+                if login and not is_bot(login):
+                    active.add(login.lower())
+            for r in (p.get("reviews") or {}).get("nodes") or []:
+                if (r.get("submittedAt") or "") >= cutoff:
+                    login = (r.get("author") or {}).get("login")
+                    if login and not is_bot(login):
+                        active.add(login.lower())
+        if not conn.get("pageInfo", {}).get("hasNextPage") or (min_updated and min_updated < cutoff):
+            break
+        cursor = conn["pageInfo"]["endCursor"]
+    return active
+
+
+def rank_owners_by_activity(owners, active_users):
+    """Prefer owners active in the repo recently, falling back to all owners if none are active."""
+    if not owners or active_users is None:
+        return owners
+    active = [o for o in owners if o.lower() in active_users]
+    return active if active else owners
+
+
+def build_repo_ownership_model(owner, repo, now=None):
     codeowners_txt = (
         fetch_file_from_repo(owner, repo, ".github/CODEOWNERS")
         or fetch_file_from_repo(owner, repo, "CODEOWNERS")
@@ -406,10 +468,12 @@ def build_repo_ownership_model(owner, repo):
 
     path_rules.sort(key=lambda x: len(x[0]), reverse=True)
     fallback_owners = default_co or gen_maint
+    active_users = fetch_recently_active_users(owner, repo, now) if now is not None else None
 
     return {
         "path_rules": path_rules,
         "fallback_owners": fallback_owners,
+        "active_users": active_users,
         "requires_release_notes": "```release-notes" in pr_template_txt,
         "requires_area_title": "area: short description" in pr_template_txt,
     }
@@ -417,14 +481,17 @@ def build_repo_ownership_model(owner, repo):
 
 def get_proposed_owners(model, files, author):
     matched = []
-    for pat, owners in model["path_rules"]:
-        if any(match_path(f, pat) for f in files):
-            for o in owners:
-                if o.lower() != author.lower() and o not in matched:
-                    matched.append(o)
+    # Match each file to its single most-specific rule (path_rules is sorted longest-first).
+    for f in files:
+        for pat, owners in model["path_rules"]:
+            if match_path(f, pat):
+                for o in owners:
+                    if o.lower() != author.lower() and o not in matched:
+                        matched.append(o)
+                break
     if not matched:
         matched = [o for o in model["fallback_owners"] if o.lower() != author.lower()]
-    return matched
+    return rank_owners_by_activity(matched, model.get("active_users"))
 
 
 def infer_issue_owners(model, title, labels, author):
@@ -442,12 +509,27 @@ def infer_issue_owners(model, title, labels, author):
             synthetic_paths.append("cmd/promtool/")
         elif prefix in ("remote", "remote_write", "remote-write", "storage/remote"):
             synthetic_paths.append("storage/remote/")
+        elif prefix in ("otlp", "otlptranslator", "storage/remote/otlptranslator"):
+            synthetic_paths.append("storage/remote/otlptranslator/")
     title_low = title.lower()
     for kw, path_hint in [
+        ("otlptranslator", "storage/remote/otlptranslator/"),
+        ("otlp", "storage/remote/otlptranslator/"),
         ("remote write", "storage/remote/"),
         ("remote_write", "storage/remote/"),
         ("remote-write", "storage/remote/"),
         ("remote read", "storage/remote/"),
+        ("histogram", "model/histogram/"),
+        ("kubernetes", "discovery/kubernetes/"),
+        ("k8s", "discovery/kubernetes/"),
+        ("aws", "discovery/aws/"),
+        ("ec2", "discovery/aws/"),
+        ("consul", "discovery/consul/"),
+        ("hetzner", "discovery/hetzner/"),
+        ("scaleway", "discovery/scaleway/"),
+        ("stackit", "discovery/stackit/"),
+        ("mixin", "documentation/prometheus-mixin/"),
+        ("makefile", "Makefile"),
         ("tsdb", "tsdb/"),
         ("wal", "tsdb/wlog/"),
         ("promql", "promql/"),
@@ -462,13 +544,23 @@ def infer_issue_owners(model, title, labels, author):
             synthetic_paths.append(path_hint)
     if not synthetic_paths:
         return []
+    # Prefer the most specific synthetic paths and drop broad parent prefixes when a child matched.
+    unique_paths = sorted(set(synthetic_paths), key=len, reverse=True)
+    pruned_paths = []
+    for p in unique_paths:
+        p_norm = p.rstrip("/")
+        if any(other.rstrip("/").startswith(p_norm + "/") for other in pruned_paths):
+            continue
+        pruned_paths.append(p)
     matched = []
-    for pat, owners in model["path_rules"]:
-        if any(match_path(f.rstrip("/"), pat) or match_path(f + "dummy.go", pat) for f in synthetic_paths):
-            for o in owners:
-                if o.lower() != author.lower() and o not in matched:
-                    matched.append(o)
-    return matched[:3]
+    for f in pruned_paths:
+        for pat, owners in model["path_rules"]:
+            if match_path(f.rstrip("/"), pat) or match_path(f + "dummy.go", pat):
+                for o in owners:
+                    if o.lower() != author.lower() and o not in matched:
+                        matched.append(o)
+                break
+    return rank_owners_by_activity(matched, model.get("active_users"))[:3]
 
 
 def get_current_pr_owners(pr, author):
@@ -949,8 +1041,9 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
     ci_failing = ci_state in ("FAILURE", "ERROR")
     ci_explained = ci_failing and has_author_ci_explanation(author_comments_after_commit)
 
-    # Determine Bug Scrub triage recommendation
-    ping_targets = (current_owners or proposed_owners)[:2]
+    # Determine Bug Scrub triage recommendation.
+    ranked_current_owners = rank_owners_by_activity(current_owners, model.get("active_users"))
+    ping_targets = (ranked_current_owners or proposed_owners)[:2]
     ping_str = " ".join(f"@{o}" for o in ping_targets) if ping_targets else "@maintainers"
 
     if pr["isDraft"] and not include_drafts:
@@ -1195,7 +1288,9 @@ def analyze_issue_node(now, repo_full, model, iss, min_inactive_days):
 
     inactive_days = days_between(now, iss["updatedAt"])
     age_days = days_between(now, iss["createdAt"])
-    owners_ping = " ".join(f"@{o}" for o in (assignees or proposed_owners)[:2])
+    non_author_assignees = [a for a in assignees if a.lower() != author_low]
+    self_assigned = any(a.lower() == author_low for a in assignees) and not non_author_assignees
+    owners_ping = " ".join(f"@{o}" for o in (non_author_assignees or proposed_owners)[:2])
 
     if inactive_days < min_inactive_days:
         action = "SKIP_ACTIVE"
@@ -1271,16 +1366,18 @@ def analyze_issue_node(now, repo_full, model, iss, min_inactive_days):
             f"Inspect content to decide: close (out-of-scope / duplicate / works-as-designed), "
             f"accept (`help wanted`), defer (`prometheus-4.0`), escalate (Dev Summit / proposal), or ping owner ({owners_ping or 'none'})."
         )
-        if owners_ping:
+        if self_assigned:
+            draft_comment = (
+                f"Hello from the bug scrub!\n\n"
+                f"@{author} since you opened and assigned this issue to yourself, are you still planning to work on it?"
+            )
+        elif owners_ping:
             draft_comment = (
                 f"Hello from the bug scrub!\n\n"
                 f"{owners_ping} WDYT about this issue?"
             )
         else:
-            draft_comment = (
-                "Hello from the bug scrub!\n\n"
-                "Thanks for raising this. <Insert specific assessment: confirm bug + help wanted, ask for clarification, or close with reason>."
-            )
+            draft_comment = None
 
     return {
         "item_type": "ISSUE",
@@ -1503,7 +1600,7 @@ def main():
     all_items = []
     for repo_full in repos:
         owner, name = repo_full.split("/", 1)
-        model = build_repo_ownership_model(owner, name)
+        model = build_repo_ownership_model(owner, name, now=now)
         if args.type in ("all", "pr"):
             _, raw_prs = fetch_graphql_connection(
                 owner,
