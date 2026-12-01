@@ -165,7 +165,9 @@ Since replay starts at a segment boundary, some already-delivered samples may be
 Current limitations:
 
 - Positions are keyed by the full remote write config. Changing any of its fields, including `queue_config`, drops that queue's saved position. The old queue still flushes what it had queued, but the new queue starts from `time.Now()` and skips the rest of its backlog.
+- Positions aren't keyed by external labels. When external labels change, on reload or across a restart, the queue still resumes from its position and sends those segments with the new labels, so samples written before the change can show up under the new series.
 - Savepoints don't hold back WAL truncation. Samples in segments truncated before they were read are not sent.
+- Savepoints record the WAL segment read by the watcher rather than confirmed remote delivery. Samples already buffered in memory can still be lost on an ungraceful crash or if shutdown exceeds `--storage.remote.flush-deadline`.
 - After a long outage, replay can send samples older than the remote destination accepts. Setting `queue_config.sample_age_limit` is recommended to skip them.
 
 ## Automatic recording rule metadata

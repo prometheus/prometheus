@@ -772,8 +772,9 @@ func (w *Watcher) SetStartTime(t time.Time) {
 }
 
 // LastProcessedSegment returns the highest WAL segment the watcher has begun
-// sending samples from. The value is monotonic and never regresses. Before Run
-// advances it, it returns the startSegment passed to NewWatcher.
+// sending samples from. It only increases, except that Run lowers it to the last
+// segment when the WAL has been reset. Before Run advances it, it returns the
+// startSegment passed to NewWatcher.
 func (w *Watcher) LastProcessedSegment() int {
 	return int(w.segment.Load())
 }
