@@ -466,6 +466,28 @@ class TestPrepareBugScrub(unittest.TestCase):
         self.assertIn(r"promql: handle a\|b", md)
         self.assertIn(r"tsdb: fix x\|y", md)
 
+    def test_ping_author_feedback_requires_14_days_inactivity(self):
+        cases = [
+            ("10d after feedback is skipped instead of pinging", "2026-11-05T12:00:00Z", "SKIP_ACTIVE"),
+            ("14d after feedback pings author", "2026-11-01T12:00:00Z", "COMMENT_PING_AUTHOR_FEEDBACK"),
+        ]
+        for name, review_ts, expected in cases:
+            with self.subTest(name):
+                pr = make_pr(
+                    commit_date="2026-10-01T00:00:00Z",
+                    updated_at=review_ts,
+                    reviews=[
+                        {
+                            "author": {"login": "maint1"},
+                            "state": "CHANGES_REQUESTED",
+                            "submittedAt": review_ts,
+                            "body": "Please add a unit test.",
+                        }
+                    ],
+                )
+                res = pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr, 7)
+                self.assertEqual(res["recommended_action"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()
