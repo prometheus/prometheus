@@ -764,6 +764,36 @@ def fetch_graphql_connection(
     return total_count, nodes
 
 
+def resolve_unknown_mergeable(owner, name, raw_prs, max_retries=2, delay_seconds=2.0):
+    """Re-query PRs whose bulk GraphQL mergeable field came back UNKNOWN.
+
+    GitHub computes mergeability lazily on first bulk access, returning UNKNOWN
+    while scheduling a background check. Re-fetching those PRs after a short
+    delay exposes hidden merge conflicts.
+    """
+    pending = {pr["number"]: pr for pr in raw_prs if pr.get("mergeable") == "UNKNOWN"}
+    for _ in range(max_retries):
+        if not pending:
+            break
+        if delay_seconds > 0:
+            time.sleep(delay_seconds)
+        nums = list(pending.keys())
+        for i in range(0, len(nums), 30):
+            chunk = nums[i : i + 30]
+            fields = "\n".join(f"p{n}: pullRequest(number: {n}) {{ mergeable }}" for n in chunk)
+            query = (
+                f"query($owner: String!, $name: String!) "
+                f"{{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
+            )
+            res = run_graphql(query, {"owner": owner, "name": name})
+            repo_data = (res or {}).get("data", {}).get("repository") or {}
+            for n in chunk:
+                state = (repo_data.get(f"p{n}") or {}).get("mergeable")
+                if state and state != "UNKNOWN":
+                    pending[n]["mergeable"] = state
+                    del pending[n]
+
+
 def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts=False):
     author = (pr.get("author") or {}).get("login") or "ghost"
     author_low = author.lower()
@@ -1486,6 +1516,7 @@ def main():
                 skip_draft_prs=not args.include_drafts,
                 start_from=args.start_from,
             )
+            resolve_unknown_mergeable(owner, name, raw_prs)
             for pr in raw_prs:
                 all_items.append(
                     analyze_pr_node(
