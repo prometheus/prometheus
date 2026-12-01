@@ -16,6 +16,7 @@ import datetime
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prepare_bug_scrub as pbs  # noqa: E402
@@ -296,6 +297,146 @@ class TestPrepareBugScrub(unittest.TestCase):
             with self.subTest(name):
                 res = pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr, 7)
                 self.assertEqual(res["recommended_action"], expected_action)
+
+    def test_start_from_seeks_cursor_and_filters_items(self):
+        # Transferred issue (#5876) with older createdAt must be skipped when starting at #5242.
+        self.assertFalse(
+            pbs.node_at_or_after_start(
+                {"number": 5876, "createdAt": "2017-12-27T06:34:06Z"},
+                "CREATED_AT",
+                "ASC",
+                5242,
+                ref_ts="2019-02-20T19:12:51Z",
+            )
+        )
+        self.assertTrue(pbs.node_at_or_after_start({"number": 5242}, "CREATED_AT", "ASC", 5242))
+        self.assertFalse(pbs.node_at_or_after_start({"number": 5241}, "CREATED_AT", "ASC", 5242))
+        self.assertTrue(pbs.node_at_or_after_start({"number": 17852}, "CREATED_AT", "DESC", 17852))
+        self.assertFalse(pbs.node_at_or_after_start({"number": 17853}, "CREATED_AT", "DESC", 17852))
+        self.assertTrue(
+            pbs.node_at_or_after_start(
+                {"number": 999, "updatedAt": "2026-05-02T00:00:00Z"},
+                "UPDATED_AT",
+                "ASC",
+                5242,
+                ref_ts="2026-05-01T00:00:00Z",
+            )
+        )
+        self.assertFalse(
+            pbs.node_at_or_after_start(
+                {"number": 999, "updatedAt": "2026-04-01T00:00:00Z"},
+                "UPDATED_AT",
+                "ASC",
+                5242,
+                ref_ts="2026-05-01T00:00:00Z",
+            )
+        )
+
+        ref_lookup = {
+            "data": {
+                "repository": {
+                    "issueOrPullRequest": {
+                        "createdAt": "2019-02-20T19:12:51Z",
+                        "updatedAt": "2024-03-12T11:41:04Z",
+                    }
+                }
+            }
+        }
+        seek_page_1 = {
+            "data": {
+                "repository": {
+                    "issues": {
+                        "totalCount": 4,
+                        "pageInfo": {"hasNextPage": True, "endCursor": "c2"},
+                        "edges": [
+                            {
+                                "cursor": "c1",
+                                "node": {
+                                    "number": 5876,
+                                    "createdAt": "2017-12-27T06:34:06Z",
+                                    "updatedAt": "2024-01-01T00:00:00Z",
+                                },
+                            },
+                            {
+                                "cursor": "c2",
+                                "node": {
+                                    "number": 5000,
+                                    "createdAt": "2018-12-01T00:00:00Z",
+                                    "updatedAt": "2024-02-01T00:00:00Z",
+                                },
+                            },
+                        ],
+                    }
+                }
+            }
+        }
+        seek_page_2 = {
+            "data": {
+                "repository": {
+                    "issues": {
+                        "totalCount": 4,
+                        "pageInfo": {"hasNextPage": False, "endCursor": "c4"},
+                        "edges": [
+                            {
+                                "cursor": "c3",
+                                "node": {
+                                    "number": 5242,
+                                    "createdAt": "2019-02-20T19:12:51Z",
+                                    "updatedAt": "2024-03-12T11:41:04Z",
+                                },
+                            },
+                            {
+                                "cursor": "c4",
+                                "node": {
+                                    "number": 5300,
+                                    "createdAt": "2019-03-01T00:00:00Z",
+                                    "updatedAt": "2024-04-01T00:00:00Z",
+                                },
+                            },
+                        ],
+                    }
+                }
+            }
+        }
+        full_page = {
+            "data": {
+                "repository": {
+                    "issues": {
+                        "totalCount": 4,
+                        "pageInfo": {"hasNextPage": False, "endCursor": "c4"},
+                        "nodes": [
+                            {"number": 5242, "createdAt": "2019-02-20T19:12:51Z", "author": {"login": "alice"}},
+                            {"number": 5300, "createdAt": "2019-03-01T00:00:00Z", "author": {"login": "bob"}},
+                        ],
+                    }
+                }
+            }
+        }
+
+        responses = [ref_lookup, seek_page_1, seek_page_2, full_page]
+        calls = []
+
+        def fake_run_graphql(query, variables):
+            calls.append(variables)
+            return responses[len(calls) - 1]
+
+        with mock.patch.object(pbs, "run_graphql", side_effect=fake_run_graphql):
+            total, nodes = pbs.fetch_graphql_connection(
+                "prometheus",
+                "prometheus",
+                pbs.ISSUE_GRAPHQL_QUERY,
+                "issues",
+                2,
+                "CREATED_AT",
+                "ASC",
+                skip_draft_prs=False,
+                start_from=5242,
+            )
+
+        self.assertEqual(total, 4)
+        self.assertEqual([n["number"] for n in nodes], [5242, 5300])
+        # Full query starts right after c2 (the edge immediately before #5242).
+        self.assertEqual(calls[3]["after"], "c2")
 
 
 if __name__ == "__main__":

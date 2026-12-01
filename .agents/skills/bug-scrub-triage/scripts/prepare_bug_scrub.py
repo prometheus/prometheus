@@ -578,47 +578,147 @@ def extract_scrub_history(comments_and_reviews, author_low):
     return scrubs
 
 
+def run_graphql(query, variables):
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for k, v in variables.items():
+        if v is not None:
+            cmd.extend(["-F", f"{k}={v}"])
+    for attempt in range(3):
+        out = run_cmd(cmd)
+        if out:
+            return json.loads(out)
+        time.sleep(2 * (attempt + 1))
+    return None
+
+
+def node_at_or_after_start(node, order_field, order_dir, start_from, ref_ts=None):
+    if start_from is None:
+        return True
+    num = node.get("number")
+    if num == start_from:
+        return True
+    if ref_ts:
+        ts_key = "createdAt" if order_field == "CREATED_AT" else "updatedAt"
+        ts = node.get(ts_key) or ""
+        return ts >= ref_ts if order_dir == "ASC" else ts <= ref_ts
+    # Fallback when the bookmark item does not exist: compare numbers in CREATED_AT mode.
+    if order_field == "CREATED_AT" and num is not None:
+        return num >= start_from if order_dir == "ASC" else num <= start_from
+    return False
+
+
+def fetch_item_timestamp(owner, name, number, order_field):
+    query = """
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        issueOrPullRequest(number: $number) {
+          ... on Issue { createdAt updatedAt }
+          ... on PullRequest { createdAt updatedAt }
+        }
+      }
+    }
+    """
+    res = run_graphql(query, {"owner": owner, "name": name, "number": number})
+    if not res:
+        return None
+    item = (res.get("data") or {}).get("repository", {}).get("issueOrPullRequest") or {}
+    return item.get("createdAt" if order_field == "CREATED_AT" else "updatedAt")
+
+
+def seek_start_cursor(owner, name, conn_key, order_field, order_dir, start_from, ref_ts=None):
+    """Fast-forward via lightweight pages to the cursor right before start_from."""
+    query = f"""
+    query($owner: String!, $name: String!, $after: String, $orderField: IssueOrderField!, $orderDir: OrderDirection!) {{
+      repository(owner: $owner, name: $name) {{
+        {conn_key}(states: OPEN, first: 100, after: $after, orderBy: {{field: $orderField, direction: $orderDir}}) {{
+          totalCount
+          pageInfo {{ hasNextPage endCursor }}
+          edges {{
+            cursor
+            node {{ number createdAt updatedAt }}
+          }}
+        }}
+      }}
+    }}
+    """
+    cursor = None
+    prev_edge_cursor = None
+    total_count = 0
+    while True:
+        res = run_graphql(
+            query,
+            {
+                "owner": owner,
+                "name": name,
+                "after": cursor,
+                "orderField": order_field,
+                "orderDir": order_dir,
+            },
+        )
+        if not res:
+            raise RuntimeError(f"Failed GraphQL seek for {owner}/{name} ({conn_key})")
+        payload = (res.get("data") or {}).get("repository")
+        if not payload:
+            raise RuntimeError(f"Empty repository payload for {owner}/{name} ({conn_key})")
+        conn = payload[conn_key]
+        total_count = conn["totalCount"]
+        for edge in conn.get("edges") or []:
+            if node_at_or_after_start(edge["node"], order_field, order_dir, start_from, ref_ts):
+                return prev_edge_cursor, total_count, True
+            prev_edge_cursor = edge["cursor"]
+        if not conn["pageInfo"]["hasNextPage"]:
+            return None, total_count, False
+        cursor = conn["pageInfo"]["endCursor"]
+
+
 def fetch_graphql_connection(
-    owner, name, query, conn_key, max_items, order_field, order_dir, skip_draft_prs=True
+    owner,
+    name,
+    query,
+    conn_key,
+    max_items,
+    order_field,
+    order_dir,
+    skip_draft_prs=True,
+    start_from=None,
 ):
     nodes = []
     total_count = 0
     cursor = None
+    ref_ts = None
+    if start_from is not None:
+        # Use the bookmark item's timestamp so transferred issues with higher numbers
+        # but older createdAt do not terminate seeking early.
+        ref_ts = fetch_item_timestamp(owner, name, start_from, order_field)
+        cursor, total_count, found = seek_start_cursor(
+            owner, name, conn_key, order_field, order_dir, start_from, ref_ts
+        )
+        if not found:
+            return total_count, []
+
     while len(nodes) < max_items:
         batch_size = min(35, max(15, (max_items - len(nodes)) * 2 if skip_draft_prs else (max_items - len(nodes))))
-        cmd = [
-            "gh",
-            "api",
-            "graphql",
-            "-f",
-            f"query={query}",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"name={name}",
-            "-F",
-            f"limit={batch_size}",
-            "-F",
-            f"orderField={order_field}",
-            "-F",
-            f"orderDir={order_dir}",
-        ]
-        if cursor:
-            cmd.extend(["-F", f"after={cursor}"])
-        out = None
-        for attempt in range(3):
-            out = run_cmd(cmd)
-            if out:
-                break
-            time.sleep(2 * (attempt + 1))
-        if not out:
+        res = run_graphql(
+            query,
+            {
+                "owner": owner,
+                "name": name,
+                "limit": batch_size,
+                "after": cursor,
+                "orderField": order_field,
+                "orderDir": order_dir,
+            },
+        )
+        if not res:
             raise RuntimeError(f"Failed GraphQL fetch for {owner}/{name} ({conn_key})")
-        payload = json.loads(out).get("data", {}).get("repository")
+        payload = (res.get("data") or {}).get("repository")
         if not payload:
             raise RuntimeError(f"Empty repository payload for {owner}/{name} ({conn_key})")
         conn = payload[conn_key]
         total_count = conn["totalCount"]
         for n in conn["nodes"]:
+            if not node_at_or_after_start(n, order_field, order_dir, start_from, ref_ts):
+                continue
             author = (n.get("author") or {}).get("login")
             if is_bot(author):
                 continue
@@ -1124,17 +1224,18 @@ def analyze_issue_node(now, repo_full, model, iss, min_inactive_days):
     }
 
 
-def render_markdown(repos, now, items, order_mode, min_inactive_days):
+def render_markdown(repos, now, items, order_mode, min_inactive_days, start_from=None):
     now_str = now.strftime("%Y-%m-%d %H:%M UTC")
     prs = [x for x in items if x["item_type"] == "PR"]
     issues = [x for x in items if x["item_type"] == "ISSUE"]
     actionable = [x for x in items if not x["recommended_action"].startswith("SKIP_")]
     skips = [x for x in items if x["recommended_action"].startswith("SKIP_")]
 
+    start_note = f" · **Start From**: `#{start_from}`" if start_from is not None else ""
     lines = [
         f"# Bug Scrub Triage Queue ({', '.join(repos)})",
         "",
-        f"> **Generated**: `{now_str}` · **Order**: `{order_mode}` · **Min Inactive Days**: `{min_inactive_days}d`",
+        f"> **Generated**: `{now_str}` · **Order**: `{order_mode}`{start_note} · **Min Inactive Days**: `{min_inactive_days}d`",
         f"> **Inspected**: `{len(prs)}` PRs, `{len(issues)}` Issues · **Actionable**: `{len(actionable)}` · **Skipped (Active/Draft/Bot)**: `{len(skips)}`",
         "",
     ]
@@ -1267,6 +1368,12 @@ def main():
         help="Ordering of open items to inspect (default: oldest-updated, surfacing neglected items first).",
     )
     parser.add_argument(
+        "--start-from",
+        type=int,
+        default=None,
+        help="Start the queue at PR/Issue number N (inclusive) along the --order direction.",
+    )
+    parser.add_argument(
         "--min-inactive-days",
         type=int,
         default=7,
@@ -1290,6 +1397,8 @@ def main():
         help="Optional file path to write the output.",
     )
     args = parser.parse_args()
+    if args.start_from is not None and args.start_from <= 0:
+        parser.error("--start-from must be a positive integer")
 
     order_map = {
         "oldest-updated": ("UPDATED_AT", "ASC"),
@@ -1315,6 +1424,7 @@ def main():
                 order_field,
                 order_dir,
                 skip_draft_prs=not args.include_drafts,
+                start_from=args.start_from,
             )
             for pr in raw_prs:
                 all_items.append(analyze_pr_node(now, repo_full, model, pr, args.min_inactive_days))
@@ -1328,6 +1438,7 @@ def main():
                 order_field,
                 order_dir,
                 skip_draft_prs=False,
+                start_from=args.start_from,
             )
             for iss in raw_issues:
                 all_items.append(analyze_issue_node(now, repo_full, model, iss, args.min_inactive_days))
@@ -1338,13 +1449,16 @@ def main():
                 "generated_at": now.isoformat(),
                 "repos": repos,
                 "order": args.order,
+                "start_from": args.start_from,
                 "min_inactive_days": args.min_inactive_days,
                 "items": all_items,
             },
             indent=2,
         )
     else:
-        output_text = render_markdown(repos, now, all_items, args.order, args.min_inactive_days)
+        output_text = render_markdown(
+            repos, now, all_items, args.order, args.min_inactive_days, start_from=args.start_from
+        )
 
     if args.output:
         out_abs = os.path.abspath(args.output)
