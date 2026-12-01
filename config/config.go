@@ -817,8 +817,7 @@ type ScrapeConfig struct {
 	// globalScrapeTimeout keeps the uncapped global timeout when ScrapeTimeout
 	// was inherited. ScrapeTimeout itself remains capped for configuration
 	// output and jobs whose targets do not override the interval.
-	globalScrapeTimeout      model.Duration
-	scrapeIntervalConfigured bool
+	globalScrapeTimeout model.Duration
 	// The protocols to negotiate during a scrape. It tells clients what
 	// protocol are accepted by Prometheus and with what preference (most wanted is first).
 	// Supported values (case sensitive): PrometheusProto, OpenMetricsText0.0.1,
@@ -908,7 +907,6 @@ func (c *ScrapeConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err := discovery.UnmarshalYAMLWithInlineConfigs(c, unmarshal); err != nil {
 		return err
 	}
-	c.scrapeIntervalConfigured = c.ScrapeInterval != 0
 	if c.JobName == "" {
 		return errors.New("job_name is empty")
 	}
@@ -1100,7 +1098,7 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 // ScrapeTimeoutForInterval returns the timeout for a target interval.
 // An inherited global timeout is resolved against an interval overridden per target.
 func (c *ScrapeConfig) ScrapeTimeoutForInterval(interval model.Duration) model.Duration {
-	if c.globalScrapeTimeout != 0 && c.scrapeIntervalConfigured && interval != c.ScrapeInterval {
+	if c.globalScrapeTimeout != 0 {
 		return min(c.globalScrapeTimeout, interval)
 	}
 	return c.ScrapeTimeout
