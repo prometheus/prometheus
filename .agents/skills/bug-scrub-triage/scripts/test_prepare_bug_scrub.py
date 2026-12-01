@@ -715,6 +715,86 @@ class TestPrepareBugScrub(unittest.TestCase):
             pbs.resolve_unknown_mergeable("prometheus", "prometheus", [pr_known], delay_seconds=0)
             mock_gql.assert_not_called()
 
+    def test_owner_routing_specificity_activity_and_self_assignment(self):
+        maintainers_md = """
+General maintainers:
+* Bryan Boreham (@bboreham)
+* Bartek Plotka (@bwplotka)
+
+Maintainers for specific parts of the codebase:
+* `storage`
+  * `remote`: Callum Styan (@cstyan), Bartek Plotka (@bwplotka)
+    * `otlptranslator`: Arthur Sens (@ArthurSens), Arve Knudsen (@aknuds1), Jesus Vazquez (@jesusvazquez)
+* `discovery`
+  * `aws`: Sysadmin (@sysadmind)
+"""
+        general, specific = pbs.parse_maintainers_md(maintainers_md)
+        self.assertEqual(general, ["bboreham", "bwplotka"])
+        spec_map = dict(specific)
+        self.assertIn("storage/remote/otlptranslator", spec_map)
+        self.assertIn("storage/remote", spec_map)
+        self.assertIn("discovery/aws", spec_map)
+
+        model = {
+            "path_rules": sorted(specific, key=lambda x: len(x[0]), reverse=True),
+            "fallback_owners": general,
+            "active_users": {"bboreham", "bwplotka", "arthursens", "aknuds1", "sysadmind"},
+            "requires_release_notes": True,
+            "requires_area_title": True,
+        }
+
+        # Specific child path must not spill parent owners; inactive owner is skipped when active owners exist.
+        self.assertEqual(
+            pbs.get_proposed_owners(model, ["storage/remote/otlptranslator/metrics.go"], "contrib"),
+            ["ArthurSens", "aknuds1"],
+        )
+        # Parent path skips inactive @cstyan when active @bwplotka exists.
+        self.assertEqual(
+            pbs.get_proposed_owners(model, ["storage/remote/write.go"], "contrib"),
+            ["bwplotka"],
+        )
+        # Unowned sub-package (discovery/azure) must not match discovery/aws; falls back to general maintainers.
+        self.assertEqual(
+            pbs.get_proposed_owners(model, ["discovery/azure/azure.go"], "contrib"),
+            ["bboreham", "bwplotka"],
+        )
+        # Issue mentioning both OTLP and remote write (#13760) routes to OTLP owners, not storage/remote.
+        self.assertEqual(
+            pbs.infer_issue_owners(
+                model, "OTLP write receiver: Out of order sample from remote write (timestamp=0)", [], "reporter"
+            ),
+            ["ArthurSens", "aknuds1"],
+        )
+
+        # Self-assigned issue (#13915) must not get generic "@author WDYT?" ping.
+        self_iss = make_issue(number=13915)
+        self_iss["author"] = {"login": "machine424"}
+        self_iss["assignees"] = {"nodes": [{"login": "machine424"}]}
+        self_iss["title"] = "investigate copying mmap chunk"
+        res_self = pbs.analyze_issue_node(self.now, "prometheus/prometheus", model, self_iss, 7)
+        self.assertEqual(res_self["recommended_action"], "NEEDS_ISSUE_TRIAGE")
+        self.assertNotIn("WDYT", res_self["draft_comment"])
+        self.assertIn("still planning to work on it", res_self["draft_comment"])
+
+        # Auto-requested CODEOWNERS reviewers on a PR also prefer recently active owners.
+        pr_req = make_pr(number=18556)
+        pr_req["reviewRequests"] = {
+            "nodes": [
+                {"requestedReviewer": {"login": "cstyan"}},
+                {"requestedReviewer": {"login": "bwplotka"}},
+            ]
+        }
+        res_req = pbs.analyze_pr_node(self.now, "prometheus/prometheus", model, pr_req, 7)
+        self.assertIn("@bwplotka", res_req["draft_comment"])
+        self.assertNotIn("@cstyan", res_req["draft_comment"])
+
+        # Unmatched issue with no owners must not emit an unfilled placeholder comment.
+        unmatched_iss = make_issue(number=8245)
+        unmatched_iss["title"] = "Support for globs of directories"
+        res_unmatched = pbs.analyze_issue_node(self.now, "prometheus/prometheus", model, unmatched_iss, 7)
+        self.assertEqual(res_unmatched["recommended_action"], "NEEDS_ISSUE_TRIAGE")
+        self.assertIsNone(res_unmatched["draft_comment"])
+
 
 if __name__ == "__main__":
     unittest.main()
