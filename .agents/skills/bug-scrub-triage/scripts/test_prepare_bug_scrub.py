@@ -667,6 +667,54 @@ class TestPrepareBugScrub(unittest.TestCase):
         self.assertEqual(res_fail["ci_state"], "FAILURE")
         self.assertEqual(res_fail["recommended_action"], "COMMENT_PING_AUTHOR_CI")
 
+    def test_resolve_unknown_mergeable_retries_only_unknown_prs(self):
+        pr_known = make_pr(number=10, mergeable="MERGEABLE")
+        pr_unknown_1 = make_pr(number=11, mergeable="UNKNOWN")
+        pr_unknown_2 = make_pr(number=12, mergeable="UNKNOWN")
+
+        responses = [
+            {
+                "data": {
+                    "repository": {
+                        "p11": {"mergeable": "CONFLICTING"},
+                        "p12": {"mergeable": "UNKNOWN"},
+                    }
+                }
+            },
+            {
+                "data": {
+                    "repository": {
+                        "p12": {"mergeable": "MERGEABLE"},
+                    }
+                }
+            },
+        ]
+        calls = []
+
+        def fake_run_graphql(query, variables):
+            calls.append(query)
+            return responses[len(calls) - 1]
+
+        with mock.patch.object(pbs, "run_graphql", side_effect=fake_run_graphql):
+            pbs.resolve_unknown_mergeable(
+                "prometheus", "prometheus", [pr_known, pr_unknown_1, pr_unknown_2], max_retries=2, delay_seconds=0
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("p10:", calls[0])
+        self.assertIn("p11:", calls[0])
+        self.assertIn("p12:", calls[0])
+        self.assertNotIn("p11:", calls[1])
+        self.assertIn("p12:", calls[1])
+        self.assertEqual(pr_known["mergeable"], "MERGEABLE")
+        self.assertEqual(pr_unknown_1["mergeable"], "CONFLICTING")
+        self.assertEqual(pr_unknown_2["mergeable"], "MERGEABLE")
+
+        # No GraphQL call when all PRs already have a known mergeable state.
+        with mock.patch.object(pbs, "run_graphql") as mock_gql:
+            pbs.resolve_unknown_mergeable("prometheus", "prometheus", [pr_known], delay_seconds=0)
+            mock_gql.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
