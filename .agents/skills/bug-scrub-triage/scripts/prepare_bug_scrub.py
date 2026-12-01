@@ -258,8 +258,9 @@ def run_cmd(cmd):
 
 
 def is_bot(login):
+    # Deleted GitHub accounts have author=None and are mapped to "ghost", not skipped as bots.
     if not login:
-        return True
+        return False
     low = login.lower()
     return (
         "[bot]" in low
@@ -268,6 +269,11 @@ def is_bot(login):
         or "copilot" in low
         or low in ("prombot", "cla-bot", "netlify")
     )
+
+
+def has_human_author(node):
+    login = (node.get("author") or {}).get("login")
+    return bool(login) and not is_bot(login)
 
 
 def fetch_file_from_repo(owner, repo, path):
@@ -734,7 +740,7 @@ def fetch_graphql_connection(
 
 
 def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts=False):
-    author = pr["author"]["login"] if pr.get("author") else "ghost"
+    author = (pr.get("author") or {}).get("login") or "ghost"
     author_low = author.lower()
     files = [f["path"] for f in pr.get("files", {}).get("nodes", [])]
     current_owners = get_current_pr_owners(pr, author)
@@ -754,12 +760,12 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
     reviews = [
         r
         for r in pr.get("reviews", {}).get("nodes", [])
-        if r.get("state") != "PENDING" and r.get("author") and not is_bot(r["author"].get("login"))
+        if r.get("state") != "PENDING" and has_human_author(r)
     ]
     comments = [
         c
         for c in pr.get("comments", {}).get("nodes", [])
-        if c.get("author") and not is_bot(c["author"].get("login"))
+        if has_human_author(c)
     ]
     threads = pr.get("reviewThreads", {}).get("nodes", [])
 
@@ -792,7 +798,7 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
 
     for t in threads:
         for tc in t.get("comments", {}).get("nodes", []):
-            if tc.get("state") != "PENDING" and tc.get("author") and not is_bot(tc["author"].get("login")):
+            if tc.get("state") != "PENDING" and has_human_author(tc):
                 tc_login = tc["author"]["login"]
                 tc_ts = tc.get("createdAt") or ""
                 tc_body = tc.get("body") or ""
@@ -822,7 +828,7 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
         t_comments = [
             tc
             for tc in t.get("comments", {}).get("nodes", [])
-            if tc.get("state") != "PENDING" and tc.get("author") and not is_bot(tc["author"].get("login"))
+            if tc.get("state") != "PENDING" and has_human_author(tc)
         ]
         if not t_comments:
             continue
@@ -1058,7 +1064,7 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
 
 
 def analyze_issue_node(now, repo_full, model, iss, min_inactive_days):
-    author = iss["author"]["login"] if iss.get("author") else "ghost"
+    author = (iss.get("author") or {}).get("login") or "ghost"
     author_low = author.lower()
     labels = [l["name"] for l in iss.get("labels", {}).get("nodes", [])]
     assignees = [a["login"] for a in iss.get("assignees", {}).get("nodes", []) if a.get("login")]
@@ -1067,7 +1073,7 @@ def analyze_issue_node(now, repo_full, model, iss, min_inactive_days):
     comments = [
         c
         for c in iss.get("comments", {}).get("nodes", [])
-        if c.get("author") and not is_bot(c["author"].get("login"))
+        if has_human_author(c)
     ]
     all_text_events = [
         (c.get("createdAt") or "", c["author"]["login"], c.get("body") or "", "comment")

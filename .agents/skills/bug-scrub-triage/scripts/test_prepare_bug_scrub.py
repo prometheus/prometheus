@@ -529,6 +529,54 @@ class TestPrepareBugScrub(unittest.TestCase):
                 )
                 self.assertEqual(res["recommended_action"], expected)
 
+    def test_deleted_account_items_are_not_dropped_as_bots(self):
+        self.assertFalse(pbs.is_bot(None))
+        self.assertFalse(pbs.is_bot(""))
+        self.assertTrue(pbs.is_bot("dependabot[bot]"))
+        self.assertTrue(pbs.is_bot("prombot"))
+
+        page = {
+            "data": {
+                "repository": {
+                    "issues": {
+                        "totalCount": 3,
+                        "pageInfo": {"hasNextPage": False, "endCursor": "c3"},
+                        "nodes": [
+                            {"number": 10, "author": None},
+                            {"number": 11, "author": {"login": "dependabot[bot]"}},
+                            {"number": 12, "author": {"login": "alice"}},
+                        ],
+                    }
+                }
+            }
+        }
+        with mock.patch.object(pbs, "run_graphql", return_value=page):
+            _, nodes = pbs.fetch_graphql_connection(
+                "prometheus",
+                "prometheus",
+                pbs.ISSUE_GRAPHQL_QUERY,
+                "issues",
+                10,
+                "UPDATED_AT",
+                "ASC",
+                skip_draft_prs=False,
+            )
+        self.assertEqual([n["number"] for n in nodes], [10, 12])
+
+        ghost_pr = make_pr(
+            author=None,
+            comments=[{"author": None, "createdAt": "2026-09-02T00:00:00Z", "body": "deleted commenter"}],
+        )
+        res_pr = pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, ghost_pr, 7)
+        self.assertEqual(res_pr["author"], "ghost")
+        self.assertEqual(res_pr["recommended_action"], "COMMENT_ROUTE_REVIEWER_OR_SANITY_CHECK")
+
+        ghost_issue = make_issue(comments=[{"author": None, "createdAt": "2026-09-02T00:00:00Z", "body": "hi"}])
+        ghost_issue["author"] = None
+        res_iss = pbs.analyze_issue_node(self.now, "prometheus/prometheus", EMPTY_MODEL, ghost_issue, 7)
+        self.assertEqual(res_iss["author"], "ghost")
+        self.assertEqual(res_iss["recommended_action"], "NEEDS_ISSUE_TRIAGE")
+
 
 if __name__ == "__main__":
     unittest.main()
