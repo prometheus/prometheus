@@ -733,7 +733,7 @@ def fetch_graphql_connection(
     return total_count, nodes
 
 
-def analyze_pr_node(now, repo_full, model, pr, min_inactive_days):
+def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts=False):
     author = pr["author"]["login"] if pr.get("author") else "ghost"
     author_low = author.lower()
     files = [f["path"] for f in pr.get("files", {}).get("nodes", [])]
@@ -896,7 +896,7 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days):
     ping_targets = (current_owners or proposed_owners)[:2]
     ping_str = " ".join(f"@{o}" for o in ping_targets) if ping_targets else "@maintainers"
 
-    if pr["isDraft"]:
+    if pr["isDraft"] and not include_drafts:
         action = "SKIP_DRAFT"
         reason = "Draft PR; bug scrub skips drafts unless ready for review."
         draft_comment = None
@@ -987,6 +987,17 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days):
             f"Hello from the bug scrub!\n\n"
             f"@{author} please take a look at the failing CI checks.{dco_note} "
             f"Do you plan to continue working on this?"
+        )
+    elif pr["isDraft"]:
+        action = "COMMENT_PING_AUTHOR_DRAFT"
+        reason = (
+            f"Draft PR inactive for {inactive_days}d; check whether the author wants to mark it ready for review "
+            f"or continue working on it."
+        )
+        draft_comment = (
+            f"Hello from the bug scrub!\n\n"
+            f"@{author} this PR is still marked as a draft (bug scrub normally skips drafts). "
+            f"If it is ready for review, please mark it ready for review; otherwise do you plan to come back to this?"
         )
     elif non_author_reviews and latest_author_activity > latest_review_ts:
         rev_handle = latest_reviewer or (current_owners[0] if current_owners else None)
@@ -1443,7 +1454,11 @@ def main():
                 start_from=args.start_from,
             )
             for pr in raw_prs:
-                all_items.append(analyze_pr_node(now, repo_full, model, pr, args.min_inactive_days))
+                all_items.append(
+                    analyze_pr_node(
+                        now, repo_full, model, pr, args.min_inactive_days, include_drafts=args.include_drafts
+                    )
+                )
         if args.type in ("all", "issue"):
             _, raw_issues = fetch_graphql_connection(
                 owner,
