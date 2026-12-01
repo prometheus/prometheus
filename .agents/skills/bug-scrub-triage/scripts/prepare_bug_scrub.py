@@ -121,6 +121,12 @@ query($owner: String!, $name: String!, $limit: Int!, $after: String, $orderField
               statusCheckRollup {
                 state
               }
+              checkSuites(first: 20) {
+                nodes {
+                  conclusion
+                  app { slug }
+                }
+              }
             }
           }
         }
@@ -507,6 +513,25 @@ def check_hygiene(model, pr):
     return issues
 
 
+def ci_state_from_commit(commit):
+    """Return the CI state of a PR head commit.
+
+    GitHub Actions runs waiting for /workflow-approve appear as check suites
+    with conclusion ACTION_REQUIRED and are omitted from statusCheckRollup,
+    so check suites take precedence. A commit with no checks returns NO_CHECKS.
+    """
+    if not commit:
+        return "NO_CHECKS"
+    suites = (commit.get("checkSuites") or {}).get("nodes") or []
+    if any(
+        s.get("conclusion") == "ACTION_REQUIRED"
+        and (s.get("app") or {}).get("slug") == "github-actions"
+        for s in suites
+    ):
+        return "PENDING_APPROVAL"
+    return (commit.get("statusCheckRollup") or {}).get("state") or "NO_CHECKS"
+
+
 def has_author_ci_explanation(author_comments_after_commit):
     for _, body in author_comments_after_commit:
         if CI_TOPIC_RE.search(body) and CI_ISSUE_RE.search(body):
@@ -748,14 +773,9 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
     hygiene = check_hygiene(model, pr)
 
     commits = pr.get("commits", {}).get("nodes", [])
-    ci_state = "PENDING_APPROVAL"
-    commit_date = pr["updatedAt"]
-    if commits:
-        c = commits[-1]["commit"]
-        commit_date = c["committedDate"]
-        rollup = c.get("statusCheckRollup")
-        if rollup and rollup.get("state"):
-            ci_state = rollup["state"]
+    head_commit = commits[-1]["commit"] if commits else None
+    commit_date = head_commit["committedDate"] if head_commit else pr["updatedAt"]
+    ci_state = ci_state_from_commit(head_commit)
 
     reviews = [
         r
@@ -896,7 +916,8 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
     inactive_days = days_between(now, pr["updatedAt"])
     age_days = days_between(now, pr["createdAt"])
     ci_green = ci_state == "SUCCESS"
-    ci_explained = (not ci_green) and has_author_ci_explanation(author_comments_after_commit)
+    ci_failing = ci_state in ("FAILURE", "ERROR")
+    ci_explained = ci_failing and has_author_ci_explanation(author_comments_after_commit)
 
     # Determine Bug Scrub triage recommendation
     ping_targets = (current_owners or proposed_owners)[:2]
@@ -967,33 +988,38 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
                 f"Hello from the bug scrub!\n\n"
                 f"@{author} do you think you will come back to this to address the open review comments from @{last_u_actor}?"
             )
-    elif ci_state == "PENDING_APPROVAL" and pr.get("authorAssociation") in (
-        "FIRST_TIME_CONTRIBUTOR",
-        "FIRST_TIMER",
-        "NONE",
-    ):
+    elif ci_state == "PENDING_APPROVAL":
         touches_wf = any(p.startswith(".github/") or p.startswith("scripts/") or p == "Makefile" for p in files)
         action = "APPROVE_WORKFLOW_AND_ROUTE"
         reason = (
-            f"First-time contributor blocked on /workflow-approve (touches workflow/build: {touches_wf})."
+            f"Blocked on /workflow-approve (authorAssociation={pr.get('authorAssociation')}, "
+            f"touches workflow/build: {touches_wf})."
         )
         draft_comment = (
             f"Hello from the bug scrub!\n\n"
             f"Thank you for the contribution. {ping_str} would you be able to take a look?"
         )
-    elif not (ci_green or ci_explained):
+    elif (ci_failing and not ci_explained) or ("missing-dco" in hygiene and not ci_green):
         action = "COMMENT_PING_AUTHOR_CI"
-        reason = f"CI is {ci_state} with no author explanation comment after the latest commit."
-        dco_note = (
-            " Also please sign off your commits (`git commit -s`) to satisfy the DCO check."
-            if "missing-dco" in hygiene
-            else ""
-        )
-        draft_comment = (
-            f"Hello from the bug scrub!\n\n"
-            f"@{author} please take a look at the failing CI checks.{dco_note} "
-            f"Do you plan to continue working on this?"
-        )
+        if ci_failing:
+            reason = f"CI is {ci_state} with no author explanation comment after the latest commit."
+            dco_note = (
+                " Also please sign off your commits (`git commit -s`) to satisfy the DCO check."
+                if "missing-dco" in hygiene
+                else ""
+            )
+            draft_comment = (
+                f"Hello from the bug scrub!\n\n"
+                f"@{author} please take a look at the failing CI checks.{dco_note} "
+                f"Do you plan to continue working on this?"
+            )
+        else:
+            reason = f"Missing DCO sign-off on latest commit (CI is {ci_state})."
+            draft_comment = (
+                f"Hello from the bug scrub!\n\n"
+                f"@{author} please sign off your commits (`git commit -s`) to satisfy the DCO check. "
+                f"Do you plan to continue working on this?"
+            )
     elif pr["isDraft"]:
         action = "COMMENT_PING_AUTHOR_DRAFT"
         reason = (
@@ -1009,7 +1035,8 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days, include_drafts
         rev_handle = latest_reviewer or (current_owners[0] if current_owners else None)
         rev_mention = f"@{rev_handle}" if rev_handle else ping_str
         action = "COMMENT_FOLLOWUP_REVIEWER"
-        reason = f"Author @{author} updated the PR after @{rev_handle or 'reviewer'}'s last review; CI is green."
+        ci_note = "CI is green" if ci_green else f"CI is {ci_state}"
+        reason = f"Author @{author} updated the PR after @{rev_handle or 'reviewer'}'s last review; {ci_note}."
         draft_comment = (
             f"Hello from the bug scrub!\n\n"
             f"{rev_mention} friendly ping to take another look, @{author}'s latest updates have addressed the previous comments."
