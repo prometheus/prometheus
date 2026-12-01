@@ -577,6 +577,96 @@ class TestPrepareBugScrub(unittest.TestCase):
         self.assertEqual(res_iss["author"], "ghost")
         self.assertEqual(res_iss["recommended_action"], "NEEDS_ISSUE_TRIAGE")
 
+    def test_ci_state_from_commit_and_workflow_approval(self):
+        def suite(slug, conclusion):
+            return {"conclusion": conclusion, "app": {"slug": slug}}
+
+        cases = [
+            (
+                "green rollup",
+                {
+                    "statusCheckRollup": {"state": "SUCCESS"},
+                    "checkSuites": {"nodes": [suite("github-actions", "SUCCESS")]},
+                },
+                "SUCCESS",
+            ),
+            (
+                "actions awaiting approval behind green rollup",
+                {
+                    "statusCheckRollup": {"state": "SUCCESS"},
+                    "checkSuites": {
+                        "nodes": [
+                            suite("dco", "SUCCESS"),
+                            suite("github-actions", "ACTION_REQUIRED"),
+                        ]
+                    },
+                },
+                "PENDING_APPROVAL",
+            ),
+            (
+                "actions awaiting approval without rollup",
+                {
+                    "statusCheckRollup": None,
+                    "checkSuites": {"nodes": [suite("github-actions", "ACTION_REQUIRED")]},
+                },
+                "PENDING_APPROVAL",
+            ),
+            (
+                "missing DCO ACTION_REQUIRED is not an approval wait",
+                {
+                    "statusCheckRollup": {"state": "FAILURE"},
+                    "checkSuites": {"nodes": [suite("dco", "ACTION_REQUIRED")]},
+                },
+                "FAILURE",
+            ),
+            (
+                "running checks",
+                {
+                    "statusCheckRollup": {"state": "PENDING"},
+                    "checkSuites": {"nodes": [suite("github-actions", None)]},
+                },
+                "PENDING",
+            ),
+            (
+                "no checks at all",
+                {"statusCheckRollup": None, "checkSuites": {"nodes": []}},
+                "NO_CHECKS",
+            ),
+            (
+                "suite without app",
+                {
+                    "statusCheckRollup": {"state": "SUCCESS"},
+                    "checkSuites": {"nodes": [{"conclusion": "ACTION_REQUIRED", "app": None}]},
+                },
+                "SUCCESS",
+            ),
+            ("no head commit", None, "NO_CHECKS"),
+        ]
+        for name, commit, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(pbs.ci_state_from_commit(commit), expected)
+        self.assertIn("checkSuites", pbs.PR_GRAPHQL_QUERY)
+
+        # End-to-end PR classification checks.
+        pr_approval = make_pr(
+            rollup_state="SUCCESS",
+            check_suites=[suite("dco", "SUCCESS"), suite("github-actions", "ACTION_REQUIRED")],
+            author_association="FIRST_TIME_CONTRIBUTOR",
+        )
+        res_approval = pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr_approval, 7)
+        self.assertEqual(res_approval["ci_state"], "PENDING_APPROVAL")
+        self.assertEqual(res_approval["recommended_action"], "APPROVE_WORKFLOW_AND_ROUTE")
+
+        pr_no_checks = make_pr(rollup_state=None, check_suites=[])
+        res_no_checks = pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr_no_checks, 7)
+        self.assertEqual(res_no_checks["ci_state"], "NO_CHECKS")
+        self.assertEqual(res_no_checks["recommended_action"], "COMMENT_ROUTE_REVIEWER_OR_SANITY_CHECK")
+
+        pr_fail = make_pr(rollup_state="FAILURE", check_suites=[suite("github-actions", "FAILURE")])
+        res_fail = pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr_fail, 7)
+        self.assertEqual(res_fail["ci_state"], "FAILURE")
+        self.assertEqual(res_fail["recommended_action"], "COMMENT_PING_AUTHOR_CI")
+
 
 if __name__ == "__main__":
     unittest.main()
