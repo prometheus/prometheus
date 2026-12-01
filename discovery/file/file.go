@@ -347,6 +347,8 @@ func (d *Discovery) refresh(ctx context.Context, ch chan<- []*targetgroup.Group)
 	defer func() {
 		d.metrics.fileSDScanDuration.Observe(time.Since(t0).Seconds())
 	}()
+	d.watchFiles()
+
 	ref := map[string]int{}
 	for _, p := range d.listFiles() {
 		tgroups, err := d.readFile(p)
@@ -382,8 +384,6 @@ func (d *Discovery) refresh(ctx context.Context, ch chan<- []*targetgroup.Group)
 		}
 	}
 	d.lastRefresh = ref
-
-	d.watchFiles()
 }
 
 // readFile reads a JSON or YAML list of targets groups from the file, depending on its
