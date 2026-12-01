@@ -133,7 +133,7 @@ func TestDB_CostSamplingQueryable(t *testing.T) {
 					db.DisableCompactions()
 					opens, closes := 0, 0
 					want := errors.New("reader failure")
-					db.blockChunkQuerierFunc = func(b BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
+					newQuerier := func(b BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
 						opens++
 						if failure == "opening failure" && opens == 2 {
 							return nil, want
@@ -148,7 +148,7 @@ func TestDB_CostSamplingQueryable(t *testing.T) {
 						}
 						return costSamplingCloseQuerier{ChunkQuerier: q, closes: &closes, closeErr: closeErr}, nil
 					}
-					source, _ := db.CostSamplingQueryable()
+					source := costSamplingQueryable{db: db, newQuerier: newQuerier}
 					var q storage.LabelQuerier
 					var err error
 					if chunkQuery {
@@ -174,6 +174,55 @@ func TestDB_CostSamplingQueryable(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestDB_CostSamplingQueryableCustomChunkQuerier checks that sampling still opens
+// native readers when the DB uses a custom chunk querier, such as an
+// instrumentation wrapper, which hides the native reader type.
+func TestDB_CostSamplingQueryableCustomChunkQuerier(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	createBlock(t, dir, genSeries(1, 1, 0, 100))
+	customOpens := 0
+	opts := DefaultOptions()
+	opts.BlockChunkQuerierFunc = func(b BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
+		customOpens++
+		q, err := NewBlockChunkQuerier(b, mint, maxt)
+		if err != nil {
+			return nil, err
+		}
+		return wrappedChunkQuerier{ChunkQuerier: q}, nil
+	}
+	db := newTestDB(t, withDir(dir), withOpts(opts))
+	db.DisableCompactions()
+
+	source, supported := db.CostSamplingQueryable()
+	require.True(t, supported)
+	for _, chunkQuery := range []bool{false, true} {
+		t.Run(map[bool]string{false: "point", true: "chunk"}[chunkQuery], func(t *testing.T) {
+			var q storage.LabelQuerier
+			var err error
+			if chunkQuery {
+				q, err = source.ChunkQuerier(25, 90)
+			} else {
+				q, err = source.Querier(25, 90)
+			}
+			require.NoError(t, err)
+			require.NotNil(t, q)
+			require.NoError(t, q.Close())
+		})
+	}
+	require.Zero(t, customOpens, "cost sampling must open native readers")
+
+	// Ordinary queries keep using the custom chunk querier.
+	q, err := db.ChunkQuerier(25, 90)
+	require.NoError(t, err)
+	require.NoError(t, q.Close())
+	require.Equal(t, 1, customOpens)
+}
+
+type wrappedChunkQuerier struct {
+	storage.ChunkQuerier
 }
 
 type costSamplingCloseQuerier struct {
