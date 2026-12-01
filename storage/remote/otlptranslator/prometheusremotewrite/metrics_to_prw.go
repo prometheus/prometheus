@@ -84,8 +84,11 @@ type cachedScopeLabels struct {
 type PrometheusConverter struct {
 	everyN         everyNTimes
 	scratchBuilder labels.ScratchBuilder
-	builder        *labels.Builder
-	appender       storage.AppenderV2
+	// exemplarBuilder is separate from scratchBuilder so that, with dedupelabels, series
+	// labels don't share a symbol table with exemplar values such as trace IDs.
+	exemplarBuilder labels.ScratchBuilder
+	builder         *labels.Builder
+	appender        storage.AppenderV2
 	// sortedAttrs and labelOps are scratch space for createAttributes.
 	sortedAttrs []labels.Label
 	labelOps    []labelOp
@@ -175,6 +178,7 @@ func (c *PrometheusConverter) Reset(appender storage.AppenderV2) {
 	// Builders retain their input strings in backing arrays after Reset, so use
 	// fresh builders for every request.
 	c.scratchBuilder = labels.NewScratchBuilder(0)
+	c.exemplarBuilder = labels.NewScratchBuilder(0)
 	c.builder = labels.NewBuilder(labels.EmptyLabels())
 	if c.sanitizedLabels == nil {
 		c.sanitizedLabels = make(map[string]string, maxSanitizedLabels)

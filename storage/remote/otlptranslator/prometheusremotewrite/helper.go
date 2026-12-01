@@ -442,7 +442,7 @@ func (c *PrometheusConverter) getPromExemplars(ctx context.Context, exemplars pm
 			Ts:    ts,
 			HasTs: ts != 0,
 		}
-		c.scratchBuilder.Reset()
+		c.exemplarBuilder.Reset()
 		switch ex.ValueType() {
 		case pmetric.ExemplarValueTypeInt:
 			newExemplar.Value = float64(ex.IntValue())
@@ -457,13 +457,13 @@ func (c *PrometheusConverter) getPromExemplars(ctx context.Context, exemplars pm
 			hasTraceID = true
 			val := hex.EncodeToString(traceID[:])
 			exemplarRunes += utf8.RuneCountInString(traceIDKey) + utf8.RuneCountInString(val)
-			c.scratchBuilder.Add(traceIDKey, val)
+			c.exemplarBuilder.Add(traceIDKey, val)
 		}
 		if spanID := ex.SpanID(); !spanID.IsEmpty() {
 			hasSpanID = true
 			val := hex.EncodeToString(spanID[:])
 			exemplarRunes += utf8.RuneCountInString(spanIDKey) + utf8.RuneCountInString(val)
-			c.scratchBuilder.Add(spanIDKey, val)
+			c.exemplarBuilder.Add(spanIDKey, val)
 		}
 
 		attrs := ex.FilteredAttributes()
@@ -482,12 +482,12 @@ func (c *PrometheusConverter) getPromExemplars(ctx context.Context, exemplars pm
 				if isOverriddenByTraceContext(key, hasTraceID, hasSpanID) {
 					return true
 				}
-				c.scratchBuilder.Add(key, value.AsString())
+				c.exemplarBuilder.Add(key, value.AsString())
 				return true
 			})
 		}
-		c.scratchBuilder.Sort()
-		newExemplar.Labels = c.scratchBuilder.Labels()
+		c.exemplarBuilder.Sort()
+		newExemplar.Labels = c.exemplarBuilder.Labels()
 		outputExemplars = append(outputExemplars, newExemplar)
 	}
 

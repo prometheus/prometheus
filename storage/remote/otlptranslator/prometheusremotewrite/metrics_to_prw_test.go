@@ -97,6 +97,7 @@ func TestPrometheusConverter_Reset(t *testing.T) {
 		converter := NewPrometheusConverter(&noOpAppender{})
 		converter.everyN = everyNTimes{n: 128, i: 1, err: context.Canceled}
 		converter.scratchBuilder.Add("request_label", "request_value")
+		converter.exemplarBuilder.Add("request_label", "request_value")
 		converter.builder.Set("request_label", "request_value")
 		converter.seenTargetInfo = map[targetInfoKey]struct{}{{}: {}}
 		converter.resourceLabels = &cachedResourceLabels{jobLabel: "request_job"}
