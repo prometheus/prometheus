@@ -945,13 +945,22 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days):
     elif unanswered_events:
         last_u_ts, last_u_actor, last_u_kind, last_u_body = unanswered_events[-1]
         u_days = days_between(now, last_u_ts)
-        snippet = last_u_body.replace("\n", " ")[:120]
-        action = "COMMENT_PING_AUTHOR_FEEDBACK"
-        reason = f"Unanswered {last_u_kind} from @{last_u_actor} ({u_days}d ago): {snippet!r}"
-        draft_comment = (
-            f"Hello from the bug scrub!\n\n"
-            f"@{author} do you think you will come back to this to address the open review comments from @{last_u_actor}?"
-        )
+        author_inactive_days = days_between(now, latest_author_activity)
+        if min(u_days, author_inactive_days) < 14:
+            action = "SKIP_ACTIVE"
+            reason = (
+                f"Unanswered {last_u_kind} from @{last_u_actor} ({u_days}d ago); "
+                f"waiting until 14d of author inactivity before pinging."
+            )
+            draft_comment = None
+        else:
+            snippet = last_u_body.replace("\n", " ")[:120]
+            action = "COMMENT_PING_AUTHOR_FEEDBACK"
+            reason = f"Unanswered {last_u_kind} from @{last_u_actor} ({u_days}d ago): {snippet!r}"
+            draft_comment = (
+                f"Hello from the bug scrub!\n\n"
+                f"@{author} do you think you will come back to this to address the open review comments from @{last_u_actor}?"
+            )
     elif ci_state == "PENDING_APPROVAL" and pr.get("authorAssociation") in (
         "FIRST_TIME_CONTRIBUTOR",
         "FIRST_TIMER",
