@@ -37,37 +37,38 @@ func readHistogramChunkLayout(b *bstreamReader) (
 	schema int32, zeroThreshold float64,
 	positiveSpans, negativeSpans []histogram.Span,
 	customValues []float64,
+	numPBuckets, numNBuckets int,
 	err error,
 ) {
 	zeroThreshold, err = readZeroThreshold(b)
 	if err != nil {
-		return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, err
+		return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, numPBuckets, numNBuckets, err
 	}
 
 	v, err := readVarbitInt(b)
 	if err != nil {
-		return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, err
+		return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, numPBuckets, numNBuckets, err
 	}
 	schema = int32(v)
 
-	positiveSpans, err = readHistogramChunkLayoutSpans(b)
+	positiveSpans, numPBuckets, err = readHistogramChunkLayoutSpans(b)
 	if err != nil {
-		return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, err
+		return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, numPBuckets, numNBuckets, err
 	}
 
-	negativeSpans, err = readHistogramChunkLayoutSpans(b)
+	negativeSpans, numNBuckets, err = readHistogramChunkLayoutSpans(b)
 	if err != nil {
-		return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, err
+		return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, numPBuckets, numNBuckets, err
 	}
 
 	if histogram.IsCustomBucketsSchema(schema) {
 		customValues, err = readHistogramChunkLayoutCustomBounds(b)
 		if err != nil {
-			return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, err
+			return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, numPBuckets, numNBuckets, err
 		}
 	}
 
-	return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, err
+	return schema, zeroThreshold, positiveSpans, negativeSpans, customValues, numPBuckets, numNBuckets, err
 }
 
 func putHistogramChunkLayoutSpans(b *bstream, spans []histogram.Span) {
@@ -78,29 +79,34 @@ func putHistogramChunkLayoutSpans(b *bstream, spans []histogram.Span) {
 	}
 }
 
-func readHistogramChunkLayoutSpans(b *bstreamReader) ([]histogram.Span, error) {
+func readHistogramChunkLayoutSpans(b *bstreamReader) ([]histogram.Span, int, error) {
 	var spans []histogram.Span
+	var bucketCount uint64
 	num, err := readVarbitUint(b)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for i := 0; i < int(num); i++ {
 		length, err := readVarbitUint(b)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 
 		offset, err := readVarbitInt(b)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 
-		spans = append(spans, histogram.Span{
-			Length: uint32(length),
-			Offset: int32(offset),
-		})
+		span := histogram.Span{Length: uint32(length), Offset: int32(offset)}
+		// The previous count was at most MaxInt and the span length is a
+		// uint32, so the addition cannot overflow uint64.
+		bucketCount += uint64(span.Length)
+		if bucketCount > math.MaxInt {
+			return nil, 0, errors.New("histogram bucket count exceeds maximum int")
+		}
+		spans = append(spans, span)
 	}
-	return spans, nil
+	return spans, int(bucketCount), nil
 }
 
 func putHistogramChunkLayoutCustomBounds(b *bstream, customValues []float64) {
@@ -555,16 +561,12 @@ func adjustForInserts(spans []histogram.Span, inserts []Insert) (mergedSpans []h
 }
 
 // checkHistogramBucketCount checks that each bucket can occupy at least one bit
-// in the remaining chunk data before allocating bucket slices from span lengths.
-func checkHistogramBucketCount(b *bstreamReader, positiveSpans, negativeSpans []histogram.Span) error {
+// in the remaining chunk data before allocating bucket slices.
+func checkHistogramBucketCount(b *bstreamReader, numPBuckets, numNBuckets int) error {
 	remaining := uint64(len(b.stream)-b.streamOffset)*8 + uint64(b.valid)
-	for _, spans := range [][]histogram.Span{positiveSpans, negativeSpans} {
-		for _, span := range spans {
-			if uint64(span.Length) > remaining {
-				return errors.New("histogram bucket count exceeds remaining chunk bits")
-			}
-			remaining -= uint64(span.Length)
-		}
+	// Each count fits in an int, so their sum fits in a uint64.
+	if uint64(numPBuckets)+uint64(numNBuckets) > remaining {
+		return errors.New("histogram bucket count exceeds remaining chunk bits")
 	}
 	return nil
 }
