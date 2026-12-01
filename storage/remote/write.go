@@ -86,6 +86,8 @@ type WriteStorage struct {
 
 	// configApplied is set once the first ApplyConfig succeeds.
 	configApplied bool
+	// closed is set by Close.
+	closed bool
 
 	// newWriteClient creates the write client for each queue. Overridden in tests.
 	newWriteClient func(name string, cfg *ClientConfig) (WriteClient, error)
@@ -315,6 +317,12 @@ func (rws *WriteStorage) ApplyConfig(conf *config.Config) error {
 	rws.mtx.Lock()
 	defer rws.mtx.Unlock()
 
+	// A shutdown during the initial config load can close rws before ApplyConfig runs. By then
+	// the storage directory lock may be released, and new queues would never be stopped.
+	if rws.closed {
+		return nil
+	}
+
 	if err := validateRemoteWriteFeatures(conf.RemoteWriteConfigs, rws.enableTypeAndUnitLabels, rws.enableMetadataWALRecords, rws.enableSTStorage); err != nil {
 		return err
 	}
@@ -496,6 +504,7 @@ func (rws *WriteStorage) Close() error {
 
 	rws.mtx.Lock()
 	defer rws.mtx.Unlock()
+	rws.closed = true
 
 	// Write before stopping queues: a stopping queue rejects appends, and its
 	// watcher keeps reading past the segments it drops. An empty snapshot is still

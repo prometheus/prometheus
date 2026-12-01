@@ -707,6 +707,34 @@ func TestWriteStorageSavepointCloseRace(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestWriteStorageSavepointApplyConfigAfterClose verifies that an ApplyConfig that loses
+// the race with Close, as on shutdown during the initial config load, does nothing.
+func TestWriteStorageSavepointApplyConfigAfterClose(t *testing.T) {
+	cfg := testRemoteWriteConfigForHost("http://apply-after-close.com")
+	hash, err := toHash(cfg)
+	require.NoError(t, err)
+	want := savepoint{hash: {Segment: 3}}
+
+	for _, enableSavepoint := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enableSavepoint=%t", enableSavepoint), func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, want.Write(dir))
+
+			s := NewWriteStorage(nil, nil, dir, defaultFlushDeadline, nil, false, false, false, enableSavepoint)
+			require.NoError(t, s.Close())
+			require.NoError(t, s.ApplyConfig(&config.Config{
+				GlobalConfig:       config.DefaultGlobalConfig,
+				RemoteWriteConfigs: []*config.RemoteWriteConfig{cfg},
+			}))
+
+			require.Empty(t, s.queues, "no queue may start after Close")
+			loaded, err := loadSavepoint(dir)
+			require.NoError(t, err)
+			require.Equal(t, want, loaded, "savepoint file must not be touched after Close")
+		})
+	}
+}
+
 // TestWriteStorageSavepointCorruptedOnLoad verifies a corrupt savepoint file does
 // not crash startup and does not trigger replay; it falls back to no savepoint.
 func TestWriteStorageSavepointCorruptedOnLoad(t *testing.T) {
