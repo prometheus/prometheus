@@ -348,6 +348,25 @@ type LabelHints struct {
 	// LimitSmallest requires Limit and will select the lexically smallest N
 	// values of the full set.
 	LimitSmallest bool
+
+	// ValueFilter, if set, reports whether a label value can be part of the
+	// result. It is an optimization hint: a reader may call it to skip values
+	// before it does per-value postings work, or it may ignore it. The caller
+	// must still filter the values that the reader returns.
+	//
+	// Leave Limit at zero when ValueFilter is set. A reader that ignores
+	// ValueFilter applies Limit to the unfiltered values, so the caller can
+	// receive fewer matching values than exist.
+	ValueFilter func(value string) bool
+
+	// StartAfter, when non-empty, restricts label values to those lexically
+	// greater than StartAfter, and Limit and LimitSmallest then count only
+	// those values. The TSDB IndexReader implementations honour it, and
+	// tsdb.IndexReader requires an implementation that applies Limit to
+	// also apply StartAfter. Other readers, and label name reads, can ignore
+	// it and still apply Limit from the first value, so only set it when the
+	// reader is known to honour it.
+	StartAfter string
 }
 
 // AllowsEarlyStop reports whether a read may stop as soon as it holds Limit
@@ -356,16 +375,27 @@ func (h *LabelHints) AllowsEarlyStop() bool {
 	return h != nil && h.Limit > 0 && !h.LimitSmallest
 }
 
-// ApplyLimit reduces values to at most Limit entries. It keeps the lexically
-// smallest values when LimitSmallest is set, and otherwise the leading ones. A
-// nil receiver, and a Limit of zero or less, both leave values unchanged.
+// ApplyLimit drops the values at or before StartAfter, then reduces values to
+// at most Limit entries. It keeps the lexically smallest values when
+// LimitSmallest is set, and otherwise the leading ones. A nil receiver leaves
+// values unchanged, and so does an empty StartAfter with a Limit of zero or
+// less.
 //
 // The limited result set is returned, along with a bool which indicates if the result
 // has re-used the same input slice or if a newly allocated slice has been created.
 //
 // Do not mutate the returned slice if the returned allocated=false.
 func (h *LabelHints) ApplyLimit(values []string) (limited []string, allocated bool) {
-	if h == nil || h.Limit <= 0 || len(values) <= h.Limit {
+	if h == nil {
+		return values, false
+	}
+	if h.StartAfter != "" {
+		if h.Limit > 0 && h.LimitSmallest {
+			return smallestNValuesAfter(values, h.Limit, h.StartAfter), true
+		}
+		return valuesGreaterThan(values, h.StartAfter, h.Limit), true
+	}
+	if h.Limit <= 0 || len(values) <= h.Limit {
 		return values, false
 	}
 	if h.LimitSmallest {
@@ -389,6 +419,13 @@ type SearchHints struct {
 	// OrderBy selects the ordering of results. The zero value is
 	// OrderByValueAsc, which matches the natural index order.
 	OrderBy Ordering
+
+	// ResumeAfter, when non-empty, restricts results to the values that come
+	// after it in OrderBy order: greater values for OrderByValueAsc, smaller
+	// values for OrderByValueDesc. ResumeAfter itself is excluded. Limit
+	// counts only the values after ResumeAfter. It is ignored for
+	// OrderByScoreDesc. Every Searcher must apply it, see Searcher.
+	ResumeAfter string
 }
 
 // SearchResult represents a single search result with its relevance score.
@@ -407,6 +444,11 @@ type SearchResult struct {
 //
 // For a given Value and SearchHints.Filter, Score must be deterministic
 // and identical across Searcher implementations.
+// Implementations must stop on context cancellation and report the context error through Err.
+// Composites may convert errors from best-effort secondary storage into warnings.
+//
+// Every implementation must apply SearchHints.ResumeAfter, because the
+// search API pages with it and does not check the results again.
 type Searcher interface {
 	// SearchLabelNames returns an iterator over label names matching the search criteria.
 	// Results include relevance scores based on the Filter.
@@ -474,11 +516,16 @@ type Appender interface {
 	StartTimestampAppender
 }
 
-// GetRef is an extra interface on Appenders used by downstream projects
-// (e.g. Cortex) to avoid maintaining a parallel set of references.
+// GetRef is an extra interface on Appenders. Scraping uses it to keep the
+// labels the storage already holds instead of its own copy, and downstream
+// projects (e.g. Cortex) use it to avoid maintaining a parallel set of references.
+// Under -tags dedupelabels, storages that replace series labels on symbol table
+// rebuilds (such as tsdb.Head) are skipped unless the appender also implements
+// ImmutableGetRefLabels() bool returning true.
 type GetRef interface {
-	// GetRef returns a reference number that can be used to pass to AppenderV2.Append(),
-	// and a set of labels that will not cause another copy when passed to AppenderV2.Append().
+	// GetRef returns a reference number that can be used to pass to Appender.Append()
+	// or AppenderV2.Append(), and a set of labels that will not cause another copy
+	// when passed to Appender.Append() or AppenderV2.Append().
 	// 0 means the appender does not have a reference to this series.
 	// hash should be a hash of lset.
 	GetRef(lset labels.Labels, hash uint64) (SeriesRef, labels.Labels)

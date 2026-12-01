@@ -14,14 +14,12 @@
 package tsdb
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"log/slog"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -42,6 +40,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/tsdb/wlog"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 // TestBlockMetaCompaction_SetSelectedSeries verifies the round-trip behaviour of the
@@ -118,8 +117,6 @@ func TestBlockLogValue(t *testing.T) {
 		{name: "nil"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, slog.AnyValue(tc.block).Resolve().Any())
-
 			data, err := json.Marshal(map[string]*Block{"block": tc.block})
 			require.NoError(t, err)
 			if tc.want == nil {
@@ -128,48 +125,7 @@ func TestBlockLogValue(t *testing.T) {
 				require.JSONEq(t, "{\"block\":{}}", string(data))
 			}
 
-			for _, style := range []promslog.LogStyle{promslog.SlogStyle, promslog.GoKitStyle} {
-				for _, formatName := range []string{"json", "logfmt"} {
-					for _, placement := range []string{"direct", "with", "group", "with-group"} {
-						t.Run(string(style)+"/"+formatName+"/"+placement, func(t *testing.T) {
-							var output bytes.Buffer
-							format := promslog.NewFormat()
-							require.NoError(t, format.Set(formatName))
-							logger := promslog.New(&promslog.Config{Writer: &output, Format: format, Style: style})
-							switch placement {
-							case "direct":
-								logger.Info("test", "block", tc.block)
-							case "with":
-								logger.With("block", tc.block).Info("test")
-							case "group":
-								logger.Info("test", slog.Group("group", "block", tc.block))
-							case "with-group":
-								logger.WithGroup("group").With("block", tc.block).Info("test")
-							}
-
-							if formatName == "json" {
-								var entry map[string]any
-								require.NoError(t, json.Unmarshal(output.Bytes(), &entry))
-								if placement == "group" || placement == "with-group" {
-									entry = entry["group"].(map[string]any)
-								}
-								require.Contains(t, entry, "block")
-								require.Equal(t, tc.want, entry["block"])
-							} else {
-								key := "block"
-								if placement == "group" || placement == "with-group" {
-									key = "group.block"
-								}
-								want := "<nil>"
-								if tc.want != nil {
-									want = tc.want.(string)
-								}
-								require.Contains(t, output.String(), key+"="+want)
-							}
-						})
-					}
-				}
-			}
+			testutil.RequireLogValue(t, "block", tc.block, tc.want)
 		})
 	}
 }
@@ -567,6 +523,26 @@ func TestSearchLabelValuesIndexFormatV1(t *testing.T) {
 		got, err := ir.LabelValues(ctx, "bar", &storage.LabelHints{Limit: 5})
 		require.NoError(t, err)
 		require.Len(t, got, 5)
+	})
+
+	t.Run("index reader honours start after", func(t *testing.T) {
+		ir, err := block.Index()
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, ir.Close()) })
+
+		got, err := ir.LabelValues(ctx, "bar", &storage.LabelHints{StartAfter: "12", Limit: 5, LimitSmallest: true})
+		require.NoError(t, err)
+		require.Equal(t, []string{"13", "14", "15", "16", "17"}, got)
+
+		// The early stop path reads the map in random order. A limit of every
+		// value after "12" fails whenever the read keeps one of the five
+		// values up to "12".
+		got, err = ir.LabelValues(ctx, "bar", &storage.LabelHints{StartAfter: "12", Limit: 95})
+		require.NoError(t, err)
+		require.Len(t, got, 95)
+		for _, v := range got {
+			require.Greater(t, v, "12")
+		}
 	})
 
 	t.Run("search returns the smallest values", func(t *testing.T) {
