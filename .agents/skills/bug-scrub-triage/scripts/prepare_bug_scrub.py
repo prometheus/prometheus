@@ -211,13 +211,14 @@ query($owner: String!, $name: String!, $limit: Int!, $after: String, $orderField
 }
 """
 
+MENTION_RE = re.compile(r"(?:^|[\s/(\[])@([a-zA-Z0-9-]+)")
 BUG_SCRUB_RE = re.compile(r"\b(bug[\s-]+scrub|hello from (?:the )?scrub)\b", re.I)
 ABANDON_CHECK_RE = re.compile(
-    r"(come back to this|still working on|still interested|still needed|still required|can we close|can this be closed|plan to continue|are you coming back)",
+    r"(come back to this|return to this|still working on|still interested|still needed|still required|can we close|can this be closed|plan to continue|are you coming back)",
     re.I,
 )
 REVIEWER_PING_RE = re.compile(
-    r"(take a(?:nother)? look|continu(?:e|ing) the review|offered to (?:review|take a look)|will take a(?: closer)? look|would you be able to|could you (?:have|take) a look|friendly ping|kind ping|plz take a look|WDYT about @)",
+    r"(take a(?:nother)? look|another round of review|continu(?:e|ing) the review|offered to (?:review|take a look)|will take a(?: closer)? look|would you be able to|could you (?:have|take) a look|could you consider|ping(?:ing)?\s+@[a-zA-Z0-9-]+|friendly ping|kind ping|plz take a look|WDYT about @)",
     re.I,
 )
 VOLUNTEER_RE = re.compile(
@@ -514,18 +515,44 @@ def days_between(now, iso_str):
     return max(0, (now - dt).days)
 
 
+def _strip_scrub_greeting(body):
+    return re.sub(r"^\s*hello\b[^\n]*?\bbug[\s-]+scrub\b[!.,:;\s-]*", "", body, flags=re.I)
+
+
+def _addresses_author_at_line_start(body, author_low):
+    cleaned = _strip_scrub_greeting(body)
+    for line in cleaned.splitlines():
+        if re.match(rf"^@{re.escape(author_low)}(?!['’]s\b)\b", line.strip(), re.I):
+            return True
+    return False
+
+
 def is_reviewer_ping_only(body, author_low):
     if not body:
         return False
     if ABANDON_CHECK_RE.search(body):
         return False
-    if not REVIEWER_PING_RE.search(body):
+    if _addresses_author_at_line_start(body, author_low):
         return False
-    # Check if the comment directly addresses @author at the start of a line/sentence
-    for line in body.splitlines():
-        if re.match(rf"^\s*@{re.escape(author_low)}\b", line.strip(), re.I):
-            return False
-    return True
+    return bool(REVIEWER_PING_RE.search(body))
+
+
+def is_scrub_reviewer_ping(body, author_low):
+    """Return True if a bug-scrub comment puts the ball in a reviewer's court."""
+    if not body or ABANDON_CHECK_RE.search(body):
+        return False
+    if _addresses_author_at_line_start(body, author_low):
+        return False
+    if REVIEWER_PING_RE.search(body):
+        return True
+    mentions = [m.lower() for m in MENTION_RE.findall(body)]
+    non_author_mentions = [m for m in mentions if m != author_low]
+    if not non_author_mentions:
+        return False
+    # Ignore possessive references like "@author's question" when checking direct author pings.
+    cleaned = _strip_scrub_greeting(body)
+    author_direct = re.search(rf"(?:^|[\s/(\[])@{re.escape(author_low)}(?!['’]s\b)\b", cleaned, re.I)
+    return not author_direct or mentions[0] != author_low
 
 
 def extract_scrub_history(comments_and_reviews, author_low):
@@ -544,7 +571,7 @@ def extract_scrub_history(comments_and_reviews, author_low):
                     "kind": kind,
                     "body": body.strip(),
                     "asked_if_returning": bool(ABANDON_CHECK_RE.search(body)),
-                    "pinged_reviewer_only": is_reviewer_ping_only(body, author_low),
+                    "pinged_reviewer_only": is_scrub_reviewer_ping(body, author_low),
                 }
             )
     scrubs.sort(key=lambda x: x["timestamp"])
@@ -717,7 +744,8 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days):
         c_ts = c.get("createdAt") or ""
         c_body = (c.get("body") or "").strip()
         if c_login.lower() != author_low and c_ts > latest_author_activity:
-            if is_reviewer_ping_only(c_body, author_low):
+            # Bug-scrub check-ins are tracked via scrubs history, not as reviewer feedback.
+            if BUG_SCRUB_RE.search(c_body) or is_reviewer_ping_only(c_body, author_low):
                 continue
             unanswered_events.append((c_ts, c_login, "comment", c_body))
 
@@ -731,7 +759,7 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days):
         if r_state == "CHANGES_REQUESTED" and r_ts > latest_author_activity:
             unanswered_events.append((r_ts, r_login, "review:CHANGES_REQUESTED", r_body))
         elif r_state == "COMMENTED" and r_body and r_ts > latest_author_activity:
-            if is_reviewer_ping_only(r_body, author_low):
+            if BUG_SCRUB_RE.search(r_body) or is_reviewer_ping_only(r_body, author_low):
                 continue
             unanswered_events.append((r_ts, r_login, "review:COMMENTED", r_body))
 
@@ -790,7 +818,7 @@ def analyze_pr_node(now, repo_full, model, pr, min_inactive_days):
         and days_since_scrub is not None
         and days_since_scrub >= 21
         and not last_scrub.get("pinged_reviewer_only")
-        and (last_scrub["asked_if_returning"] or unanswered_events)
+        and (last_scrub["asked_if_returning"] or (unanswered_events and "stale" in labels))
     ):
         action = "CLOSE_ABANDONED_AFTER_SCRUB"
         reason = f"Scrubbed {days_since_scrub}d ago by @{last_scrub['author']} with no author response since."
