@@ -559,7 +559,7 @@ func TestFileUpdateDuringInitialRefresh(t *testing.T) {
 	d, err := NewDiscovery(conf, nil, metrics)
 	require.NoError(t, err)
 
-	// Read the channel directly instead of using runner.run, so refresh blocks while sending b.yml.
+	// Read ch directly so refresh blocks between files, letting us modify a.yml mid-refresh.
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan []*targetgroup.Group)
 	stopped := make(chan struct{})
@@ -572,16 +572,18 @@ func TestFileUpdateDuringInitialRefresh(t *testing.T) {
 		<-stopped
 	}()
 
-	// Update a.yml while the initial refresh is still blocked sending b.yml.
+	// Receive a.yml groups, refresh is now blocked trying to send b.yml.
 	runner.requireTargetGroups(validTg(sdFile), <-ch)
+	// Mutate a.yml while refresh is still blocked.
 	runner.copyFileTo("fixtures/valid2.yml", "a.yml")
+	// Drain b.yml's initial groups to unblock the first refresh.
 	<-ch
 
 	timeout := time.After(defaultWait)
 	for {
 		select {
 		case tgs := <-ch:
-			if len(tgs) == 3 && tgs[0].Source == fileSource(sdFile, 0) {
+			if len(tgs) == len(valid2Tg(sdFile)) && tgs[0].Source == fileSource(sdFile, 0) {
 				runner.requireTargetGroups(valid2Tg(sdFile), tgs)
 				return
 			}
