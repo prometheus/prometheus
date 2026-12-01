@@ -488,6 +488,47 @@ class TestPrepareBugScrub(unittest.TestCase):
                 res = pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr, 7)
                 self.assertEqual(res["recommended_action"], expected)
 
+    def test_include_drafts_triages_draft_prs(self):
+        cases = [
+            ("default skips drafts", make_pr(is_draft=True), False, "SKIP_DRAFT"),
+            ("include_drafts prompts author on stale clean draft", make_pr(is_draft=True), True, "COMMENT_PING_AUTHOR_DRAFT"),
+            (
+                "include_drafts still skips recently active draft",
+                make_pr(is_draft=True, updated_at="2026-11-14T00:00:00Z"),
+                True,
+                "SKIP_ACTIVE",
+            ),
+            (
+                "include_drafts flags conflicts on draft",
+                make_pr(is_draft=True, mergeable="CONFLICTING"),
+                True,
+                "COMMENT_PING_AUTHOR_CONFLICTS",
+            ),
+            (
+                "include_drafts closes draft abandoned after scrub",
+                make_pr(
+                    is_draft=True,
+                    commit_date="2026-08-01T00:00:00Z",
+                    updated_at="2026-10-01T00:00:00Z",
+                    comments=[
+                        {
+                            "author": {"login": "bboreham"},
+                            "createdAt": "2026-10-01T00:00:00Z",
+                            "body": "Hello from the bug scrub!\n\n@contrib do you plan to come back to this?",
+                        }
+                    ],
+                ),
+                True,
+                "CLOSE_ABANDONED_AFTER_SCRUB",
+            ),
+        ]
+        for name, pr, include_drafts, expected in cases:
+            with self.subTest(name):
+                res = pbs.analyze_pr_node(
+                    self.now, "prometheus/prometheus", EMPTY_MODEL, pr, 7, include_drafts=include_drafts
+                )
+                self.assertEqual(res["recommended_action"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()
