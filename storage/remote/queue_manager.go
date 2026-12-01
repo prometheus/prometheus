@@ -464,7 +464,6 @@ type WriteClient interface {
 // used by WAL Watcher.
 type QueueManager struct {
 	lastSendTimestamp            atomic.Int64
-	buildRequestLimitTimestamp   atomic.Int64
 	reshardDisableStartTimestamp atomic.Int64 // Time that reshard was disabled.
 	reshardDisableEndTimestamp   atomic.Int64 // Time that reshard is disabled until.
 
@@ -2220,7 +2219,6 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.TimeSeries, sampleCount, exemplarCount, histogramCount int, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
 	// Build the WriteRequest with no metadata.
 	req, highest, lowest, err := buildWriteRequest(s.qm.logger, samples, nil, pBuf, nil, buf, compr)
-	s.qm.buildRequestLimitTimestamp.Store(lowest)
 	if err != nil {
 		// Failing to build the write request is non-recoverable, since it will
 		// only error if marshaling the proto to bytes fails.
@@ -2255,10 +2253,9 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 	// parameters for sendSamplesWithBackoff/3.
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
-		lowest := s.qm.buildRequestLimitTimestamp.Load()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
 			// This will filter out old samples during retries.
-			req2, _, lowest, err := buildWriteRequest(
+			req2, _, newLowest, err := buildWriteRequest(
 				s.qm.logger,
 				samples,
 				nil,
@@ -2267,10 +2264,10 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 				buf,
 				compr,
 			)
-			s.qm.buildRequestLimitTimestamp.Store(lowest)
 			if err != nil {
 				return err
 			}
+			lowest = newLowest
 			req = req2
 		}
 
@@ -2325,7 +2322,6 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
 	// Build the WriteRequest with no metadata.
 	req, v2Req, highest, lowest, err := buildV2WriteRequest(s.qm.logger, samples, labels, pBuf, nil, buf, compr)
-	s.qm.buildRequestLimitTimestamp.Store(lowest)
 	if err != nil {
 		// Failing to build the write request is non-recoverable, since it will
 		// only error if marshaling the proto to bytes fails.
@@ -2361,10 +2357,9 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 	// parameters for sendSamplesWithBackoff/3.
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
-		lowest := s.qm.buildRequestLimitTimestamp.Load()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
 			// This will filter out old samples during retries.
-			req2, v2Req2, _, lowest, err := buildV2WriteRequest(
+			req2, v2Req2, _, newLowest, err := buildV2WriteRequest(
 				s.qm.logger,
 				samples,
 				labels,
@@ -2373,10 +2368,10 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 				buf,
 				compr,
 			)
-			s.qm.buildRequestLimitTimestamp.Store(lowest)
 			if err != nil {
 				return err
 			}
+			lowest = newLowest
 			req = req2
 			v2Req = v2Req2
 			samples = v2Req2.Timeseries
