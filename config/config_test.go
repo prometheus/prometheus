@@ -1868,7 +1868,6 @@ func TestYAMLRoundtrip(t *testing.T) {
 
 	for _, cfg := range append(want.ScrapeConfigs, got.ScrapeConfigs...) {
 		cfg.globalScrapeTimeout = 0
-		cfg.scrapeIntervalConfigured = false
 	}
 	require.Equal(t, want, got)
 }
@@ -3478,7 +3477,6 @@ func TestGetScrapeConfigs(t *testing.T) {
 			}
 			for _, cfg := range scfgs {
 				cfg.globalScrapeTimeout = 0
-				cfg.scrapeIntervalConfigured = false
 			}
 			require.Equal(t, tc.expectedResult, scfgs)
 		})

@@ -631,6 +631,7 @@ func TestInheritedGlobalScrapeTimeoutWithDiscoveredInterval(t *testing.T) {
 		targetInterval model.LabelValue
 		targetTimeout  model.LabelValue
 		wantTimeout    string
+		relabelTimeout bool
 	}{
 		{
 			name:           "global timeout applies to longer discovered interval",
@@ -659,6 +660,18 @@ func TestInheritedGlobalScrapeTimeoutWithDiscoveredInterval(t *testing.T) {
 			wantTimeout:    "40s",
 		},
 		{
+			name:           "relabeled timeout equal to job default takes precedence",
+			jobInterval:    "    scrape_interval: 40s\n",
+			targetInterval: "5m",
+			relabelTimeout: true,
+			wantTimeout:    "40s",
+		},
+		{
+			name:           "inherited job interval with shorter discovered interval",
+			targetInterval: "30s",
+			wantTimeout:    "30s",
+		},
+		{
 			name:           "explicit job timeout is preserved",
 			jobInterval:    "    scrape_interval: 40s\n",
 			jobTimeout:     "    scrape_timeout: 30s\n",
@@ -677,15 +690,19 @@ func TestInheritedGlobalScrapeTimeoutWithDiscoveredInterval(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			relabelConfig := ""
+			if tc.relabelTimeout {
+				relabelConfig = "    relabel_configs:\n      - target_label: __scrape_timeout__\n        replacement: 40s\n"
+			}
 			cfg := loadConfiguration(t, fmt.Sprintf(`
 global:
   scrape_interval: 1m
   scrape_timeout: 1m
 scrape_configs:
   - job_name: example
-%s%s    static_configs:
+%s%s%s    static_configs:
       - targets: ["target.example:9100"]
-`, tc.jobInterval, tc.jobTimeout))
+`, tc.jobInterval, tc.jobTimeout, relabelConfig))
 			sc := cfg.ScrapeConfigs[0]
 
 			if tc.name == "global timeout applies to longer discovered interval" {
