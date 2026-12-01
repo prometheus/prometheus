@@ -4722,6 +4722,7 @@ func TestPreprocessExpr(t *testing.T) {
 	t.Run("reject duration expressions evaluating to zero", func(t *testing.T) {
 		for _, input := range []string{
 			"foo[(1ms/4)]",
+			"foo[(1ms/4):1m]",
 			"foo[1m:(1ms/4)]",
 		} {
 			t.Run(input, func(t *testing.T) {
