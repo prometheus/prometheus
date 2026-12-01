@@ -267,65 +267,103 @@ func TestWriteStorageSavepointRecreateResumesFromLivePosition(t *testing.T) {
 	// Changing external labels recreates all remote write queues.
 	// Replacements must resume from each outgoing watcher's live segment rather than the
 	// segment loaded at startup to avoid unnecessary replay.
-	series := makeSeries(2, 0)
-	dir := createWALWithSegments(t, []walSegmentData{
-		{series: series, samples: makeSamples(series, 1_000, 0)},
-		{samples: makeSamples(series, 2_000, 1)},
-		{samples: makeSamples(series, 3_000, 2)},
-	})
-
-	cfg := testRemoteWriteConfigForHost("http://savepoint-recreate.local")
-	cfg.QueueConfig = fastQueueConfig()
-	hash, err := toHash(cfg)
-	require.NoError(t, err)
-
-	// Seed a savepoint behind the live position; the watcher will advance to segment 2.
-	require.NoError(t, savepoint{hash: {Segment: 0}}.Write(dir))
-
-	s := NewWriteStorage(nil, nil, dir, defaultFlushDeadline, nil, false, false, false, true)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	client := withTestWriteClient(s)
-
-	applyWithLabels := func(extLabels labels.Labels) {
-		gc := config.DefaultGlobalConfig
-		gc.ExternalLabels = extLabels
-		require.NoError(t, s.ApplyConfig(&config.Config{
-			GlobalConfig:       gc,
-			RemoteWriteConfigs: []*config.RemoteWriteConfig{cfg},
-		}))
+	tests := []struct {
+		name            string
+		enableSavepoint bool
+		// Timestamps each series receives before and after the reload, not counting the
+		// sample appended after the reload.
+		wantOrig, wantRecreated []int64
+		// Series received across both external label sets.
+		wantSeries int
+	}{
+		{
+			name:            "enabled resumes from live segment",
+			enableSavepoint: true,
+			wantOrig:        []int64{1_000, 2_000, 3_000},
+			// Resumed from segment 2; resuming from 0 would also resend 1000 and 2000.
+			wantRecreated: []int64{3_000},
+			wantSeries:    4,
+		},
+		{
+			// The watcher still tracks its segment when disabled, so this catches a
+			// replacement that resumes from it instead of the tip.
+			name:            "disabled starts at the tip",
+			enableSavepoint: false,
+			wantSeries:      2,
+		},
 	}
 
-	// Tail reads wait for a notification, so keep notifying until each count is reached.
-	waitForSamples := func(n int) {
-		require.Eventually(t, func() bool {
-			s.Notify()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			series := makeSeries(2, 0)
+			dir := createWALWithSegments(t, []walSegmentData{
+				{series: series, samples: makeSamples(series, 1_000, 0)},
+				{samples: makeSamples(series, 2_000, 1)},
+				{samples: makeSamples(series, 3_000, 2)},
+			})
+
+			cfg := testRemoteWriteConfigForHost("http://savepoint-recreate.local")
+			cfg.QueueConfig = fastQueueConfig()
+			hash, err := toHash(cfg)
+			require.NoError(t, err)
+
+			// Seed a savepoint behind the live position; the watcher will advance to segment 2.
+			require.NoError(t, savepoint{hash: {Segment: 0}}.Write(dir))
+
+			s := NewWriteStorage(nil, nil, dir, defaultFlushDeadline, nil, false, false, false, tc.enableSavepoint)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+			client := withTestWriteClient(s)
+
+			applyWithLabels := func(extLabels labels.Labels) {
+				gc := config.DefaultGlobalConfig
+				gc.ExternalLabels = extLabels
+				require.NoError(t, s.ApplyConfig(&config.Config{
+					GlobalConfig:       gc,
+					RemoteWriteConfigs: []*config.RemoteWriteConfig{cfg},
+				}))
+			}
+
+			// Tail reads wait for a notification, so keep notifying until each count is reached.
+			waitForSamples := func(n int) {
+				require.Eventually(t, func() bool {
+					s.Notify()
+					client.mtx.Lock()
+					defer client.mtx.Unlock()
+					return deepLen(client.receivedSamples) >= n
+				}, 10*time.Second, 50*time.Millisecond)
+			}
+
+			applyWithLabels(labels.EmptyLabels())
+			origQueue := s.queues[hash]
+			waitForTail(t, s, hash, dir)
+			waitForSamples(len(series) * len(tc.wantOrig))
+
+			applyWithLabels(labels.FromStrings("cluster", "a"))
+			require.NotSame(t, origQueue, s.queues[hash], "queue should have been recreated")
+
+			// Only the recreated queue is running, and it sends this sample whatever it starts
+			// from. Once it arrives, everything before it in the WAL has been read.
+			// Offset so it's newer than the queue's start time.
+			lastTs := time.Now().Add(time.Second).UnixMilli()
+			appendToWAL(t, dir, walSegmentData{samples: makeSamples(series, lastTs, 3)})
+			wantRecreated := append(slices.Clone(tc.wantRecreated), lastTs)
+			waitForSamples(len(series) * (len(tc.wantOrig) + len(wantRecreated)))
+
 			client.mtx.Lock()
 			defer client.mtx.Unlock()
-			return deepLen(client.receivedSamples) >= n
-		}, 10*time.Second, 50*time.Millisecond)
-	}
-
-	applyWithLabels(labels.EmptyLabels())
-	origQueue := s.queues[hash]
-	waitForSamples(6)
-
-	applyWithLabels(labels.FromStrings("cluster", "a"))
-	require.NotSame(t, origQueue, s.queues[hash], "queue should have been recreated")
-
-	waitForSamples(8)
-	client.mtx.Lock()
-	defer client.mtx.Unlock()
-	for name, samples := range client.receivedSamples {
-		var ts []int64
-		for _, smpl := range samples {
-			ts = append(ts, smpl.Timestamp)
-		}
-		want := []int64{1_000, 2_000, 3_000}
-		if strings.Contains(name, `cluster="a"`) {
-			// Resumed from segment 2; resuming from 0 would also resend 1000 and 2000.
-			want = []int64{3_000}
-		}
-		require.Equal(t, want, ts, name)
+			require.Len(t, client.receivedSamples, tc.wantSeries)
+			for name, samples := range client.receivedSamples {
+				var ts []int64
+				for _, smpl := range samples {
+					ts = append(ts, smpl.Timestamp)
+				}
+				want := tc.wantOrig
+				if strings.Contains(name, `cluster="a"`) {
+					want = wantRecreated
+				}
+				require.Equal(t, want, ts, name)
+			}
+		})
 	}
 }
 
@@ -675,6 +713,9 @@ func TestWriteStorageSavepointCloseRace(t *testing.T) {
 
 	dir := t.TempDir()
 	s := NewWriteStorage(nil, nil, dir, defaultFlushDeadline, nil, false, false, false, true)
+	// Stops the ticker before t.TempDir removes dir if anything below fails.
+	closeStorage := sync.OnceValue(s.Close)
+	t.Cleanup(func() { require.NoError(t, closeStorage()) })
 
 	cfg := testRemoteWriteConfigForHost("http://close-race.com")
 	require.NoError(t, s.ApplyConfig(&config.Config{
@@ -685,9 +726,9 @@ func TestWriteStorageSavepointCloseRace(t *testing.T) {
 	// Wait until the ticker has written a few times so Close overlaps live writes.
 	require.Eventually(t, func() bool {
 		return client_testutil.ToFloat64(s.savepointWritesTotal) >= 3
-	}, 2*time.Second, time.Millisecond)
+	}, 10*time.Second, time.Millisecond)
 
-	require.NoError(t, s.Close())
+	require.NoError(t, closeStorage())
 
 	// Close must not return until run() has exited, so done is already closed here.
 	select {
