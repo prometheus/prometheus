@@ -164,6 +164,7 @@ query($owner: String!, $name: String!, $limit: Int!, $after: String, $orderField
             __typename
             ... on CrossReferencedEvent {
               createdAt
+              willCloseTarget
               source {
                 __typename
                 ... on PullRequest {
@@ -175,6 +176,7 @@ query($owner: String!, $name: String!, $limit: Int!, $after: String, $orderField
                   updatedAt
                   mergedAt
                   author { login }
+                  repository { nameWithOwner }
                 }
                 ... on Issue {
                   number
@@ -197,6 +199,7 @@ query($owner: String!, $name: String!, $limit: Int!, $after: String, $orderField
                   updatedAt
                   mergedAt
                   author { login }
+                  repository { nameWithOwner }
                 }
               }
             }
@@ -945,27 +948,39 @@ def analyze_issue_node(now, repo_full, model, iss, min_inactive_days):
         if VOLUNTEER_RE.search(c_body) and c_login not in volunteers:
             volunteers.append(c_login)
 
-    # Extract linked PRs from timeline
+    # Extract same-repo linked PRs from timeline and track whether each link closes the issue.
     linked_prs_by_num = {}
     for item in iss.get("timelineItems", {}).get("nodes", []):
         if not item:
             continue
+        typename = item.get("__typename")
         src = item.get("source") or item.get("subject")
-        if src and src.get("__typename") == "PullRequest" and src.get("number"):
-            linked_prs_by_num[src["number"]] = {
-                "number": src["number"],
-                "title": src.get("title"),
-                "state": src.get("state"),
-                "isDraft": src.get("isDraft"),
-                "url": src.get("url"),
-                "updatedAt": src.get("updatedAt"),
-                "mergedAt": src.get("mergedAt"),
-                "author": (src.get("author") or {}).get("login"),
-            }
+        if not (src and src.get("__typename") == "PullRequest" and src.get("number")):
+            continue
+        src_repo = (src.get("repository") or {}).get("nameWithOwner") or ""
+        if src_repo and src_repo.lower() != repo_full.lower():
+            continue
+        closes_issue = (typename == "ConnectedEvent") or bool(item.get("willCloseTarget"))
+        prev = linked_prs_by_num.get(src["number"])
+        linked_prs_by_num[src["number"]] = {
+            "number": src["number"],
+            "title": src.get("title"),
+            "state": src.get("state"),
+            "isDraft": src.get("isDraft"),
+            "url": src.get("url"),
+            "updatedAt": src.get("updatedAt"),
+            "mergedAt": src.get("mergedAt"),
+            "author": (src.get("author") or {}).get("login"),
+            "repository": src_repo or repo_full,
+            "closes_issue": closes_issue or bool(prev and prev.get("closes_issue")),
+        }
     linked_prs = list(linked_prs_by_num.values())
-    open_prs = [p for p in linked_prs if p["state"] == "OPEN"]
-    merged_prs = [p for p in linked_prs if p["state"] == "MERGED"]
-    closed_prs = [p for p in linked_prs if p["state"] == "CLOSED"]
+    # Only PRs connected via ConnectedEvent or closing keywords (willCloseTarget) drive
+    # automated close/active/revive decisions; plain mentions remain visible in linked_prs.
+    closing_prs = [p for p in linked_prs if p.get("closes_issue")]
+    open_prs = [p for p in closing_prs if p["state"] == "OPEN"]
+    merged_prs = [p for p in closing_prs if p["state"] == "MERGED"]
+    closed_prs = [p for p in closing_prs if p["state"] == "CLOSED"]
 
     inactive_days = days_between(now, iss["updatedAt"])
     age_days = days_between(now, iss["createdAt"])
@@ -1151,7 +1166,10 @@ def render_markdown(repos, now, items, order_mode, min_inactive_days):
             else:
                 lines.append(f"- **Labels**: `{', '.join(x['labels']) or 'none'}` · **Assignees**: `{', '.join(x['assignees']) or 'none'}`")
                 if x["linked_prs"]:
-                    lp_str = ", ".join(f"[#{p['number']}]({p['url']}) ({p['state']})" for p in x["linked_prs"])
+                    lp_str = ", ".join(
+                        f"[#{p['number']}]({p['url']}) ({p['state']}{', closes' if p.get('closes_issue') else ''})"
+                        for p in x["linked_prs"]
+                    )
                     lines.append(f"- **Linked PRs**: {lp_str}")
             if x["last_scrub"]:
                 lines.append(
