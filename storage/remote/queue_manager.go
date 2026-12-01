@@ -1739,6 +1739,8 @@ func (s *shards) start(n int) {
 	defer s.mtx.Unlock()
 
 	s.qm.metrics.pendingSamples.Set(0)
+	s.qm.metrics.pendingExemplars.Set(0)
+	s.qm.metrics.pendingHistograms.Set(0)
 	s.qm.metrics.numShards.Set(float64(n))
 
 	newQueues := make([]*queue, n)
@@ -1792,6 +1794,21 @@ func (s *shards) stop() {
 	// Force an unclean shutdown.
 	s.hardShutdown()
 	<-s.done
+
+	// Account for all remaining enqueued items once after all shards have exited
+	// so multi-shard shutdowns do not subtract/count shared totals N times.
+	droppedSamples := int(s.enqueuedSamples.Swap(0))
+	droppedExemplars := int(s.enqueuedExemplars.Swap(0))
+	droppedHistograms := int(s.enqueuedHistograms.Swap(0))
+	s.qm.metrics.pendingSamples.Sub(float64(droppedSamples))
+	s.qm.metrics.pendingExemplars.Sub(float64(droppedExemplars))
+	s.qm.metrics.pendingHistograms.Sub(float64(droppedHistograms))
+	s.qm.metrics.failedSamplesTotal.Add(float64(droppedSamples))
+	s.qm.metrics.failedExemplarsTotal.Add(float64(droppedExemplars))
+	s.qm.metrics.failedHistogramsTotal.Add(float64(droppedHistograms))
+	s.samplesDroppedOnHardShutdown.Store(uint32(droppedSamples))
+	s.exemplarsDroppedOnHardShutdown.Store(uint32(droppedExemplars))
+	s.histogramsDroppedOnHardShutdown.Store(uint32(droppedHistograms))
 
 	// Log error for any dropped samples, exemplars, or histograms.
 	logDroppedError := func(t string, counter atomic.Uint32) {
@@ -2078,20 +2095,6 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 	for {
 		select {
 		case <-ctx.Done():
-			// In this case we drop all samples in the buffer and the queue.
-			// Remove them from pending and mark them as failed.
-			droppedSamples := int(s.enqueuedSamples.Load())
-			droppedExemplars := int(s.enqueuedExemplars.Load())
-			droppedHistograms := int(s.enqueuedHistograms.Load())
-			s.qm.metrics.pendingSamples.Sub(float64(droppedSamples))
-			s.qm.metrics.pendingExemplars.Sub(float64(droppedExemplars))
-			s.qm.metrics.pendingHistograms.Sub(float64(droppedHistograms))
-			s.qm.metrics.failedSamplesTotal.Add(float64(droppedSamples))
-			s.qm.metrics.failedExemplarsTotal.Add(float64(droppedExemplars))
-			s.qm.metrics.failedHistogramsTotal.Add(float64(droppedHistograms))
-			s.samplesDroppedOnHardShutdown.Add(uint32(droppedSamples))
-			s.exemplarsDroppedOnHardShutdown.Add(uint32(droppedExemplars))
-			s.histogramsDroppedOnHardShutdown.Add(uint32(droppedHistograms))
 			return
 
 		case batch, ok := <-batchQueue:
