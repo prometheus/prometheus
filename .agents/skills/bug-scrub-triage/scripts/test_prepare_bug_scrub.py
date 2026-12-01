@@ -164,6 +164,139 @@ class TestPrepareBugScrub(unittest.TestCase):
         self.assertIn("willCloseTarget", pbs.ISSUE_GRAPHQL_QUERY)
         self.assertIn("repository { nameWithOwner }", pbs.ISSUE_GRAPHQL_QUERY)
 
+    def test_close_abandoned_after_scrub_respects_reviewer_pings_and_status_notes(self):
+        cases = [
+            (
+                "scrub asked maintainer to answer author question (#17024)",
+                make_pr(
+                    author="pipiland2612",
+                    commit_date="2025-10-01T00:00:00Z",
+                    updated_at="2026-03-17T11:36:19Z",
+                    reviews=[
+                        {
+                            "author": {"login": "bwplotka"},
+                            "state": "COMMENTED",
+                            "submittedAt": "2025-10-24T09:23:21Z",
+                            "body": "Adding high level comments.",
+                        }
+                    ],
+                    comments=[
+                        {
+                            "author": {"login": "pipiland2612"},
+                            "createdAt": "2026-02-14T06:27:01Z",
+                            "body": "Hi @bwplotka, do you think we should continue?",
+                        },
+                        {
+                            "author": {"login": "beorn7"},
+                            "createdAt": "2026-03-17T11:36:19Z",
+                            "body": "Hello from the bug scrub!\n\n@bwplotka could you consider @pipiland2612's question and help them out?",
+                        },
+                    ],
+                ),
+                "COMMENT_FOLLOWUP_REVIEWER",
+            ),
+            (
+                "scrub pinged reviewer for another round of review (#17532)",
+                make_pr(
+                    author="itsjoeoui",
+                    commit_date="2025-11-30T04:00:00Z",
+                    updated_at="2026-02-10T11:29:44Z",
+                    comments=[
+                        {
+                            "author": {"login": "itsjoeoui"},
+                            "createdAt": "2026-01-13T20:50:36Z",
+                            "body": "@juliusv quick bump",
+                        },
+                        {
+                            "author": {"login": "krajorama"},
+                            "createdAt": "2026-02-10T11:29:44Z",
+                            "body": "Hello from the bug scrub!\n\nPinging @juliusv for another round of review please.",
+                        },
+                    ],
+                ),
+                "COMMENT_ROUTE_REVIEWER_OR_SANITY_CHECK",
+            ),
+            (
+                "scrub noted PR waiting on upstream proposal (#10529)",
+                make_pr(
+                    author="fpetkovski",
+                    commit_date="2025-09-10T07:00:00Z",
+                    updated_at="2026-05-12T11:43:22Z",
+                    comments=[
+                        {
+                            "author": {"login": "roidelapluie"},
+                            "createdAt": "2025-11-03T14:34:54Z",
+                            "body": "WDYT of https://github.com/prometheus/proposals/pull/67 ?",
+                        },
+                        {
+                            "author": {"login": "bboreham"},
+                            "createdAt": "2026-05-12T11:43:22Z",
+                            "body": "Hello from the bug-scrub!\n\nLooks like this is now waiting on a resolution of https://github.com/prometheus/proposals/pull/67",
+                        },
+                    ],
+                ),
+                "COMMENT_PING_AUTHOR_FEEDBACK",
+            ),
+            (
+                "scrub asked author if returning >= 21d ago closes PR",
+                make_pr(
+                    author="contrib",
+                    commit_date="2026-08-01T00:00:00Z",
+                    updated_at="2026-10-01T00:00:00Z",
+                    comments=[
+                        {
+                            "author": {"login": "bboreham"},
+                            "createdAt": "2026-10-01T00:00:00Z",
+                            "body": "Hello from the bug scrub!\n\n@contrib do you think you will come back to this?",
+                        },
+                    ],
+                ),
+                "CLOSE_ABANDONED_AFTER_SCRUB",
+            ),
+            (
+                "scrub pinged reviewer with non-standard phrasing mentioning only reviewer",
+                make_pr(
+                    author="contrib",
+                    commit_date="2026-08-01T00:00:00Z",
+                    updated_at="2026-10-01T00:00:00Z",
+                    comments=[
+                        {
+                            "author": {"login": "bboreham"},
+                            "createdAt": "2026-10-01T00:00:00Z",
+                            "body": "Hello from the bug scrub!\n\n@maint1 is this something we want?",
+                        },
+                    ],
+                ),
+                "COMMENT_ROUTE_REVIEWER_OR_SANITY_CHECK",
+            ),
+            (
+                "scrub with unanswered feedback and stale label closes PR",
+                make_pr(
+                    author="contrib",
+                    commit_date="2026-08-01T00:00:00Z",
+                    updated_at="2026-10-01T00:00:00Z",
+                    labels=["stale"],
+                    comments=[
+                        {
+                            "author": {"login": "maint1"},
+                            "createdAt": "2026-08-15T00:00:00Z",
+                            "body": "Please add unit tests for the error path.",
+                        },
+                        {
+                            "author": {"login": "bboreham"},
+                            "createdAt": "2026-10-01T00:00:00Z",
+                            "body": "Hello from the bug scrub!\n\n@contrib please address the feedback above.",
+                        },
+                    ],
+                ),
+                "CLOSE_ABANDONED_AFTER_SCRUB",
+            ),
+        ]
+        for name, pr, expected_action in cases:
+            with self.subTest(name):
+                res = pbs.analyze_pr_node(self.now, "prometheus/prometheus", EMPTY_MODEL, pr, 7)
+                self.assertEqual(res["recommended_action"], expected_action)
+
 
 if __name__ == "__main__":
     unittest.main()
