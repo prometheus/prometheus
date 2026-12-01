@@ -1224,6 +1224,10 @@ def analyze_issue_node(now, repo_full, model, iss, min_inactive_days):
     }
 
 
+def escape_md_cell(text):
+    return text.replace("|", "\\|")
+
+
 def render_markdown(repos, now, items, order_mode, min_inactive_days, start_from=None):
     now_str = now.strftime("%Y-%m-%d %H:%M UTC")
     prs = [x for x in items if x["item_type"] == "PR"]
@@ -1261,7 +1265,8 @@ def render_markdown(repos, now, items, order_mode, min_inactive_days, start_from
         lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
         for x in actionable:
             prefix = "PR" if x["item_type"] == "PR" else "Issue"
-            link = f"[{prefix} #{x['number']}]({x['url']}): {x['title'].replace('|', '\\|')}"
+            title_escaped = escape_md_cell(x["title"])
+            link = f"[{prefix} #{x['number']}]({x['url']}): {title_escaped}"
             age_col = f"{x['age_days']}d / {x['inactive_days']}d"
             if x["item_type"] == "PR":
                 owners = x["current_owners"] or [f"{o} (prop)" for o in x["proposed_owners"]]
@@ -1272,7 +1277,7 @@ def render_markdown(repos, now, items, order_mode, min_inactive_days, start_from
                 scrub_str = f"{x['scrub_count']}x (last {x['last_scrub']['timestamp'][:10]} by @{x['last_scrub']['author']})"
             else:
                 scrub_str = "never"
-            reason_short = x["reason"].replace("|", "\\|")
+            reason_short = escape_md_cell(x["reason"])
             lines.append(
                 f"| {link} | `{age_col}` | @{x['author']} | {owners_str} | {scrub_str} | `{x['recommended_action']}` | {reason_short} |"
             )
@@ -1320,8 +1325,10 @@ def render_markdown(repos, now, items, order_mode, min_inactive_days, start_from
         lines.append("| :--- | :--- | :--- | :--- |")
         for x in skips:
             prefix = "PR" if x["item_type"] == "PR" else "Issue"
+            title_escaped = escape_md_cell(x["title"])
+            reason_escaped = escape_md_cell(x["reason"])
             lines.append(
-                f"| [{prefix} #{x['number']}]({x['url']}): {x['title'].replace('|', '\\|')} | `{x['inactive_days']}d` ago | `{x['recommended_action']}` | {x['reason'].replace('|', '\\|')} |"
+                f"| [{prefix} #{x['number']}]({x['url']}): {title_escaped} | `{x['inactive_days']}d` ago | `{x['recommended_action']}` | {reason_escaped} |"
             )
         lines.append("")
         lines.append("</details>")
