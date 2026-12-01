@@ -2,11 +2,15 @@
 
 import { MantineProvider } from "@mantine/core";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import HistogramChart from "./HistogramChart";
 import classes from "./HistogramChart.module.css";
 
 describe.each(["linear", "exponential"])("HistogramChart (%s)", (scale) => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it.each([
     ["-0", "0", "5", "100%"],
     ["-0.001", "0.001", "5", "100%"],
@@ -40,6 +44,34 @@ describe.each(["linear", "exponential"])("HistogramChart (%s)", (scale) => {
       ).toHaveStyle({ left: "50%" });
     },
   );
+
+  it("renders all-negative buckets without logging", () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const html = renderToStaticMarkup(
+      <MantineProvider env="test">
+        <HistogramChart
+          histogram={{
+            count: "5",
+            sum: "-12",
+            buckets: [
+              [1, "-4", "-2", "3"],
+              [1, "-2", "-1", "2"],
+            ],
+          }}
+          index={0}
+          scale={scale}
+        />
+      </MantineProvider>,
+    );
+
+    const container = document.createElement("div");
+    container.innerHTML = html;
+    expect(container.querySelectorAll(`.${classes.histogramBucket}`)).toHaveLength(2);
+    expect(
+      container.querySelectorAll(`.${classes.histogramXTick}`)[1],
+    ).toHaveStyle({ left: "100%" });
+    expect(log).not.toHaveBeenCalled();
+  });
 
   it("preserves the layout of negative, zero, and positive buckets", () => {
     const html = renderToStaticMarkup(
