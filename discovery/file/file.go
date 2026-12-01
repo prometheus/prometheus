@@ -347,6 +347,8 @@ func (d *Discovery) refresh(ctx context.Context, ch chan<- []*targetgroup.Group)
 	defer func() {
 		d.metrics.fileSDScanDuration.Observe(time.Since(t0).Seconds())
 	}()
+
+	// Add watches before reading so that changes made during the refresh trigger another one.
 	d.watchFiles()
 
 	ref := map[string]int{}

@@ -559,6 +559,7 @@ func TestFileUpdateDuringInitialRefresh(t *testing.T) {
 	d, err := NewDiscovery(conf, nil, metrics)
 	require.NoError(t, err)
 
+	// Read the channel directly instead of using runner.run, so refresh blocks while sending b.yml.
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan []*targetgroup.Group)
 	stopped := make(chan struct{})
