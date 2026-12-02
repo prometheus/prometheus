@@ -842,13 +842,15 @@ func TestSearchMetricNames(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
-	t.Run("valid fuzz_alg", func(t *testing.T) {
-		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]": []string{"go_gc"},
-			"fuzz_alg": []string{"jarowinkler"},
+	for _, alg := range FuzzAlgorithms() {
+		t.Run("valid fuzz_alg "+alg, func(t *testing.T) {
+			rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+				"search[]": []string{"go_gc"},
+				"fuzz_alg": []string{alg},
+			})
+			require.Equal(t, http.StatusOK, rec.Code)
 		})
-		require.Equal(t, http.StatusOK, rec.Code)
-	})
+	}
 
 	for _, v := range []string{"0", "-1"} {
 		t.Run("batch_size "+v+" is rejected", func(t *testing.T) {
@@ -1214,6 +1216,7 @@ func TestMatchName(t *testing.T) {
 		name          string
 		search        string
 		fuzzThreshold int
+		fuzzAlg       string // Default "jarowinkler".
 		caseSensitive bool
 		wantMatched   bool
 		wantScore     float64
@@ -1254,15 +1257,58 @@ func TestMatchName(t *testing.T) {
 			name: "go_goroutines", search: "goroutine", fuzzThreshold: 100, caseSensitive: true,
 			wantMatched: true, wantScore: 0.325,
 		},
+		{
+			name: "go_goroutines", search: "go_gor", fuzzAlg: "substring_left", caseSensitive: true,
+			wantMatched: true, wantScore: 1.0,
+		},
+		{
+			// The same position score as jarowinkler, at any fuzz_threshold.
+			name: "go_goroutines", search: "goroutine", fuzzThreshold: 100, fuzzAlg: "substring_left", caseSensitive: true,
+			wantMatched: true, wantScore: 0.325,
+		},
+		{
+			// jarowinkler accepts this at threshold 80, but substring_left has no fuzzy match.
+			name: "go_goroutines", search: "go_goroutins", fuzzThreshold: 80, fuzzAlg: "substring_left", caseSensitive: true,
+			wantMatched: false,
+		},
+		{
+			name: "go_goroutines", search: "GO_GOR", fuzzAlg: "substring_left", caseSensitive: false,
+			wantMatched: true, wantScore: 1.0,
+		},
+		{
+			name: "go_goroutines", search: "goroutine", fuzzAlg: "substring", caseSensitive: true,
+			wantMatched: true, wantScore: 1.0,
+		},
+		{
+			name: "go_goroutines", search: "go_goroutins", fuzzThreshold: 80, fuzzAlg: "substring", caseSensitive: true,
+			wantMatched: false,
+		},
+		{
+			// A subsequence of the name that is not a substring.
+			name: "go_goroutines", search: "gortns", fuzzAlg: "substring", caseSensitive: true,
+			wantMatched: false,
+		},
+		{
+			name: "go_goroutines", search: "GOROUTINE", fuzzAlg: "substring", caseSensitive: true,
+			wantMatched: false,
+		},
+		{
+			name: "go_goroutines", search: "GOROUTINE", fuzzAlg: "substring", caseSensitive: false,
+			wantMatched: true, wantScore: 1.0,
+		},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name+"_"+tt.search, func(t *testing.T) {
+		fuzzAlg := tt.fuzzAlg
+		if fuzzAlg == "" {
+			fuzzAlg = "jarowinkler"
+		}
+		t.Run(fuzzAlg+"_"+tt.name+"_"+tt.search, func(t *testing.T) {
 			searches := []string{tt.search}
 			if tt.search == "" {
 				searches = nil
 			}
-			filter := buildSearchFilter(searches, tt.fuzzThreshold, "jarowinkler", tt.caseSensitive)
+			filter := buildSearchFilter(searches, tt.fuzzThreshold, fuzzAlg, tt.caseSensitive)
 
 			if tt.search == "" {
 				require.Nil(t, filter, "empty searches must yield a nil filter")
@@ -1981,6 +2027,29 @@ func TestSearchExpr(t *testing.T) {
 			wantScores: []float64{(1 + (1 - 0.9*6.0/14.0)) / 2, 1 - 0.9*3.0/3.0},
 		},
 		{
+			// substring_left ignores fuzz_threshold, so the scores match the row above.
+			name:       "substring_left scores by position",
+			path:       "/search/metric_names",
+			params:     url.Values{"search_expr": {"(go AND duration) OR goroutines"}, "fuzz_alg": {"substring_left"}, "fuzz_threshold": {"100"}, "sort_by": {"score"}, "include_score": {"true"}},
+			want:       []string{"go_gc_duration_seconds", "go_goroutines"},
+			ordered:    true,
+			wantScores: []float64{(1 + (1 - 0.9*6.0/14.0)) / 2, 1 - 0.9*3.0/3.0},
+		},
+		{
+			name:       "substring scores every match 1",
+			path:       "/search/metric_names",
+			params:     url.Values{"search_expr": {"(go AND duration) OR goroutines"}, "fuzz_alg": {"substring"}, "sort_by": {"score"}, "include_score": {"true"}},
+			want:       []string{"go_gc_duration_seconds", "go_goroutines"},
+			wantScores: []float64{1, 1},
+		},
+		{
+			// "grtn" is a subsequence of go_goroutines but not a substring.
+			name:   "substring positive term is not fuzzy",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"grtn AND NOT gc"}, "fuzz_alg": {"substring"}},
+			want:   []string{},
+		},
+		{
 			name:   "empty search_expr is absent",
 			path:   "/search/metric_names",
 			params: url.Values{"search_expr": {""}},
@@ -2081,6 +2150,10 @@ func TestSearchExpr(t *testing.T) {
 			{"fuzz_alg": {"jarowinkler"}, "fuzz_threshold": {"80"}},
 			{"fuzz_alg": {"subsequence"}, "case_sensitive": {"false"}},
 			{"fuzz_alg": {"jarowinkler"}, "fuzz_threshold": {"80"}, "case_sensitive": {"false"}},
+			{"fuzz_alg": {"substring"}},
+			{"fuzz_alg": {"substring"}, "case_sensitive": {"false"}},
+			{"fuzz_alg": {"substring_left"}},
+			{"fuzz_alg": {"substring_left"}, "fuzz_threshold": {"80"}, "case_sensitive": {"false"}},
 		} {
 			for _, term := range []string{"go", "gorutines", "GO_Thr"} {
 				t.Run(params.Encode()+" "+term, func(t *testing.T) {
@@ -2323,6 +2396,8 @@ func TestSearchCursorPagination(t *testing.T) {
 		{"metric names descending", "/search/metric_names", url.Values{"sort_by": {"alpha"}, "sort_dir": {"dsc"}}, metricNamesDesc},
 		{"metric names with search", "/search/metric_names", url.Values{"search[]": {"go_g"}, "fuzz_alg": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
 		{"metric names with search_expr", "/search/metric_names", url.Values{"search_expr": {"go AND NOT heap"}, "fuzz_alg": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_goroutines"}},
+		{"metric names with substring", "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {"substring"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names with substring_left", "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {"substring_left"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
 		{"label names", "/search/label_names", url.Values{}, []string{"__name__", "instance", "job"}},
 		{"label values one matcher set", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up"}}, []string{"localhost:9090", "localhost:9091"}},
 		{"label values merged matcher sets", "/search/label_values", url.Values{"label": {"job"}, "match[]": {"up", "go_goroutines"}}, []string{"node", "prometheus"}},
@@ -2393,6 +2468,13 @@ func TestSearchCursorPagination(t *testing.T) {
 		require.Equal(t, "go AND NOT heap", c.SearchExpr)
 		require.Empty(t, c.Search)
 	})
+
+	for _, alg := range []string{"substring", "substring_left"} {
+		t.Run("cursor keeps fuzz_alg "+alg, func(t *testing.T) {
+			_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {alg}, "limit": {"1"}})
+			require.Equal(t, alg, decodeTestCursor(t, trailer.NextCursor).FuzzAlg)
+		})
+	}
 
 	t.Run("cursor of label values keeps the label", func(t *testing.T) {
 		_, trailer := searchPage(t, api, "/search/label_values", url.Values{"label": {"job"}, "limit": {"1"}})
