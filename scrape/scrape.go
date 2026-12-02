@@ -1083,11 +1083,7 @@ func (t *scrapeAppendTimings) result() (parse, ingest time.Duration) {
 	if !t.enabled {
 		return 0, 0
 	}
-	parse = time.Since(t.start) - t.ingest
-	if parse < 0 {
-		parse = 0
-	}
-	return parse, t.ingest
+	return max(0, time.Since(t.start)-t.ingest), t.ingest
 }
 
 // scrapeCache tracks mappings of exposed metric strings to label sets and
