@@ -362,20 +362,39 @@ func (it *xorIterator) Next() ValueType {
 
 	var d byte
 	// read delta-of-delta
-	for range 4 {
-		d <<= 1
-		bit, err := it.br.readBitFast()
-		if err != nil {
-			bit, err = it.br.readBit()
+	if it.br.valid >= 4 {
+		// Read the up to 4 bits long prefix with one look at the buffer.
+		top4 := uint8(it.br.buffer>>(it.br.valid-4)) & 0xf
+		switch {
+		case top4 < 0b1000:
+			d = 0b0
+			it.br.valid--
+		case top4 < 0b1100:
+			d = 0b10
+			it.br.valid -= 2
+		case top4 < 0b1110:
+			d = 0b110
+			it.br.valid -= 3
+		default:
+			d = top4
+			it.br.valid -= 4
 		}
-		if err != nil {
-			it.err = err
-			return ValNone
+	} else {
+		for range 4 {
+			d <<= 1
+			bit, err := it.br.readBitFast()
+			if err != nil {
+				bit, err = it.br.readBit()
+			}
+			if err != nil {
+				it.err = err
+				return ValNone
+			}
+			if bit == zero {
+				break
+			}
+			d |= 1
 		}
-		if bit == zero {
-			break
-		}
-		d |= 1
 	}
 	var sz uint8
 	var dod int64
