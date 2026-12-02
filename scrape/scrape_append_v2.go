@@ -147,6 +147,7 @@ func (sl *scrapeLoopAppenderV2) append(b []byte, contentType string, ts time.Tim
 		origMFNameHandle unique.Handle[string]
 		lastSetMFName    unique.Handle[string]
 		lastSetMeta      unique.Handle[metadata.Metadata]
+		untrackedSeries  map[uint64]struct{}
 	)
 
 	// Metadata relabeling also sanitizes reserved labels when there are no rules.
@@ -376,6 +377,7 @@ loop:
 				if seriesCached {
 					if ce.lset.Hash() == lset.Hash() && labels.Equal(ce.lset, lset) {
 						ref = ce.ref
+						lset = ce.lset
 						sl.cache.setSeriesMeta(metHash, origMetaHandle, sampleMetaHandle, origMFNameHandle, sampleMFNameHandle)
 					} else {
 						sl.cache.deleteSeries(metHash, seriesAlreadyScraped)
@@ -426,9 +428,12 @@ loop:
 						}
 						stType = lastMetaMD.Type
 					}
-					st, val, h, fh, skipAppend, stCache = sl.checkAndSynthesizeStartTime(st, lset, ce.st, yoloString(lastMFName), stType, val, h, fh, t)
+					st, val, h, fh, skipAppend, stCache, err = sl.checkAndSynthesizeStartTime(st, lset, ce.st, yoloString(lastMFName), stType, val, h, fh, t)
 				} else {
-					st, val, h, fh, skipAppend, stCache = sl.checkAndSynthesizeStartTime(st, lset, ce.st, sampleMFName, sampleMeta.Type, val, h, fh, t)
+					st, val, h, fh, skipAppend, stCache, err = sl.checkAndSynthesizeStartTime(st, lset, ce.st, sampleMFName, sampleMeta.Type, val, h, fh, t)
+				}
+				if err != nil {
+					goto appendError
 				}
 				appOpts.RejectOutOfOrder = true
 			}
@@ -506,6 +511,7 @@ loop:
 				ref = 0
 			}
 		}
+	appendError:
 		sampleAdded, err = sl.checkAddError(met, exemplars, err, &sampleLimitErr, &bucketLimitErr, &appErrs)
 		if err != nil {
 			if !errors.Is(err, storage.ErrNotFound) {
@@ -518,6 +524,7 @@ loop:
 		// But we only do this for series that were appended to TSDB without errors.
 		// If a series was new, but we didn't append it due to sample_limit or other errors then we don't need
 		// it in the scrape cache because we don't need to emit StaleNaNs for it when it disappears.
+		hadSynthesisState := seriesCached && ce.st != nil
 		hasCE := seriesCached
 		if !seriesCached {
 			if sampleAdded {
@@ -551,8 +558,18 @@ loop:
 		// - Or we explicitly track staleness for timestamps (sl.trackTimestampsStaleness).
 		// - Or we are synthesizing start times (stCache != nil), so we can clear stCache if it goes stale.
 		shouldTrackStaleness := parsedTimestamp == nil || sl.trackTimestampsStaleness || stCache != nil
-		if hasCE && ce.ref != 0 && shouldTrackStaleness && sampleAdded {
-			sl.cache.trackStaleness(metHash)
+		if hasCE && ce.ref != 0 && sampleAdded {
+			if shouldTrackStaleness {
+				sl.cache.trackStaleness(metHash)
+				delete(untrackedSeries, metHash)
+			} else if hadSynthesisState {
+				// Keep previous-scrape tracking intact until parsing and stale
+				// marker appends succeed, in case this scrape is rolled back.
+				if untrackedSeries == nil {
+					untrackedSeries = make(map[uint64]struct{})
+				}
+				untrackedSeries[metHash] = struct{}{}
+			}
 		}
 
 		// Increment added even if there's an error so we correctly report the
@@ -588,7 +605,17 @@ loop:
 		sl.l.Warn("Error on ingesting out-of-order exemplars", "num_dropped", appErrs.numExemplarOutOfOrder)
 	}
 	if err == nil {
+		// These live samples need no future staleness tracking, but must not
+		// be considered absent while comparing this scrape to the previous one.
+		seriesCur := sl.cache.seriesCur
+		for h := range untrackedSeries {
+			sl.cache.trackStaleness(h)
+		}
 		err = sl.updateStaleMarkersV2(app, defTime)
+		sl.cache.seriesCur = seriesCur
+		if err == nil {
+			sl.cache.untrackStaleness(untrackedSeries)
+		}
 	}
 	return total, added, seriesAdded, err
 }
@@ -629,7 +656,7 @@ func (sl *scrapeLoopAppenderV2) addReportSample(s reportSample, t int64, v float
 	}
 }
 
-func (*scrapeLoop) checkAndSynthesizeStartTime(
+func (sl *scrapeLoop) checkAndSynthesizeStartTime(
 	st int64,
 	lset labels.Labels,
 	prevST *stCache,
@@ -639,40 +666,115 @@ func (*scrapeLoop) checkAndSynthesizeStartTime(
 	h *histogram.Histogram,
 	fh *histogram.FloatHistogram,
 	t int64,
-) (int64, float64, *histogram.Histogram, *histogram.FloatHistogram, bool, *stCache) {
+) (int64, float64, *histogram.Histogram, *histogram.FloatHistogram, bool, *stCache, error) {
 	var skipAppend bool
 	c := prevST
 
-	// TODO(https://github.com/prometheus/prometheus/issues/1790): Move isSeriesPartOfFamily inside parsers.
-	if c == nil {
-		var mName string
-		switch sampleType {
-		case model.MetricTypeCounter, model.MetricTypeHistogram:
-			mName = lset.Get(model.MetricNameLabel)
-		case model.MetricTypeSummary:
-			mName = lset.Get(model.MetricNameLabel)
-			if !strings.HasSuffix(mName, "_count") && !strings.HasSuffix(mName, "_sum") {
-				return st, val, h, fh, skipAppend, c
+	var kind synthesisKind
+	switch sampleType {
+	case model.MetricTypeCounter, model.MetricTypeSummary:
+		if h != nil || fh != nil {
+			return st, val, h, fh, skipAppend, nil, nil
+		}
+		kind = synthesisCounter
+		if sampleType == model.MetricTypeSummary {
+			kind = synthesisSummary
+		}
+	case model.MetricTypeHistogram:
+		switch {
+		case fh != nil:
+			kind = synthesisFloatHistogram
+			if histogram.IsCustomBucketsSchema(fh.Schema) {
+				kind = synthesisCustomFloatHistogram
+			}
+		case h != nil:
+			kind = synthesisIntHistogram
+			if histogram.IsCustomBucketsSchema(h.Schema) {
+				kind = synthesisCustomIntHistogram
 			}
 		default:
-			return st, val, h, fh, skipAppend, c
+			kind = synthesisClassicHistogram
+		}
+	default:
+		return st, val, h, fh, skipAppend, nil, nil
+	}
+
+	compatible := c != nil && (c.kind == kind ||
+		(c.kind == synthesisIntHistogram && kind == synthesisFloatHistogram) ||
+		(c.kind == synthesisCustomIntHistogram && kind == synthesisCustomFloatHistogram))
+	if !compatible || c.family != sampleMFName {
+		// Eligibility can change even when the series name and labels stay the same.
+		// TODO(https://github.com/prometheus/prometheus/issues/1790): Move isSeriesPartOfFamily inside parsers.
+		mName := lset.Get(model.MetricNameLabel)
+		if sampleType == model.MetricTypeSummary && !strings.HasSuffix(mName, "_count") && !strings.HasSuffix(mName, "_sum") {
+			return st, val, h, fh, skipAppend, nil, nil
 		}
 		if !isSeriesPartOfFamilyStr(mName, sampleMFName, sampleType) {
-			return st, val, h, fh, skipAppend, c
+			return st, val, h, fh, skipAppend, nil, nil
 		}
-		c = &stCache{}
+		if !compatible {
+			c = &stCache{kind: kind}
+		}
+		// A different eligible family spelling does not change the anchor.
+		c.family = mName[:len(sampleMFName)]
+	}
+
+	var normalizationErr error
+	normalize := func() bool {
+		// Preserve reset detection on valid input at its original resolution.
+		// For invalid input, try exactly the normalization storage would apply
+		// before deciding whether it can initialize or promote an anchor.
+		var schema int32
+		if h != nil {
+			schema = h.Schema
+		} else {
+			schema = fh.Schema
+		}
+		if sl.maxSchema < histogram.ExponentialSchemaMax {
+			normalizationErr = reduceHistogramResolution(h, fh, sl.maxSchema)
+			if normalizationErr != nil {
+				return false
+			}
+		}
+		if sl.bucketLimit > 0 {
+			normalizationErr = limitHistogramBuckets(h, fh, sl.bucketLimit)
+			if normalizationErr != nil {
+				return false
+			}
+		}
+		if h != nil {
+			return h.Schema != schema
+		}
+		return fh.Schema != schema
 	}
 
 	switch {
 	case fh != nil:
-		fh, st, skipAppend = c.synthesizeFloatHistogram(fh, t)
+		fh, st, skipAppend = c.synthesizeFloatHistogram(fh, t, normalize)
 	case h != nil:
-		h, st, skipAppend = c.synthesizeHistogram(h, t)
+		h, st, skipAppend = c.synthesizeHistogram(h, t, normalize)
 	default:
 		val, st, skipAppend = c.synthesizeFloat(val, t)
 	}
 
-	return st, val, h, fh, skipAppend, c
+	if skipAppend && prevST != nil && !compatible {
+		// Treat an incompatible kind like a reset, rather than silently
+		// retaining a sample that the appender might reject. The new kind's
+		// first sample is appended unchanged and still goes through all
+		// timestamp, histogram and storage checks before the cache is updated.
+		c.st = t
+		if t > math.MinInt64 {
+			c.st--
+		}
+		if c.f != nil {
+			c.f.starting = 0
+		} else {
+			c.h.starting = nil
+		}
+		st, skipAppend = c.st, false
+	}
+
+	return st, val, h, fh, skipAppend, c, normalizationErr
 }
 
 // metricFamilyName computes the post-relabel metric family name from the pre-relabel

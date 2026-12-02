@@ -32,10 +32,27 @@ import (
 // See https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/metricstarttimeprocessor.
 // TODO(ridwanmsharif): Make this a struct usable by a go interface (see https://github.com/prometheus/prometheus/pull/18279#discussion_r3032221849).
 type stCache struct {
-	f  *floatSynthesis
-	h  *histogramSynthesis
-	st int64
+	f      *floatSynthesis
+	h      *histogramSynthesis
+	st     int64
+	family string // Prefix of the immutable cached series name, not parser memory.
+	kind   synthesisKind
 }
+
+// synthesisKind distinguishes metric semantics and representations that cannot
+// safely reuse an anchor. Integer anchors can be promoted to float histograms,
+// but float anchors must not be truncated back to integers.
+type synthesisKind uint8
+
+const (
+	synthesisCounter synthesisKind = iota
+	synthesisSummary
+	synthesisClassicHistogram
+	synthesisIntHistogram
+	synthesisFloatHistogram
+	synthesisCustomIntHistogram
+	synthesisCustomFloatHistogram
+)
 
 type floatSynthesis struct {
 	prev     float64
@@ -53,17 +70,13 @@ type histogramSynthesis struct {
 // synthesizeFloat updates the synthesis cache for a float and returns the adjusted value, synthesized start time, and whether to skip append (for first sample).
 func (c *stCache) synthesizeFloat(v float64, t int64) (float64, int64, bool) {
 	if c.f == nil {
-		c.f = &floatSynthesis{}
-	}
-	n := c.f
-
-	if c.st == 0 {
-		// First sample.
-		n.prev = v
-		n.starting = v
+		// First sample. Use the state, not the timestamp, to distinguish an
+		// uninitialized anchor from a valid reference at the Unix epoch.
+		c.f = &floatSynthesis{prev: v, starting: v}
 		c.st = t
 		return v, c.st, true
 	}
+	n := c.f
 
 	if v < n.prev {
 		// Reset detected.
@@ -80,23 +93,28 @@ func (c *stCache) synthesizeFloat(v float64, t int64) (float64, int64, bool) {
 }
 
 // synthesizeHistogram updates the synthesis state for a classic/native Integer Histogram and returns the adjusted histogram, synthesized start time, and whether to skip append (for first sample).
-func (c *stCache) synthesizeHistogram(h *histogram.Histogram, t int64) (*histogram.Histogram, int64, bool) {
+func (c *stCache) synthesizeHistogram(h *histogram.Histogram, t int64, normalize ...func() bool) (*histogram.Histogram, int64, bool) {
 	if c.h == nil {
 		c.h = &histogramSynthesis{}
 	}
 	n := c.h
 
 	if err := h.Validate(); err != nil {
-		// An invalid histogram must not become the anchor or the previous
-		// sample, as later samples are compared with and subtracted from them.
-		// Return it unchanged, so that it is handled as it would be without
-		// start timestamp synthesis, and rejected when it is appended.
-		return h, c.st, false
+		// Appender normalization can make an otherwise invalid sample acceptable.
+		// Only try it after validation fails: limiting before subtraction
+		// would reject valid samples whose adjusted buckets are compacted away.
+		if len(normalize) == 0 || !normalize[0]() || h.Validate() != nil {
+			// An invalid histogram must not become the anchor or the previous
+			// sample, as later samples are compared with and subtracted from them.
+			// Return it unchanged, so that it is handled as it would be without
+			// start timestamp synthesis, and rejected when it is appended.
+			return h, c.st, false
+		}
 	}
 
 	currFloat := h.ToFloat(nil)
 
-	if c.st == 0 {
+	if n.prev == nil {
 		// First sample.
 		n.prev = currFloat.Copy()
 		n.starting = n.prev
@@ -180,21 +198,34 @@ func (c *stCache) synthesizeHistogram(h *histogram.Histogram, t int64) (*histogr
 }
 
 // synthesizeFloatHistogram updates the synthesis state for a FloatHistogram and returns the adjusted histogram, synthesized start time, and whether to skip append (for first sample).
-func (c *stCache) synthesizeFloatHistogram(fh *histogram.FloatHistogram, t int64) (*histogram.FloatHistogram, int64, bool) {
+func (c *stCache) synthesizeFloatHistogram(fh *histogram.FloatHistogram, t int64, normalize ...func() bool) (*histogram.FloatHistogram, int64, bool) {
 	if c.h == nil {
 		c.h = &histogramSynthesis{}
 	}
 	n := c.h
 
 	if err := fh.Validate(); err != nil {
-		// An invalid histogram must not become the anchor or the previous
-		// sample, as later samples are compared with and subtracted from them.
-		// Return it unchanged, so that it is handled as it would be without
-		// start timestamp synthesis, and rejected when it is appended.
-		return fh, c.st, false
+		// Appender normalization can make an otherwise invalid sample acceptable.
+		// Only try it after validation fails: limiting before subtraction
+		// would reject valid samples whose adjusted buckets are compacted away.
+		if len(normalize) == 0 || !normalize[0]() || fh.Validate() != nil {
+			// An invalid histogram must not become the anchor or the previous
+			// sample, as later samples are compared with and subtracted from them.
+			// Return it unchanged, so that it is handled as it would be without
+			// start timestamp synthesis, and rejected when it is appended.
+			return fh, c.st, false
+		}
 	}
 
-	if c.st == 0 {
+	// Promote only after validation: c may still be the cached integer anchor.
+	switch c.kind {
+	case synthesisIntHistogram:
+		c.kind = synthesisFloatHistogram
+	case synthesisCustomIntHistogram:
+		c.kind = synthesisCustomFloatHistogram
+	}
+
+	if n.prev == nil {
 		// First sample.
 		n.prev = fh.Copy()
 		n.starting = n.prev
