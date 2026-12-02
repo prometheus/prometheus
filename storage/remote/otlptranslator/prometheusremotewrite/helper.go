@@ -215,15 +215,22 @@ func (c *PrometheusConverter) addLabelOps(settings Settings, logOnOverwrite bool
 // applyLabelOps applies c.labelOps and adds the resulting labels to c.scratchBuilder, sorted
 // by name. A label with an empty value is the same as a missing label.
 func (c *PrometheusConverter) applyLabelOps() {
-	// A stable sort keeps the operations on the same label in the order in which they apply.
-	slices.SortStableFunc(c.labelOps, func(a, b labelOp) int { return strings.Compare(a.name, b.name) })
+	// Sort the positions of the operations instead of the operations: the sort moves elements
+	// a lot, and a uint32 is cheaper to move than a labelOp. A stable sort keeps the
+	// operations on the same label in the order in which they apply.
+	ops := c.labelOps
+	c.labelOrder = c.labelOrder[:0]
+	for i := range ops {
+		c.labelOrder = append(c.labelOrder, uint32(i))
+	}
+	slices.SortStableFunc(c.labelOrder, func(a, b uint32) int { return strings.Compare(ops[a].name, ops[b].name) })
 
 	c.scratchBuilder.Reset()
-	for i := 0; i < len(c.labelOps); {
-		name := c.labelOps[i].name
+	for i := 0; i < len(c.labelOrder); {
+		name := ops[c.labelOrder[i]].name
 		value := ""
-		for ; i < len(c.labelOps) && c.labelOps[i].name == name; i++ {
-			op := c.labelOps[i]
+		for ; i < len(c.labelOrder) && ops[c.labelOrder[i]].name == name; i++ {
+			op := ops[c.labelOrder[i]]
 			switch op.kind {
 			case labelOpJoin:
 				if value != "" {

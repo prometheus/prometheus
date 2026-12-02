@@ -89,9 +89,10 @@ type PrometheusConverter struct {
 	exemplarBuilder labels.ScratchBuilder
 	builder         *labels.Builder
 	appender        storage.AppenderV2
-	// sortedAttrs and labelOps are scratch space for createAttributes.
+	// sortedAttrs, labelOps and labelOrder are scratch space for createAttributes.
 	sortedAttrs []labels.Label
 	labelOps    []labelOp
+	labelOrder  []uint32
 	// seenTargetInfo tracks target_info samples within a batch to prevent duplicates.
 	seenTargetInfo map[targetInfoKey]struct{}
 
