@@ -126,3 +126,33 @@ func TestRefreshUpdateSetName(t *testing.T) {
 	require.Equal(t, 0.0, testutil.ToFloat64(metrics.Instantiate("test", "old").Failures))
 	require.Equal(t, 1.0, testutil.ToFloat64(metrics.Instantiate("test", "new").Failures))
 }
+
+func TestNonPositiveIntervalDoesNotPanic(t *testing.T) {
+	for _, interval := range []time.Duration{0, -time.Second} {
+		t.Run(interval.String(), func(t *testing.T) {
+			metrics := discovery.NewRefreshMetrics(prometheus.NewRegistry())
+			require.NoError(t, metrics.Register())
+			defer metrics.Unregister()
+
+			refreshed := 0
+			d := NewDiscovery(
+				Options{
+					Mech:     "test",
+					SetName:  "nonpositive",
+					Interval: interval,
+					RefreshF: func(context.Context) ([]*targetgroup.Group, error) {
+						refreshed++
+						return nil, nil
+					},
+					MetricsInstantiator: metrics,
+				},
+			)
+			ch := make(chan []*targetgroup.Group, 1)
+			require.NotPanics(t, func() {
+				d.Run(t.Context(), ch)
+			})
+			require.Equal(t, 1, refreshed)
+			require.Empty(t, <-ch)
+		})
+	}
+}
