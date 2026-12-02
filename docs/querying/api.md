@@ -821,7 +821,8 @@ resolved `start` and `end`, so it is only valid for that search and on the same
 endpoint. The pages do not come from one snapshot of the data. The cursor keeps
 the resolved `start` and `end` of the first page. The in-memory head still
 returns every value it holds when its data overlaps that range. A value that
-appears after a page and sorts after its last result can be on a later page. A
+appears after a page and sorts after its last result in the order of the
+search can be on a later page. A
 value that appears after a page and sorts before its last result is not on a
 later page. With `sort_by=score`, the results sort by score, highest first,
 and then by name or value, so the cursor resumes after the score and the value

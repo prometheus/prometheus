@@ -780,8 +780,8 @@ func (s *searchResultStreamer[T]) nextBatch() ([]T, error) {
 	return batch, nil
 }
 
-// streamSearchResults streams rs to w. A non-nil cursor is the search to
-// resume in next_cursor when the limit truncates the results.
+// streamSearchResults streams rs to w. cursor is the search to resume in
+// next_cursor when the limit truncates the results.
 func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWriter, rs storage.SearchResultSet, sp searchParams, cursor *searchCursor, toResult func(storage.SearchResult) T) {
 	defer func() { _ = rs.Close() }()
 
@@ -886,7 +886,7 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 		trailerWarnings = nil
 	}
 	trailer := searchTrailer{Status: "success", HasMore: streamer.hasMore, Returned: streamer.emitted, Warnings: trailerWarnings}
-	if streamer.hasMore && cursor != nil {
+	if streamer.hasMore {
 		next, err := encodeSearchCursor(*cursor, streamer.lastValue, streamer.lastScore)
 		if err != nil {
 			trailer.Warnings = append(trailer.Warnings, err.Error())

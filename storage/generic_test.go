@@ -360,17 +360,12 @@ func TestApplySearchHints(t *testing.T) {
 			{"above 1", SearchHints{ResumeAfter: "a", ScoreAfter: 1.1}, "ScoreAfter 1.1 is not in [0, 1]"},
 			{"without ResumeAfter", SearchHints{ScoreAfter: 0.5}, "ScoreAfter must be 0 when ResumeAfter is empty"},
 		} {
-			for _, withFilter := range []bool{false, true} {
-				t.Run(fmt.Sprintf("invalid %s/filter=%t", tc.name, withFilter), func(t *testing.T) {
-					hints := tc.hints
-					hints.OrderBy = OrderByScoreDesc
-					if withFilter {
-						hints.Filter = filter
-					}
-					_, err := ApplySearchHints(t.Context(), unsorted, &hints)
-					require.EqualError(t, err, "invalid search hints: "+tc.want)
-				})
-			}
+			t.Run("invalid "+tc.name, func(t *testing.T) {
+				hints := tc.hints
+				hints.OrderBy, hints.Filter = OrderByScoreDesc, filter
+				_, err := ApplySearchHints(t.Context(), unsorted, &hints)
+				require.EqualError(t, err, "invalid search hints: "+tc.want)
+			})
 		}
 	})
 

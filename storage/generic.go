@@ -285,8 +285,9 @@ func ApplySearchHints(ctx context.Context, values []string, hints *SearchHints) 
 				hints = &h
 			}
 		}
+	} else {
+		values = valuesAfter(values, hints.ResumeAfter, hints.OrderBy)
 	}
-	values = valuesAfter(values, hints.ResumeAfter, hints.OrderBy)
 	if hints.Filter == nil {
 		return applySearchHintsNoFilter(ctx, values, hints)
 	}

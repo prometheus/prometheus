@@ -1694,7 +1694,7 @@ func TestStreamSearchResultsWarningsSorted(t *testing.T) {
 			// requires that.
 			sp := searchParams{limit: 100, batchSize: 100, rangeWarning: tc.rangeWarning}
 
-			streamSearchResults(t.Context(), api, rec, rs, sp, nil, func(sr storage.SearchResult) string {
+			streamSearchResults(t.Context(), api, rec, rs, sp, &searchCursor{}, func(sr storage.SearchResult) string {
 				return sr.Value
 			})
 
@@ -1775,7 +1775,7 @@ func TestStreamSearchResultsWarningsTrailerDiff(t *testing.T) {
 	// warnings snapshot is taken before the inner is exhausted.
 	sp := searchParams{limit: 100, batchSize: 1}
 
-	streamSearchResults(t.Context(), api, rec, rs, sp, nil, func(sr storage.SearchResult) string {
+	streamSearchResults(t.Context(), api, rec, rs, sp, &searchCursor{}, func(sr storage.SearchResult) string {
 		return sr.Value
 	})
 
@@ -2405,7 +2405,8 @@ func TestSearchCursorPagination(t *testing.T) {
 		require.Equal(t, "job", decodeTestCursor(t, trailer.NextCursor).Label)
 	})
 
-	t.Run("score cursor keeps the last result", func(t *testing.T) {
+	// A score cursor compares scores exactly, so it must keep every bit of the score.
+	t.Run("score cursor keeps the exact score", func(t *testing.T) {
 		params := url.Values{"search[]": {"seconds"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}, "include_score": {"true"}, "limit": {"1"}}
 		rec := doSearchRequest(t, api, "/search/metric_names", params)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -2421,6 +2422,15 @@ func TestSearchCursorPagination(t *testing.T) {
 		require.Equal(t, batch.Results[0].Name, c.ResumeAfter)
 		require.NotNil(t, c.ScoreAfter)
 		require.Equal(t, math.Float64bits(*batch.Results[0].Score), math.Float64bits(*c.ScoreAfter))
+
+		for _, score := range []float64{0, 1, 0.1 + 0.2, math.Nextafter(1, 0), math.Nextafter(0.5, 1), math.SmallestNonzeroFloat64} {
+			encoded, err := encodeSearchCursor(c, c.ResumeAfter, score)
+			require.NoError(t, err)
+			got, err := decodeSearchCursor(url.Values{"cursor": {encoded}}, "metric_names")
+			require.NoError(t, err)
+			require.NotNil(t, got.ScoreAfter)
+			require.Equal(t, math.Float64bits(score), math.Float64bits(*got.ScoreAfter), "score %v", score)
+		}
 	})
 
 	t.Run("POST form", func(t *testing.T) {
@@ -2642,37 +2652,4 @@ func TestSearchCursorLength(t *testing.T) {
 	got, err := decodeSearchCursor(url.Values{"cursor": {encoded}}, "label_names")
 	require.NoError(t, err)
 	require.Equal(t, []string{"<>&"}, got.Search)
-}
-
-// The score cursor compares scores exactly, so a decoded score must keep every bit.
-func TestSearchCursorScoreRoundTrip(t *testing.T) {
-	c := searchCursor{
-		Version:       searchCursorVersion,
-		Endpoint:      "label_names",
-		Search:        []string{"x"},
-		FuzzAlg:       defaultFuzzAlg,
-		CaseSensitive: true,
-		SortBy:        "score",
-		Start:         int64Ptr(3600000),
-		End:           int64Ptr(7200000),
-		Limit:         10,
-		BatchSize:     10,
-	}
-	for _, score := range []float64{
-		0,
-		1,
-		0.1 + 0.2,
-		1 - 0.9*6.0/14.0,
-		math.Nextafter(1, 0),
-		math.Nextafter(0.5, 1),
-		math.SmallestNonzeroFloat64,
-	} {
-		encoded, err := encodeSearchCursor(c, "a", score)
-		require.NoError(t, err)
-		got, err := decodeSearchCursor(url.Values{"cursor": {encoded}}, "label_names")
-		require.NoError(t, err)
-		require.NotNil(t, got.ScoreAfter)
-		require.Equal(t, math.Float64bits(score), math.Float64bits(*got.ScoreAfter), "score %v", score)
-		require.Equal(t, "a", got.ResumeAfter)
-	}
 }

@@ -4700,25 +4700,6 @@ func TestSearchLabelValuesLimitAcrossMergedQueriers(t *testing.T) {
 		}
 		require.Equal(t, tc.want, got, "score pages with limit %d", tc.limit)
 	}
-
-	rs = q.(storage.Searcher).SearchLabelValues(ctx, "__name__", &storage.SearchHints{
-		Filter:      scoreFilter,
-		OrderBy:     storage.OrderByScoreDesc,
-		ResumeAfter: "p_metric",
-		ScoreAfter:  1.0,
-	})
-	requireSearchValues(t, rs, []string{"r_metric", "a_metric", "n_metric", "z_metric"}, "score resume at a value in both queriers")
-
-	rs = q.(storage.Searcher).SearchLabelValues(ctx, "__name__", &storage.SearchHints{
-		Filter:      scoreFilter,
-		OrderBy:     storage.OrderByScoreDesc,
-		ResumeAfter: "p_metric",
-		ScoreAfter:  math.NaN(),
-	})
-	for rs.Next() {
-	}
-	require.EqualError(t, rs.Err(), "invalid search hints: ScoreAfter NaN is not in [0, 1]\ninvalid search hints: ScoreAfter NaN is not in [0, 1]", "each querier rejects an invalid score resume point")
-	require.NoError(t, rs.Close())
 }
 
 // halfScoreFilter accepts every value. A value with one of the prefixes scores

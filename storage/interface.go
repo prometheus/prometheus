@@ -457,8 +457,7 @@ type SearchResult struct {
 //
 // Every implementation must apply SearchHints.ResumeAfter and, for
 // OrderByScoreDesc, SearchHints.ScoreAfter, because the search API pages with
-// them and does not check the results again. A score resume point compares
-// scores exactly, so it relies on identical scores.
+// them and does not check the results again.
 type Searcher interface {
 	// SearchLabelNames returns an iterator over label names matching the search criteria.
 	// Results include relevance scores based on the Filter.
