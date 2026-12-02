@@ -503,6 +503,7 @@ func getChainSampleIterator(it chunkenc.Iterator, length int) *chainSampleIterat
 		csi.iterators = csi.iterators[:length]
 	}
 	csi.h = nil
+	csi.curr = nil
 	csi.lastT = math.MinInt64
 	return csi
 }
