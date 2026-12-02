@@ -850,8 +850,12 @@ Common URL query parameters:
   expression syntax below.
 - `fuzz_threshold=<number>`: Fuzzy threshold from 0 to 100. Optional. A value
   of 0 is the lowest fuzzy threshold.
-- `fuzz_alg=<subsequence | jarowinkler>`: Matching algorithm. Optional. Default
-  is `subsequence`.
+- `fuzz_alg=<subsequence | jarowinkler | substring | substring_left>`: Matching
+  algorithm. Optional. Default is `subsequence`. `substring` and
+  `substring_left` accept only values that contain the search term, and they
+  ignore `fuzz_threshold`. With `substring`, every match scores 1. With
+  `substring_left`, a prefix match scores 1, and a match further from the start
+  scores less, down to 0.1.
 - `case_sensitive=<bool>`: Toggle case-sensitive matching. Optional.
 - `sort_by=<string>`: Sort mode. Supported values depend on the endpoint.
 - `sort_dir=<asc | dsc>`: Sort direction. Optional. Only valid with

@@ -15,6 +15,8 @@
     "search": false,
     "search_fuzz_alg_jarowinkler": true,
     "search_fuzz_alg_subsequence": true,
+    "search_fuzz_alg_substring": true,
+    "search_fuzz_alg_substring_left": true,
     "time_range_labels": true,
     "time_range_series": true
   },

@@ -111,7 +111,7 @@ var (
 // used by validation, feature registration, and API documentation. It is kept
 // unexported so it cannot be mutated by external packages; use FuzzAlgorithms()
 // to obtain a defensive copy.
-var fuzzAlgorithms = []string{defaultFuzzAlg, "jarowinkler"}
+var fuzzAlgorithms = []string{defaultFuzzAlg, "jarowinkler", "substring", "substring_left"}
 
 // FuzzAlgorithms returns the canonical list of supported fuzzy matching
 // algorithms. The returned slice is a copy and may be modified safely.
@@ -125,7 +125,7 @@ type searchParams struct {
 	searches      []string
 	searchExpr    searchexpr.Expr // Nil when search_expr is absent or empty.
 	fuzzThreshold int             // 0-100, default 0 (lowest fuzzy threshold).
-	fuzzAlg       string          // "subsequence" (default) or "jarowinkler".
+	fuzzAlg       string          // "subsequence" (default), "jarowinkler", "substring" or "substring_left".
 	caseSensitive bool            // Default true.
 	sortBy        string
 	sortDir       string // "asc" (default) or "dsc".
@@ -973,8 +973,13 @@ func buildSearchExprFilter(expr searchexpr.Expr, fuzzThreshold int, fuzzAlg stri
 // already be lowercased for a case-insensitive search.
 func newSearchTermFilter(term string, fuzzThreshold int, fuzzAlg string) storage.Filter {
 	threshold := float64(fuzzThreshold) / 100.0
-	if fuzzAlg == "subsequence" {
+	switch fuzzAlg {
+	case "subsequence":
 		return NewSubsequenceFilter(term, threshold)
+	case "substring":
+		return &containsFilter{query: term}
+	case "substring_left":
+		return NewSubstringFilter(term)
 	}
 	// Jaro-Winkler: substring OR Jaro-Winkler fuzzy.
 	var fuzzyFilter *FuzzyFilter
@@ -1003,8 +1008,12 @@ func wrapSearchFilter(filter storage.Filter, fuzzThreshold int, fuzzAlg string, 
 // by buildSearchFilter or buildSearchExprFilter will exercise a non-trivial
 // scoring path that justifies memoization across blocks.
 func filterChainHasExpensiveScoring(fuzzThreshold int, fuzzAlg string) bool {
-	if fuzzAlg == "subsequence" {
+	switch fuzzAlg {
+	case "subsequence":
 		return true
+	case "substring", "substring_left":
+		// These ignore fuzzThreshold and build no fuzzy matcher.
+		return false
 	}
 	// Jaro-Winkler is only constructed when fuzzThreshold > 0; below that the
 	// chain is substring-only and memoization is not worth its overhead.
