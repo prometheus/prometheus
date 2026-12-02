@@ -132,28 +132,79 @@ func TestScrapePoolDNSRefresh(t *testing.T) {
 	client := &http.Client{Transport: &closeCountingTransport{closed: &closeCount}}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	sp := &scrapePool{
-		ctx:                context.Background(),
-		cancel:             cancel,
-		client:             client,
-		dnsRefreshInterval: 20 * time.Millisecond,
-		loops:              map[uint64]loop{},
-		activeTargets:      map[uint64]*Target{},
-		config:             &config.ScrapeConfig{},
-		options:            &Options{},
-		logger:             promslog.NewNopLogger(),
-		symbolTable:        labels.NewSymbolTable(),
-		metrics:            newTestScrapeMetrics(t),
+	defer cancel()
+	sp := &scrapePool{ctx: ctx, cancel: cancel, client: client}
+
+	sp.restartDNSRefresh(10 * time.Millisecond)
+	require.Eventually(t, func() bool { return closeCount.Load() >= 2 }, 5*time.Second, time.Millisecond,
+		"expected at least 2 CloseIdleConnections calls")
+}
+
+func TestScrapePoolDNSRefreshReload(t *testing.T) {
+	t.Parallel()
+
+	newCfg := func(interval time.Duration) *config.ScrapeConfig {
+		return &config.ScrapeConfig{
+			JobName:                    "test",
+			ScrapeInterval:             model.Duration(time.Second),
+			ScrapeTimeout:              model.Duration(time.Second),
+			MetricNameValidationScheme: model.UTF8Validation,
+			MetricNameEscapingScheme:   model.AllowUTF8,
+			DNSRefreshInterval:         model.Duration(interval),
+		}
 	}
-	sp.ctx = ctx
+	exited := func(done chan struct{}) bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	running := func(sp *scrapePool) chan struct{} {
+		sp.mtx.Lock()
+		defer sp.mtx.Unlock()
+		return sp.dnsRefreshDone
+	}
 
-	go sp.runDNSRefresh()
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		sa := selectAppendable(teststorage.NewAppendable(), appV2)
+		sp, err := newScrapePool(newCfg(0), sa.V1(), sa.V2(), 0, nil, nil, &Options{}, newTestScrapeMetrics(t))
+		require.NoError(t, err)
+		defer sp.stop()
 
-	// Wait long enough for at least two refresh ticks.
-	time.Sleep(60 * time.Millisecond)
-	cancel()
+		require.Nil(t, running(sp), "no goroutine expected when disabled")
 
-	require.GreaterOrEqual(t, closeCount.Load(), int32(2), "expected at least 2 CloseIdleConnections calls")
+		// Disabled -> enabled.
+		require.NoError(t, sp.reload(newCfg(time.Hour)))
+		first := running(sp)
+		require.NotNil(t, first)
+
+		// Same interval keeps the same goroutine.
+		require.NoError(t, sp.reload(newCfg(time.Hour)))
+		require.Equal(t, first, running(sp))
+		require.False(t, exited(first))
+
+		// Changed interval replaces the goroutine.
+		require.NoError(t, sp.reload(newCfg(2*time.Hour)))
+		second := running(sp)
+		require.NotNil(t, second)
+		require.NotEqual(t, first, second)
+		require.Eventually(t, func() bool { return exited(first) }, 5*time.Second, time.Millisecond)
+		require.False(t, exited(second))
+
+		// Enabled -> disabled.
+		require.NoError(t, sp.reload(newCfg(0)))
+		require.Nil(t, running(sp))
+		require.Eventually(t, func() bool { return exited(second) }, 5*time.Second, time.Millisecond)
+
+		// Re-enable, then stop the pool.
+		require.NoError(t, sp.reload(newCfg(time.Hour)))
+		third := running(sp)
+		require.NotNil(t, third)
+		sp.stop()
+		require.Eventually(t, func() bool { return exited(third) }, 5*time.Second, time.Millisecond)
+	})
 }
 
 // closeCountingTransport counts CloseIdleConnections calls.
@@ -161,7 +212,7 @@ type closeCountingTransport struct {
 	closed *atomic.Int32
 }
 
-func (_ *closeCountingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+func (*closeCountingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("not used")
 }
 
