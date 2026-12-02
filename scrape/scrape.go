@@ -1044,6 +1044,50 @@ type scrapeLoop struct {
 	// Locally cached data.
 	lastScrapeSize                   int
 	disabledEndOfRunStalenessMarkers atomic.Bool
+
+	// Set by append when debug logging is enabled; used to log phase timings.
+	debugAppendParseDuration  time.Duration
+	debugAppendIngestDuration time.Duration
+}
+
+// scrapeAppendTimings tracks parse vs ingest time during append when debug is enabled.
+type scrapeAppendTimings struct {
+	enabled bool
+	start   time.Time
+	ingest  time.Duration
+}
+
+func newScrapeAppendTimings(l *slog.Logger) scrapeAppendTimings {
+	enabled := l.Enabled(context.Background(), slog.LevelDebug)
+	t := scrapeAppendTimings{enabled: enabled}
+	if enabled {
+		t.start = time.Now()
+	}
+	return t
+}
+
+func (t *scrapeAppendTimings) beginIngest() time.Time {
+	if !t.enabled {
+		return time.Time{}
+	}
+	return time.Now()
+}
+
+func (t *scrapeAppendTimings) endIngest(start time.Time) {
+	if t.enabled {
+		t.ingest += time.Since(start)
+	}
+}
+
+func (t *scrapeAppendTimings) result() (parse, ingest time.Duration) {
+	if !t.enabled {
+		return 0, 0
+	}
+	parse = time.Since(t.start) - t.ingest
+	if parse < 0 {
+		parse = 0
+	}
+	return parse, t.ingest
 }
 
 // scrapeCache tracks mappings of exposed metric strings to label sets and
@@ -2219,6 +2263,8 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 	var err, appErr, scrapeErr error
 	var contentType string
 	var b []byte
+	debugTiming := sl.l.Enabled(context.Background(), slog.LevelDebug)
+	var httpDur time.Duration
 
 	forcedErr := sl.getForcedError()
 	if forcedErr != nil {
@@ -2227,6 +2273,10 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 		var resp *http.Response
 		var buf *bytes.Buffer
 		scrapeCtx, cancel := context.WithTimeout(trace.ContextWithSpan(sl.parentCtx, span), sl.timeout)
+		var httpStart time.Time
+		if debugTiming {
+			httpStart = time.Now()
+		}
 		resp, scrapeErr = sl.scraper.scrape(scrapeCtx)
 		if scrapeErr == nil {
 			// Avoid copying the body when bytes.Buffer.ReadFrom grows before reading EOF.
@@ -2241,6 +2291,9 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 				readSpan.SetStatus(codes.Error, scrapeErr.Error())
 			}
 			readSpan.End()
+		}
+		if debugTiming {
+			httpDur = time.Since(httpStart)
 		}
 		cancel()
 
@@ -2274,10 +2327,21 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 	defer func() {
 		if err != nil {
 			_ = app.Rollback()
+			if debugTiming {
+				sl.logScrapePhaseDurations(httpDur, bytesRead)
+			}
 			return
 		}
 		_, commitSpan := otel.Tracer("").Start(spanCtx, "scrapeCommit")
+		var commitStart time.Time
+		if debugTiming {
+			commitStart = time.Now()
+		}
 		err = app.Commit()
+		if debugTiming {
+			// Commit is part of ingest (flushing samples to storage).
+			sl.debugAppendIngestDuration += time.Since(commitStart)
+		}
 		if err != nil {
 			commitSpan.RecordError(err)
 			commitSpan.SetStatus(codes.Error, err.Error())
@@ -2290,6 +2354,9 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 		}
 		if err != nil {
 			sl.l.Error("Scrape commit failed", "err", err)
+		}
+		if debugTiming {
+			sl.logScrapePhaseDurations(httpDur, bytesRead)
 		}
 	}()
 
@@ -2333,6 +2400,8 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 	}
 	appendSpan.End()
 	if appErr != nil {
+		// Preserve timings from the failed append across the empty stale-marker scrape.
+		parseDur, ingestDur := sl.debugAppendParseDuration, sl.debugAppendIngestDuration
 		_ = app.Rollback()
 		app = sl.appender()
 		sl.l.Debug("Append failed", "err", appErr)
@@ -2343,6 +2412,8 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 			app = sl.appender()
 			sl.l.Warn("Append failed", "err", err)
 		}
+		sl.debugAppendParseDuration = parseDur
+		sl.debugAppendIngestDuration = ingestDur
 	}
 
 	if scrapeErr != nil {
@@ -2368,6 +2439,13 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 	}
 
 	return start
+}
+
+// logScrapePhaseDurations emits debug logs for HTTP, parse, and ingest durations.
+func (sl *scrapeLoop) logScrapePhaseDurations(httpDur time.Duration, bytesRead int) {
+	sl.l.Debug("Scrape HTTP request completed", "duration", httpDur, "bytes", bytesRead)
+	sl.l.Debug("Scrape parse completed", "duration", sl.debugAppendParseDuration)
+	sl.l.Debug("Scrape ingest completed", "duration", sl.debugAppendIngestDuration)
 }
 
 func (sl *scrapeLoop) setForcedError(err error) {
@@ -2500,10 +2578,18 @@ var _ scrapeLoopAppendAdapter = &scrapeLoopAppender{}
 
 func (sl *scrapeLoopAppender) append(b []byte, contentType string, ts time.Time) (total, added, seriesAdded int, err error) {
 	defTime := timestamp.FromTime(ts)
+	timings := newScrapeAppendTimings(sl.l)
+	defer func() {
+		if timings.enabled {
+			sl.debugAppendParseDuration, sl.debugAppendIngestDuration = timings.result()
+		}
+	}()
 
 	if len(b) == 0 {
 		// Empty scrape. Just update the stale makers and swap the cache (but don't flush it).
+		ingestStart := timings.beginIngest()
 		err = sl.updateStaleMarkers(sl.Appender, defTime)
+		timings.endIngest(ingestStart)
 		sl.cache.iterDone(false)
 		return total, added, seriesAdded, err
 	}
@@ -2674,6 +2760,7 @@ loop:
 		} else {
 			if sl.enableSTZeroIngestion {
 				if stMs := p.StartTimestamp(); stMs != 0 {
+					ingestStart := timings.beginIngest()
 					if isHistogram {
 						if h != nil {
 							ref, err = app.AppendHistogramSTZeroSample(ref, lset, t, stMs, h, nil)
@@ -2683,6 +2770,7 @@ loop:
 					} else {
 						ref, err = app.AppendSTZeroSample(ref, lset, t, stMs)
 					}
+					timings.endIngest(ingestStart)
 					if err != nil && !errors.Is(err, storage.ErrOutOfOrderST) { // OOO is a common case, ignoring completely for now.
 						// ST is an experimental feature. For now, we don't need to fail the
 						// scrape on errors updating the created timestamp, log debug.
@@ -2691,6 +2779,7 @@ loop:
 				}
 			}
 
+			ingestStart := timings.beginIngest()
 			if isHistogram {
 				if h != nil {
 					ref, err = app.AppendHistogram(ref, lset, t, h, nil)
@@ -2700,6 +2789,7 @@ loop:
 			} else {
 				ref, err = app.Append(ref, lset, t, val)
 			}
+			timings.endIngest(ingestStart)
 		}
 
 		if err == nil && seriesCached {
@@ -2763,7 +2853,9 @@ loop:
 		slices.SortFunc(exemplars, exemplar.Compare)
 		outOfOrderExemplars := 0
 		for _, e := range exemplars {
+			ingestStart := timings.beginIngest()
 			_, exemplarErr := app.AppendExemplar(ref, lset, e)
+			timings.endIngest(ingestStart)
 			switch {
 			case exemplarErr == nil:
 				// Do nothing.
@@ -2793,7 +2885,10 @@ loop:
 					lastMetaFlushed = true
 				}
 				if isSeriesPartOfFamily(lset.Get(model.MetricNameLabel), lastMFName, lastMetaMD.Type) {
-					if _, merr := app.UpdateMetadata(ref, lset, lastMetaMD); merr != nil {
+					ingestStart := timings.beginIngest()
+					_, merr := app.UpdateMetadata(ref, lset, lastMetaMD)
+					timings.endIngest(ingestStart)
+					if merr != nil {
 						// No need to fail the scrape on errors appending metadata.
 						sl.l.Debug("Error when appending metadata in scrape loop", "ref", fmt.Sprintf("%d", ref), "metadata", fmt.Sprintf("%+v", lastMetaMD), "err", merr)
 					}
@@ -2828,7 +2923,9 @@ loop:
 		sl.l.Warn("Error on ingesting out-of-order exemplars", "num_dropped", appErrs.numExemplarOutOfOrder)
 	}
 	if err == nil {
+		ingestStart := timings.beginIngest()
 		err = sl.updateStaleMarkers(app, defTime)
+		timings.endIngest(ingestStart)
 	}
 	return total, added, seriesAdded, err
 }
