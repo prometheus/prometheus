@@ -6659,19 +6659,51 @@ func TestNewParser(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestParseExpressionNestingDepthLimit(t *testing.T) {
-	p := NewParser(Options{})
-	depth := maxExpressionNestingDepth + 1
-	input := strings.Repeat("sum(", depth) + "up" + strings.Repeat(")", depth)
+func TestParseExpressionSizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{name: "below limit", input: "up" + strings.Repeat(" ", maxExpressionSize-3)},
+		{name: "at limit", input: "up" + strings.Repeat(" ", maxExpressionSize-2)},
+		{name: "one byte over", input: "up" + strings.Repeat(" ", maxExpressionSize-1)},
+		{name: "UTF-8 at limit", input: `"界"` + strings.Repeat(" ", maxExpressionSize-len(`"界"`))},
+		{name: "UTF-8 over limit", input: `"界"` + strings.Repeat(" ", maxExpressionSize-len(`"界"`)+1)},
+		{name: "nested aggregations", input: strings.Repeat("sum(", maxExpressionSize) + "up" + strings.Repeat(")", maxExpressionSize)},
+		{name: "nested parentheses", input: strings.Repeat("(", maxExpressionSize) + "up" + strings.Repeat(")", maxExpressionSize)},
+		{name: "unary chain", input: strings.Repeat("+", maxExpressionSize) + "up"},
+		{name: "left associative chain", input: strings.Repeat("1+", maxExpressionSize) + "1"},
+		{name: "right associative chain", input: strings.Repeat("1^", maxExpressionSize) + "1"},
+		{name: "invalid syntax", input: "!" + strings.Repeat(" ", maxExpressionSize)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewParser(Options{})
+			expr, err := p.ParseExpr(tc.input)
+			if len(tc.input) <= maxExpressionSize {
+				require.NoError(t, err)
+				require.NotNil(t, expr)
+				return
+			}
 
-	expr, err := p.ParseExpr(input)
-	require.ErrorContains(t, err, "expression exceeds maximum nesting depth")
-	require.Nil(t, expr, "an over-depth AST must not be returned to callers")
+			require.ErrorContains(t, err, fmt.Sprintf("expression exceeds maximum size of %d bytes", maxExpressionSize))
+			var parseErrors ParseErrors
+			require.ErrorAs(t, err, &parseErrors)
+			require.Nil(t, expr)
 
-	// Reusing the parser after an over-depth expression must work normally.
-	expr, err = p.ParseExpr("up")
-	require.NoError(t, err)
-	require.NotNil(t, expr)
+			// Oversized input must be rejected before lexing or building an AST.
+			internal := newParser(tc.input, Options{})
+			defer internal.Close()
+			_, err = internal.parseExpr()
+			require.Error(t, err)
+			require.Zero(t, internal.lex.pos)
+			require.Nil(t, internal.generatedParserResult)
+
+			// An oversized expression must not prevent subsequent parsing.
+			expr, err = p.ParseExpr("up")
+			require.NoError(t, err)
+			require.NotNil(t, expr)
+		})
+	}
 }
 
 func TestParseBitwiseOperators(t *testing.T) {
