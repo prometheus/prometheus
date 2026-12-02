@@ -422,10 +422,18 @@ type SearchHints struct {
 
 	// ResumeAfter, when non-empty, restricts results to the values that come
 	// after it in OrderBy order: greater values for OrderByValueAsc, smaller
-	// values for OrderByValueDesc. ResumeAfter itself is excluded. Limit
-	// counts only the values after ResumeAfter. It is ignored for
-	// OrderByScoreDesc. Every Searcher must apply it, see Searcher.
+	// values for OrderByValueDesc. ResumeAfter itself is excluded. For
+	// OrderByScoreDesc, results come after the pair (ScoreAfter, ResumeAfter):
+	// a result is excluded if its score is greater than ScoreAfter, or equal
+	// to ScoreAfter with a value that is not greater than ResumeAfter. Limit
+	// counts only the results after the resume point. Every Searcher must
+	// apply it, see Searcher.
 	ResumeAfter string
+
+	// ScoreAfter is the score of the resume point for OrderByScoreDesc. It
+	// must be in [0, 1], and it must be 0 when ResumeAfter is empty. Value
+	// orderings ignore it.
+	ScoreAfter float64
 }
 
 // SearchResult represents a single search result with its relevance score.
@@ -447,8 +455,10 @@ type SearchResult struct {
 // Implementations must stop on context cancellation and report the context error through Err.
 // Composites may convert errors from best-effort secondary storage into warnings.
 //
-// Every implementation must apply SearchHints.ResumeAfter, because the
-// search API pages with it and does not check the results again.
+// Every implementation must apply SearchHints.ResumeAfter and, for
+// OrderByScoreDesc, SearchHints.ScoreAfter, because the search API pages with
+// them and does not check the results again. A score resume point compares
+// scores exactly, so it relies on identical scores.
 type Searcher interface {
 	// SearchLabelNames returns an iterator over label names matching the search criteria.
 	// Results include relevance scores based on the Filter.

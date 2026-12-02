@@ -429,6 +429,9 @@ func BenchmarkSearchLabelValues(b *testing.B) {
 						// The prefix accepts every value, so the page after the resume point is full.
 						{"limit=100_filter_resume", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, ResumeAfter: resumeAfter}, nil},
 						{"limit=100_filter_matcher_resume", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, ResumeAfter: resumeAfter}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
+						// Every value scores 1.0, so score order ties on every value.
+						{"limit=100_score", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, OrderBy: storage.OrderByScoreDesc}, nil},
+						{"limit=100_score_resume", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, OrderBy: storage.OrderByScoreDesc, ResumeAfter: resumeAfter, ScoreAfter: 1.0}, nil},
 						{"unlimited", &storage.SearchHints{}, nil},
 					} {
 						b.Run(tc.name, func(b *testing.B) {
