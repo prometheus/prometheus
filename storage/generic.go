@@ -20,6 +20,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"slices"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -255,12 +257,37 @@ const checkContextEveryNIterations = 128
 // Nil hints use the zero-value defaults. Cancellation returns the context error.
 //
 // A non-empty ResumeAfter with a value ordering first trims the input with a
-// binary search, so the paths below see only the values after it.
+// binary search, so the paths below see only the values after it. With
+// OrderByScoreDesc, a filter cannot trim the input by value, so the filter is
+// wrapped to reject the results at or before the resume point. An invalid
+// ScoreAfter with OrderByScoreDesc returns an error.
 func ApplySearchHints(ctx context.Context, values []string, hints *SearchHints) ([]SearchResult, error) {
 	if hints == nil {
 		hints = &SearchHints{}
 	}
-	values = valuesAfter(values, hints.ResumeAfter, hints.OrderBy)
+	if hints.OrderBy == OrderByScoreDesc {
+		if err := checkScoreAfter(hints); err != nil {
+			return nil, err
+		}
+		if hints.ResumeAfter != "" {
+			if hints.Filter == nil {
+				// Without a filter every value scores 1.0, so the order is by
+				// value and only a resume point at score 1.0 leaves values.
+				if hints.ScoreAfter < 1 {
+					return nil, nil
+				}
+				values = valuesAfter(values, hints.ResumeAfter, OrderByValueAsc)
+			} else {
+				// A copy, because the caller can share hints with other
+				// Searchers.
+				h := *hints
+				h.Filter = &scoreCursorFilter{inner: hints.Filter, afterScore: hints.ScoreAfter, after: hints.ResumeAfter}
+				hints = &h
+			}
+		}
+	} else {
+		values = valuesAfter(values, hints.ResumeAfter, hints.OrderBy)
+	}
 	if hints.Filter == nil {
 		return applySearchHintsNoFilter(ctx, values, hints)
 	}
@@ -273,6 +300,34 @@ func ApplySearchHints(ctx context.Context, values []string, hints *SearchHints) 
 		}
 	}
 	return applySearchHintsLinear(ctx, values, hints)
+}
+
+// checkScoreAfter returns an error if hints.ScoreAfter breaks the rules of
+// SearchHints.ScoreAfter.
+func checkScoreAfter(hints *SearchHints) error {
+	if math.IsNaN(hints.ScoreAfter) || hints.ScoreAfter < 0 || hints.ScoreAfter > 1 {
+		return fmt.Errorf("invalid search hints: ScoreAfter %v is not in [0, 1]", hints.ScoreAfter)
+	}
+	if hints.ResumeAfter == "" && hints.ScoreAfter != 0 {
+		return errors.New("invalid search hints: ScoreAfter must be 0 when ResumeAfter is empty")
+	}
+	return nil
+}
+
+// scoreCursorFilter rejects the results that come at or before the resume
+// point (afterScore, after) under OrderByScoreDesc.
+type scoreCursorFilter struct {
+	inner      Filter
+	afterScore float64
+	after      string
+}
+
+func (f *scoreCursorFilter) Accept(value string) (bool, float64) {
+	accepted, score := f.inner.Accept(value)
+	if !accepted || score > f.afterScore || (score == f.afterScore && value <= f.after) {
+		return false, 0
+	}
+	return true, score
 }
 
 func searchHintsContextErr(ctx context.Context, i int) error {
