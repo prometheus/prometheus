@@ -3717,39 +3717,47 @@ func TestScrapeLoopAppend_StartTimeSynthesis_RelabeledNativeHistograms(t *testin
 }
 
 func TestScrapeLoopAppend_StartTimeSynthesis_InvalidPromotion(t *testing.T) {
-	t.Run("cold_integer", func(t *testing.T) {
-		appTest := teststorage.NewAppendable().Then(teststorage.New(t))
-		sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
-			sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
-			sl.maxSchema = 0
+	for _, tc := range []struct {
+		name, sample string
+		err          error
+	}{
+		{"cold_integer", `schema: 9 sample_count: 2 zero_count: 1`, histogram.ErrHistogramCountMismatch},
+		{"normalization_error", `schema: 2 sample_count: 2 positive_span: <offset: 1 length: 1> positive_span: <offset: -1 length: 1> positive_delta: 1 positive_delta: 0`, histogram.ErrHistogramSpanNegativeOffset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+				sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
+				sl.maxSchema = 0
+			})
+			const ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+			for i, sample := range []string{
+				tc.sample, // Still invalid after schema reduction.
+				`schema: 0 sample_count: 10 zero_count: 10`,
+				`schema: 0 sample_count: 15 zero_count: 15`,
+			} {
+				var buf bytes.Buffer
+				require.NoError(t, textToProto(`name: "metric_x" type: HISTOGRAM metric: <histogram: <`+sample+`>>`, &buf))
+				app := sl.appender()
+				_, _, _, err := app.append(buf.Bytes(), ct, timestamp.Time(int64(i+1)*1000))
+				if i == 0 {
+					require.ErrorIs(t, err, tc.err)
+					require.NoError(t, app.Rollback())
+					continue
+				}
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+				if i == 1 {
+					require.Empty(t, appTest.ResultSamples())
+				}
+			}
+			samples := appTest.ResultSamples()
+			require.Len(t, samples, 1)
+			require.NotNil(t, samples[0].H)
+			require.Equal(t, uint64(5), samples[0].H.Count)
+			require.Equal(t, int64(2000), samples[0].ST)
 		})
-		const ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
-		for i, sample := range []string{
-			`schema: 9 sample_count: 2 zero_count: 1`, // Still invalid after schema reduction.
-			`schema: 0 sample_count: 10 zero_count: 10`,
-			`schema: 0 sample_count: 15 zero_count: 15`,
-		} {
-			var buf bytes.Buffer
-			require.NoError(t, textToProto(`name: "metric_x" type: HISTOGRAM metric: <histogram: <`+sample+`>>`, &buf))
-			app := sl.appender()
-			_, _, _, err := app.append(buf.Bytes(), ct, timestamp.Time(int64(i+1)*1000))
-			if i == 0 {
-				require.Error(t, err)
-				require.NoError(t, app.Rollback())
-				continue
-			}
-			require.NoError(t, err)
-			require.NoError(t, app.Commit())
-			if i == 1 {
-				require.Empty(t, appTest.ResultSamples())
-			}
-		}
-		samples := appTest.ResultSamples()
-		require.Len(t, samples, 1)
-		require.NotNil(t, samples[0].H)
-		require.Equal(t, uint64(5), samples[0].H.Count)
-		require.Equal(t, int64(2000), samples[0].ST)
-	})
+	}
 
 	for _, cfg := range []struct {
 		schema int32
