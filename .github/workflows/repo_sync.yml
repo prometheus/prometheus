@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'prometheus'
     container:
-      image: quay.io/prometheus/golang-builder@sha256:a99557c1271464cdccd3947ab366c0bcd1c29e6c9c51c1449a59ba0ef8ef5284
+      image: quay.io/prometheus/golang-builder@sha256:c80c2e481a48bb3aff58a15e74ee5a59e3dadb02d11a32d01a769fdfeedd2255
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
