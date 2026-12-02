@@ -103,6 +103,9 @@ func (c *PrometheusConverter) createAttributes(
 	// They are applied below with one sort, instead of one lookup per label.
 	c.labelOps = c.labelOps[:0]
 	err := c.addLabelOps(settings, logOnOverwrite, meta, extras)
+	// Apply the operations before the error check on purpose. If a label name fails to build,
+	// the labels are dropped, but applying the operations added before the failing name
+	// still records their collision warnings. FromMetrics returns these warnings with the error.
 	c.applyLabelOps()
 	if err != nil {
 		return labels.EmptyLabels(), err
