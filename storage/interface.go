@@ -190,9 +190,10 @@ type CostSamplingStats struct {
 
 // CostStatsQueryable optionally returns sampling measurements computed by the
 // storage itself, e.g. by remote backends that cannot cheaply expose chunks.
-// It takes precedence over CostSamplingQueryable. Implementations must bound
-// their own work. Unsupported selectors return ErrCostSamplingUnsupported;
-// other errors fail the estimate.
+// It takes precedence over CostSamplingQueryable. It is only detected on the
+// queryable passed to the estimator: wrappers such as the fanout storage do not
+// forward it. Implementations must bound their own work. Unsupported selectors
+// return ErrCostSamplingUnsupported; other errors fail the estimate.
 type CostStatsQueryable interface {
 	SampleQueryCost(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (CostSamplingStats, annotations.Annotations, error)
 }

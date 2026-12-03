@@ -177,6 +177,7 @@ func TestEstimateCostCostStatsQueryableErrors(t *testing.T) {
 		{name: "NaN point cost", stats: storage.CostSamplingStats{AveragePointCost: math.NaN()}, wantMsg: "invalid query cost sampling average point cost NaN"},
 		{name: "infinite point cost", stats: storage.CostSamplingStats{AveragePointCost: math.Inf(1)}, wantMsg: "invalid query cost sampling average point cost +Inf"},
 		{name: "negative point cost", stats: storage.CostSamplingStats{AveragePointCost: -1}, wantMsg: "invalid query cost sampling average point cost -1"},
+		{name: "fractional point cost", stats: storage.CostSamplingStats{AveragePointCost: 0.5}, wantMsg: "invalid query cost sampling average point cost 0.5"},
 		{name: "NaN interval", stats: storage.CostSamplingStats{IntervalMilliseconds: math.NaN(), AveragePointCost: 1}, wantMsg: "invalid query cost sampling interval NaNms"},
 		{name: "negative interval", stats: storage.CostSamplingStats{IntervalMilliseconds: -1, AveragePointCost: 1}, wantMsg: "invalid query cost sampling interval -1ms"},
 		{name: "infinite interval", stats: storage.CostSamplingStats{IntervalMilliseconds: math.Inf(1), AveragePointCost: 1}, wantMsg: "invalid query cost sampling interval +Infms"},

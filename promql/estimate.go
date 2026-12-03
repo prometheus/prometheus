@@ -53,8 +53,8 @@ type CostEstimate struct {
 // CostSamplingQueryable sources measure density and point size incrementally,
 // examining at most 50 series and, for density, 50 chunks per selector. Unsupported
 // sources or windows use scrapeInterval and float-sized points with a warning.
-// CostStatsQueryable sources take precedence and return these measurements
-// directly; they do not cap range selectors by the samples in the window.
+// When q implements CostStatsQueryable, its measurements are used instead and
+// range selectors are not capped by the samples in the window.
 //
 // Estimates follow the engine's nested evaluation grids and incremental window reads.
 // Neither figure is a guaranteed bound. Sampling may not represent all matching data;
@@ -329,7 +329,8 @@ const maxCostSamplingIntervalMs = float64(math.MaxInt64 / int64(time.Millisecond
 // validateCostSamplingStats rejects measurements no storage can produce, so a
 // broken implementation fails the estimate instead of corrupting it.
 func validateCostSamplingStats(s storage.CostSamplingStats) error {
-	if math.IsNaN(s.AveragePointCost) || math.IsInf(s.AveragePointCost, 0) || s.AveragePointCost < 0 {
+	// Zero means nothing was measured. A measured point costs at least one sample.
+	if math.IsNaN(s.AveragePointCost) || math.IsInf(s.AveragePointCost, 0) || s.AveragePointCost < 0 || (s.AveragePointCost > 0 && s.AveragePointCost < 1) {
 		return fmt.Errorf("invalid query cost sampling average point cost %v", s.AveragePointCost)
 	}
 	if math.IsNaN(s.IntervalMilliseconds) || s.IntervalMilliseconds < 0 || s.IntervalMilliseconds >= maxCostSamplingIntervalMs {
