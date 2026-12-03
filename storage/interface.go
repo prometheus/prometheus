@@ -176,6 +176,28 @@ type CostSamplingQueryable interface {
 	CostSamplingQueryable() (SampleAndChunkQueryable, bool)
 }
 
+// CostSamplingStats holds measurements from bounded storage sampling.
+// They do not imply that any complete series was sampled.
+type CostSamplingStats struct {
+	// IntervalMilliseconds is the measured average interval between samples.
+	// Zero keeps the configured scrape interval.
+	IntervalMilliseconds float64
+	// AveragePointCost is the measured average cost of a point, in the sample
+	// units of promql.CostEstimate.SamplesRead. Zero means nothing was measured,
+	// so both the configured scrape interval and float-sized points are used.
+	AveragePointCost float64
+}
+
+// CostStatsQueryable optionally returns sampling measurements computed by the
+// storage itself, e.g. by remote backends that cannot cheaply expose chunks.
+// It takes precedence over CostSamplingQueryable. It is only detected on the
+// queryable passed to the estimator: wrappers such as the fanout storage do not
+// forward it. Implementations must bound their own work. Unsupported selectors
+// return ErrCostSamplingUnsupported; other errors fail the estimate.
+type CostStatsQueryable interface {
+	SampleQueryCost(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (CostSamplingStats, annotations.Annotations, error)
+}
+
 // ChunkQuerier provides querying access over time series data of a fixed time range.
 type ChunkQuerier interface {
 	LabelQuerier
