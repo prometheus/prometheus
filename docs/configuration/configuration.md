@@ -4319,12 +4319,11 @@ queue_config:
   # EXPERIMENTAL: Optional list of label names used to assign series to shards
   # instead of hashing by internal series reference ID. Evaluated after
   # external_labels and write_relabel_configs are applied. Series sharing the
-  # same values for these labels are routed to the same shard, which improves
-  # batch locality and Remote Write 2.0 symbol-table deduplication. Series that
-  # have none of the specified labels fall back to sharding by series reference
-  # ID. Choose labels with enough cardinality across your shards (for example
-  # `[job, instance]` rather than a single low-cardinality label) to avoid
-  # overloading individual shards.
+  # same values for these labels are grouped into round-robin buckets of up to
+  # max_samples_per_send series, which improves batch locality and Remote Write
+  # 2.0 symbol-table deduplication while striping large targets or groups across
+  # shards. Series that have none of the specified labels fall back to sharding
+  # by series reference ID.
   [ shard_by_labels: [ <labelname>, ... ] ]
 
 # Configures the sending of series metadata to remote storage

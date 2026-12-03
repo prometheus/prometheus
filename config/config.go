@@ -1708,9 +1708,11 @@ type QueueConfig struct {
 
 	// EXPERIMENTAL: Optional list of label names used to assign series to shards
 	// instead of hashing by internal series reference ID. Series sharing the same
-	// values for these labels are routed to the same shard, improving batch
-	// locality and Remote Write 2.0 symbol-table deduplication. Series that have
-	// none of the specified labels fall back to sharding by series reference ID.
+	// values for these labels are grouped into round-robin buckets of up to
+	// max_samples_per_send series, improving batch locality and Remote Write 2.0
+	// symbol-table deduplication while striping large groups across shards. Series
+	// that have none of the specified labels fall back to sharding by series
+	// reference ID.
 	ShardByLabels model.LabelNames `yaml:"shard_by_labels,flow,omitempty"`
 }
 

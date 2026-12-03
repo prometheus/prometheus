@@ -488,12 +488,15 @@ type QueueManager struct {
 	mode        remoteapi.WriteMode
 	compr       compression.Type
 
-	shardByLabels []string // Sorted, deduplicated label names for custom sharding; empty uses series ref.
+	shardByLabels   []string // Sorted, deduplicated label names for custom sharding; empty uses series ref.
+	shardBucketSize int      // Maximum series per label-group bucket before striping to a new bucket.
 
-	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, seriesShardKeys, shardHashBuf, droppedSeries, the NHCB fields and builder.
+	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, seriesShardKeys, shardGroups, nextShardBucket, shardHashBuf, droppedSeries, the NHCB fields and builder.
 	seriesLabels     map[chunks.HeadSeriesRef]labels.Labels
 	seriesMetadata   map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]
 	seriesShardKeys  map[chunks.HeadSeriesRef]uint64 // Nil when shardByLabels is empty.
+	shardGroups      map[uint64]shardGroup           // Nil when shardByLabels is empty; keyed by Labels.HashForLabels.
+	nextShardBucket  uint64                          // Monotonic round-robin bucket ID across label groups.
 	shardHashBuf     []byte                          // Scratch space for Labels.HashForLabels.
 	droppedSeries    map[chunks.HeadSeriesRef]struct{}
 	nhcbSeriesBounds map[chunks.HeadSeriesRef]*nhcbLayout // Layout of each converted NHCB series.
@@ -560,7 +563,9 @@ func NewQueueManager(
 
 	var (
 		shardByLabels   []string
+		shardBucketSize int
 		seriesShardKeys map[chunks.HeadSeriesRef]uint64
+		shardGroups     map[uint64]shardGroup
 	)
 	if len(cfg.ShardByLabels) > 0 {
 		shardByLabels = make([]string, len(cfg.ShardByLabels))
@@ -570,7 +575,12 @@ func NewQueueManager(
 		// Labels.HashForLabels requires label names to be sorted in ascending order.
 		slices.Sort(shardByLabels)
 		shardByLabels = slices.Compact(shardByLabels)
+		shardBucketSize = cfg.MaxSamplesPerSend
+		if shardBucketSize <= 0 {
+			shardBucketSize = config.DefaultQueueConfig.MaxSamplesPerSend
+		}
 		seriesShardKeys = make(map[chunks.HeadSeriesRef]uint64)
+		shardGroups = make(map[uint64]shardGroup)
 	}
 
 	logger = logger.With(remoteName, client.Name(), endpoint, client.Endpoint())
@@ -587,10 +597,12 @@ func NewQueueManager(
 		enableTypeAndUnitLabels: enableTypeAndUnitLabels,
 		failedRequestLogging:    failedRequestLogging,
 		shardByLabels:           shardByLabels,
+		shardBucketSize:         shardBucketSize,
 
 		seriesLabels:         make(map[chunks.HeadSeriesRef]labels.Labels),
 		seriesMetadata:       make(map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]),
 		seriesShardKeys:      seriesShardKeys,
+		shardGroups:          shardGroups,
 		seriesSegmentIndexes: make(map[chunks.HeadSeriesRef]int),
 		droppedSeries:        make(map[chunks.HeadSeriesRef]struct{}),
 		nhcbSeriesBounds:     make(map[chunks.HeadSeriesRef]*nhcbLayout),
@@ -1498,14 +1510,31 @@ func (t *QueueManager) StoreSeries(series []record.RefSeries, index int) {
 		lbls := t.builder.Labels()
 		t.seriesLabels[s.Ref] = lbls
 		if t.seriesShardKeys != nil {
-			t.seriesShardKeys[s.Ref] = t.computeShardKey(s.Ref, lbls)
+			// Keep an existing ref on its assigned shard bucket so repeated
+			// StoreSeries calls cannot shift a live series mid-flight or
+			// double-count group occupancy.
+			if _, ok := t.seriesShardKeys[s.Ref]; !ok {
+				t.seriesShardKeys[s.Ref] = t.computeShardKey(s.Ref, lbls)
+			}
 		}
 	}
 }
 
-// computeShardKey hashes the configured shardByLabels on lbls.
-// Series lacking all configured labels fall back to ref so unmatched series
-// spread across shards instead of collapsing onto one shard.
+// shardGroup tracks bounded round-robin bucket assignment for one label-hash
+// group so groups larger than max_samples_per_send stripe across shards.
+type shardGroup struct {
+	bucketID uint64
+	count    int // Series currently assigned to bucketID.
+	active   int // Live series across all buckets of this group, for SeriesReset cleanup.
+}
+
+// computeShardKey assigns a bounded round-robin bucket ID for the configured
+// shardByLabels on lbls. Once a group fills shardBucketSize series (matching
+// max_samples_per_send, where RW2 per-batch symbol tables already saturate),
+// subsequent series roll over to a new consecutive bucket ID so large targets
+// spread evenly across shards without losing per-batch locality or per-series
+// ordering. Series lacking all configured labels fall back to ref so unmatched
+// series spread across shards instead of collapsing onto one shard.
 // Caller must hold t.seriesMtx.
 func (t *QueueManager) computeShardKey(ref chunks.HeadSeriesRef, lbls labels.Labels) uint64 {
 	var h uint64
@@ -1513,7 +1542,40 @@ func (t *QueueManager) computeShardKey(ref chunks.HeadSeriesRef, lbls labels.Lab
 	if len(t.shardHashBuf) == 0 {
 		return uint64(ref)
 	}
-	return h
+	g, ok := t.shardGroups[h]
+	if !ok || g.count >= t.shardBucketSize {
+		g.bucketID = t.nextShardBucket
+		t.nextShardBucket++
+		g.count = 0
+	}
+	g.count++
+	g.active++
+	t.shardGroups[h] = g
+	return g.bucketID
+}
+
+// releaseShardKey decrements group occupancy for an evicted series and removes
+// empty groups so ephemeral label sets do not retain memory across checkpoints.
+// Caller must hold t.seriesMtx.
+func (t *QueueManager) releaseShardKey(lbls labels.Labels, shardKey uint64) {
+	var h uint64
+	h, t.shardHashBuf = lbls.HashForLabels(t.shardHashBuf, t.shardByLabels...)
+	if len(t.shardHashBuf) == 0 {
+		return
+	}
+	g, ok := t.shardGroups[h]
+	if !ok {
+		return
+	}
+	g.active--
+	if shardKey == g.bucketID && g.count > 0 {
+		g.count--
+	}
+	if g.active <= 0 {
+		delete(t.shardGroups, h)
+		return
+	}
+	t.shardGroups[h] = g
 }
 
 // shardKey returns the cached shard routing key for ref, or ref when custom
@@ -1568,11 +1630,14 @@ func (t *QueueManager) SeriesReset(index int) {
 			continue
 		}
 		delete(t.seriesSegmentIndexes, k)
+		if t.seriesShardKeys != nil {
+			if shardKey, ok := t.seriesShardKeys[k]; ok {
+				t.releaseShardKey(t.seriesLabels[k], shardKey)
+				delete(t.seriesShardKeys, k)
+			}
+		}
 		delete(t.seriesLabels, k)
 		delete(t.seriesMetadata, k)
-		if t.seriesShardKeys != nil {
-			delete(t.seriesShardKeys, k)
-		}
 		delete(t.droppedSeries, k)
 		if layout, ok := t.nhcbSeriesBounds[k]; ok {
 			t.releaseNHCBLayout(layout)

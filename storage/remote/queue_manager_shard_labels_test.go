@@ -332,9 +332,10 @@ func TestQueueManagerShardByLabelsSeriesReset(t *testing.T) {
 		m := newTestShardLabelsQueueManager(t, testDefaultQueueConfig(), labels.EmptyLabels(), nil, NewNopWriteClient(), remoteapi.WriteV2MessageType, false, false, false)
 		m.StoreSeries([]record.RefSeries{{Ref: 1, Labels: labels.FromStrings("__name__", "m", "job", "a")}}, 0)
 		require.Nil(t, m.seriesShardKeys)
+		require.Nil(t, m.shardGroups)
 	})
 
-	t.Run("enabled cleans up evicted refs on SeriesReset", func(t *testing.T) {
+	t.Run("enabled cleans up evicted refs and groups on SeriesReset", func(t *testing.T) {
 		t.Parallel()
 		cfg := testDefaultQueueConfig()
 		cfg.ShardByLabels = model.LabelNames{"job"}
@@ -344,18 +345,255 @@ func TestQueueManagerShardByLabelsSeriesReset(t *testing.T) {
 			var batch []record.RefSeries
 			for j := range 10 {
 				ref := chunks.HeadSeriesRef(seg*100 + j)
-				batch = append(batch, record.RefSeries{
-					Ref:    ref,
-					Labels: labels.FromStrings("__name__", "m", "job", fmt.Sprintf("job-%d", j)),
-				})
+				// Groups job-0..job-9 live across all segments; ephemeral-seg-N exist in one segment only.
+				batch = append(batch,
+					record.RefSeries{
+						Ref:    ref,
+						Labels: labels.FromStrings("__name__", "m", "job", fmt.Sprintf("job-%d", j)),
+					},
+					record.RefSeries{
+						Ref:    ref + 50,
+						Labels: labels.FromStrings("__name__", "m", "job", fmt.Sprintf("ephemeral-%d-%d", seg, j)),
+					},
+				)
 			}
 			m.StoreSeries(batch, seg)
 		}
-		require.Len(t, m.seriesShardKeys, 40)
+		require.Len(t, m.seriesShardKeys, 80)
+		require.Len(t, m.shardGroups, 50)
 
 		m.SeriesReset(2)
-		require.Len(t, m.seriesLabels, 20)
-		require.Len(t, m.seriesShardKeys, 20)
+		require.Len(t, m.seriesLabels, 40)
+		require.Len(t, m.seriesShardKeys, 40)
+		// Only the 10 surviving jobs + 20 surviving ephemeral groups from segments 2 and 3 remain.
+		require.Len(t, m.shardGroups, 30)
+	})
+
+	t.Run("churn within active bucket does not spuriously roll over", func(t *testing.T) {
+		t.Parallel()
+		cfg := testDefaultQueueConfig()
+		cfg.MaxSamplesPerSend = 10
+		cfg.ShardByLabels = model.LabelNames{"job", "instance"}
+		m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, NewNopWriteClient(), remoteapi.WriteV2MessageType, false, false, false)
+
+		// Store 6 series in segment 0 and 4 in segment 1 (filling 10/10 of bucket 0).
+		for i := range 6 {
+			m.StoreSeries([]record.RefSeries{{
+				Ref:    chunks.HeadSeriesRef(i + 1),
+				Labels: labels.FromStrings("__name__", fmt.Sprintf("m_%d", i), "job", "api", "instance", "a:80"),
+			}}, 0)
+		}
+		for i := 6; i < 10; i++ {
+			m.StoreSeries([]record.RefSeries{{
+				Ref:    chunks.HeadSeriesRef(i + 1),
+				Labels: labels.FromStrings("__name__", fmt.Sprintf("m_%d", i), "job", "api", "instance", "a:80"),
+			}}, 1)
+		}
+		initialBucket := m.seriesShardKeys[1]
+		for i := range 10 {
+			require.Equal(t, initialBucket, m.seriesShardKeys[chunks.HeadSeriesRef(i+1)])
+		}
+
+		// Evict segment 0 (6 series), freeing 6 slots in the active bucket.
+		m.SeriesReset(1)
+		require.Len(t, m.seriesShardKeys, 4)
+
+		// Adding 6 new series must stay in the same bucket rather than rolling over.
+		for i := range 6 {
+			ref := chunks.HeadSeriesRef(100 + i)
+			m.StoreSeries([]record.RefSeries{{
+				Ref:    ref,
+				Labels: labels.FromStrings("__name__", fmt.Sprintf("m_new_%d", i), "job", "api", "instance", "a:80"),
+			}}, 1)
+			require.Equal(t, initialBucket, m.seriesShardKeys[ref])
+		}
+		// The 11th live series overflows the bucket and rolls over to a new bucket.
+		m.StoreSeries([]record.RefSeries{{
+			Ref:    200,
+			Labels: labels.FromStrings("__name__", "m_overflow", "job", "api", "instance", "a:80"),
+		}}, 1)
+		require.NotEqual(t, initialBucket, m.seriesShardKeys[200])
+	})
+}
+
+func TestQueueManagerShardByLabelsBoundedStriping(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mega target stripes evenly across all shards", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			numShards  = 8
+			bucketSize = 10
+			numSeries  = numShards * bucketSize * 3 // 240 series = 24 full buckets.
+		)
+		cfg := testDefaultQueueConfig()
+		cfg.MinShards = numShards
+		cfg.MaxShards = numShards
+		cfg.MaxSamplesPerSend = bucketSize
+		cfg.ShardByLabels = model.LabelNames{"job", "instance"}
+
+		m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, NewNopWriteClient(), remoteapi.WriteV2MessageType, false, false, false)
+
+		series := make([]record.RefSeries, numSeries)
+		for i := range numSeries {
+			series[i] = record.RefSeries{
+				Ref: chunks.HeadSeriesRef(i + 1),
+				Labels: labels.FromStrings(
+					"__name__", fmt.Sprintf("federated_metric_%d", i),
+					"job", "federate",
+					"instance", "prom-agg:9090",
+				),
+			}
+		}
+		m.StoreSeries(series, 0)
+
+		shardCounts := make([]int, numShards)
+		distinctBuckets := make(map[uint64]int)
+		for _, s := range series {
+			key := m.seriesShardKeys[s.Ref]
+			distinctBuckets[key]++
+			shardCounts[key%numShards]++
+		}
+		// Every bucket has exactly bucketSize series, and every shard receives the exact same count.
+		require.Len(t, distinctBuckets, numSeries/bucketSize)
+		for _, cnt := range distinctBuckets {
+			require.Equal(t, bucketSize, cnt)
+		}
+		for shard, cnt := range shardCounts {
+			require.Equal(t, numSeries/numShards, cnt, "shard %d series count", shard)
+		}
+	})
+
+	t.Run("mixed mega target and small targets keep small targets local", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			numShards  = 8
+			bucketSize = 10
+		)
+		cfg := testDefaultQueueConfig()
+		cfg.MinShards = numShards
+		cfg.MaxShards = numShards
+		cfg.MaxSamplesPerSend = bucketSize
+		cfg.ShardByLabels = model.LabelNames{"job", "instance"}
+
+		m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, NewNopWriteClient(), remoteapi.WriteV2MessageType, false, false, false)
+
+		var (
+			series []record.RefSeries
+			ref    chunks.HeadSeriesRef
+		)
+		// 16 small targets with 5 series each.
+		for tgt := range 16 {
+			for s := range 5 {
+				ref++
+				series = append(series, record.RefSeries{
+					Ref: ref,
+					Labels: labels.FromStrings(
+						"__name__", fmt.Sprintf("small_%d", s),
+						"job", "api",
+						"instance", fmt.Sprintf("10.0.0.%d:8080", tgt),
+					),
+				})
+			}
+		}
+		// 1 mega target with 80 series (8 full buckets).
+		for s := range 80 {
+			ref++
+			series = append(series, record.RefSeries{
+				Ref: ref,
+				Labels: labels.FromStrings(
+					"__name__", fmt.Sprintf("mega_%d", s),
+					"job", "federate",
+					"instance", "agg:9090",
+				),
+			})
+		}
+		m.StoreSeries(series, 0)
+
+		// Each small target keeps all 5 of its series on a single shard key.
+		smallBuckets := make(map[string]uint64)
+		megaShards := make([]int, numShards)
+		for _, s := range series {
+			key := m.seriesShardKeys[s.Ref]
+			if s.Labels.Get("job") == "federate" {
+				megaShards[key%numShards]++
+				continue
+			}
+			inst := s.Labels.Get("instance")
+			if prev, ok := smallBuckets[inst]; ok {
+				require.Equal(t, prev, key, "small target %s must share one bucket", inst)
+			} else {
+				smallBuckets[inst] = key
+			}
+		}
+		for shard, cnt := range megaShards {
+			require.Equal(t, 10, cnt, "mega target must place one bucket on shard %d", shard)
+		}
+	})
+
+	t.Run("partial label large group stripes across shards", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			numShards  = 8
+			bucketSize = 10
+		)
+		cfg := testDefaultQueueConfig()
+		cfg.MinShards = numShards
+		cfg.MaxShards = numShards
+		cfg.MaxSamplesPerSend = bucketSize
+		cfg.ShardByLabels = model.LabelNames{"job", "instance"}
+
+		m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, NewNopWriteClient(), remoteapi.WriteV2MessageType, false, false, false)
+
+		series := make([]record.RefSeries, numShards*bucketSize)
+		for i := range series {
+			series[i] = record.RefSeries{
+				Ref:    chunks.HeadSeriesRef(i + 1),
+				Labels: labels.FromStrings("__name__", fmt.Sprintf("rule_%d", i), "job", "otlp-service"),
+			}
+		}
+		m.StoreSeries(series, 0)
+
+		shardCounts := make([]int, numShards)
+		for _, s := range series {
+			shardCounts[m.seriesShardKeys[s.Ref]%numShards]++
+		}
+		for shard, cnt := range shardCounts {
+			require.Equal(t, bucketSize, cnt, "partial-label group must spread onto shard %d", shard)
+		}
+	})
+
+	t.Run("duplicate StoreSeries is idempotent", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := testDefaultQueueConfig()
+		cfg.MaxSamplesPerSend = 10
+		cfg.ShardByLabels = model.LabelNames{"job", "instance"}
+
+		m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, NewNopWriteClient(), remoteapi.WriteV2MessageType, false, false, false)
+
+		series := make([]record.RefSeries, 10)
+		for i := range series {
+			series[i] = record.RefSeries{
+				Ref:    chunks.HeadSeriesRef(i + 1),
+				Labels: labels.FromStrings("__name__", fmt.Sprintf("m_%d", i), "job", "api", "instance", "a:80"),
+			}
+		}
+		m.StoreSeries(series, 0)
+		first := make(map[chunks.HeadSeriesRef]uint64, len(series))
+		for _, s := range series {
+			first[s.Ref] = m.seriesShardKeys[s.Ref]
+		}
+
+		// Re-storing the same refs must neither change shard keys nor inflate bucket count.
+		m.StoreSeries(series, 1)
+		for _, s := range series {
+			require.Equal(t, first[s.Ref], m.seriesShardKeys[s.Ref])
+		}
+		require.Equal(t, uint64(1), m.nextShardBucket)
 	})
 }
 
@@ -430,21 +668,7 @@ func TestWriteStorageApplyConfigShardByLabelsReload(t *testing.T) {
 func TestQueueManagerShardByLabelsBatchLocality(t *testing.T) {
 	t.Parallel()
 
-	// Pick two distinct job values guaranteed to land on different shards.
 	const numShards = 16
-	jobA := "job-alpha"
-	var jobB string
-	hA, _ := labels.FromStrings("job", jobA).HashForLabels(nil, "job")
-	for i := range 1000 {
-		cand := fmt.Sprintf("job-beta-%d", i)
-		hB, _ := labels.FromStrings("job", cand).HashForLabels(nil, "job")
-		if hB%numShards != hA%numShards {
-			jobB = cand
-			break
-		}
-	}
-	require.NotEmpty(t, jobB)
-
 	cfg := testDefaultQueueConfig()
 	cfg.MinShards = numShards
 	cfg.MaxShards = numShards
@@ -454,16 +678,17 @@ func TestQueueManagerShardByLabelsBatchLocality(t *testing.T) {
 	c := NewTestWriteClient(remoteapi.WriteV2MessageType)
 	m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, c, remoteapi.WriteV2MessageType, false, false, false)
 
-	// Interleave refs so ref%numShards would mix jobA and jobB across every shard.
+	// Interleave refs so ref%numShards would mix job-alpha and job-beta across every shard.
+	// With round-robin buckets of 10 series, the 40 series land on 4 distinct shards (2 per job).
 	var (
 		series  []record.RefSeries
 		samples []record.RefSample
 	)
 	for i := range 40 {
 		ref := chunks.HeadSeriesRef(i)
-		job := jobA
+		job := "job-alpha"
 		if i%2 == 1 {
-			job = jobB
+			job = "job-beta"
 		}
 		series = append(series, record.RefSeries{
 			Ref:    ref,
@@ -492,7 +717,7 @@ func TestQueueManagerShardByLabelsBatchLocality(t *testing.T) {
 			require.NoError(t, err)
 			jobsInBatch[lbls.Get("job")] = struct{}{}
 		}
-		// Because jobA and jobB hash to different shards, no single request may mix them.
+		// Because each job's buckets map to distinct shards, no single request may mix them.
 		require.Len(t, jobsInBatch, 1, "expected each batch to contain a single job, got %v", jobsInBatch)
 	}
 }
@@ -649,8 +874,9 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 				}
 
 				var batches [][]timeSeries
-				var totalTargets, totalJobs int
+				var totalTargets, totalJobs, maxShardSeries int
 				for _, bucket := range shardBuckets {
+					maxShardSeries = max(maxShardSeries, len(bucket))
 					for start := 0; start < len(bucket); start += batchSize {
 						end := min(start+batchSize, len(bucket))
 						batch := bucket[start:end]
@@ -702,6 +928,7 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 				b.ReportMetric(float64(totalSymbols)/float64(len(batches)), "symbols/batch")
 				b.ReportMetric(float64(totalTargets)/float64(len(batches)), "targets/batch")
 				b.ReportMetric(float64(totalJobs)/float64(len(batches)), "jobs/batch")
+				b.ReportMetric(float64(maxShardSeries), "max-shard-series")
 			})
 		}
 	}
