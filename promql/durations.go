@@ -82,7 +82,7 @@ func (v *durationVisitor) Visit(node parser.Node, _ []parser.Node) (parser.Visit
 
 // calculateDuration returns the float value of a duration expression as
 // time.Duration or an error if the duration is invalid.
-func (v *durationVisitor) calculateDuration(expr parser.Expr, allowedNegative bool) (time.Duration, error) {
+func (v *durationVisitor) calculateDuration(expr parser.Expr, allowZeroOrNegative bool) (time.Duration, error) {
 	duration, err := v.evaluateDurationExpr(expr)
 	if err != nil {
 		return 0, err
@@ -94,7 +94,7 @@ func (v *durationVisitor) calculateDuration(expr parser.Expr, allowedNegative bo
 	if math.IsNaN(duration) || math.IsInf(duration, 0) {
 		return 0, fmt.Errorf("%d:%d: duration is NaN or infinite", expr.PositionRange().Start, expr.PositionRange().End)
 	}
-	if duration <= 0 && !allowedNegative {
+	if duration <= 0 && !allowZeroOrNegative {
 		return 0, fmt.Errorf("%d:%d: duration must be greater than 0", expr.PositionRange().Start, expr.PositionRange().End)
 	}
 	// duration is in seconds; the conversion below produces nanoseconds in an
@@ -108,7 +108,7 @@ func (v *durationVisitor) calculateDuration(expr parser.Expr, allowedNegative bo
 	// A positive expression can round down to zero milliseconds. For ranges and
 	// explicit subquery steps that is equivalent to the rejected literal 0s, so
 	// reject it after the conversion as well. Offsets may legitimately be zero.
-	if result <= 0 && !allowedNegative {
+	if result <= 0 && !allowZeroOrNegative {
 		return 0, fmt.Errorf("%d:%d: duration must be greater than 0", expr.PositionRange().Start, expr.PositionRange().End)
 	}
 	return result, nil
