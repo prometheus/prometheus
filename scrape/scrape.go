@@ -110,14 +110,14 @@ type scrapePool struct {
 	// newLoop injection for testing purposes.
 	injectTestNewLoop func(scrapeLoopOptions) loop
 
-	metrics            *scrapeMetrics
-	buffers            *pool.Pool
-	offsetSeed         uint64
-	dnsRefreshInterval time.Duration
-	// dnsRefreshCancel stops the running DNS refresh goroutine. Nil when none is running.
-	// dnsRefreshDone is closed when that goroutine exits. Both are guarded by mtx.
-	dnsRefreshCancel context.CancelFunc
-	dnsRefreshDone   chan struct{}
+	metrics             *scrapeMetrics
+	buffers             *pool.Pool
+	offsetSeed          uint64
+	connRefreshInterval time.Duration
+	// connRefreshCancel stops the running connection refresh goroutine. Nil when none is running.
+	// connRefreshDone is closed when that goroutine exits. Both are guarded by mtx.
+	connRefreshCancel context.CancelFunc
+	connRefreshDone   chan struct{}
 }
 
 type labelLimits struct {
@@ -192,36 +192,36 @@ func newScrapePool(
 		offsetSeed:           offsetSeed,
 	}
 	sp.metrics.targetScrapePoolTargetLimit.WithLabelValues(sp.config.JobName).Set(float64(sp.config.TargetLimit))
-	sp.restartDNSRefresh(time.Duration(cfg.DNSRefreshInterval))
+	sp.restartConnRefresh(time.Duration(cfg.ConnectionRefreshInterval))
 	return sp, nil
 }
 
-// restartDNSRefresh stops the running DNS refresh goroutine, if any, and starts
+// restartConnRefresh stops the running connection refresh goroutine, if any, and starts
 // a new one when interval is positive. It is a no-op if the interval is unchanged.
 // The caller must hold sp.mtx, unless sp is not yet shared.
-func (sp *scrapePool) restartDNSRefresh(interval time.Duration) {
-	if interval == sp.dnsRefreshInterval {
+func (sp *scrapePool) restartConnRefresh(interval time.Duration) {
+	if interval == sp.connRefreshInterval {
 		return
 	}
-	if sp.dnsRefreshCancel != nil {
-		sp.dnsRefreshCancel()
-		sp.dnsRefreshCancel, sp.dnsRefreshDone = nil, nil
+	if sp.connRefreshCancel != nil {
+		sp.connRefreshCancel()
+		sp.connRefreshCancel, sp.connRefreshDone = nil, nil
 	}
-	sp.dnsRefreshInterval = interval
+	sp.connRefreshInterval = interval
 	if interval <= 0 {
 		return
 	}
 	ctx, cancel := context.WithCancel(sp.ctx)
 	done := make(chan struct{})
-	sp.dnsRefreshCancel, sp.dnsRefreshDone = cancel, done
-	go sp.runDNSRefresh(ctx, interval, done)
+	sp.connRefreshCancel, sp.connRefreshDone = cancel, done
+	go sp.runConnRefresh(ctx, interval, done)
 }
 
-// runDNSRefresh periodically closes idle HTTP connections so that the next
+// runConnRefresh periodically closes idle HTTP connections so that the next
 // scrape re-dials and re-resolves DNS for all targets in this pool.
 // It exits when ctx is cancelled, which happens on pool stop and when reload
 // changes the interval.
-func (sp *scrapePool) runDNSRefresh(ctx context.Context, interval time.Duration, done chan<- struct{}) {
+func (sp *scrapePool) runConnRefresh(ctx context.Context, interval time.Duration, done chan<- struct{}) {
 	defer close(done)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -339,7 +339,7 @@ func (sp *scrapePool) reload(cfg *config.ScrapeConfig) error {
 
 	reuseCache := reusableCache(sp.config, cfg)
 	sp.config = cfg
-	sp.restartDNSRefresh(time.Duration(cfg.DNSRefreshInterval))
+	sp.restartConnRefresh(time.Duration(cfg.ConnectionRefreshInterval))
 	oldClient := sp.client
 	sp.client = client
 

@@ -352,6 +352,7 @@ var expectedConf = &Config{
 			LabelLimit:                     35,
 			LabelNameLengthLimit:           210,
 			LabelValueLengthLimit:          210,
+			ConnectionRefreshInterval:      model.Duration(30 * time.Second),
 			ScrapeProtocols:                []ScrapeProtocol{PrometheusText0_0_4},
 			ScrapeFailureLogFile:           globScrapeFailureLogFile,
 			MetricNameValidationScheme:     DefaultGlobalConfig.MetricNameValidationScheme,

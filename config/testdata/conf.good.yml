@@ -140,6 +140,7 @@ scrape_configs:
     label_limit: 35
     label_name_length_limit: 210
     label_value_length_limit: 210
+    connection_refresh_interval: 30s
 
     metrics_path: /my_path
     scheme: https

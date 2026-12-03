@@ -125,7 +125,7 @@ func testNewScrapePool(t *testing.T, appV2 bool) {
 	require.Nil(t, sp.appendableV2)
 }
 
-func TestScrapePoolDNSRefresh(t *testing.T) {
+func TestScrapePoolConnectionRefresh(t *testing.T) {
 	t.Parallel()
 
 	var closeCount atomic.Int32
@@ -135,12 +135,12 @@ func TestScrapePoolDNSRefresh(t *testing.T) {
 	defer cancel()
 	sp := &scrapePool{ctx: ctx, cancel: cancel, client: client}
 
-	sp.restartDNSRefresh(10 * time.Millisecond)
+	sp.restartConnRefresh(10 * time.Millisecond)
 	require.Eventually(t, func() bool { return closeCount.Load() >= 2 }, 5*time.Second, time.Millisecond,
 		"expected at least 2 CloseIdleConnections calls")
 }
 
-func TestScrapePoolDNSRefreshReload(t *testing.T) {
+func TestScrapePoolConnectionRefreshReload(t *testing.T) {
 	t.Parallel()
 
 	newCfg := func(interval time.Duration) *config.ScrapeConfig {
@@ -150,7 +150,7 @@ func TestScrapePoolDNSRefreshReload(t *testing.T) {
 			ScrapeTimeout:              model.Duration(time.Second),
 			MetricNameValidationScheme: model.UTF8Validation,
 			MetricNameEscapingScheme:   model.AllowUTF8,
-			DNSRefreshInterval:         model.Duration(interval),
+			ConnectionRefreshInterval:  model.Duration(interval),
 		}
 	}
 	exited := func(done chan struct{}) bool {
@@ -164,7 +164,7 @@ func TestScrapePoolDNSRefreshReload(t *testing.T) {
 	running := func(sp *scrapePool) chan struct{} {
 		sp.mtx.Lock()
 		defer sp.mtx.Unlock()
-		return sp.dnsRefreshDone
+		return sp.connRefreshDone
 	}
 
 	foreachAppendable(t, func(t *testing.T, appV2 bool) {

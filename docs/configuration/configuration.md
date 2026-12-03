@@ -342,6 +342,14 @@ job_name: <job_name>
 # The HTTP resource path on which to fetch metrics from targets.
 [ metrics_path: <path> | default = /metrics ]
 
+# How often to close idle HTTP connections to the targets of this job.
+# The next scrape of each target opens a new connection, which re-resolves
+# DNS for targets addressed by hostname. Use this when a target hostname can
+# point to a different IP address over time.
+# Active connections, such as an in-progress scrape, are not interrupted.
+# 0 disables periodic closing, and idle connections are reused indefinitely.
+[ connection_refresh_interval: <duration> | default = 0 ]
+
 # honor_labels controls how Prometheus handles conflicts between labels that are
 # already present in scraped data and labels that Prometheus would attach
 # server-side ("job" and "instance" labels, manually configured target
