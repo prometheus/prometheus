@@ -72,7 +72,7 @@ func (a *appenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64
 		a.bestEffortAppendSTZeroSample(s, ls, lastTS, st, t, h, fh)
 	}
 
-	if t <= a.minValidTime(lastTS) {
+	if a.isOutOfOrder(t, lastTS, opts.RejectOutOfOrder) {
 		a.metrics.totalOutOfOrderSamples.Inc()
 		return 0, storage.ErrOutOfOrderSample
 	}

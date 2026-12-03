@@ -40,6 +40,7 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/storage/remote"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -1745,6 +1746,142 @@ func populateAppenderForWeakRefTest(t *testing.T, db *DB, appV2, commit bool) (*
 		require.Nil(t, tx.(*appender).hints)
 	}
 	return base, refs
+}
+
+func TestDBDiscardOutOfOrder(t *testing.T) {
+	cases := []struct {
+		name                       string
+		secondTs, st               int64
+		discardOOO                 bool
+		expectedErr, expectedSTErr error
+	}{
+		{
+			name:          "in_order",
+			secondTs:      120,
+			st:            110,
+			discardOOO:    true,
+			expectedErr:   nil,
+			expectedSTErr: nil,
+		},
+		{
+			name:          "equal_ts_discard_ooo",
+			secondTs:      100,
+			st:            90,
+			discardOOO:    true,
+			expectedErr:   storage.ErrOutOfOrderSample,
+			expectedSTErr: storage.ErrOutOfOrderSample,
+		},
+		{
+			name:          "ooo_within_window_discard_ooo",
+			secondTs:      50,
+			st:            40,
+			discardOOO:    true,
+			expectedErr:   storage.ErrOutOfOrderSample,
+			expectedSTErr: storage.ErrOutOfOrderSample,
+		},
+		{
+			name:          "ooo_within_window_allowed",
+			secondTs:      50,
+			st:            40,
+			discardOOO:    false,
+			expectedErr:   nil,
+			expectedSTErr: storage.ErrOutOfOrderST,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			opts := DefaultOptions()
+			opts.OutOfOrderTimeWindow = 100
+			db := createTestAgentDB(t, reg, opts)
+			defer func() { require.NoError(t, db.Close()) }()
+
+			lFloat := labels.FromStrings("__name__", "float_metric")
+			lStale := labels.FromStrings("__name__", "stale_metric")
+			lHist := labels.FromStrings("__name__", "hist_metric")
+			lFloatHist := labels.FromStrings("__name__", "float_hist_metric")
+			lST := labels.FromStrings("__name__", "st_metric")
+			h := tsdbutil.GenerateTestHistograms(1)[0]
+			fh := tsdbutil.GenerateTestFloatHistograms(1)[0]
+
+			app := db.Appender(t.Context())
+			_, err := app.Append(0, lFloat, 100, 1)
+			require.NoError(t, err)
+			_, err = app.Append(0, lStale, 100, 1)
+			require.NoError(t, err)
+			_, err = app.AppendHistogram(0, lHist, 100, h, nil)
+			require.NoError(t, err)
+			_, err = app.AppendHistogram(0, lFloatHist, 100, nil, fh)
+			require.NoError(t, err)
+			_, err = app.Append(0, lST, 100, 1)
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			app = db.Appender(t.Context())
+			app.SetOptions(&storage.AppendOptions{DiscardOutOfOrder: tc.discardOOO})
+
+			_, err = app.Append(0, lFloat, tc.secondTs, 2)
+			require.ErrorIs(t, err, tc.expectedErr)
+			_, err = app.Append(0, lStale, tc.secondTs, math.Float64frombits(value.StaleNaN))
+			require.ErrorIs(t, err, tc.expectedErr)
+			_, err = app.AppendHistogram(0, lHist, tc.secondTs, h, nil)
+			require.ErrorIs(t, err, tc.expectedErr)
+			_, err = app.AppendHistogram(0, lFloatHist, tc.secondTs, nil, fh)
+			require.ErrorIs(t, err, tc.expectedErr)
+			_, err = app.AppendSTZeroSample(0, lST, tc.secondTs, tc.st)
+			require.ErrorIs(t, err, tc.expectedSTErr)
+			require.NoError(t, app.Rollback())
+
+			expectedOOOSamples := float64(0)
+			if tc.expectedErr != nil {
+				expectedOOOSamples = 5
+			}
+			ooo := gatherFamily(t, reg, "prometheus_agent_out_of_order_samples_total")
+			require.Equal(t, expectedOOOSamples, ooo.Metric[0].Counter.GetValue())
+		})
+	}
+
+	t.Run("SetOptions_nil_resets_DiscardOutOfOrder", func(t *testing.T) {
+		opts := DefaultOptions()
+		opts.OutOfOrderTimeWindow = 100
+		db := createTestAgentDB(t, nil, opts)
+		defer func() { require.NoError(t, db.Close()) }()
+
+		lFloat := labels.FromStrings("__name__", "float_metric")
+		lHist := labels.FromStrings("__name__", "hist_metric")
+		lFloatHist := labels.FromStrings("__name__", "float_hist_metric")
+		h := tsdbutil.GenerateTestHistograms(1)[0]
+		fh := tsdbutil.GenerateTestFloatHistograms(1)[0]
+
+		app := db.Appender(t.Context())
+		_, err := app.Append(0, lFloat, 100, 1)
+		require.NoError(t, err)
+		_, err = app.AppendHistogram(0, lHist, 100, h, nil)
+		require.NoError(t, err)
+		_, err = app.AppendHistogram(0, lFloatHist, 100, nil, fh)
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+
+		app = db.Appender(t.Context())
+		app.SetOptions(&storage.AppendOptions{DiscardOutOfOrder: true})
+		_, err = app.Append(0, lFloat, 50, 2)
+		require.ErrorIs(t, err, storage.ErrOutOfOrderSample)
+		_, err = app.AppendHistogram(0, lHist, 50, h, nil)
+		require.ErrorIs(t, err, storage.ErrOutOfOrderSample)
+		_, err = app.AppendHistogram(0, lFloatHist, 50, nil, fh)
+		require.ErrorIs(t, err, storage.ErrOutOfOrderSample)
+
+		// Resetting options re-enables out-of-order appends within the window.
+		app.SetOptions(nil)
+		_, err = app.Append(0, lFloat, 50, 2)
+		require.NoError(t, err)
+		_, err = app.AppendHistogram(0, lHist, 50, h, nil)
+		require.NoError(t, err)
+		_, err = app.AppendHistogram(0, lFloatHist, 50, nil, fh)
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+	})
 }
 
 func TestPooledAppenderClearsReferences(t *testing.T) {
