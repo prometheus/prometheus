@@ -233,8 +233,9 @@ global:
   # only if) always_scrape_classic_histograms is set to true.
 
   # When enabled, Prometheus stores additional time series for each scrape:
-  # scrape_timeout_seconds, scrape_sample_limit, and scrape_body_size_bytes.
-  # These metrics help monitor how close targets are to their configured limits.
+  # scrape_timeout_seconds, scrape_sample_limit, scrape_body_size_bytes, and
+  # scrapes_failed (only emitted when a scrape fails).
+  # These metrics help monitor scrape limits and failure reasons.
   # This option can be overridden per scrape config.
   [ extra_scrape_metrics: <boolean> | default = false ]
 
@@ -712,8 +713,9 @@ metric_relabel_configs:
 # options combine their effects.
 
 # When enabled, Prometheus stores additional time series for this scrape job:
-# scrape_timeout_seconds, scrape_sample_limit, and scrape_body_size_bytes.
-# These metrics help monitor how close targets are to their configured limits.
+# scrape_timeout_seconds, scrape_sample_limit, scrape_body_size_bytes, and
+# scrapes_failed (only emitted when a scrape fails).
+# These metrics help monitor scrape limits and failure reasons.
 # If not set, inherits the value from the global configuration.
 [ extra_scrape_metrics: <boolean> | default = <global.extra_scrape_metrics> ]
 
