@@ -231,6 +231,12 @@ func (sp *scrapePool) runConnRefresh(ctx context.Context, interval time.Duration
 			return
 		case <-ticker.C:
 			sp.mtx.Lock()
+			// Reload may have cancelled ctx and swapped sp.client while this
+			// goroutine waited for the lock.
+			if ctx.Err() != nil {
+				sp.mtx.Unlock()
+				return
+			}
 			client := sp.client
 			sp.mtx.Unlock()
 			client.CloseIdleConnections()

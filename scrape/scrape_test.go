@@ -207,6 +207,39 @@ func TestScrapePoolConnectionRefreshReload(t *testing.T) {
 	})
 }
 
+// TestScrapePoolConnectionRefreshCancelledWhileLocked checks that a refresh
+// goroutine cancelled while it waits for sp.mtx does not close idle connections
+// on the client that replaced the one it was started with.
+func TestScrapePoolConnectionRefreshCancelledWhileLocked(t *testing.T) {
+	t.Parallel()
+
+	var oldCloses, newCloses atomic.Int32
+	oldClient := &http.Client{Transport: &closeCountingTransport{closed: &oldCloses}}
+	newClient := &http.Client{Transport: &closeCountingTransport{closed: &newCloses}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sp := &scrapePool{ctx: ctx, cancel: cancel, client: oldClient}
+
+	// Hold sp.mtx as reload does, long enough for the ticker to fire and the
+	// goroutine to block on the lock.
+	sp.mtx.Lock()
+	sp.restartConnRefresh(time.Millisecond)
+	done := sp.connRefreshDone
+	time.Sleep(50 * time.Millisecond)
+	// Stop the goroutine and swap the client under the same lock, as reload does.
+	sp.restartConnRefresh(0)
+	sp.client = newClient
+	sp.mtx.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection refresh goroutine did not exit")
+	}
+	require.Zero(t, newCloses.Load(), "cancelled goroutine must not close idle connections on the new client")
+}
+
 // closeCountingTransport counts CloseIdleConnections calls.
 type closeCountingTransport struct {
 	closed *atomic.Int32
