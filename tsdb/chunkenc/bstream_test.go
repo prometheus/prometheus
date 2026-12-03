@@ -122,17 +122,19 @@ func TestBstreamReaderUvarint(t *testing.T) {
 		require.Equal(t, v, got)
 	}
 
-	// Ten-byte encodings whose last byte is above 1 do not fit in a uint64.
+	// Ten-byte encodings whose last byte is above 1, and encodings longer than
+	// ten bytes, do not fit in a uint64.
 	// encoding/binary rejects them, and so should readUvarint.
 	for _, in := range [][]byte{
 		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02},
 		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
 	} {
 		_, n := binary.Uvarint(in)
 		require.Negative(t, n)
 
 		r := newBReader(in)
 		_, err := r.readUvarint()
-		require.Error(t, err, "input %x", in)
+		require.ErrorIs(t, err, errUvarintOverflow, "input %x", in)
 	}
 }

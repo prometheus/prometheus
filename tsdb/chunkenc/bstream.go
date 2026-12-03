@@ -357,8 +357,8 @@ func (b *bstreamReader) readXOR2Control() (uint8, error) {
 	return 5, nil
 }
 
-// errUvarintOverflow matches encoding/binary: a 10-byte varint whose last
-// byte exceeds 1 does not fit in a uint64.
+// errUvarintOverflow matches encoding/binary: a varint longer than 10 bytes,
+// or a 10-byte varint whose last byte exceeds 1, does not fit in a uint64.
 var errUvarintOverflow = errors.New("bstream: varint overflows a 64-bit integer")
 
 // readUvarint decodes a varint-encoded uint64 using direct method calls,
@@ -383,7 +383,8 @@ func (b *bstreamReader) readUvarint() (uint64, error) {
 		x |= uint64(byt&0x7f) << s
 		s += 7
 	}
-	return x, io.ErrUnexpectedEOF
+	// More than ten bytes: overflows, like the tenth-byte case above.
+	return x, errUvarintOverflow
 }
 
 // readVarint decodes a varint-encoded int64 using direct method calls,
