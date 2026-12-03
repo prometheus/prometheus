@@ -488,9 +488,13 @@ type QueueManager struct {
 	mode        remoteapi.WriteMode
 	compr       compression.Type
 
-	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, droppedSeries, the NHCB fields and builder.
+	shardByLabels []string // Sorted, deduplicated label names for custom sharding; empty uses series ref.
+
+	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, seriesShardKeys, shardHashBuf, droppedSeries, the NHCB fields and builder.
 	seriesLabels     map[chunks.HeadSeriesRef]labels.Labels
 	seriesMetadata   map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]
+	seriesShardKeys  map[chunks.HeadSeriesRef]uint64 // Nil when shardByLabels is empty.
+	shardHashBuf     []byte                          // Scratch space for Labels.HashForLabels.
 	droppedSeries    map[chunks.HeadSeriesRef]struct{}
 	nhcbSeriesBounds map[chunks.HeadSeriesRef]*nhcbLayout // Layout of each converted NHCB series.
 	nhcbLayouts      map[string]*nhcbLayout               // Keyed by the encoded bounds.
@@ -554,6 +558,21 @@ func NewQueueManager(
 		extLabelsSlice = append(extLabelsSlice, l)
 	})
 
+	var (
+		shardByLabels   []string
+		seriesShardKeys map[chunks.HeadSeriesRef]uint64
+	)
+	if len(cfg.ShardByLabels) > 0 {
+		shardByLabels = make([]string, len(cfg.ShardByLabels))
+		for i, ln := range cfg.ShardByLabels {
+			shardByLabels[i] = string(ln)
+		}
+		// Labels.HashForLabels requires label names to be sorted in ascending order.
+		slices.Sort(shardByLabels)
+		shardByLabels = slices.Compact(shardByLabels)
+		seriesShardKeys = make(map[chunks.HeadSeriesRef]uint64)
+	}
+
 	logger = logger.With(remoteName, client.Name(), endpoint, client.Endpoint())
 	t := &QueueManager{
 		logger:                  logger,
@@ -567,9 +586,11 @@ func NewQueueManager(
 		sendNativeHistograms:    enableNativeHistogramRemoteWrite,
 		enableTypeAndUnitLabels: enableTypeAndUnitLabels,
 		failedRequestLogging:    failedRequestLogging,
+		shardByLabels:           shardByLabels,
 
 		seriesLabels:         make(map[chunks.HeadSeriesRef]labels.Labels),
 		seriesMetadata:       make(map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]),
+		seriesShardKeys:      seriesShardKeys,
 		seriesSegmentIndexes: make(map[chunks.HeadSeriesRef]int),
 		droppedSeries:        make(map[chunks.HeadSeriesRef]struct{}),
 		nhcbSeriesBounds:     make(map[chunks.HeadSeriesRef]*nhcbLayout),
@@ -920,6 +941,7 @@ outer:
 				continue
 			}
 		}
+		shardKey := t.shardKey(s.Ref)
 		t.seriesMtx.Unlock()
 		if t.mode != remoteapi.WriteModeNone && t.shouldDropFloatSampleForMode(s.Ref, s.ST, value.IsStaleNaN(s.V), lbls, meta) {
 			continue
@@ -935,7 +957,7 @@ outer:
 				return false
 			default:
 			}
-			if t.shards.enqueue(s.Ref, timeSeries{
+			if t.shards.enqueue(shardKey, timeSeries{
 				seriesLabels:   lbls,
 				metadata:       meta,
 				startTimestamp: s.ST,
@@ -1002,6 +1024,7 @@ outer:
 			}
 		}
 		meta := t.seriesMetadata[e.Ref]
+		shardKey := t.shardKey(e.Ref)
 		t.seriesMtx.Unlock()
 		// This will only loop if the queues are being resharded.
 		backoff := t.cfg.MinBackoff
@@ -1011,7 +1034,7 @@ outer:
 				return false
 			default:
 			}
-			if t.shards.enqueue(e.Ref, timeSeries{
+			if t.shards.enqueue(shardKey, timeSeries{
 				seriesLabels:   lbls,
 				metadata:       meta,
 				timestamp:      e.T,
@@ -1178,6 +1201,7 @@ func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts in
 			classicSeries = append(classicSeries, *replacement)
 		}
 	}
+	shardKey := t.shardKey(ref)
 	t.seriesMtx.Unlock()
 	if err != nil {
 		t.logger.Error("Conversion error", "err", err)
@@ -1198,7 +1222,7 @@ func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts in
 				return false
 			default:
 			}
-			if t.shards.enqueue(ref, s) {
+			if t.shards.enqueue(shardKey, s) {
 				break
 			}
 
@@ -1278,6 +1302,7 @@ outer:
 			}
 			continue
 		}
+		shardKey := t.shardKey(h.Ref)
 		t.seriesMtx.Unlock()
 		if t.mode != remoteapi.WriteModeNone && t.shouldDropHistogramForMode(h.Ref, h.ST, isStale, lbls, meta) {
 			continue
@@ -1290,7 +1315,7 @@ outer:
 				return false
 			default:
 			}
-			if t.shards.enqueue(h.Ref, timeSeries{
+			if t.shards.enqueue(shardKey, timeSeries{
 				seriesLabels:   lbls,
 				metadata:       meta,
 				startTimestamp: h.ST,
@@ -1377,6 +1402,7 @@ outer:
 			}
 			continue
 		}
+		shardKey := t.shardKey(h.Ref)
 		t.seriesMtx.Unlock()
 		if t.mode != remoteapi.WriteModeNone && t.shouldDropHistogramForMode(h.Ref, h.ST, isStale, lbls, meta) {
 			continue
@@ -1389,7 +1415,7 @@ outer:
 				return false
 			default:
 			}
-			if t.shards.enqueue(h.Ref, timeSeries{
+			if t.shards.enqueue(shardKey, timeSeries{
 				seriesLabels:   lbls,
 				metadata:       meta,
 				startTimestamp: h.ST,
@@ -1471,7 +1497,33 @@ func (t *QueueManager) StoreSeries(series []record.RefSeries, index int) {
 		}
 		lbls := t.builder.Labels()
 		t.seriesLabels[s.Ref] = lbls
+		if t.seriesShardKeys != nil {
+			t.seriesShardKeys[s.Ref] = t.computeShardKey(s.Ref, lbls)
+		}
 	}
+}
+
+// computeShardKey hashes the configured shardByLabels on lbls.
+// Series lacking all configured labels fall back to ref so unmatched series
+// spread across shards instead of collapsing onto one shard.
+// Caller must hold t.seriesMtx.
+func (t *QueueManager) computeShardKey(ref chunks.HeadSeriesRef, lbls labels.Labels) uint64 {
+	var h uint64
+	h, t.shardHashBuf = lbls.HashForLabels(t.shardHashBuf, t.shardByLabels...)
+	if len(t.shardHashBuf) == 0 {
+		return uint64(ref)
+	}
+	return h
+}
+
+// shardKey returns the cached shard routing key for ref, or ref when custom
+// label-based sharding is disabled.
+// Caller must hold t.seriesMtx.
+func (t *QueueManager) shardKey(ref chunks.HeadSeriesRef) uint64 {
+	if t.seriesShardKeys != nil {
+		return t.seriesShardKeys[ref]
+	}
+	return uint64(ref)
 }
 
 // StoreMetadata keeps track of known series' metadata for lookups when sending samples to remote.
@@ -1518,6 +1570,9 @@ func (t *QueueManager) SeriesReset(index int) {
 		delete(t.seriesSegmentIndexes, k)
 		delete(t.seriesLabels, k)
 		delete(t.seriesMetadata, k)
+		if t.seriesShardKeys != nil {
+			delete(t.seriesShardKeys, k)
+		}
 		delete(t.droppedSeries, k)
 		if layout, ok := t.nhcbSeriesBounds[k]; ok {
 			t.releaseNHCBLayout(layout)
@@ -1809,10 +1864,10 @@ func (s *shards) stop() {
 // retry. A shard is full when its configured capacity has been reached,
 // specifically, when s.queues[shard] has filled its batchQueue channel and the
 // partial batch has also been filled.
-func (s *shards) enqueue(ref chunks.HeadSeriesRef, data timeSeries) bool {
+func (s *shards) enqueue(shardKey uint64, data timeSeries) bool {
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
-	shard := uint64(ref) % uint64(len(s.queues))
+	shard := shardKey % uint64(len(s.queues))
 	select {
 	case <-s.softShutdown:
 		return false
