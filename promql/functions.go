@@ -2831,7 +2831,7 @@ func funcChanges(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eva
 	return append(enh.Out, Sample{F: float64(changes)}), nil
 }
 
-// label_replace function operates only on series; does not look at timestamps or values.
+// evalLabelReplace implements label_replace, which operates only on series labels, not timestamps or values.
 func (ev *evaluator) evalLabelReplace(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
 	var (
 		dst      = stringFromArg(args[1])
@@ -2880,7 +2880,7 @@ func funcVector(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNo
 		}), nil
 }
 
-// label_join function operates only on series; does not look at timestamps or values.
+// evalLabelJoin implements label_join, which operates only on series labels, not timestamps or values.
 func (ev *evaluator) evalLabelJoin(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
 	var (
 		dst       = stringFromArg(args[1])
