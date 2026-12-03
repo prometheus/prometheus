@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/util/searchexpr"
 )
 
 func TestSubstringFilter(t *testing.T) {
@@ -196,20 +197,46 @@ func TestFuzzyFilter(t *testing.T) {
 	}
 }
 
-func TestFuzzyFilterConcurrency(_ *testing.T) {
-	filter := NewFuzzyFilter("prometheus", 0.8)
-	values := []string{"prometheus", "promethus", "promethius", "prmetheus", "prometeus"} //nolint:misspell
+func TestFuzzyFilterConcurrency(t *testing.T) {
+	values := []string{
+		"prometheus",
+		"promethus",  //nolint:misspell
+		"promethius", //nolint:misspell
+		"prmetheus",  //nolint:misspell
+		"prometeus",  //nolint:misspell
+		"prometheus" + strings.Repeat("x", 128),
+		"prométheus" + strings.Repeat("x", 128),
+	}
 
+	type result struct {
+		accepted bool
+		score    float64
+	}
+
+	want := make([]result, len(values))
+	wantFilter := NewFuzzyFilter("prometheus", 0.8)
+	for i, value := range values {
+		want[i].accepted, want[i].score = wantFilter.Accept(value)
+	}
+
+	const workers = 10
+	filter := NewFuzzyFilter("prometheus", 0.8)
+	got := make([]result, workers*len(values))
 	var wg sync.WaitGroup
-	for range 10 {
+	for worker := range workers {
 		wg.Go(func() {
-			for _, value := range values {
-				_, _ = filter.Accept(value)
+			for i, value := range values {
+				got[worker*len(values)+i].accepted, got[worker*len(values)+i].score = filter.Accept(value)
 			}
 		})
 	}
 
 	wg.Wait()
+	for worker := range workers {
+		for i, value := range values {
+			require.Equal(t, want[i], got[worker*len(values)+i], "worker %d, value %q", worker, value)
+		}
+	}
 }
 
 func TestSubsequenceFilter(t *testing.T) {
@@ -412,21 +439,79 @@ func TestMemoizingFilter_ByteCap(t *testing.T) {
 }
 
 func TestBuildSearchFilter_MemoOnlyForExpensiveChain(t *testing.T) {
-	// Substring-only chain: jaro-winkler with no fuzz threshold. Memo is
-	// not added because substring scoring is already O(L).
-	got := buildSearchFilter([]string{"prom"}, 0, "jarowinkler", true)
-	_, isMemo := got.(*memoizingFilter)
-	require.False(t, isMemo, "substring-only chain should not be wrapped with memoizingFilter")
+	expr, err := searchexpr.Parse("prom AND NOT node")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name          string
+		fuzzThreshold int
+		fuzzAlg       string
+		wantMemo      bool
+	}{
+		{
+			// Substring-only chain: jaro-winkler with no fuzz threshold. Memo is
+			// not added because substring scoring is already O(L).
+			name:     "jarowinkler without threshold",
+			fuzzAlg:  "jarowinkler",
+			wantMemo: false,
+		},
+		{
+			// Subsequence: always memoized.
+			name:     "subsequence",
+			fuzzAlg:  "subsequence",
+			wantMemo: true,
+		},
+		{
+			// Jaro-Winkler with a non-zero fuzz threshold: memoized.
+			name:          "jarowinkler with threshold",
+			fuzzThreshold: 80,
+			fuzzAlg:       "jarowinkler",
+			wantMemo:      true,
+		},
+		{
+			// Substring-only chains at any fuzz threshold: no memo.
+			name:          "substring with threshold",
+			fuzzThreshold: 80,
+			fuzzAlg:       "substring",
+			wantMemo:      false,
+		},
+		{
+			name:          "substring_left with threshold",
+			fuzzThreshold: 80,
+			fuzzAlg:       "substring_left",
+			wantMemo:      false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildSearchFilter([]string{"prom"}, tc.fuzzThreshold, tc.fuzzAlg, true)
+			_, isMemo := got.(*memoizingFilter)
+			require.Equal(t, tc.wantMemo, isMemo, "search[]")
 
-	// Subsequence: always memoized.
-	got = buildSearchFilter([]string{"prm"}, 0, "subsequence", true)
-	_, isMemo = got.(*memoizingFilter)
-	require.True(t, isMemo, "subsequence chain must be memoized")
+			got, err := buildSearchExprFilter(expr, tc.fuzzThreshold, tc.fuzzAlg, true)
+			require.NoError(t, err)
+			_, isMemo = got.(*memoizingFilter)
+			require.Equal(t, tc.wantMemo, isMemo, "search_expr")
+		})
+	}
+}
 
-	// Jaro-Winkler with a non-zero fuzz threshold: memoized.
-	got = buildSearchFilter([]string{"prom"}, 80, "jarowinkler", true)
-	_, isMemo = got.(*memoizingFilter)
-	require.True(t, isMemo, "jaro-winkler with fuzz threshold must be memoized")
+func TestContainsFilter(t *testing.T) {
+	for _, tc := range []struct {
+		query, value string
+		accepted     bool
+		score        float64
+	}{
+		{query: "node", value: "node", accepted: true, score: 1.0},
+		{query: "node", value: "node_exporter", accepted: true, score: 1.0},
+		{query: "node", value: "my_node_exporter", accepted: true, score: 1.0},
+		{query: "node", value: "nod", accepted: false, score: 0.0},
+		{query: "node", value: "Node", accepted: false, score: 0.0},
+		{query: "nde", value: "node", accepted: false, score: 0.0},
+		{query: "é", value: "café", accepted: true, score: 1.0},
+	} {
+		accepted, score := (&containsFilter{query: tc.query}).Accept(tc.value)
+		require.Equal(t, tc.accepted, accepted, "%q in %q", tc.query, tc.value)
+		require.Equal(t, tc.score, score, "%q in %q", tc.query, tc.value)
+	}
 }
 
 func TestCaseFoldingFilter(t *testing.T) {

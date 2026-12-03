@@ -108,12 +108,12 @@ func (m mockIndex) Postings(ctx context.Context, name string, values ...string) 
 	p := []Postings{}
 	for _, value := range values {
 		l := labels.Label{Name: name, Value: value}
-		p = append(p, m.SortedPostings(NewListPostings(m.postings[l])))
+		p = append(p, m.SortedPostings(ctx, NewListPostings(m.postings[l])))
 	}
 	return Merge(ctx, p...), nil
 }
 
-func (m mockIndex) SortedPostings(p Postings) Postings {
+func (m mockIndex) SortedPostings(_ context.Context, p Postings) Postings {
 	ep, err := ExpandPostings(p)
 	if err != nil {
 		return ErrPostings(fmt.Errorf("expand postings: %w", err))
@@ -214,7 +214,7 @@ func TestIndexRW_Postings(t *testing.T) {
 			p, err = ir.Postings(ctx, "a", "1")
 			require.NoError(t, err)
 
-			p = ir.ShardedPostings(p, shardIndex, shardCount)
+			p = ir.ShardedPostings(ctx, p, shardIndex, shardCount)
 			for p.Next() {
 				ref := p.At()
 
@@ -236,6 +236,29 @@ func TestIndexRW_Postings(t *testing.T) {
 				require.Equal(t, shardIndex, labels.StableHash(lbls.Labels())%shardCount)
 			}
 		}
+
+		errExpected := errors.New("postings error")
+		for _, tc := range []struct {
+			name string
+			refs []storage.SeriesRef
+		}{
+			{name: "empty"},
+			{name: "non-empty", refs: expected},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := Merge(ctx, NewListPostings(tc.refs), ErrPostings(errExpected))
+				p = ir.ShardedPostings(ctx, p, 0, shardCount)
+				require.False(t, p.Next())
+				require.ErrorIs(t, p.Err(), errExpected)
+			})
+		}
+
+		t.Run("context canceled", func(t *testing.T) {
+			cancelCtx := &testutil.MockContextErrAfter{FailAfter: 1}
+			p := ir.ShardedPostings(cancelCtx, NewListPostings(expected), 0, shardCount)
+			require.False(t, p.Next())
+			require.ErrorIs(t, p.Err(), context.Canceled)
+		})
 	})
 }
 
@@ -523,7 +546,7 @@ func BenchmarkReader_ShardedPostings(b *testing.B) {
 		allPostings, err := ir.Postings(ctx, "const", fmt.Sprintf("%10d", 1))
 		require.NoError(b, err)
 
-		ir.ShardedPostings(allPostings, uint64(n%numShards), numShards)
+		ir.ShardedPostings(ctx, allPostings, uint64(n%numShards), numShards)
 	}
 }
 
@@ -605,6 +628,54 @@ func TestReader_PostingsForLabelMatching(t *testing.T) {
 	refs, err := ExpandPostings(p)
 	require.NoError(t, err)
 	require.Equal(t, []storage.SeriesRef{4, 6, 8, 10}, refs)
+}
+
+// TestReader_LabelValuesStartAfter checks StartAfter against the sampled
+// postings offset table: 100 values hold samples at every symbolFactor-th
+// value plus the last one, so resume points land on, between and after the
+// samples.
+func TestReader_LabelValuesStartAfter(t *testing.T) {
+	const valueCount = 100
+	var input indexWriterSeriesSlice
+	all := make([]string, valueCount)
+	for i := range valueCount {
+		all[i] = fmt.Sprintf("v%03d", i)
+		input = append(input, &indexWriterSeries{
+			labels: labels.FromStrings("lbl", all[i]),
+			chunks: []chunks.Meta{{Ref: 1, MinTime: 0, MaxTime: 10}},
+		})
+	}
+	ir, _, _ := createFileReader(context.Background(), t, input)
+
+	for _, tc := range []struct {
+		startAfter string
+		limit      int
+		want       []string
+	}{
+		{"a", 0, all},
+		{"v000", 3, all[1:4]},
+		{"v031", 2, all[32:34]},
+		{"v032", 2, all[33:35]},
+		{"v032x", 0, all[33:]},
+		{"v063", 0, all[64:]},
+		{"v097", 5, all[98:]},
+		{"v098", 0, all[99:]},
+		{"v099", 0, nil},
+		{"z", 3, nil},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.startAfter, tc.limit), func(t *testing.T) {
+			for _, smallest := range []bool{false, true} {
+				hints := &storage.LabelHints{StartAfter: tc.startAfter, Limit: tc.limit, LimitSmallest: smallest && tc.limit > 0}
+				got, err := ir.SortedLabelValues(context.Background(), "lbl", hints)
+				require.NoError(t, err)
+				if tc.want == nil {
+					require.Empty(t, got)
+					continue
+				}
+				require.Equal(t, tc.want, got, "LimitSmallest: %v", hints.LimitSmallest)
+			}
+		})
+	}
 }
 
 func TestReader_PostingsForAllLabelValues(t *testing.T) {

@@ -29,9 +29,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"github.com/prometheus/prometheus/notifier"
 	"github.com/prometheus/prometheus/promql"
@@ -84,6 +88,25 @@ func DefaultEvalIterationFunc(ctx context.Context, g *Group, evalTimestamp time.
 	g.metrics.IterationsScheduled.WithLabelValues(GroupKey(g.file, g.name)).Inc()
 
 	start := time.Now()
+
+	// Start the group evaluation span at the scheduled evaluation time.
+	// This allows our trace to show if the actual evaluation was delayed.
+	ctx, sp := otel.Tracer("").Start(ctx, "rule group", trace.WithTimestamp(evalTimestamp))
+	sp.SetAttributes(
+		attribute.String("name", g.Name()),
+		attribute.String("file", g.File()),
+		attribute.Stringer("interval", g.interval),
+		attribute.String("scheduled", evalTimestamp.Format(time.RFC3339Nano)),
+	)
+	defer sp.End()
+
+	// If there's a delay then record that as a dedicated span, so it's clear
+	// from the trace that the whole group evaluated later then scheduled.
+	if start.After(evalTimestamp) {
+		_, delaySp := otel.Tracer("").Start(ctx, "scheduleDelay", trace.WithTimestamp(evalTimestamp))
+		delaySp.End(trace.WithTimestamp(start))
+	}
+
 	g.Eval(ctx, evalTimestamp)
 	timeSinceStart := time.Since(start)
 
@@ -118,7 +141,7 @@ type ManagerOptions struct {
 	QueryFunc                 QueryFunc
 	NotifyFunc                NotifyFunc
 	Context                   context.Context
-	Appendable                storage.Appendable
+	AppendableV2              storage.AppendableV2
 	Queryable                 storage.Queryable
 	Logger                    *slog.Logger
 	Registerer                prometheus.Registerer
@@ -143,6 +166,18 @@ type ManagerOptions struct {
 
 	// Parser is the PromQL parser used for parsing rule expressions.
 	Parser parser.Parser
+
+	// AppendMetadata controls whether rule evaluation passes metric metadata
+	// (type, unit, help) to AppendableV2.
+	AppendMetadata bool
+
+	// EnableTypeAndUnitLabels controls whether rule evaluation injects __type__
+	// and __unit__ labels on recorded time series.
+	EnableTypeAndUnitLabels bool
+
+	// AutoRecordingMetadata controls whether recording rule evaluation automatically
+	// deduces per-sample metric metadata (type, unit, help) at runtime.
+	AutoRecordingMetadata bool
 }
 
 // NewManager returns an implementation of Manager, ready to be started
@@ -157,6 +192,12 @@ func NewManager(o *ManagerOptions) *Manager {
 	}
 	if o.Context == nil {
 		o.Context = context.Background()
+	}
+
+	// Default the logger first: the components built below capture it by value,
+	// so substituting it afterwards would leave them holding a nil logger.
+	if o.Logger == nil {
+		o.Logger = promslog.NewNopLogger()
 	}
 
 	if o.Metrics == nil {
@@ -183,15 +224,14 @@ func NewManager(o *ManagerOptions) *Manager {
 		o.RuleDependencyController = ruleDependencyController{}
 	}
 
-	if o.Logger == nil {
-		o.Logger = promslog.NewNopLogger()
-	}
-
 	// Register rule manager features if a registry is provided.
 	if o.FeatureRegistry != nil {
+		o.FeatureRegistry.Set(features.Rules, "auto_recording_metadata", o.AutoRecordingMetadata)
 		o.FeatureRegistry.Set(features.Rules, "concurrent_rule_eval", o.ConcurrentEvalsEnabled)
+		o.FeatureRegistry.Set(features.Rules, "type_and_unit_labels", o.EnableTypeAndUnitLabels)
 		o.FeatureRegistry.Enable(features.Rules, "query_offset")
 		o.FeatureRegistry.Enable(features.Rules, "keep_firing_for")
+		o.FeatureRegistry.Enable(features.Rules, "recording_rule_metadata")
 	}
 
 	m := &Manager{
@@ -310,7 +350,9 @@ func (m *Manager) Update(interval time.Duration, files []string, externalLabels 
 				m.GroupLastEvalTime.DeleteLabelValues(n)
 				m.GroupLastDuration.DeleteLabelValues(n)
 				m.GroupRules.DeleteLabelValues(n)
-				m.GroupSamples.DeleteLabelValues((n))
+				m.GroupSamples.DeleteLabelValues(n)
+				m.GroupLastRuleDurationSum.DeleteLabelValues(n)
+				m.GroupLastRestoreDuration.DeleteLabelValues(n)
 			}
 			wg.Done()
 		}(n, oldg)
@@ -387,10 +429,15 @@ func (m *Manager) LoadGroups(
 					))
 					continue
 				}
-				rules = append(rules, NewRecordingRule(
+				var meta metadata.Metadata
+				if r.Metadata != nil {
+					meta = *r.Metadata
+				}
+				rules = append(rules, NewRecordingRuleWithMetadata(
 					r.Record,
 					expr,
 					mLabels,
+					meta,
 				))
 			}
 

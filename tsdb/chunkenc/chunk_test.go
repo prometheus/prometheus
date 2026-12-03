@@ -15,7 +15,6 @@ package chunkenc
 
 import (
 	"errors"
-	"fmt"
 	"math/rand"
 	"testing"
 
@@ -39,7 +38,7 @@ func TestChunk(t *testing.T) {
 		{encoding: EncXOR2, supportsST: true, factory: func() Chunk { return NewXOR2Chunk() }},
 	}
 	for _, tc := range testcases {
-		t.Run(fmt.Sprintf("%v", tc.encoding), func(t *testing.T) {
+		t.Run(tc.encoding.String(), func(t *testing.T) {
 			for range make([]struct{}, 1) {
 				c := tc.factory()
 				testChunk(t, c, tc.supportsST)
@@ -149,6 +148,14 @@ func TestPool(t *testing.T) {
 			encoding: EncXOR2,
 		},
 		{
+			name:     "histogram st",
+			encoding: EncHistogramST,
+		},
+		{
+			name:     "float histogram st",
+			encoding: EncFloatHistogramST,
+		},
+		{
 			name:     "invalid encoding",
 			encoding: EncNone,
 			expErr:   errors.New(`invalid chunk encoding "none"`),
@@ -171,6 +178,10 @@ func TestPool(t *testing.T) {
 				b = &c.(*FloatHistogramChunk).b
 			case EncXOR2:
 				b = &c.(*XOR2Chunk).b
+			case EncHistogramST:
+				b = &c.(*HistogramSTChunk).b
+			case EncFloatHistogramST:
+				b = &c.(*FloatHistogramSTChunk).b
 			default:
 				b = &c.(*XORChunk).b
 			}
@@ -239,4 +250,77 @@ func testChunkOverFlowPanics(t *testing.T, e Encoding, vt ValueType) {
 			}
 		}
 	})
+}
+
+func TestCompatibleValues(t *testing.T) {
+	// CompatibleValues is about whether a chunk can continue to receive appends for a
+	// different encoding without being cut. Only the XOR float family (EncXOR and
+	// EncXOR2) is mutually compatible. All other pairs — including same-type
+	// histogram pairs — return false because histogram encodings are not part of the
+	// XOR family and no cross-family compatibility is defined.
+	cases := []struct {
+		a, b Encoding
+		want bool
+	}{
+		{EncXOR, EncXOR, true},
+		{EncXOR2, EncXOR2, true},
+		{EncXOR, EncXOR2, true},
+		{EncXOR2, EncXOR, true},
+		{EncHistogram, EncHistogram, false},
+		{EncHistogram, EncFloatHistogram, false},
+		{EncFloatHistogram, EncHistogram, false},
+		{EncFloatHistogram, EncFloatHistogram, false},
+		{EncXOR, EncHistogram, false},
+		{EncXOR2, EncHistogram, false},
+		{EncXOR, EncFloatHistogram, false},
+		{EncXOR2, EncFloatHistogram, false},
+		{EncHistogram, EncXOR, false},
+		{EncHistogram, EncXOR2, false},
+		{EncFloatHistogram, EncXOR, false},
+		{EncFloatHistogram, EncXOR2, false},
+		{EncNone, EncXOR, false},
+		{EncNone, EncXOR2, false},
+		{EncXOR, EncNone, false},
+		{EncXOR2, EncNone, false},
+		{EncNone, EncNone, false},
+	}
+	for _, tc := range cases {
+		require.Equal(t, tc.want, CompatibleValues(tc.a, tc.b), "CompatibleValues(%v, %v)", tc.a, tc.b)
+	}
+}
+
+func TestChunkAppenderAfterReload(t *testing.T) {
+	for _, enc := range []Encoding{EncXOR, EncXOR2, EncHistogram, EncFloatHistogram, EncHistogramST, EncFloatHistogramST} {
+		t.Run(enc.String(), func(t *testing.T) {
+			c, err := NewEmptyChunk(enc)
+			require.NoError(t, err)
+			app, err := c.Appender()
+			require.NoError(t, err)
+			appendSample := func(ts int64) {
+				switch enc {
+				case EncHistogram, EncHistogramST:
+					_, _, app, err = app.AppendHistogram(nil, 0, ts, &histogram.Histogram{}, false)
+				case EncFloatHistogram, EncFloatHistogramST:
+					_, _, app, err = app.AppendFloatHistogram(nil, 0, ts, &histogram.FloatHistogram{}, false)
+				default:
+					app.Append(0, ts, 1)
+				}
+				require.NoError(t, err)
+			}
+			appendSample(10)
+			appendSample(11)
+			c, err = FromData(enc, append([]byte(nil), c.Bytes()...))
+			require.NoError(t, err)
+			app, err = c.Appender()
+			require.NoError(t, err)
+			appendSample(13)
+			it := c.Iterator(nil)
+			for _, ts := range []int64{10, 11, 13} {
+				require.NotEqual(t, ValNone, it.Next())
+				require.Equal(t, ts, it.AtT())
+			}
+			require.Equal(t, ValNone, it.Next())
+			require.NoError(t, it.Err())
+		})
+	}
 }

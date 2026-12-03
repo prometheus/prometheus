@@ -30,10 +30,11 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v5"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v4"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v9"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 	cache "github.com/Code-Hex/go-generics-cache"
 	"github.com/Code-Hex/go-generics-cache/policy/lru"
 	"github.com/prometheus/client_golang/prometheus"
@@ -63,6 +64,7 @@ const (
 	azureLabelMachineTag           = azureLabel + "machine_tag_"
 	azureLabelMachineScaleSet      = azureLabel + "machine_scale_set"
 	azureLabelMachineSize          = azureLabel + "machine_size"
+	azureLabelMachineState         = azureLabel + "machine_state"
 
 	authMethodOAuth            = "OAuth"
 	authMethodSDK              = "SDK"
@@ -176,6 +178,10 @@ type Discovery struct {
 	port    int
 	cache   *cache.Cache[string, *armnetwork.Interface]
 	metrics *azureMetrics
+
+	// powerStatesMtx protects powerStates, the last successfully listed power states.
+	powerStatesMtx sync.Mutex
+	powerStates    map[string]string
 }
 
 // NewDiscovery returns a new AzureDiscovery which periodically refreshes its targets.
@@ -213,6 +219,7 @@ func NewDiscovery(cfg *SDConfig, opts discovery.DiscovererOptions) (*Discovery, 
 
 type client interface {
 	getVMs(ctx context.Context, resourceGroup string) ([]virtualMachine, error)
+	getVMPowerStates(ctx context.Context) (map[string]string, error)
 	getScaleSets(ctx context.Context, resourceGroup string) ([]armcompute.VirtualMachineScaleSet, error)
 	getScaleSetVMs(ctx context.Context, scaleSet armcompute.VirtualMachineScaleSet) ([]virtualMachine, error)
 	getVMNetworkInterfaceByID(ctx context.Context, networkInterfaceID string) (*armnetwork.Interface, error)
@@ -221,14 +228,104 @@ type client interface {
 
 // azureClient represents multiple Azure Resource Manager providers.
 type azureClient struct {
-	nic    *armnetwork.InterfacesClient
-	vm     *armcompute.VirtualMachinesClient
-	vmss   *armcompute.VirtualMachineScaleSetsClient
-	vmssvm *armcompute.VirtualMachineScaleSetVMsClient
+	nic    interfacesClientAdapter
+	vm     virtualMachinesClientAdapter
+	vmss   virtualMachineScaleSetsClientAdapter
+	vmssvm virtualMachineScaleSetVMsClientAdapter
 	logger *slog.Logger
 }
 
 var _ client = &azureClient{}
+
+// The *ClientAdapter types below capture only the operations discovery uses as
+// closures, hiding the concrete SDK clients from reflection so dead-code
+// elimination can drop the unused operations and shrink the binary.
+
+// virtualMachinesClientAdapter adapts *armcompute.VirtualMachinesClient.
+type virtualMachinesClientAdapter struct {
+	newListAllPager func(options *armcompute.VirtualMachinesClientListAllOptions) *runtime.Pager[armcompute.VirtualMachinesClientListAllResponse]
+	newListPager    func(resourceGroupName string, options *armcompute.VirtualMachinesClientListOptions) *runtime.Pager[armcompute.VirtualMachinesClientListResponse]
+}
+
+func newVirtualMachinesClientAdapter(c *armcompute.VirtualMachinesClient) virtualMachinesClientAdapter {
+	return virtualMachinesClientAdapter{
+		newListAllPager: c.NewListAllPager,
+		newListPager:    c.NewListPager,
+	}
+}
+
+// NewListAllPager lists all virtual machines in the subscription.
+func (a virtualMachinesClientAdapter) NewListAllPager(options *armcompute.VirtualMachinesClientListAllOptions) *runtime.Pager[armcompute.VirtualMachinesClientListAllResponse] {
+	return a.newListAllPager(options)
+}
+
+// NewListPager lists the virtual machines in a resource group.
+func (a virtualMachinesClientAdapter) NewListPager(resourceGroupName string, options *armcompute.VirtualMachinesClientListOptions) *runtime.Pager[armcompute.VirtualMachinesClientListResponse] {
+	return a.newListPager(resourceGroupName, options)
+}
+
+// virtualMachineScaleSetsClientAdapter adapts *armcompute.VirtualMachineScaleSetsClient.
+type virtualMachineScaleSetsClientAdapter struct {
+	newListAllPager func(options *armcompute.VirtualMachineScaleSetsClientListAllOptions) *runtime.Pager[armcompute.VirtualMachineScaleSetsClientListAllResponse]
+	newListPager    func(resourceGroupName string, options *armcompute.VirtualMachineScaleSetsClientListOptions) *runtime.Pager[armcompute.VirtualMachineScaleSetsClientListResponse]
+}
+
+func newVirtualMachineScaleSetsClientAdapter(c *armcompute.VirtualMachineScaleSetsClient) virtualMachineScaleSetsClientAdapter {
+	return virtualMachineScaleSetsClientAdapter{
+		newListAllPager: c.NewListAllPager,
+		newListPager:    c.NewListPager,
+	}
+}
+
+// NewListAllPager lists all scale sets in the subscription.
+func (a virtualMachineScaleSetsClientAdapter) NewListAllPager(options *armcompute.VirtualMachineScaleSetsClientListAllOptions) *runtime.Pager[armcompute.VirtualMachineScaleSetsClientListAllResponse] {
+	return a.newListAllPager(options)
+}
+
+// NewListPager lists the scale sets in a resource group.
+func (a virtualMachineScaleSetsClientAdapter) NewListPager(resourceGroupName string, options *armcompute.VirtualMachineScaleSetsClientListOptions) *runtime.Pager[armcompute.VirtualMachineScaleSetsClientListResponse] {
+	return a.newListPager(resourceGroupName, options)
+}
+
+// virtualMachineScaleSetVMsClientAdapter adapts *armcompute.VirtualMachineScaleSetVMsClient.
+type virtualMachineScaleSetVMsClientAdapter struct {
+	newListPager func(resourceGroupName, virtualMachineScaleSetName string, options *armcompute.VirtualMachineScaleSetVMsClientListOptions) *runtime.Pager[armcompute.VirtualMachineScaleSetVMsClientListResponse]
+}
+
+func newVirtualMachineScaleSetVMsClientAdapter(c *armcompute.VirtualMachineScaleSetVMsClient) virtualMachineScaleSetVMsClientAdapter {
+	return virtualMachineScaleSetVMsClientAdapter{
+		newListPager: c.NewListPager,
+	}
+}
+
+// NewListPager lists the virtual machines of a scale set.
+func (a virtualMachineScaleSetVMsClientAdapter) NewListPager(resourceGroupName, virtualMachineScaleSetName string, options *armcompute.VirtualMachineScaleSetVMsClientListOptions) *runtime.Pager[armcompute.VirtualMachineScaleSetVMsClientListResponse] {
+	return a.newListPager(resourceGroupName, virtualMachineScaleSetName, options)
+}
+
+// interfacesClientAdapter adapts *armnetwork.InterfacesClient.
+type interfacesClientAdapter struct {
+	get func(ctx context.Context, resourceGroupName, networkInterfaceName string, options *armnetwork.InterfacesClientGetOptions) (armnetwork.InterfacesClientGetResponse, error)
+
+	getVirtualMachineScaleSetNetworkInterface func(ctx context.Context, resourceGroupName, virtualMachineScaleSetName, virtualMachineIndex, networkInterfaceName string, options *armnetwork.InterfacesClientGetVirtualMachineScaleSetNetworkInterfaceOptions) (armnetwork.InterfacesClientGetVirtualMachineScaleSetNetworkInterfaceResponse, error)
+}
+
+func newInterfacesClientAdapter(c *armnetwork.InterfacesClient) interfacesClientAdapter {
+	return interfacesClientAdapter{
+		get: c.Get,
+		getVirtualMachineScaleSetNetworkInterface: c.GetVirtualMachineScaleSetNetworkInterface,
+	}
+}
+
+// Get retrieves a network interface.
+func (a interfacesClientAdapter) Get(ctx context.Context, resourceGroupName, networkInterfaceName string, options *armnetwork.InterfacesClientGetOptions) (armnetwork.InterfacesClientGetResponse, error) {
+	return a.get(ctx, resourceGroupName, networkInterfaceName, options)
+}
+
+// GetVirtualMachineScaleSetNetworkInterface retrieves a scale set VM network interface.
+func (a interfacesClientAdapter) GetVirtualMachineScaleSetNetworkInterface(ctx context.Context, resourceGroupName, virtualMachineScaleSetName, virtualMachineIndex, networkInterfaceName string, options *armnetwork.InterfacesClientGetVirtualMachineScaleSetNetworkInterfaceOptions) (armnetwork.InterfacesClientGetVirtualMachineScaleSetNetworkInterfaceResponse, error) {
+	return a.getVirtualMachineScaleSetNetworkInterface(ctx, resourceGroupName, virtualMachineScaleSetName, virtualMachineIndex, networkInterfaceName, options)
+}
 
 // createAzureClient is a helper method for creating an Azure compute client to ARM.
 func (d *Discovery) createAzureClient() (client, error) {
@@ -264,25 +361,29 @@ func (d *Discovery) createAzureClient() (client, error) {
 		},
 	}
 
-	c.vm, err = armcompute.NewVirtualMachinesClient(d.cfg.SubscriptionID, credential, options)
+	vmClient, err := armcompute.NewVirtualMachinesClient(d.cfg.SubscriptionID, credential, options)
 	if err != nil {
 		return &azureClient{}, err
 	}
+	c.vm = newVirtualMachinesClientAdapter(vmClient)
 
-	c.nic, err = armnetwork.NewInterfacesClient(d.cfg.SubscriptionID, credential, options)
+	nicClient, err := armnetwork.NewInterfacesClient(d.cfg.SubscriptionID, credential, options)
 	if err != nil {
 		return &azureClient{}, err
 	}
+	c.nic = newInterfacesClientAdapter(nicClient)
 
-	c.vmss, err = armcompute.NewVirtualMachineScaleSetsClient(d.cfg.SubscriptionID, credential, options)
+	vmssClient, err := armcompute.NewVirtualMachineScaleSetsClient(d.cfg.SubscriptionID, credential, options)
 	if err != nil {
 		return &azureClient{}, err
 	}
+	c.vmss = newVirtualMachineScaleSetsClientAdapter(vmssClient)
 
-	c.vmssvm, err = armcompute.NewVirtualMachineScaleSetVMsClient(d.cfg.SubscriptionID, credential, options)
+	vmssvmClient, err := armcompute.NewVirtualMachineScaleSetVMsClient(d.cfg.SubscriptionID, credential, options)
 	if err != nil {
 		return &azureClient{}, err
 	}
+	c.vmssvm = newVirtualMachineScaleSetVMsClientAdapter(vmssvmClient)
 
 	return &c, nil
 }
@@ -341,6 +442,7 @@ type virtualMachine struct {
 	Tags              map[string]*string
 	NetworkInterfaces []string
 	Size              string
+	PowerState        string
 }
 
 // Create a new azureResource object from an ID string.
@@ -358,6 +460,15 @@ func newAzureResourceFromID(id string, logger *slog.Logger) (*arm.ResourceID, er
 }
 
 func (d *Discovery) refreshAzureClient(ctx context.Context, client client) ([]*targetgroup.Group, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// The power states come from a separate request, so fetch them concurrently with the machines.
+	powerStatesCh := make(chan map[string]string, 1)
+	go func() {
+		powerStatesCh <- d.vmPowerStates(ctx, client)
+	}()
+
 	machines, err := client.getVMs(ctx, d.cfg.ResourceGroup)
 	if err != nil {
 		d.metrics.failuresCount.Inc()
@@ -380,6 +491,14 @@ func (d *Discovery) refreshAzureClient(ctx context.Context, client client) ([]*t
 			return nil, fmt.Errorf("could not get virtual machine scale set vms: %w", err)
 		}
 		machines = append(machines, scaleSetVms...)
+	}
+
+	// Uniform scale set VMs already have their power state from their instance view.
+	powerStates := <-powerStatesCh
+	for i := range machines {
+		if machines[i].PowerState == "" {
+			machines[i].PowerState = powerStates[strings.ToLower(machines[i].ID)]
+		}
 	}
 
 	// We have the slice of machines. Now turn them into targets.
@@ -445,6 +564,7 @@ func (d *Discovery) vmToLabelSet(ctx context.Context, client client, vm virtualM
 		azureLabelMachineLocation:      model.LabelValue(vm.Location),
 		azureLabelMachineResourceGroup: model.LabelValue(r.ResourceGroupName),
 		azureLabelMachineSize:          model.LabelValue(vm.Size),
+		azureLabelMachineState:         model.LabelValue(vm.PowerState),
 	}
 
 	if vm.ScaleSet != "" {
@@ -452,6 +572,11 @@ func (d *Discovery) vmToLabelSet(ctx context.Context, client client, vm virtualM
 	}
 
 	for k, v := range vm.Tags {
+		// A tag with a JSON null value unmarshals to a nil pointer that is still
+		// present in the map, so it has to be skipped before dereferencing.
+		if v == nil {
+			continue
+		}
 		name := strutil.SanitizeLabelName(k)
 		labels[azureLabelMachineTag+model.LabelName(name)] = model.LabelValue(*v)
 	}
@@ -545,6 +670,49 @@ func (client *azureClient) getVMs(ctx context.Context, resourceGroup string) ([]
 	return vms, nil
 }
 
+// vmPowerStates returns the power states of the virtual machines in the subscription.
+// If they cannot be listed, the last successfully listed power states are returned, so that
+// a transient error such as throttling does not empty the machine_state label of every target.
+func (d *Discovery) vmPowerStates(ctx context.Context, client client) map[string]string {
+	powerStates, err := client.getVMPowerStates(ctx)
+
+	d.powerStatesMtx.Lock()
+	defer d.powerStatesMtx.Unlock()
+	if err != nil {
+		if ctx.Err() == nil {
+			d.metrics.failuresCount.Inc()
+			d.logger.Warn("Could not get virtual machine power states, using the last known ones.", "err", err)
+		}
+		return d.powerStates
+	}
+	d.powerStates = powerStates
+	return powerStates
+}
+
+// getVMPowerStates returns the power state of every virtual machine in the subscription,
+// keyed by the lower-cased virtual machine ID.
+// The virtual machine list endpoints reject $expand=instanceView unless a scale set filter
+// is applied, and statusOnly is only honored when listing the whole subscription.
+func (client *azureClient) getVMPowerStates(ctx context.Context) (map[string]string, error) {
+	powerStates := map[string]string{}
+	pager := client.vm.NewListAllPager(&armcompute.VirtualMachinesClientListAllOptions{
+		StatusOnly: to.Ptr("true"),
+	})
+	for pager.More() {
+		nextResult, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("could not list virtual machine statuses: %w", err)
+		}
+		for _, vm := range nextResult.Value {
+			if vm.ID == nil || vm.Properties == nil || vm.Properties.InstanceView == nil {
+				continue
+			}
+			powerStates[strings.ToLower(*vm.ID)] = powerStateFromStatuses(vm.Properties.InstanceView.Statuses)
+		}
+	}
+	return powerStates, nil
+}
+
 func (client *azureClient) getScaleSets(ctx context.Context, resourceGroup string) ([]armcompute.VirtualMachineScaleSet, error) {
 	var scaleSets []armcompute.VirtualMachineScaleSet
 	if resourceGroup == "" {
@@ -581,7 +749,15 @@ func (client *azureClient) getScaleSetVMs(ctx context.Context, scaleSet armcompu
 		return nil, fmt.Errorf("could not parse scale set ID: %w", err)
 	}
 
-	pager := client.vmssvm.NewListPager(r.ResourceGroupName, *(scaleSet.Name), nil)
+	// Flexible scale sets reject $expand=instanceView; their VMs are also listed as
+	// regular virtual machines, which get their power state from getVMPowerStates.
+	var options *armcompute.VirtualMachineScaleSetVMsClientListOptions
+	if scaleSet.Properties == nil || scaleSet.Properties.OrchestrationMode == nil || *scaleSet.Properties.OrchestrationMode != armcompute.OrchestrationModeFlexible {
+		options = &armcompute.VirtualMachineScaleSetVMsClientListOptions{
+			Expand: to.Ptr("instanceView"),
+		}
+	}
+	pager := client.vmssvm.NewListPager(r.ResourceGroupName, *scaleSet.Name, options)
 	for pager.More() {
 		nextResult, err := pager.NextPage(ctx)
 		if err != nil {
@@ -619,7 +795,7 @@ func mapFromVM(vm armcompute.VirtualMachine) virtualMachine {
 			}
 		}
 		if vm.Properties.OSProfile != nil && vm.Properties.OSProfile.ComputerName != nil {
-			computerName = *(vm.Properties.OSProfile.ComputerName)
+			computerName = *vm.Properties.OSProfile.ComputerName
 		}
 		if vm.Properties.HardwareProfile != nil {
 			size = string(*vm.Properties.HardwareProfile.VMSize)
@@ -627,11 +803,11 @@ func mapFromVM(vm armcompute.VirtualMachine) virtualMachine {
 	}
 
 	return virtualMachine{
-		ID:                *(vm.ID),
-		Name:              *(vm.Name),
+		ID:                *vm.ID,
+		Name:              *vm.Name,
 		ComputerName:      computerName,
-		Type:              *(vm.Type),
-		Location:          *(vm.Location),
+		Type:              *vm.Type,
+		Location:          *vm.Location,
 		OsType:            osType,
 		ScaleSet:          "",
 		Tags:              tags,
@@ -646,6 +822,7 @@ func mapFromVMScaleSetVM(vm armcompute.VirtualMachineScaleSetVM, scaleSetName st
 	networkInterfaces := []string{}
 	var computerName string
 	var size string
+	var powerState string
 
 	if vm.Tags != nil {
 		tags = vm.Tags
@@ -664,26 +841,41 @@ func mapFromVMScaleSetVM(vm armcompute.VirtualMachineScaleSetVM, scaleSetName st
 			}
 		}
 		if vm.Properties.OSProfile != nil && vm.Properties.OSProfile.ComputerName != nil {
-			computerName = *(vm.Properties.OSProfile.ComputerName)
+			computerName = *vm.Properties.OSProfile.ComputerName
 		}
 		if vm.Properties.HardwareProfile != nil {
 			size = string(*vm.Properties.HardwareProfile.VMSize)
 		}
+		if vm.Properties.InstanceView != nil {
+			powerState = powerStateFromStatuses(vm.Properties.InstanceView.Statuses)
+		}
 	}
 
 	return virtualMachine{
-		ID:                *(vm.ID),
-		Name:              *(vm.Name),
+		ID:                *vm.ID,
+		Name:              *vm.Name,
 		ComputerName:      computerName,
-		Type:              *(vm.Type),
-		Location:          *(vm.Location),
+		Type:              *vm.Type,
+		Location:          *vm.Location,
 		OsType:            osType,
 		ScaleSet:          scaleSetName,
-		InstanceID:        *(vm.InstanceID),
+		InstanceID:        *vm.InstanceID,
 		Tags:              tags,
 		NetworkInterfaces: networkInterfaces,
 		Size:              size,
+		PowerState:        powerState,
 	}
+}
+
+// powerStateFromStatuses returns the power state from instance view statuses,
+// e.g. "running" for the "PowerState/running" status code.
+func powerStateFromStatuses(statuses []*armcompute.InstanceViewStatus) string {
+	for _, status := range statuses {
+		if status != nil && status.Code != nil && strings.HasPrefix(*status.Code, "PowerState/") {
+			return strings.TrimPrefix(*status.Code, "PowerState/")
+		}
+	}
+	return ""
 }
 
 var errorNotFound = errors.New("network interface does not exist")

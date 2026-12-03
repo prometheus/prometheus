@@ -103,7 +103,11 @@ func (q *blockBaseQuerier) SearchLabelNames(ctx context.Context, hints *storage.
 		return storage.ErrSearchResultSet(err)
 	}
 
-	return storage.NewSearchResultSetFromSlice(storage.ApplySearchHints(names, hints), nil)
+	results, err := storage.ApplySearchHints(ctx, names, hints)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
 // SearchLabelValues implements storage.Searcher.
@@ -114,29 +118,44 @@ func (q *blockBaseQuerier) SearchLabelValues(ctx context.Context, name string, h
 
 	// Limit pushdown is only correct when natural (ascending) index order
 	// is preserved all the way to the output and no filtering discards
-	// values ahead of the limit.
+	// values ahead of the limit. LimitSmallest is also set to true to ensure
+	// we obtain the smallest N results not just N results. StartAfter keeps
+	// the limit counting from the resume point.
 	labelHints := &storage.LabelHints{}
-	if hints.OrderBy == storage.OrderByValueAsc && hints.Filter == nil {
-		labelHints.Limit = hints.Limit
+	if hints.OrderBy == storage.OrderByValueAsc {
+		labelHints.StartAfter = hints.ResumeAfter
+		if hints.Filter == nil {
+			labelHints.Limit = hints.Limit
+			labelHints.LimitSmallest = true
+		}
+	}
+	if hints.Filter != nil {
+		filter := hints.Filter
+		labelHints.ValueFilter = func(v string) bool {
+			accepted, _ := filter.Accept(v)
+			return accepted
+		}
 	}
 
 	var (
 		values []string
 		err    error
 	)
-	switch hints.OrderBy {
-	case storage.OrderByScoreDesc:
-		// Score-based sorting happens in ApplySearchHints; avoid the
-		// index-level sort.
+	// ApplySearchHints needs ascending values except for score ordering with a filter.
+	if hints.OrderBy == storage.OrderByScoreDesc && hints.Filter != nil {
 		values, err = q.index.LabelValues(ctx, name, labelHints, matchers...)
-	default:
+	} else {
 		values, err = q.index.SortedLabelValues(ctx, name, labelHints, matchers...)
 	}
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
 
-	return storage.NewSearchResultSetFromSlice(storage.ApplySearchHints(values, hints), nil)
+	results, err := storage.ApplySearchHints(ctx, values, hints)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
 func (q *blockBaseQuerier) Close() error {
@@ -158,6 +177,9 @@ type blockQuerier struct {
 }
 
 // NewBlockQuerier returns a querier against the block reader and requested min and max time range.
+// If b is a head, such as a *RangeHead, the querier is not safe for concurrent
+// use from multiple goroutines, and neither are the series sets and series
+// obtained from it: different series must not be iterated concurrently either.
 func NewBlockQuerier(b BlockReader, mint, maxt int64) (storage.Querier, error) {
 	q, err := newBlockBaseQuerier(b, mint, maxt)
 	if err != nil {
@@ -170,11 +192,18 @@ func (q *blockQuerier) Select(ctx context.Context, sortSeries bool, hints *stora
 	return selectSeriesSet(ctx, sortSeries, hints, ms, q.index, q.chunks, q.tombstones, q.mint, q.maxt)
 }
 
-// chunkCacheToggler is an optional interface implemented by chunk readers that
-// support an in-memory head-chunk cache. The cache is only beneficial for range
-// queries (Step > 0) where every chunk of a series is accessed.
-type chunkCacheToggler interface {
+// chunkCacheEnabler is an optional interface implemented by chunk readers that
+// support an in-memory head-chunk cache. The cache is beneficial when every
+// chunk of a series is accessed sequentially, such as range queries and compaction.
+type chunkCacheEnabler interface {
 	EnableChunkCache()
+}
+
+// enableChunkCache enables the head-chunk cache on cr if it supports one.
+func enableChunkCache(cr ChunkReader) {
+	if enabler, ok := cr.(chunkCacheEnabler); ok {
+		enabler.EnableChunkCache()
+	}
 }
 
 func selectSeriesSet(ctx context.Context, sortSeries bool, hints *storage.SelectHints, ms []*labels.Matcher,
@@ -184,9 +213,7 @@ func selectSeriesSet(ctx context.Context, sortSeries bool, hints *storage.Select
 	sharded := hints != nil && hints.ShardCount > 0
 
 	if hints != nil && hints.Step > 0 {
-		if toggler, ok := chunks.(chunkCacheToggler); ok {
-			toggler.EnableChunkCache()
-		}
+		enableChunkCache(chunks)
 	}
 
 	p, err := PostingsForMatchers(ctx, index, ms...)
@@ -194,10 +221,10 @@ func selectSeriesSet(ctx context.Context, sortSeries bool, hints *storage.Select
 		return storage.ErrSeriesSet(err)
 	}
 	if sharded {
-		p = index.ShardedPostings(p, hints.ShardIndex, hints.ShardCount)
+		p = index.ShardedPostings(ctx, p, hints.ShardIndex, hints.ShardCount)
 	}
 	if sortSeries {
-		p = index.SortedPostings(p)
+		p = index.SortedPostings(ctx, p)
 	}
 
 	if hints != nil {
@@ -219,6 +246,9 @@ type blockChunkQuerier struct {
 }
 
 // NewBlockChunkQuerier returns a chunk querier against the block reader and requested min and max time range.
+// If b is a head, such as a *RangeHead, the querier is not safe for concurrent
+// use from multiple goroutines, and neither are the series sets and series
+// obtained from it: different series must not be iterated concurrently either.
 func NewBlockChunkQuerier(b BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
 	q, err := newBlockBaseQuerier(b, mint, maxt)
 	if err != nil {
@@ -238,9 +268,7 @@ func selectChunkSeriesSet(ctx context.Context, sortSeries bool, hints *storage.S
 	sharded := hints != nil && hints.ShardCount > 0
 
 	if hints != nil && hints.Step > 0 {
-		if toggler, ok := chunks.(chunkCacheToggler); ok {
-			toggler.EnableChunkCache()
-		}
+		enableChunkCache(chunks)
 	}
 
 	if hints != nil {
@@ -253,10 +281,10 @@ func selectChunkSeriesSet(ctx context.Context, sortSeries bool, hints *storage.S
 		return storage.ErrChunkSeriesSet(err)
 	}
 	if sharded {
-		p = index.ShardedPostings(p, hints.ShardIndex, hints.ShardCount)
+		p = index.ShardedPostings(ctx, p, hints.ShardIndex, hints.ShardCount)
 	}
 	if sortSeries {
-		p = index.SortedPostings(p)
+		p = index.SortedPostings(ctx, p)
 	}
 	return NewBlockChunkSeriesSet(blockID, index, chunks, tombstones, p, mint, maxt, disableTrimming)
 }
@@ -462,10 +490,29 @@ func inversePostingsForMatcher(ctx context.Context, ix IndexReader, m *labels.Ma
 }
 
 func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	// Limit is applied at the end, after filtering.
-	allValues, err := r.LabelValues(ctx, name, nil)
+	// Limit is applied at the end, after filtering. StartAfter is also passed
+	// to the reader, so that values before it need no postings lookup.
+	var (
+		readHints  *storage.LabelHints
+		startAfter string
+	)
+	if hints != nil && hints.StartAfter != "" {
+		startAfter = hints.StartAfter
+		readHints = &storage.LabelHints{StartAfter: startAfter}
+		// The values are past startAfter after the drop below, so the
+		// limit does not have to filter and copy them again.
+		limitHints := *hints
+		limitHints.StartAfter = ""
+		hints = &limitHints
+	}
+	allValues, err := r.LabelValues(ctx, name, readHints)
 	if err != nil {
 		return nil, fmt.Errorf("fetching values of label %s: %w", name, err)
+	}
+	if startAfter != "" {
+		// readHints has no Limit, so the reader can ignore StartAfter. The
+		// early stop below then needs the values before it gone.
+		allValues = slices.DeleteFunc(allValues, func(v string) bool { return v <= startAfter })
 	}
 
 	// If we have a matcher for the label name, we can filter out values that don't match
@@ -500,10 +547,24 @@ func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hi
 
 	// If we don't have any matchers for other labels, then we're done.
 	if !hasMatchersForOtherLabels {
-		if hints != nil && hints.Limit > 0 && len(allValues) > hints.Limit {
-			allValues = allValues[:hints.Limit]
-		}
+		allValues, _ = hints.ApplyLimit(allValues)
 		return allValues, nil
+	}
+
+	if hints != nil && hints.ValueFilter != nil {
+		filteredValues := allValues[:0]
+		for i, v := range allValues {
+			if (i+1)%checkContextEveryNIterations == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if hints.ValueFilter(v) {
+				filteredValues = append(filteredValues, v)
+			}
+		}
+		allValues = filteredValues
+		if len(allValues) == 0 {
+			return nil, nil
+		}
 	}
 
 	p, err := PostingsForMatchers(ctx, r, matchers...)
@@ -523,14 +584,20 @@ func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hi
 		return nil, fmt.Errorf("intersecting postings: %w", err)
 	}
 
+	// FindIntersectingPostings returns the indexes ordered by series reference,
+	// not by value, so stopping at the limit returns an arbitrary subset. A
+	// caller asking for the smallest values has to see all of them first.
+	earlyLimit := hints.AllowsEarlyStop()
 	values := make([]string, 0, len(indexes))
 	for _, idx := range indexes {
 		values = append(values, allValues[idx])
-		if hints != nil && hints.Limit > 0 && len(values) >= hints.Limit {
+		if earlyLimit && len(values) >= hints.Limit {
 			break
 		}
 	}
 
+	// A no-op unless a limit needs the smallest of what we collected.
+	values, _ = hints.ApplyLimit(values)
 	return values, nil
 }
 
@@ -747,8 +814,20 @@ func (p *populateWithDelGenericSeriesIterator) next(copyHeadChunk bool) bool {
 	// Use the single chunk if possible.
 	if p.currMeta.Chunk != nil {
 		if len(p.bufIter.Intervals) == 0 {
+			if copyHeadChunk {
+				if safeChunk, ok := p.currMeta.Chunk.(*safeHeadChunk); ok {
+					it, filtersSamples := safeChunk.iteratorForChunkCopy(p.bufIter.Iter)
+					if it != nil {
+						p.bufIter.Iter = it
+					}
+					if filtersSamples {
+						p.currDelIter = &p.bufIter
+						return true
+					}
+				}
+			}
 			// If there is no overlap with deletion intervals and a single chunk is
-			// returned, we can take chunk as it is.
+			// returned, we can take it as is when it contains only visible samples.
 			p.currDelIter = nil
 			return true
 		}
@@ -859,7 +938,7 @@ func (p *populateWithDelSeriesIterator) AtT() int64 {
 	return p.curr.AtT()
 }
 
-// AtST TODO(krajorama,ywwg): test AtST() when chunks support it.
+// AtST returns the start timestamp of the current sample.
 func (p *populateWithDelSeriesIterator) AtST() int64 {
 	return p.curr.AtST()
 }
@@ -1081,7 +1160,7 @@ func (p *populateWithDelChunkSeriesIterator) populateChunksFromIterable() bool {
 				p.chunksFromIterable = append(p.chunksFromIterable, chunks.Meta{Chunk: currentChunk, MinTime: cmint, MaxTime: cmaxt})
 			}
 			cmint = p.currDelIter.AtT()
-			if currentChunk, err = currentValueType.NewChunk(needTS); err != nil {
+			if currentChunk, err = currentValueType.NewChunk(needTS, needTS); err != nil {
 				break
 			}
 			if app, err = currentChunk.Appender(); err != nil {
@@ -1268,10 +1347,12 @@ func (m mergedStringIter) Err() error {
 }
 
 // DeletedIterator wraps chunk Iterator and makes sure any deleted metrics are not returned.
+// To reuse it, set both Iter and Intervals; no other state needs resetting.
 type DeletedIterator struct {
 	// Iter is an Iterator to be wrapped.
 	Iter chunkenc.Iterator
-	// Intervals are the deletion intervals.
+	// Intervals are the deletion intervals, sorted by Mint in ascending order.
+	// The iterator drops intervals from the front as it moves past them.
 	Intervals tombstones.Intervals
 }
 
@@ -1293,7 +1374,7 @@ func (it *DeletedIterator) AtT() int64 {
 	return it.Iter.AtT()
 }
 
-// AtST TODO(krajorama,ywwg): test AtST() when chunks support it.
+// AtST returns the start timestamp of the current sample.
 func (it *DeletedIterator) AtST() int64 {
 	return it.Iter.AtST()
 }

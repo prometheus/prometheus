@@ -54,6 +54,7 @@ import {
   Idelta,
   Increase,
   Info,
+  Integral,
   Irate,
   LabelJoin,
   LabelReplace,
@@ -89,6 +90,7 @@ import {
   SortByLabelDesc,
   Sqrt,
   StartFn,
+  StartTimestamp,
   Step,
   StddevOverTime,
   StdvarOverTime,
@@ -216,7 +218,7 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
     returnType: ValueType.vector,
   },
   [Cosh]: {
-    name: 'Cosh',
+    name: 'cosh',
     argTypes: [ValueType.vector],
     variadic: 0,
     returnType: ValueType.vector,
@@ -320,7 +322,7 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
   [HistogramQuantiles]: {
     name: 'histogram_quantiles',
     argTypes: [ValueType.vector, ValueType.string, ValueType.scalar, ValueType.scalar],
-    variadic: 10,
+    variadic: 9,
     returnType: ValueType.vector,
   },
   [HistogramStdDev]: {
@@ -368,6 +370,12 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
   [Info]: {
     name: 'info',
     argTypes: [ValueType.vector, ValueType.vector],
+    variadic: 1,
+    returnType: ValueType.vector,
+  },
+  [Integral]: {
+    name: 'integral',
+    argTypes: [ValueType.matrix, ValueType.scalar],
     variadic: 1,
     returnType: ValueType.vector,
   },
@@ -471,7 +479,7 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
     name: 'pi',
     argTypes: [],
     variadic: 0,
-    returnType: ValueType.vector,
+    returnType: ValueType.scalar,
   },
   [PredictLinear]: {
     name: 'predict_linear',
@@ -540,7 +548,7 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
     returnType: ValueType.vector,
   },
   [Sinh]: {
-    name: 'Sinh',
+    name: 'sinh',
     argTypes: [ValueType.vector],
     variadic: 0,
     returnType: ValueType.vector,
@@ -580,6 +588,12 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
     argTypes: [],
     variadic: 0,
     returnType: ValueType.scalar,
+  },
+  [StartTimestamp]: {
+    name: 'start_timestamp',
+    argTypes: [ValueType.vector],
+    variadic: 0,
+    returnType: ValueType.vector,
   },
   [Step]: {
     name: 'step',

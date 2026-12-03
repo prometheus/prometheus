@@ -15,6 +15,7 @@ package chunks
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -274,7 +275,14 @@ func NewChunkDiskMapper(reg prometheus.Registerer, dir string, pool chunkenc.Poo
 		m.pool = chunkenc.NewPool()
 	}
 
-	return m, m.openMMapFiles()
+	if err := m.openMMapFiles(); err != nil {
+		if m.writeQueue != nil {
+			m.writeQueue.stop()
+		}
+		err = errors.Join(err, m.dir.Close())
+		return nil, err
+	}
+	return m, nil
 }
 
 // Chunk encodings for out-of-order chunks.
@@ -429,12 +437,9 @@ func repairLastChunkFile(files map[int]string) (_ map[int]string, returnErr erro
 	}
 
 	buf := make([]byte, MagicChunksSize)
-	size, err := f.Read(buf)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return files, fmt.Errorf("failed to read magic number during last head chunk file repair: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return files, fmt.Errorf("close file during last head chunk file repair: %w", err)
+	size, err := readChunkHeaderAndClose(f, buf)
+	if err != nil {
+		return files, err
 	}
 
 	// We either don't have enough bytes for the magic number or the magic number is 0.
@@ -443,13 +448,25 @@ func repairLastChunkFile(files map[int]string) (_ map[int]string, returnErr erro
 	// for proper repair mechanism to happen in the Head.
 	if size < MagicChunksSize || binary.BigEndian.Uint32(buf) == 0 {
 		// Corrupt file, hence remove it.
-		if err := os.RemoveAll(files[lastFile]); err != nil {
+		if err := removeChunkFile(files[lastFile]); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return files, fmt.Errorf("delete corrupted, empty head chunk file during last file repair: %w", err)
 		}
 		delete(files, lastFile)
 	}
 
 	return files, nil
+}
+
+func readChunkHeaderAndClose(f io.ReadCloser, buf []byte) (int, error) {
+	size, err := f.Read(buf)
+	closeErr := f.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return size, fmt.Errorf("failed to read magic number during last head chunk file repair: %w", errors.Join(err, closeErr))
+	}
+	if closeErr != nil {
+		return size, fmt.Errorf("close file during last head chunk file repair: %w", closeErr)
+	}
+	return size, nil
 }
 
 // WriteChunk writes the chunk to disk.
@@ -584,27 +601,32 @@ func (cdm *ChunkDiskMapper) IsQueueEmpty() bool {
 // The write lock should be held before calling this.
 // It ensures that the position in the new file matches the given chunk reference, if not then it errors.
 func (cdm *ChunkDiskMapper) cutAndExpectRef(chkRef ChunkDiskMapperRef) (err error) {
-	seq, offset, err := cdm.cut()
+	expSeq, expOffset := chkRef.Unpack()
+	seq, offset, err := cdm.cut(expSeq)
 	if err != nil {
 		return err
 	}
 
-	if expSeq, expOffset := chkRef.Unpack(); seq != expSeq || offset != expOffset {
+	if seq != expSeq || offset != expOffset {
 		return fmt.Errorf("expected newly cut file to have sequence:offset %d:%d, got %d:%d", expSeq, expOffset, seq, offset)
 	}
 
 	return nil
 }
 
-// cut creates a new m-mapped file. The write lock should be held before calling this.
+// cut creates a new m-mapped file with the given sequence. The write lock should be held before calling this.
 // It returns the file sequence and the offset in that file to start writing chunks.
-func (cdm *ChunkDiskMapper) cut() (seq, offset int, returnErr error) {
+func (cdm *ChunkDiskMapper) cut(fileSeq int) (seq, offset int, returnErr error) {
 	// Sync current tail to disk and close.
 	if err := cdm.finalizeCurFile(); err != nil {
 		return 0, 0, err
 	}
 
-	offset, newFile, seq, err := cutSegmentFile(cdm.dir, MagicHeadChunks, headChunksFormatV1, HeadChunkFilePreallocationSize)
+	// Use the sequence carried by the chunk reference instead of deriving it
+	// from the files on disk or the shared position: with the async write queue
+	// the position may already have advanced, and after Truncate deleted every
+	// file the disk no longer records the highest sequence ever used.
+	offset, newFile, seq, err := cutSegmentFileWithSeq(cdm.dir, MagicHeadChunks, headChunksFormatV1, HeadChunkFilePreallocationSize, fileSeq)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -811,10 +833,7 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 	// Make a copy of the chunk data to prevent a panic occurring because the returned
 	// chunk data slice references an mmap-ed file which could be closed after the
 	// function returns but while the chunk is still in use.
-	chkDataCopy := make([]byte, len(chkData))
-	copy(chkDataCopy, chkData)
-
-	chk, err := cdm.pool.Get(chunkenc.Encoding(chkEnc), chkDataCopy)
+	chk, err := cdm.pool.Get(chunkenc.Encoding(chkEnc), bytes.Clone(chkData))
 	if err != nil {
 		return nil, &CorruptionErr{
 			Dir:       cdm.dir.Name(),
@@ -925,8 +944,7 @@ func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chu
 			// Extract the encoding from the byte. ChunkDiskMapper uses only the last 7 bits for the encoding.
 			chkEnc = cdm.RemoveMasks(chkEnc)
 			if err := f(seriesRef, chunkRef, mint, maxt, numSamples, chkEnc, isOOO); err != nil {
-				var cerr *CorruptionErr
-				if errors.As(err, &cerr) {
+				if cerr, ok := errors.AsType[*CorruptionErr](err); ok {
 					cerr.Dir = cdm.dir.Name()
 					cerr.FileIndex = segID
 					return cerr
@@ -977,30 +995,15 @@ func (cdm *ChunkDiskMapper) Truncate(fileNo uint32) error {
 		// won't do any harm.
 		cdm.CutNewFile()
 	}
-	pendingDeletes, err := cdm.deleteFiles(removedFiles)
+	_, err := cdm.deleteFiles(removedFiles)
 	errs = append(errs, err)
 
-	if len(chkFileIndices) == len(removedFiles) {
-		// All files were deleted. Reset the current sequence.
-		cdm.evtlPosMtx.Lock()
-
-		// We can safely reset the sequence only if the write queue is empty. If it's not empty,
-		// then there may be a job in the queue that will create a new segment file with an ID
-		// generated before the sequence reset.
-		//
-		// The queueIsEmpty() function must be called while holding the cdm.evtlPosMtx to avoid
-		// a race condition with WriteChunk().
-		if cdm.writeQueue == nil || cdm.writeQueue.queueIsEmpty() {
-			if err == nil {
-				cdm.evtlPos.setSeq(0)
-			} else {
-				// In case of error, set it to the last file number on the disk that was not deleted.
-				cdm.evtlPos.setSeq(uint64(pendingDeletes[len(pendingDeletes)-1]))
-			}
-		}
-
-		cdm.evtlPosMtx.Unlock()
-	}
+	// Do not reset cdm.evtlPos.seq when every file was deleted: chunk refs must
+	// stay monotonic. The OOO bookmarks (lastGarbageCollectedMmapRef and
+	// minOOOMmapRef) assume refs only grow, so reusing a sequence that is still
+	// referenced hides the new chunks from queries and then drops them in head
+	// GC. New files are named after the sequence carried by their chunk ref,
+	// which keeps that ordering even when no files are left on disk.
 
 	return errors.Join(errs...)
 }

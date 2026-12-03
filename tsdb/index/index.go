@@ -1371,12 +1371,23 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 		if !ok {
 			return nil, nil
 		}
+		// The offsets are held in a map, so they are read in an arbitrary
+		// order. Stopping at the limit would return an arbitrary subset, which
+		// a caller asking for the smallest values cannot use.
+		earlyLimit := hints.AllowsEarlyStop()
 		values := make([]string, 0, len(e))
 		for k := range e {
-			if hints != nil && hints.Limit > 0 && len(values) >= hints.Limit {
+			if earlyLimit && len(values) >= hints.Limit {
 				break
 			}
+			// Without an early stop, ApplyLimit below drops these values.
+			if earlyLimit && hints.StartAfter != "" && k <= hints.StartAfter {
+				continue
+			}
 			values = append(values, k)
+		}
+		if !earlyLimit {
+			values, _ = hints.ApplyLimit(values)
 		}
 		return values, nil
 	}
@@ -1388,19 +1399,49 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 		return nil, nil
 	}
 
-	valuesLength := len(e) * symbolFactor
+	startAfter := ""
+	if hints != nil {
+		startAfter = hints.StartAfter
+	}
+	start := 0
+	if startAfter != "" {
+		// e is ascending and ends with the last value, so the traversal can
+		// begin at the last sampled entry that is not greater than startAfter.
+		start = sort.Search(len(e), func(i int) bool { return e[i].value > startAfter })
+		if start == len(e) {
+			return nil, nil
+		}
+		if start > 0 {
+			start--
+		}
+	}
+
+	valuesLength := (len(e) - start) * symbolFactor
 	if hints != nil && hints.Limit > 0 && valuesLength > hints.Limit {
 		valuesLength = hints.Limit
 	}
 	values := make([]string, 0, valuesLength)
 	lastVal := e[len(e)-1].value
-	err := r.traversePostingOffsets(ctx, e[0].off, func(val string, _ uint64) (bool, error) {
+	collect := func(val string, _ uint64) (bool, error) {
 		if hints != nil && hints.Limit > 0 && len(values) >= hints.Limit {
 			return false, nil
 		}
 		values = append(values, val)
 		return val != lastVal, nil
-	})
+	}
+	// The skip runs in its own callback, so a read without startAfter does
+	// not pay for the comparison on every value.
+	cb := collect
+	if startAfter != "" {
+		cb = func(val string, off uint64) (bool, error) {
+			if val <= startAfter {
+				// lastVal is greater than startAfter, so the traversal goes on.
+				return true, nil
+			}
+			return collect(val, off)
+		}
+	}
+	err := r.traversePostingOffsets(ctx, e[start].off, cb)
 	return values, err
 }
 
@@ -1675,18 +1716,21 @@ func (r *Reader) postingsForLabelMatchingV1(ctx context.Context, name string, ma
 
 // SortedPostings returns the given postings list reordered so that the backing series
 // are sorted.
-func (*Reader) SortedPostings(p Postings) Postings {
+func (*Reader) SortedPostings(_ context.Context, p Postings) Postings {
 	return p
 }
 
 // ShardedPostings returns a postings list filtered by the provided shardIndex out of shardCount.
-func (r *Reader) ShardedPostings(p Postings, shardIndex, shardCount uint64) Postings {
+func (r *Reader) ShardedPostings(ctx context.Context, p Postings, shardIndex, shardCount uint64) Postings {
 	var (
 		out     = make([]storage.SeriesRef, 0, 128)
 		bufLbls = labels.ScratchBuilder{}
 	)
 
-	for p.Next() {
+	for i := 0; p.Next(); i++ {
+		if i%checkContextEveryNIterations == 0 && ctx.Err() != nil {
+			return ErrPostings(ctx.Err())
+		}
 		id := p.At()
 
 		// Get the series labels (no chunks).
@@ -1701,6 +1745,9 @@ func (r *Reader) ShardedPostings(p Postings, shardIndex, shardCount uint64) Post
 		}
 
 		out = append(out, id)
+	}
+	if err := p.Err(); err != nil {
+		return ErrPostings(fmt.Errorf("expand postings: %w", err))
 	}
 
 	return NewListPostings(out)

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
@@ -387,13 +389,13 @@ func TestMergeChunkQuerierWithNoVerticalChunkSeriesMerger(t *testing.T) {
 func histogramSample(ts int64, hint histogram.CounterResetHint) hSample {
 	h := tsdbutil.GenerateTestHistogram(ts + 1)
 	h.CounterResetHint = hint
-	return hSample{st: -ts, t: ts, h: h}
+	return hSample{st: 0, t: ts, h: h}
 }
 
 func floatHistogramSample(ts int64, hint histogram.CounterResetHint) fhSample {
 	fh := tsdbutil.GenerateTestFloatHistogram(ts + 1)
 	fh.CounterResetHint = hint
-	return fhSample{st: -ts, t: ts, fh: fh}
+	return fhSample{st: 0, t: ts, fh: fh}
 }
 
 // Shorthands for counter reset hints.
@@ -599,6 +601,86 @@ func TestCompactingChunkSeriesMerger(t *testing.T) {
 			require.Equal(t, expSamples, actSamples)
 		})
 	}
+}
+
+func TestCompactingChunkSeriesMergerFloatEncoding(t *testing.T) {
+	lbls := labels.FromStrings("bar", "baz")
+
+	// Two series with overlapping XOR chunks, forcing a re-encode on merge.
+	overlappingInput := func() []ChunkSeries {
+		return []ChunkSeries{
+			NewListChunkSeriesFromSamples(lbls, []chunks.Sample{fSample{0, 1, 1}, fSample{0, 2, 2}}),
+			NewListChunkSeriesFromSamples(lbls, []chunks.Sample{fSample{0, 2, 2}, fSample{0, 3, 3}}),
+		}
+	}
+
+	expandChunks := func(t *testing.T, m VerticalChunkSeriesMergeFunc, input []ChunkSeries) []chunks.Meta {
+		t.Helper()
+		merged := m(input...)
+		require.Equal(t, lbls, merged.Labels())
+		actChks, err := ExpandChunks(merged.Iterator(nil))
+		require.NoError(t, err)
+		return actChks
+	}
+
+	t.Run("nil getter keeps XOR for re-encoded chunks", func(t *testing.T) {
+		m := NewCompactingChunkSeriesMergerWithFloatEncoding(ChainedSeriesMerge, nil)
+		actChks := expandChunks(t, m, overlappingInput())
+		require.Len(t, actChks, 1)
+		require.Equal(t, chunkenc.EncXOR, actChks[0].Chunk.Encoding())
+		require.Equal(t, 3, actChks[0].Chunk.NumSamples())
+	})
+
+	t.Run("XOR2 getter re-encodes overlapping chunks to XOR2", func(t *testing.T) {
+		m := NewCompactingChunkSeriesMergerWithFloatEncoding(ChainedSeriesMerge, func() chunkenc.Encoding { return chunkenc.EncXOR2 })
+		actChks := expandChunks(t, m, overlappingInput())
+		require.Len(t, actChks, 1)
+		require.Equal(t, chunkenc.EncXOR2, actChks[0].Chunk.Encoding())
+		require.Equal(t, 3, actChks[0].Chunk.NumSamples())
+		actSamples, err := ExpandSamples(actChks[0].Chunk.Iterator(nil), nil)
+		require.NoError(t, err)
+		require.Equal(t, []chunks.Sample{fSample{0, 1, 1}, fSample{0, 2, 2}, fSample{0, 3, 3}}, actSamples)
+	})
+
+	t.Run("non-overlapping chunks pass through with source encoding", func(t *testing.T) {
+		m := NewCompactingChunkSeriesMergerWithFloatEncoding(ChainedSeriesMerge, func() chunkenc.Encoding { return chunkenc.EncXOR2 })
+		input := []ChunkSeries{
+			NewListChunkSeriesFromSamples(lbls, []chunks.Sample{fSample{0, 1, 1}, fSample{0, 2, 2}}),
+			NewListChunkSeriesFromSamples(lbls, []chunks.Sample{fSample{0, 3, 3}, fSample{0, 4, 4}}),
+		}
+		actChks := expandChunks(t, m, input)
+		require.Len(t, actChks, 2)
+		require.Equal(t, chunkenc.EncXOR, actChks[0].Chunk.Encoding())
+		require.Equal(t, chunkenc.EncXOR, actChks[1].Chunk.Encoding())
+	})
+
+	t.Run("getter is read again for each merged series", func(t *testing.T) {
+		enc := chunkenc.EncXOR
+		m := NewCompactingChunkSeriesMergerWithFloatEncoding(ChainedSeriesMerge, func() chunkenc.Encoding { return enc })
+
+		actChks := expandChunks(t, m, overlappingInput())
+		require.Len(t, actChks, 1)
+		require.Equal(t, chunkenc.EncXOR, actChks[0].Chunk.Encoding())
+
+		enc = chunkenc.EncXOR2
+		actChks = expandChunks(t, m, overlappingInput())
+		require.Len(t, actChks, 1)
+		require.Equal(t, chunkenc.EncXOR2, actChks[0].Chunk.Encoding())
+	})
+
+	t.Run("150 overlapping samples split at 120 with XOR2", func(t *testing.T) {
+		m := NewCompactingChunkSeriesMergerWithFloatEncoding(ChainedSeriesMerge, func() chunkenc.Encoding { return chunkenc.EncXOR2 })
+		input := []ChunkSeries{
+			NewListChunkSeriesFromSamples(lbls, chunks.GenerateSamples(0, 90)),  // [0 - 90).
+			NewListChunkSeriesFromSamples(lbls, chunks.GenerateSamples(60, 90)), // [60 - 150).
+		}
+		actChks := expandChunks(t, m, input)
+		require.Len(t, actChks, 2)
+		require.Equal(t, chunkenc.EncXOR2, actChks[0].Chunk.Encoding())
+		require.Equal(t, 120, actChks[0].Chunk.NumSamples())
+		require.Equal(t, chunkenc.EncXOR2, actChks[1].Chunk.Encoding())
+		require.Equal(t, 30, actChks[1].Chunk.NumSamples())
+	})
 }
 
 func TestCompactingChunkSeriesMergerHistogramCounterResetHint(t *testing.T) {
@@ -1241,6 +1323,201 @@ func TestChainSampleIteratorSeek(t *testing.T) {
 	}
 }
 
+// testTieBreak prefers a histogram to a float, then the higher value or histogram count, then the later start
+// timestamp. A NaN, for example a stale marker, is lower than any other value, and two NaNs are ordered by their
+// bits. It reads histograms into buffers, to test a tie-break that has state.
+type testTieBreak struct {
+	ah, bh *histogram.Histogram
+}
+
+func (tb *testTieBreak) Prefer(a, b chunkenc.Iterator) bool {
+	at, bt := a.Seek(a.AtT()), b.Seek(b.AtT())
+	if at != bt {
+		return at == chunkenc.ValHistogram
+	}
+	switch at {
+	case chunkenc.ValFloat:
+		_, av := a.At()
+		_, bv := b.At()
+		// NaN is not lower or higher than any value, so av > bv alone is not a strict weak ordering.
+		aNaN, bNaN := math.IsNaN(av), math.IsNaN(bv)
+		switch {
+		case aNaN && bNaN:
+			if ab, bb := math.Float64bits(av), math.Float64bits(bv); ab != bb {
+				return ab > bb
+			}
+		case aNaN || bNaN:
+			return bNaN
+		case av != bv:
+			return av > bv
+		}
+	case chunkenc.ValHistogram:
+		_, tb.ah = a.AtHistogram(tb.ah)
+		_, tb.bh = b.AtHistogram(tb.bh)
+		if tb.ah.Count != tb.bh.Count {
+			return tb.ah.Count > tb.bh.Count
+		}
+	}
+	return a.AtST() > b.AtST()
+}
+
+// reuseTestTieBreak returns prev if it is a testTieBreak, so that its buffers are reused.
+func reuseTestTieBreak(prev SampleTieBreaker) SampleTieBreaker {
+	if tb, ok := prev.(*testTieBreak); ok {
+		return tb
+	}
+	return &testTieBreak{}
+}
+
+func TestChainedSeriesMergeWithTieBreak(t *testing.T) {
+	// Each iterator must get its own tie-break, so that a tie-break can keep state for its iterator. When an iterator
+	// is reused, its tie-break must be given to newTieBreak, so that its state can be reused.
+	newTieBreakCalls, newTestTieBreaks := 0, 0
+	merge := ChainedSeriesMergeWithTieBreak(func(prev SampleTieBreaker) SampleTieBreaker {
+		newTieBreakCalls++
+		tb := reuseTestTieBreak(prev)
+		if tb != prev {
+			newTestTieBreaks++
+		}
+		return tb
+	})
+
+	// permutations returns all orders of the indexes 0 to n-1, because the result must be the same for each order
+	// of the input series.
+	var permutations func(n int) [][]int
+	permutations = func(n int) [][]int {
+		if n == 1 {
+			return [][]int{{0}}
+		}
+		var result [][]int
+		for _, p := range permutations(n - 1) {
+			for i := 0; i <= len(p); i++ {
+				result = append(result, slices.Insert(slices.Clone(p), i, n-1))
+			}
+		}
+		return result
+	}
+
+	histogramWithCount := func(count uint64) *histogram.Histogram {
+		h := tsdbutil.GenerateTestHistogram(1)
+		h.Count = count
+		return h
+	}
+
+	for name, tc := range map[string]struct {
+		input    [][]chunks.Sample
+		expected []chunks.Sample
+	}{
+		"non overlapping series": {
+			input: [][]chunks.Sample{
+				{fSample{t: 0, f: 1}, fSample{t: 1, f: 1}},
+				{fSample{t: 2, f: 2}, fSample{t: 3, f: 2}},
+			},
+			expected: []chunks.Sample{fSample{t: 0, f: 1}, fSample{t: 1, f: 1}, fSample{t: 2, f: 2}, fSample{t: 3, f: 2}},
+		},
+		"different values at the first timestamp": {
+			input: [][]chunks.Sample{
+				{fSample{t: 0, f: 5}, fSample{t: 1, f: 1}},
+				{fSample{t: 0, f: 7}},
+			},
+			expected: []chunks.Sample{fSample{t: 0, f: 7}, fSample{t: 1, f: 1}},
+		},
+		"different values at a later timestamp in three series": {
+			input: [][]chunks.Sample{
+				{fSample{t: 0, f: 1}, fSample{t: 1, f: 10}, fSample{t: 2, f: 1}},
+				{fSample{t: 1, f: 20}},
+				{fSample{t: 1, f: 15}, fSample{t: 3, f: 1}},
+			},
+			expected: []chunks.Sample{fSample{t: 0, f: 1}, fSample{t: 1, f: 20}, fSample{t: 2, f: 1}, fSample{t: 3, f: 1}},
+		},
+		"different series have the higher value at different timestamps": {
+			input: [][]chunks.Sample{
+				{fSample{t: 0, f: 1}, fSample{t: 1, f: 9}, fSample{t: 2, f: 1}},
+				{fSample{t: 0, f: 2}, fSample{t: 1, f: 3}, fSample{t: 2, f: 8}},
+			},
+			expected: []chunks.Sample{fSample{t: 0, f: 2}, fSample{t: 1, f: 9}, fSample{t: 2, f: 8}},
+		},
+		"histogram and float at the same timestamp": {
+			input: [][]chunks.Sample{
+				{fSample{t: 0, f: 100}, fSample{t: 1, f: 1}},
+				{hSample{t: 0, h: histogramWithCount(1)}},
+			},
+			expected: []chunks.Sample{hSample{t: 0, h: histogramWithCount(1)}, fSample{t: 1, f: 1}},
+		},
+		"different histograms at the same timestamp": {
+			input: [][]chunks.Sample{
+				{hSample{t: 0, h: histogramWithCount(5)}, hSample{t: 1, h: histogramWithCount(9)}},
+				{hSample{t: 0, h: histogramWithCount(7)}, hSample{t: 1, h: histogramWithCount(3)}},
+			},
+			expected: []chunks.Sample{hSample{t: 0, h: histogramWithCount(7)}, hSample{t: 1, h: histogramWithCount(9)}},
+		},
+		"same value with different start timestamps": {
+			input: [][]chunks.Sample{
+				{fSample{st: 1, t: 5, f: 1}},
+				{fSample{st: 3, t: 5, f: 1}},
+				{fSample{st: 2, t: 5, f: 1}},
+			},
+			expected: []chunks.Sample{fSample{st: 3, t: 5, f: 1}},
+		},
+		"stale marker and floats at the same timestamp": {
+			input: [][]chunks.Sample{
+				{fSample{t: 0, f: 1}},
+				{fSample{t: 0, f: math.Float64frombits(value.StaleNaN)}},
+				{fSample{t: 0, f: 2}},
+			},
+			expected: []chunks.Sample{fSample{t: 0, f: 2}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lbls := labels.FromStrings("foo", "bar")
+			newTestTieBreaks = 0
+			// it is reused for each iterator, as the PromQL engine does.
+			var it chunkenc.Iterator
+			for _, order := range permutations(len(tc.input)) {
+				series := make([]Series, 0, len(order))
+				for _, i := range order {
+					series = append(series, NewListSeries(lbls, tc.input[i]))
+				}
+				merged := merge(series...)
+				newTieBreakCalls = 0
+
+				it = merged.Iterator(it)
+				actual, err := ExpandSamples(it, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.expected, actual, "Next with series order %v", order)
+
+				for i, s := range tc.expected {
+					it = merged.Iterator(it)
+					var actual []chunks.Sample
+					switch it.Seek(s.T()) {
+					case chunkenc.ValFloat:
+						ts, f := it.At()
+						actual = append(actual, fSample{st: it.AtST(), t: ts, f: f})
+					case chunkenc.ValHistogram:
+						ts, h := it.AtHistogram(nil)
+						actual = append(actual, hSample{st: it.AtST(), t: ts, h: h})
+					default:
+						require.Fail(t, "unexpected value type", "Seek(%d) with series order %v", s.T(), order)
+					}
+					rest, err := ExpandSamples(it, nil)
+					require.NoError(t, err)
+					require.Equal(t, tc.expected[i:], append(actual, rest...), "Seek(%d) with series order %v", s.T(), order)
+				}
+				require.Equal(t, 1+len(tc.expected), newTieBreakCalls, "one tie-break for each iterator")
+			}
+			require.Equal(t, 1, newTestTieBreaks, "the tie-break of a reused iterator is reused")
+
+			// A merge without a tie-break must not use the tie-break of the iterator that it reuses.
+			series := make([]Series, 0, len(tc.input))
+			for _, samples := range tc.input {
+				series = append(series, NewListSeries(lbls, samples))
+			}
+			it = ChainedSeriesMerge(series...).Iterator(it)
+			require.Nil(t, it.(*chainSampleIterator).h.tieBreak)
+		})
+	}
+}
+
 func TestChainSampleIteratorSeekFailingIterator(t *testing.T) {
 	merged := ChainSampleIteratorFromIterators(nil, []chunkenc.Iterator{
 		NewListSeriesIterator(samples{fSample{0, 0, 0.1}, fSample{0, 1, 1.1}, fSample{0, 2, 2.1}}),
@@ -1340,12 +1617,12 @@ func makeSeries(numSeries, numSamples int) []Series {
 	return series
 }
 
-func makeMergeSeriesSet(serieses [][]Series) SeriesSet {
+func makeMergeSeriesSetWithMergeFunc(serieses [][]Series, mergeFunc VerticalSeriesMergeFunc) SeriesSet {
 	seriesSets := make([]genericSeriesSet, len(serieses))
 	for i, s := range serieses {
 		seriesSets[i] = &genericSeriesSetAdapter{NewMockSeriesSet(s...)}
 	}
-	return &seriesSetAdapter{newGenericMergeSeriesSet(seriesSets, 0, (&seriesMergerAdapter{VerticalSeriesMergeFunc: ChainedSeriesMerge}).Merge)}
+	return &seriesSetAdapter{newGenericMergeSeriesSet(seriesSets, 0, (&seriesMergerAdapter{VerticalSeriesMergeFunc: mergeFunc}).Merge)}
 }
 
 func benchmarkDrain(b *testing.B, makeSeriesSet func() SeriesSet) {
@@ -1373,6 +1650,11 @@ func BenchmarkNoMergeSeriesSet_100_100(b *testing.B) {
 }
 
 func BenchmarkMergeSeriesSet(b *testing.B) {
+	higherFloat := SampleTieBreakFunc(func(a, b chunkenc.Iterator) bool {
+		_, av := a.At()
+		_, bv := b.At()
+		return av > bv
+	})
 	for _, bm := range []struct {
 		numSeriesSets, numSeries, numSamples int
 	}{
@@ -1384,9 +1666,18 @@ func BenchmarkMergeSeriesSet(b *testing.B) {
 		for i := 0; i < bm.numSeriesSets; i++ {
 			serieses = append(serieses, makeSeries(bm.numSeries, bm.numSamples))
 		}
-		b.Run(fmt.Sprintf("%d_%d_%d", bm.numSeriesSets, bm.numSeries, bm.numSamples), func(b *testing.B) {
-			benchmarkDrain(b, func() SeriesSet { return makeMergeSeriesSet(serieses) })
-		})
+		for _, mf := range []struct {
+			name  string
+			merge VerticalSeriesMergeFunc
+		}{
+			{"", ChainedSeriesMerge},
+			{"_tie_break", ChainedSeriesMergeWithTieBreak(func(SampleTieBreaker) SampleTieBreaker { return higherFloat })},
+			{"_stateful_tie_break", ChainedSeriesMergeWithTieBreak(reuseTestTieBreak)},
+		} {
+			b.Run(fmt.Sprintf("%d_%d_%d%s", bm.numSeriesSets, bm.numSeries, bm.numSamples, mf.name), func(b *testing.B) {
+				benchmarkDrain(b, func() SeriesSet { return makeMergeSeriesSetWithMergeFunc(serieses, mf.merge) })
+			})
+		}
 	}
 }
 
@@ -1425,6 +1716,8 @@ func visitMockQueriers(t *testing.T, qr Querier, f func(t *testing.T, q *mockQue
 		count++
 		f(t, x)
 	case *querierAdapter:
+		count += visitMockQueriersInGenericQuerier(t, x.genericQuerier, f)
+	case *searchQuerierAdapter:
 		count += visitMockQueriersInGenericQuerier(t, x.genericQuerier, f)
 	}
 	return count
@@ -1925,34 +2218,192 @@ func TestMergeQuerierSearch(t *testing.T) {
 		require.NoError(t, rs.Close())
 	})
 
-	t.Run("non-searcher querier is skipped", func(t *testing.T) {
-		q1 := &searchQuerier{
-			names: []SearchResult{{Value: "env", Score: 1.0}},
-		}
-		q2 := &mockQuerier{resp: []string{"should_be_ignored"}}
-		// Verify precondition: mockQuerier does not implement Searcher.
-		_, isSearcher := (Querier)(q2).(Searcher)
-		require.False(t, isSearcher)
-		merged := newMerged(q1, q2)
+	for _, tc := range []struct {
+		name           string
+		primaries      []Querier
+		secondaries    []Querier
+		expected       bool
+		expectedNames  []SearchResult
+		expectedValues []SearchResult
+		warnings       []string
+	}{
+		{
+			name: "supported nested primary",
+			primaries: []Querier{
+				newMerged(&searchQuerier{}, &searchQuerier{}),
+				&searchQuerier{},
+			},
+			expected: true,
+		},
+		{
+			name: "unsupported nested primary",
+			primaries: []Querier{
+				newMerged(&searchQuerier{}, &mockQuerier{}),
+				&searchQuerier{},
+			},
+		},
+		{
+			name:        "supported secondary only",
+			secondaries: []Querier{&searchQuerier{}},
+			expected:    true,
+		},
+		{
+			name:        "unsupported secondary only",
+			secondaries: []Querier{&mockQuerier{}},
+			expected:    true,
+			warnings:    []string{errSecondarySearchUnsupported.Error()},
+		},
+		{
+			name:        "multiple unsupported secondaries deduplicate warnings",
+			secondaries: []Querier{&mockQuerier{}, &mockQuerier{}},
+			expected:    true,
+			warnings:    []string{errSecondarySearchUnsupported.Error()},
+		},
+		{
+			name:        "supported nested secondary",
+			secondaries: []Querier{newMerged(&searchQuerier{}, &searchQuerier{})},
+			expected:    true,
+		},
+		{
+			name:        "unsupported nested primary merge used as a secondary",
+			secondaries: []Querier{newMerged(&searchQuerier{}, &mockQuerier{})},
+			expected:    true,
+			warnings:    []string{errSecondarySearchUnsupported.Error()},
+		},
+		{
+			name: "nested secondary-only merge retains supported results",
+			secondaries: []Querier{NewMergeQuerier(nil, []Querier{
+				&searchQuerier{
+					names:  []SearchResult{{Value: "region", Score: 1}},
+					values: []SearchResult{{Value: "staging", Score: 1}},
+				},
+				&mockQuerier{},
+			}, ChainedSeriesMerge)},
+			expected:       true,
+			expectedNames:  []SearchResult{{Value: "region", Score: 1}},
+			expectedValues: []SearchResult{{Value: "staging", Score: 1}},
+			warnings:       []string{errSecondarySearchUnsupported.Error()},
+		},
+		{
+			name: "primary results survive nested secondary warnings",
+			primaries: []Querier{&searchQuerier{
+				names:  []SearchResult{{Value: "env", Score: 1}},
+				values: []SearchResult{{Value: "prod", Score: 1}},
+			}},
+			secondaries: []Querier{NewMergeQuerier(nil, []Querier{
+				&searchQuerier{
+					names:       []SearchResult{{Value: "region", Score: 1}},
+					values:      []SearchResult{{Value: "staging", Score: 1}},
+					searchWarns: annotations.New().Add(errors.New("existing warning")),
+				},
+				&mockQuerier{},
+				&searchQuerier{err: errors.New("secondary failed")},
+			}, ChainedSeriesMerge)},
+			expected:       true,
+			expectedNames:  []SearchResult{{Value: "env", Score: 1}, {Value: "region", Score: 1}},
+			expectedValues: []SearchResult{{Value: "prod", Score: 1}, {Value: "staging", Score: 1}},
+			warnings:       []string{errSecondarySearchUnsupported.Error(), "existing warning", "secondary failed"},
+		},
+		{
+			name: "unsupported nested primary group is omitted as a whole",
+			secondaries: []Querier{newMerged(&searchQuerier{
+				names:  []SearchResult{{Value: "region", Score: 1}},
+				values: []SearchResult{{Value: "staging", Score: 1}},
+			}, &mockQuerier{})},
+			expected: true,
+			warnings: []string{errSecondarySearchUnsupported.Error()},
+		},
+		{
+			name:      "mixed search support is not advertised",
+			primaries: []Querier{&searchQuerier{}, &mockQuerier{}},
+		},
+		{
+			name:      "no searcher queriers is not advertised",
+			primaries: []Querier{&mockQuerier{}, &mockQuerier{}},
+		},
+		{
+			name:        "unsupported secondary returns a warning",
+			primaries:   []Querier{&searchQuerier{}},
+			secondaries: []Querier{&mockQuerier{}},
+			expected:    true,
+			warnings:    []string{errSecondarySearchUnsupported.Error()},
+		},
+		{
+			name:        "noop secondary does not prevent search capability",
+			primaries:   []Querier{&searchQuerier{}},
+			secondaries: []Querier{NoopQuerier()},
+			expected:    true,
+		},
+		{
+			name:     "empty merge returns a valid empty iterator",
+			expected: true,
+		},
+		{
+			name:        "all noop inputs return a valid empty iterator",
+			primaries:   []Querier{nil, NoopQuerier()},
+			secondaries: []Querier{NoopQuerier(), nil},
+			expected:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := NewMergeQuerier(tc.primaries, tc.secondaries, ChainedSeriesMerge)
+			defer merged.Close()
+			searcher, ok := merged.(Searcher)
+			require.Equal(t, tc.expected, ok)
+			if !ok {
+				return
+			}
+			for _, order := range []Ordering{OrderByValueAsc, OrderByValueDesc, OrderByScoreDesc} {
+				for _, limit := range []int{0, 1} {
+					t.Run(fmt.Sprintf("order=%d/limit=%d", order, limit), func(t *testing.T) {
+						hints := &SearchHints{OrderBy: order, Limit: limit}
+						for _, method := range []struct {
+							name     string
+							search   func() SearchResultSet
+							expected []SearchResult
+						}{
+							{"names", func() SearchResultSet { return searcher.SearchLabelNames(t.Context(), hints) }, tc.expectedNames},
+							{"values", func() SearchResultSet { return searcher.SearchLabelValues(t.Context(), "env", hints) }, tc.expectedValues},
+						} {
+							t.Run(method.name, func(t *testing.T) {
+								rs := method.search()
+								require.NotNil(t, rs)
+								expected := slices.Clone(method.expected)
+								if order == OrderByValueDesc {
+									slices.Reverse(expected)
+								}
+								if limit > 0 && len(expected) > limit {
+									expected = expected[:limit]
+								}
+								require.Equal(t, expected, collectSearchResults(t, rs))
+								var warnings []string
+								for _, warning := range rs.Warnings() {
+									warnings = append(warnings, warning.Error())
+								}
+								require.ElementsMatch(t, tc.warnings, warnings)
+							})
+						}
+					})
+				}
+			}
+		})
+	}
+
+	t.Run("secondary deadline remains a warning", func(t *testing.T) {
+		primary := &searchQuerier{names: []SearchResult{{Value: "env", Score: 1}}}
+		secondary := &searchQuerier{err: context.DeadlineExceeded}
+		merged := NewMergeQuerier([]Querier{primary}, []Querier{secondary}, ChainedSeriesMerge)
 		defer merged.Close()
 
-		got := collectSearchResults(t, merged.(Searcher).SearchLabelNames(ctx, nil))
-		require.Len(t, got, 1)
-		require.Equal(t, "env", got[0].Value)
-	})
-
-	t.Run("no searcher queriers returns empty", func(t *testing.T) {
-		// Two non-searcher queriers force the querierAdapter path.
-		q1 := &mockQuerier{resp: []string{"a", "b"}}
-		q2 := &mockQuerier{resp: []string{"c", "d"}}
-		// Verify precondition.
-		_, isSearcher := (Querier)(q1).(Searcher)
-		require.False(t, isSearcher)
-		merged := newMerged(q1, q2)
-		defer merged.Close()
-
-		got := collectSearchResults(t, merged.(Searcher).SearchLabelNames(ctx, nil))
-		require.Empty(t, got)
+		rs := merged.(Searcher).SearchLabelNames(ctx, nil)
+		defer func() { require.NoError(t, rs.Close()) }()
+		require.True(t, rs.Next())
+		require.Equal(t, "env", rs.At().Value)
+		require.False(t, rs.Next())
+		require.NoError(t, rs.Err())
+		warnings := rs.Warnings().AsErrors()
+		require.Len(t, warnings, 1)
+		require.ErrorIs(t, warnings[0], context.DeadlineExceeded)
 	})
 
 	t.Run("OrderByScoreDesc overrides natural ordering", func(t *testing.T) {
