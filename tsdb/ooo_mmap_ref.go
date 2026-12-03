@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package wlog
+package tsdb
 
 import (
 	"encoding/binary"
@@ -27,22 +27,29 @@ import (
 const (
 	minOOOMmapRefFilename = "min_ooo_mmap_ref"
 	minOOOMmapRefMagic    = uint32(0x4f4f4f4d) // "OOOM"
-	minOOOMmapRefFileSize = 16
+	minOOOMmapRefVersion  = byte(1)
+	minOOOMmapRefFileSize = 17
 )
 
 var minOOOMmapRefCastagnoli = crc32.MakeTable(crc32.Castagnoli)
 
-// WriteMinOOOMmapRef atomically persists the highest compacted out-of-order
-// m-mapped chunk reference into dir so restarts do not reload already-compacted
-// out-of-order chunks that still share a segment file with live in-order chunks.
-func WriteMinOOOMmapRef(dir string, ref chunks.ChunkDiskMapperRef) error {
+// writeMinOOOMmapRef atomically persists the highest compacted out-of-order
+// m-mapped chunk reference into chunksDir (chunks_head/) so restarts do not
+// reload already-compacted out-of-order chunks sharing a segment file with
+// live in-order chunks.
+func writeMinOOOMmapRef(chunksDir string, ref chunks.ChunkDiskMapperRef) error {
+	if err := os.MkdirAll(chunksDir, 0o777); err != nil {
+		return fmt.Errorf("create chunks dir for min OOO mmap ref: %w", err)
+	}
+
 	var buf [minOOOMmapRefFileSize]byte
 	binary.BigEndian.PutUint32(buf[0:4], minOOOMmapRefMagic)
-	binary.BigEndian.PutUint64(buf[4:12], uint64(ref))
-	checksum := crc32.Checksum(buf[0:12], minOOOMmapRefCastagnoli)
-	binary.BigEndian.PutUint32(buf[12:16], checksum)
+	buf[4] = minOOOMmapRefVersion
+	binary.BigEndian.PutUint64(buf[5:13], uint64(ref))
+	checksum := crc32.Checksum(buf[0:13], minOOOMmapRefCastagnoli)
+	binary.BigEndian.PutUint32(buf[13:17], checksum)
 
-	path := filepath.Join(dir, minOOOMmapRefFilename)
+	path := filepath.Join(chunksDir, minOOOMmapRefFilename)
 	tmpPath := path + ".tmp"
 	f, err := os.Create(tmpPath)
 	if err != nil {
@@ -69,10 +76,10 @@ func WriteMinOOOMmapRef(dir string, ref chunks.ChunkDiskMapperRef) error {
 	return nil
 }
 
-// ReadMinOOOMmapRef returns the persisted out-of-order m-map compaction cutoff
-// from dir. ok is false with a nil error when no file has been written yet.
-func ReadMinOOOMmapRef(dir string) (ref chunks.ChunkDiskMapperRef, ok bool, err error) {
-	data, err := os.ReadFile(filepath.Join(dir, minOOOMmapRefFilename))
+// readMinOOOMmapRef returns the persisted out-of-order m-map compaction cutoff
+// from chunksDir. ok is false with a nil error when no file has been written yet.
+func readMinOOOMmapRef(chunksDir string) (ref chunks.ChunkDiskMapperRef, ok bool, err error) {
+	data, err := os.ReadFile(filepath.Join(chunksDir, minOOOMmapRefFilename))
 	if os.IsNotExist(err) {
 		return 0, false, nil
 	}
@@ -85,20 +92,34 @@ func ReadMinOOOMmapRef(dir string) (ref chunks.ChunkDiskMapperRef, ok bool, err 
 	if magic := binary.BigEndian.Uint32(data[0:4]); magic != minOOOMmapRefMagic {
 		return 0, false, fmt.Errorf("invalid min OOO mmap ref magic: 0x%x", magic)
 	}
-	gotCRC := binary.BigEndian.Uint32(data[12:16])
-	wantCRC := crc32.Checksum(data[0:12], minOOOMmapRefCastagnoli)
+	if version := data[4]; version != minOOOMmapRefVersion {
+		return 0, false, fmt.Errorf("unsupported min OOO mmap ref version: %d", version)
+	}
+	gotCRC := binary.BigEndian.Uint32(data[13:17])
+	wantCRC := crc32.Checksum(data[0:13], minOOOMmapRefCastagnoli)
 	if gotCRC != wantCRC {
 		return 0, false, fmt.Errorf("invalid min OOO mmap ref checksum: got 0x%x, want 0x%x", gotCRC, wantCRC)
 	}
-	return chunks.ChunkDiskMapperRef(binary.BigEndian.Uint64(data[4:12])), true, nil
+	return chunks.ChunkDiskMapperRef(binary.BigEndian.Uint64(data[5:13])), true, nil
 }
 
-// DeleteMinOOOMmapRef removes the persisted out-of-order m-map compaction cutoff
-// file from dir if it exists.
-func DeleteMinOOOMmapRef(dir string) error {
-	err := os.Remove(filepath.Join(dir, minOOOMmapRefFilename))
+// deleteMinOOOMmapRef removes the persisted out-of-order m-map compaction cutoff
+// file from chunksDir if it exists and syncs chunksDir.
+func deleteMinOOOMmapRef(chunksDir string) error {
+	err := os.Remove(filepath.Join(chunksDir, minOOOMmapRefFilename))
 	if os.IsNotExist(err) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	pdir, err := fileutil.OpenDir(chunksDir)
+	if err != nil {
+		return err
+	}
+	if err := pdir.Sync(); err != nil {
+		pdir.Close()
+		return err
+	}
+	return pdir.Close()
 }

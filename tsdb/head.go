@@ -87,7 +87,8 @@ type Head struct {
 	lastSeriesID             atomic.Uint64
 	// All the ooo m-map chunks should be after this. This is used to truncate old ooo m-map chunks.
 	// This should be typecasted to chunks.ChunkDiskMapperRef after loading.
-	minOOOMmapRef atomic.Uint64
+	minOOOMmapRef          atomic.Uint64
+	persistedMinOOOMmapRef atomic.Uint64
 
 	metrics         *headMetrics
 	opts            *HeadOptions
@@ -871,13 +872,6 @@ const cardinalityCacheExpirationTime = time.Duration(30) * time.Second
 // limits the ingested samples to the head min valid time.
 func (h *Head) Init(minValidTime int64) error {
 	h.minValidTime.Store(minValidTime)
-	if h.opts.ChunkDirRoot != "" {
-		if minOOOMmapRef, ok, err := wlog.ReadMinOOOMmapRef(h.opts.ChunkDirRoot); err != nil {
-			h.logger.Warn("Failed to read persisted min OOO mmap ref", "err", err)
-		} else if ok && minOOOMmapRef.GreaterThan(chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())) {
-			h.minOOOMmapRef.Store(uint64(minOOOMmapRef))
-		}
-	}
 	defer h.resetWLReplayResources()
 	defer func() {
 		h.postings.EnsureOrder(h.opts.WALReplayConcurrency)
@@ -955,6 +949,16 @@ func (h *Head) Init(minValidTime int64) error {
 		mmapChunkReplayDuration time.Duration
 	)
 	if snapshotLoaded || h.wal != nil {
+		if h.opts.ChunkDirRoot != "" {
+			if minOOOMmapRef, ok, err := readMinOOOMmapRef(mmappedChunksDir(h.opts.ChunkDirRoot)); err != nil {
+				h.logger.Warn("Failed to read persisted min OOO mmap ref", "err", err)
+			} else if ok {
+				h.persistedMinOOOMmapRef.Store(uint64(minOOOMmapRef))
+				if minOOOMmapRef.GreaterThan(chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())) {
+					h.minOOOMmapRef.Store(uint64(minOOOMmapRef))
+				}
+			}
+		}
 		// If snapshot was not loaded and if there is no WAL, then m-map chunks will be discarded
 		// anyway. So we only load m-map chunks when it won't be discarded.
 		mmappedChunks, oooMmappedChunks, lastMmapRef, err = h.loadMmappedChunks(refSeries)
@@ -984,13 +988,16 @@ func (h *Head) Init(minValidTime int64) error {
 			h.minOOOMmapRef.Store(uint64(lastMmapRef))
 			if h.opts.ChunkDirRoot != "" {
 				var persistErr error
+				chunksDir := mmappedChunksDir(h.opts.ChunkDirRoot)
 				if lastMmapRef == 0 {
-					persistErr = wlog.DeleteMinOOOMmapRef(h.opts.ChunkDirRoot)
+					persistErr = deleteMinOOOMmapRef(chunksDir)
 				} else {
-					persistErr = wlog.WriteMinOOOMmapRef(h.opts.ChunkDirRoot, lastMmapRef)
+					persistErr = writeMinOOOMmapRef(chunksDir, lastMmapRef)
 				}
 				if persistErr != nil {
 					h.logger.Warn("Failed to update persisted min OOO mmap ref", "err", persistErr)
+				} else {
+					h.persistedMinOOOMmapRef.Store(uint64(lastMmapRef))
 				}
 			}
 		}
@@ -1930,14 +1937,26 @@ func (h *Head) truncateWAL(mint int64) error {
 //
 // The caller is responsible for ensuring that no further queriers will be created that reference chunks less
 // than or equal to newMinOOOMmapRef before calling truncateOOO.
+func (h *Head) persistMinOOOMmapRef(ref chunks.ChunkDiskMapperRef) error {
+	if h.opts.ChunkDirRoot == "" || (h.wal == nil && !h.opts.EnableMemorySnapshotOnShutdown) {
+		return nil
+	}
+	if !ref.GreaterThan(chunks.ChunkDiskMapperRef(h.persistedMinOOOMmapRef.Load())) {
+		return nil
+	}
+	if err := writeMinOOOMmapRef(mmappedChunksDir(h.opts.ChunkDirRoot), ref); err != nil {
+		return err
+	}
+	h.persistedMinOOOMmapRef.Store(uint64(ref))
+	return nil
+}
+
 func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMapperRef) error {
 	curMinOOOMmapRef := chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())
 	if newMinOOOMmapRef.GreaterThan(curMinOOOMmapRef) {
 		h.WaitForPendingReadersForOOOChunksAtOrBefore(newMinOOOMmapRef)
-		if h.opts.ChunkDirRoot != "" {
-			if err := wlog.WriteMinOOOMmapRef(h.opts.ChunkDirRoot, newMinOOOMmapRef); err != nil {
-				return err
-			}
+		if err := h.persistMinOOOMmapRef(newMinOOOMmapRef); err != nil {
+			return err
 		}
 		h.minOOOMmapRef.Store(uint64(newMinOOOMmapRef))
 

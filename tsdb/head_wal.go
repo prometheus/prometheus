@@ -1079,12 +1079,16 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 			h.wlReplaySamplesPool.Put(v)
 		case []record.RefMmapMarker:
 			markers := v
+			minOOOMmapRef := chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())
 			for _, rm := range markers {
 				seq, off := rm.MmapRef.Unpack()
 				if seq > lastSeq || (seq == lastSeq && off > lastOff) {
 					// This m-map chunk from markers was not present during
 					// the load of mmapped chunks that happened in the head
 					// initialization.
+					continue
+				}
+				if rm.MmapRef != 0 && !rm.MmapRef.GreaterThan(minOOOMmapRef) {
 					continue
 				}
 
@@ -1095,10 +1099,8 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 
 				ms := h.series.getByID(rm.Ref)
 				if ms == nil {
-					if rm.MmapRef.GreaterThan(chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())) {
-						mmapMarkerUnknownRefs.Inc()
-						missingSeries[rm.Ref] = struct{}{}
-					}
+					mmapMarkerUnknownRefs.Inc()
+					missingSeries[rm.Ref] = struct{}{}
 					continue
 				}
 				idx := uint64(ms.ref) % uint64(concurrency)
