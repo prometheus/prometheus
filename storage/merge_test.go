@@ -32,6 +32,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/util/annotations"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 func TestMergeQuerierWithChainMerger(t *testing.T) {
@@ -2023,7 +2024,7 @@ func TestMergeQuerierWithSecondaries_SelectAfterNext(t *testing.T) {
 				lbls = append(lbls, second.At().Labels())
 			}
 			require.NoError(t, second.Err())
-			require.Equal(t, tc.expectedSeries, lbls)
+			testutil.RequireEqual(t, tc.expectedSeries, lbls)
 			require.ElementsMatch(t, tc.expectedWarnings, second.Warnings().AsErrors())
 			require.Len(t, secondary.sortedSeriesRequested, tc.expectedSecondarySelects)
 		})
