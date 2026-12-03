@@ -1605,6 +1605,10 @@ The `role` parameter selects the targets to discover:
 
 An omitted or empty `role` uses `service`.
 
+Exposed paths must be configured directly on the service registration. Paths defined only
+in `service-defaults` or `proxy-defaults` central configuration entries are not discovered,
+because the Health API request does not merge central configuration.
+
 The following meta labels are available on targets during [relabeling](#relabel_config):
 
 * `__meta_consul_address`: the address of the target

@@ -624,7 +624,7 @@ func TestUnmarshalConfig(t *testing.T) {
 	}
 
 	exposedPathsConfig := DefaultSDConfig
-	exposedPathsConfig.Role = "service_exposed_paths"
+	exposedPathsConfig.Role = RoleServiceExposedPaths
 
 	cases := []struct {
 		name       string
@@ -656,6 +656,11 @@ func TestUnmarshalConfig(t *testing.T) {
 			name:       "invalid role",
 			config:     "role: invalid",
 			errMessage: `unknown consul SD role "invalid"`,
+		},
+		{
+			name:       "invalid role type",
+			config:     "role: [service]",
+			errMessage: "yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into string",
 		},
 		{
 			name: "good",
@@ -726,4 +731,26 @@ oauth2:
 		_, err := NewDiscovery(&conf, nil, metrics)
 		require.EqualError(t, err, `unknown consul SD role "invalid"`)
 	})
+}
+
+func TestNewDiscoveryRole(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		role Role
+		want Role
+	}{
+		{name: "empty", want: RoleService},
+		{name: "service", role: RoleService, want: RoleService},
+		{name: "exposed paths", role: RoleServiceExposedPaths, want: RoleServiceExposedPaths},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conf := DefaultSDConfig
+			conf.Role = tc.role
+			d := newDiscovery(t, &conf)
+			require.Equal(t, tc.want, d.role)
+			require.Equal(t, tc.role, conf.Role, "constructor must not mutate the supplied configuration")
+		})
+	}
 }

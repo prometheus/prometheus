@@ -26,7 +26,9 @@ import (
 	"time"
 
 	consul "github.com/hashicorp/consul/api"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v2"
 
@@ -179,9 +181,12 @@ scrape_configs:
 				require.Empty(t, receiveExposedPathGroup(t, ch).Targets, "an empty service update clears targets")
 			})
 
-			for _, tc := range []struct{ name, role string }{
+			for _, tc := range []struct {
+				name string
+				role Role
+			}{
 				{"default-role", ""},
-				{"service-role", "service"},
+				{"service-role", RoleService},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					update(entries)
@@ -312,5 +317,69 @@ func receiveExposedPathGroup(t *testing.T, ch <-chan []*targetgroup.Group) *targ
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for Consul discovery update")
 		return nil
+	}
+}
+
+func BenchmarkExposedPathSkippedServices(b *testing.B) {
+	// Include HTTP decoding in both revisions while keeping the response identical.
+	// Each response has 300 entries that cannot produce exposed-path targets.
+	entries := make([]*consul.ServiceEntry, 0, 300)
+	for range 100 {
+		for _, service := range []*consul.AgentService{
+			{ID: "ordinary", Service: "app", Port: 8080},
+			{ID: "nil-proxy", Kind: consul.ServiceKindConnectProxy, Service: "app-sidecar-proxy", Port: 21000},
+			{ID: "empty-paths", Kind: consul.ServiceKindConnectProxy, Service: "app-sidecar-proxy", Port: 21000, Proxy: &consul.AgentServiceConnectProxyConfig{}},
+		} {
+			service.Tags = []string{"metrics", "production"}
+			service.Meta = map[string]string{"owner.name": "team", "environment": "production"}
+			entries = append(entries, &consul.ServiceEntry{
+				Node:    &consul.Node{Node: "node", Address: "192.0.2.1", Meta: map[string]string{"rack.name": "rack1"}, TaggedAddresses: map[string]string{"lan": "192.0.2.1"}},
+				Service: service,
+				Checks:  consul.HealthChecks{&consul.HealthCheck{Status: consul.HealthPassing}},
+			})
+		}
+	}
+	response, err := json.Marshal(entries)
+	require.NoError(b, err)
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health/service/app-sidecar-proxy" {
+			b.Errorf("unexpected Consul request: %s", r.URL)
+			http.Error(w, "unexpected request", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("X-Consul-Index", "1")
+		if _, err := w.Write(response); err != nil {
+			b.Errorf("writing Consul response: %v", err)
+		}
+	}))
+	b.Cleanup(stub.Close)
+	httpClient := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone(), Timeout: 5 * time.Second}
+	client, err := consul.NewClient(&consul.Config{Address: stub.URL, HttpClient: httpClient})
+	require.NoError(b, err)
+	b.Cleanup(httpClient.CloseIdleConnections)
+	var conf SDConfig
+	require.NoError(b, yaml.UnmarshalStrict([]byte("role: service_exposed_paths"), &conf))
+	srv := &consulService{
+		name: "app-sidecar-proxy", discovery: &Discovery{role: conf.Role}, tagSeparator: ",",
+		logger:             promslog.NewNopLogger(),
+		rpcFailuresCount:   prometheus.NewCounter(prometheus.CounterOpts{Name: "benchmark_consul_rpc_failures"}),
+		serviceRPCDuration: prometheus.NewHistogram(prometheus.HistogramOpts{Name: "benchmark_consul_rpc_duration_seconds"}),
+	}
+	health := client.Health()
+	ch := make(chan []*targetgroup.Group, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Cleanup(cancel)
+	b.ReportAllocs()
+	for b.Loop() {
+		var lastIndex uint64
+		srv.watch(ctx, ch, health, &lastIndex)
+		select {
+		case groups := <-ch:
+			if len(groups) != 1 || len(groups[0].Targets) != 0 || lastIndex != 1 {
+				b.Fatalf("unexpected discovery update: index=%d, groups=%+v", lastIndex, groups)
+			}
+		default:
+			b.Fatal("Consul watch did not emit a clearing update")
+		}
 	}
 }
