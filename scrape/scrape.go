@@ -2350,10 +2350,27 @@ func newScrapeClient(cfg config_util.HTTPClientConfig, name string, optFuncs ...
 	if err != nil {
 		return nil, fmt.Errorf("error creating HTTP client: %w", err)
 	}
-	client.Transport = otelhttp.NewTransport(
-		client.Transport,
-		otelhttp.WithClientTrace(func(ctx context.Context) *httptrace.ClientTrace {
-			return otelhttptrace.NewClientTrace(ctx, otelhttptrace.WithoutSubSpans())
-		}))
+	client.Transport = &tracingTransport{
+		Transport: otelhttp.NewTransport(
+			client.Transport,
+			otelhttp.WithClientTrace(func(ctx context.Context) *httptrace.ClientTrace {
+				return otelhttptrace.NewClientTrace(ctx, otelhttptrace.WithoutSubSpans())
+			})),
+		base: client.Transport,
+	}
 	return client, nil
+}
+
+// tracingTransport forwards CloseIdleConnections to the base transport.
+// otelhttp.Transport does not implement it, so without this wrapper
+// http.Client.CloseIdleConnections does nothing for scrape clients.
+type tracingTransport struct {
+	*otelhttp.Transport
+	base http.RoundTripper
+}
+
+func (t *tracingTransport) CloseIdleConnections() {
+	if ci, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
 }

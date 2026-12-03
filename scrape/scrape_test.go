@@ -240,6 +240,83 @@ func TestScrapePoolConnectionRefreshCancelledWhileLocked(t *testing.T) {
 	require.Zero(t, newCloses.Load(), "cancelled goroutine must not close idle connections on the new client")
 }
 
+// TestScrapePoolConnectionRefreshReconnectsToChangedBackend checks that when a
+// target hostname starts resolving to a different backend, scrapes keep using the
+// old backend over the idle connection unless connection refresh is enabled.
+func TestScrapePoolConnectionRefreshReconnectsToChangedBackend(t *testing.T) {
+	t.Parallel()
+
+	startBackend := func(name string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, name)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	oldBackend, newBackend := startBackend("old"), startBackend("new")
+
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		expected string
+	}{
+		{name: "disabled", interval: 0, expected: "old"},
+		{name: "enabled", interval: 10 * time.Millisecond, expected: "new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// resolved simulates the DNS record of the target hostname.
+			resolved := atomic.NewString(oldBackend.Listener.Addr().String())
+			var dialer net.Dialer
+			opts := &Options{
+				HTTPClientOptions: []config_util.HTTPClientOption{
+					config_util.WithDialContextFunc(func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return dialer.DialContext(ctx, network, resolved.Load())
+					}),
+				},
+			}
+			cfg := &config.ScrapeConfig{
+				JobName:                    "test",
+				ScrapeInterval:             model.Duration(time.Second),
+				ScrapeTimeout:              model.Duration(time.Second),
+				MetricNameValidationScheme: model.UTF8Validation,
+				MetricNameEscapingScheme:   model.AllowUTF8,
+				ConnectionRefreshInterval:  model.Duration(tc.interval),
+			}
+			sp, err := newScrapePool(cfg, teststorage.NewAppendable(), nil, 0, nil, nil, opts, newTestScrapeMetrics(t))
+			require.NoError(t, err)
+			defer sp.stop()
+
+			scrape := func() string {
+				sp.mtx.Lock()
+				client := sp.client
+				sp.mtx.Unlock()
+				resp, err := client.Get("http://target.example/metrics")
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				return string(body)
+			}
+
+			require.Equal(t, "old", scrape())
+			resolved.Store(newBackend.Listener.Addr().String())
+
+			// Scrape across several refresh intervals and keep the last response.
+			// With refresh enabled, stop as soon as the new backend answers.
+			var got string
+			for range 20 {
+				if got = scrape(); got == "new" {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			require.Equal(t, tc.expected, got)
+		})
+	}
+}
+
 // closeCountingTransport counts CloseIdleConnections calls.
 type closeCountingTransport struct {
 	closed *atomic.Int32
