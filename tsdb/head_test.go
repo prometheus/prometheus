@@ -1329,6 +1329,26 @@ func TestHead_KeepSeriesInWALCheckpoint(t *testing.T) {
 			mint:     keepUntil + 1,
 			expected: false,
 		},
+		{
+			// The WBL addresses this series through a reference that WAL replay
+			// mapped onto another one, so mint cannot express how long the
+			// record is needed.
+			name: "keep series that the WBL references, past mint",
+			prepare: func(_ *testing.T, h *Head) {
+				h.pinWBLSeriesRefs(map[chunks.HeadSeriesRef]struct{}{chunks.HeadSeriesRef(existingRef): {}})
+			},
+			mint:     keepUntil + 1,
+			expected: true,
+		},
+		{
+			name: "drop series once the WBL reference is released",
+			prepare: func(_ *testing.T, h *Head) {
+				h.pinWBLSeriesRefs(map[chunks.HeadSeriesRef]struct{}{chunks.HeadSeriesRef(existingRef): {}})
+				h.releaseWBLPinnedSeriesRefs()
+			},
+			mint:     keepUntil + 1,
+			expected: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -3385,6 +3405,83 @@ func TestIsolationWithoutAdd(t *testing.T) {
 	require.NoError(t, app.Commit())
 
 	require.Equal(t, hb.iso.lastAppendID(), hb.iso.lowWatermark(), "High watermark should be equal to the low watermark")
+}
+
+// TestIsolationSeek checks that seeking does not expose head samples committed
+// after the querier was created.
+func TestIsolationSeek(t *testing.T) {
+	if defaultIsolationDisabled {
+		t.Skip("skipping test since tsdb isolation is disabled")
+	}
+
+	db := newTestDB(t)
+	ctx := t.Context()
+	lbls := labels.FromStrings("foo", "bar")
+	appendRange := func(from, to int64) {
+		app := db.Appender(ctx)
+		for ts := from; ts <= to; ts++ {
+			_, err := app.Append(0, lbls, ts, float64(ts))
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+	timestamps := func(from, to int64) []int64 {
+		var res []int64
+		for ts := from; ts <= to; ts++ {
+			res = append(res, ts)
+		}
+		return res
+	}
+
+	appendRange(1, 10)
+	// A querier starting after the chunk's first sample trims the chunk.
+	queriers := []struct {
+		name string
+		mint int64
+		q    storage.Querier
+	}{
+		{name: "untrimmed", mint: 0},
+		{name: "trimmed", mint: 3},
+	}
+	for i := range queriers {
+		q, err := db.Querier(queriers[i].mint, 100)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, q.Close()) })
+		queriers[i].q = q
+	}
+	// The queriers must not see samples committed after they were created,
+	// although these share a head chunk with the ones they do see.
+	appendRange(11, 20)
+
+	for _, qc := range queriers {
+		for _, tc := range []struct {
+			name string
+			seek int64 // Zero means advancing with Next only.
+			want []int64
+		}{
+			{name: "next", want: timestamps(max(1, qc.mint), 10)},
+			{name: "seek to a visible sample", seek: 5, want: timestamps(5, 10)},
+			{name: "seek past the visible samples", seek: 15},
+		} {
+			t.Run(qc.name+"/"+tc.name, func(t *testing.T) {
+				ss := qc.q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, "foo", "bar"))
+				require.True(t, ss.Next())
+				it := ss.At().Iterator(nil)
+				vt := it.Next()
+				if tc.seek != 0 {
+					vt = it.Seek(tc.seek)
+				}
+				var got []int64
+				for ; vt == chunkenc.ValFloat; vt = it.Next() {
+					got = append(got, it.AtT())
+				}
+				require.NoError(t, it.Err())
+				require.Equal(t, tc.want, got)
+				require.False(t, ss.Next())
+				require.NoError(t, ss.Err())
+			})
+		}
+	}
 }
 
 func TestOutOfOrderSamplesMetric(t *testing.T) {
@@ -7181,16 +7278,46 @@ func TestStripeSeries_getOrSet(t *testing.T) {
 }
 
 func TestStripeSeries_gc(t *testing.T) {
-	s, ms1, ms2 := stripeSeriesWithCollidingSeries(t)
-	hash := ms1.lset.Hash()
+	t.Run("retains the oldest referenced file regardless of timestamp order", func(t *testing.T) {
+		lset := labels.FromStrings("a", "1")
+		series := newMemSeries(lset, 1, 0, defaultIsolationDisabled, false)
+		// File numbers occupy the upper 32 bits of the disk reference.
+		series.mmappedChunks = []*mmappedChunk{
+			{ref: chunks.ChunkDiskMapperRef(3 << 32), minTime: 0, maxTime: 50},
+			{ref: chunks.ChunkDiskMapperRef(1 << 32), minTime: 100, maxTime: 150},
+			{ref: chunks.ChunkDiskMapperRef(2 << 32), minTime: 200, maxTime: 250},
+		}
+		s := newStripeSeries(1, noopSeriesLifecycleCallback{})
+		_, created := s.setUnlessAlreadySet(lset.Hash(), lset, series)
+		require.True(t, created)
 
-	s.gc(0, 0)
+		for _, tc := range []struct {
+			mint               int64
+			minFile, remaining int
+		}{
+			{mint: 0, minFile: 1, remaining: 3},
+			{mint: 51, minFile: 1, remaining: 2},
+			{mint: 151, minFile: 2, remaining: 1},
+			{mint: 251, minFile: math.MaxInt32, remaining: 0},
+		} {
+			_, _, _, _, _, _, minFile := s.gc(tc.mint, 0)
+			require.Equal(t, tc.minFile, minFile, "mint=%d", tc.mint)
+			require.Len(t, series.mmappedChunks, tc.remaining)
+		}
+	})
 
-	// Verify that we can get neither ms1 nor ms2 after gc-ing corresponding series
-	got := s.getByHash(hash, ms1.lset)
-	require.Nil(t, got)
-	got = s.getByHash(hash, ms2.lset)
-	require.Nil(t, got)
+	t.Run("marks collected series", func(t *testing.T) {
+		s, ms1, ms2 := stripeSeriesWithCollidingSeries(t)
+		hash := ms1.lset.Hash()
+
+		s.gc(0, 0)
+
+		// Verify that we can get neither ms1 nor ms2 after gc-ing corresponding series
+		got := s.getByHash(hash, ms1.lset)
+		require.Nil(t, got)
+		got = s.getByHash(hash, ms2.lset)
+		require.Nil(t, got)
+	})
 }
 
 func TestPostingsCardinalityStats(t *testing.T) {
