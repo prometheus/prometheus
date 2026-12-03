@@ -14,6 +14,13 @@ local row = panel.row;
       + panel.timeSeries.fieldConfig.defaults.custom.withFillOpacity(10)
       + panel.timeSeries.fieldConfig.defaults.custom.withShowPoints('never')
       + panel.timeSeries.options.tooltip.withMode('multi')
+      + panel.timeSeries.queryOptions.withInterval('$interval')
+    ,
+
+    local intervalVariable =
+      variable.interval.new('interval', $._config.grafanaPrometheus.intervalOptions)
+      + variable.interval.withAutoOption($._config.grafanaPrometheus.intervalAutoCount, $._config.grafanaPrometheus.minimumTimeInterval)
+      + variable.interval.generalOptions.withLabel('interval')
     ,
 
     local panelTimeSeriesStacking =
@@ -163,7 +170,7 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'sum(rate(prometheus_target_sync_length_seconds_sum{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[5m])) by (%(clusterLabel)s, job, scrape_job, instance) * 1e3' % $._config
+              'sum(rate(prometheus_target_sync_length_seconds_sum{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[$__rate_interval])) by (%(clusterLabel)s, job, scrape_job, instance) * 1e3' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{job}}:{{instance}}:{{scrape_job}}' % $._config),
@@ -172,7 +179,7 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'sum(rate(prometheus_target_sync_length_seconds_sum{job=~"$job",instance=~"$instance"}[5m])) by (scrape_job) * 1e3'
+              'sum(rate(prometheus_target_sync_length_seconds_sum{job=~"$job",instance=~"$instance"}[$__rate_interval])) by (scrape_job) * 1e3'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('{{scrape_job}}'),
@@ -216,7 +223,7 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'rate(prometheus_target_interval_length_seconds_sum{%(clusterLabel)s=~"$cluster", job=~"$job",instance=~"$instance"}[5m]) / rate(prometheus_target_interval_length_seconds_count{%(clusterLabel)s=~"$cluster", job=~"$job",instance=~"$instance"}[5m]) * 1e3' % $._config
+              'rate(prometheus_target_interval_length_seconds_sum{%(clusterLabel)s=~"$cluster", job=~"$job",instance=~"$instance"}[$__rate_interval]) / rate(prometheus_target_interval_length_seconds_count{%(clusterLabel)s=~"$cluster", job=~"$job",instance=~"$instance"}[$__rate_interval]) * 1e3' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{job}}:{{instance}} {{interval}} configured' % $._config),
@@ -225,7 +232,7 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'rate(prometheus_target_interval_length_seconds_sum{job=~"$job",instance=~"$instance"}[5m]) / rate(prometheus_target_interval_length_seconds_count{job=~"$job",instance=~"$instance"}[5m]) * 1e3'
+              'rate(prometheus_target_interval_length_seconds_sum{job=~"$job",instance=~"$instance"}[$__rate_interval]) / rate(prometheus_target_interval_length_seconds_count{job=~"$job",instance=~"$instance"}[$__rate_interval]) * 1e3'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('{{interval}} configured'),
@@ -243,31 +250,31 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_exceeded_body_size_limit_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[1m]))' % $._config
+              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_exceeded_body_size_limit_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[$__rate_interval]))' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('exceeded body size limit: {{%(clusterLabel)s}} {{job}} {{instance}}' % $._config),
             prometheus.new(
               '$datasource',
-              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_exceeded_sample_limit_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[1m]))' % $._config
+              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_exceeded_sample_limit_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[$__rate_interval]))' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('exceeded sample limit: {{%(clusterLabel)s}} {{job}} {{instance}}' % $._config),
             prometheus.new(
               '$datasource',
-              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_sample_duplicate_timestamp_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[1m]))' % $._config
+              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_sample_duplicate_timestamp_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[$__rate_interval]))' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('duplicate timestamp: {{%(clusterLabel)s}} {{job}} {{instance}}' % $._config),
             prometheus.new(
               '$datasource',
-              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_sample_out_of_bounds_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[1m]))' % $._config
+              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_sample_out_of_bounds_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[$__rate_interval]))' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('out of bounds: {{%(clusterLabel)s}} {{job}} {{instance}}' % $._config),
             prometheus.new(
               '$datasource',
-              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_sample_out_of_order_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[1m]))' % $._config
+              'sum by (%(clusterLabel)s, job, instance) (rate(prometheus_target_scrapes_sample_out_of_order_total{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance"}[$__rate_interval]))' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('out of order: {{%(clusterLabel)s}} {{job}} {{instance}}' % $._config),
@@ -276,31 +283,31 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'sum by (job) (rate(prometheus_target_scrapes_exceeded_body_size_limit_total[1m]))'
+              'sum by (job) (rate(prometheus_target_scrapes_exceeded_body_size_limit_total[$__rate_interval]))'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('exceeded body size limit: {{job}}'),
             prometheus.new(
               '$datasource',
-              'sum by (job) (rate(prometheus_target_scrapes_exceeded_sample_limit_total[1m]))'
+              'sum by (job) (rate(prometheus_target_scrapes_exceeded_sample_limit_total[$__rate_interval]))'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('exceeded sample limit: {{job}}'),
             prometheus.new(
               '$datasource',
-              'sum by (job) (rate(prometheus_target_scrapes_sample_duplicate_timestamp_total[1m]))'
+              'sum by (job) (rate(prometheus_target_scrapes_sample_duplicate_timestamp_total[$__rate_interval]))'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('duplicate timestamp: {{job}}'),
             prometheus.new(
               '$datasource',
-              'sum by (job) (rate(prometheus_target_scrapes_sample_out_of_bounds_total[1m]))'
+              'sum by (job) (rate(prometheus_target_scrapes_sample_out_of_bounds_total[$__rate_interval]))'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('out of bounds: {{job}}'),
             prometheus.new(
               '$datasource',
-              'sum by (job) (rate(prometheus_target_scrapes_sample_out_of_order_total[1m]))'
+              'sum by (job) (rate(prometheus_target_scrapes_sample_out_of_order_total[$__rate_interval]))'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('out of order: {{job}}'),
@@ -318,7 +325,7 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'rate(prometheus_tsdb_head_samples_appended_total{%(clusterLabel)s=~"$cluster", job=~"$job",instance=~"$instance"}[5m])' % $._config
+              'rate(prometheus_tsdb_head_samples_appended_total{%(clusterLabel)s=~"$cluster", job=~"$job",instance=~"$instance"}[$__rate_interval])' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('{{%(clusterLabel)s}} {{job}} {{instance}}' % $._config),
@@ -327,7 +334,7 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'rate(prometheus_tsdb_head_samples_appended_total{job=~"$job",instance=~"$instance"}[5m])'
+              'rate(prometheus_tsdb_head_samples_appended_total{job=~"$job",instance=~"$instance"}[$__rate_interval])'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('{{job}} {{instance}}'),
@@ -399,7 +406,7 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'rate(prometheus_engine_query_duration_seconds_count{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance",slice="inner_eval"}[5m])' % $._config
+              'rate(prometheus_engine_query_duration_seconds_count{%(clusterLabel)s=~"$cluster",job=~"$job",instance=~"$instance",slice="inner_eval"}[$__rate_interval])' % $._config
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('{{%(clusterLabel)s}} {{job}} {{instance}}' % $._config),
@@ -408,7 +415,7 @@ local row = panel.row;
           panel.timeSeries.queryOptions.withTargets([
             prometheus.new(
               '$datasource',
-              'rate(prometheus_engine_query_duration_seconds_count{job=~"$job",instance=~"$instance",slice="inner_eval"}[5m])'
+              'rate(prometheus_engine_query_duration_seconds_count{job=~"$job",instance=~"$instance",slice="inner_eval"}[$__rate_interval])'
             )
             + prometheus.withFormat('time_series')
             + prometheus.withLegendFormat('{{job}} {{instance}}'),
@@ -452,6 +459,7 @@ local row = panel.row;
         if showMultiCluster then clusterVariable,
         jobVariable,
         instanceVariable,
+        intervalVariable,
       ]))
       + dashboard.withPanels(
         grafana.util.grid.makeGrid([
@@ -547,7 +555,7 @@ local row = panel.row;
         ]);
 
       local timestampComparisonRate =
-        panel.timeSeries.new('Rate[5m]')
+        panel.timeSeries.new('Rate')
         + panelTimeSeriesStdOptions
         + panel.timeSeries.standardOptions.withUnit('short')
         + panel.timeSeries.queryOptions.withTargets([
@@ -555,9 +563,9 @@ local row = panel.row;
             '$datasource',
             |||
               clamp_min(
-                rate(prometheus_remote_storage_queue_highest_timestamp_seconds{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])
+                rate(prometheus_remote_storage_queue_highest_timestamp_seconds{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])
               -
-                rate(prometheus_remote_storage_queue_highest_sent_timestamp_seconds{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])
+                rate(prometheus_remote_storage_queue_highest_sent_timestamp_seconds{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])
               , 0)
             ||| % $._config
           )
@@ -567,7 +575,7 @@ local row = panel.row;
         ]);
 
       local samplesRate =
-        panel.timeSeries.new('Rate, in vs. succeeded or dropped [5m]')
+        panel.timeSeries.new('Rate, in vs. succeeded or dropped')
         + panelTimeSeriesStdOptions
         + panel.timeSeries.standardOptions.withUnit('short')
         + panel.timeSeries.queryOptions.withTargets([
@@ -575,11 +583,11 @@ local row = panel.row;
             '$datasource',
             |||
               rate(
-                prometheus_remote_storage_samples_in_total{%(clusterLabel)s=~"$cluster", instance=~"$instance"}[5m])
+                prometheus_remote_storage_samples_in_total{%(clusterLabel)s=~"$cluster", instance=~"$instance"}[$__rate_interval])
               -
-                ignoring(remote_name, url) group_right(instance) (rate(prometheus_remote_storage_succeeded_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m]) or rate(prometheus_remote_storage_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m]))
+                ignoring(remote_name, url) group_right(instance) (rate(prometheus_remote_storage_succeeded_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]) or rate(prometheus_remote_storage_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]))
               -
-                (rate(prometheus_remote_storage_dropped_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m]) or rate(prometheus_remote_storage_samples_dropped_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m]))
+                (rate(prometheus_remote_storage_dropped_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]) or rate(prometheus_remote_storage_samples_dropped_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]))
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
@@ -711,7 +719,7 @@ local row = panel.row;
         + panel.timeSeries.queryOptions.withTargets([
           prometheus.new(
             '$datasource',
-            'rate(prometheus_remote_storage_dropped_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m]) or rate(prometheus_remote_storage_samples_dropped_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])' % $._config
+            'rate(prometheus_remote_storage_dropped_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]) or rate(prometheus_remote_storage_samples_dropped_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])' % $._config
           )
           + prometheus.withFormat('time_series')
           + prometheus.withIntervalFactor(2)
@@ -726,7 +734,7 @@ local row = panel.row;
         + panel.timeSeries.queryOptions.withTargets([
           prometheus.new(
             '$datasource',
-            'rate(prometheus_remote_storage_failed_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m]) or rate(prometheus_remote_storage_samples_failed_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])' % $._config
+            'rate(prometheus_remote_storage_failed_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]) or rate(prometheus_remote_storage_samples_failed_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])' % $._config
           )
           + prometheus.withFormat('time_series')
           + prometheus.withIntervalFactor(2)
@@ -741,7 +749,7 @@ local row = panel.row;
         + panel.timeSeries.queryOptions.withTargets([
           prometheus.new(
             '$datasource',
-            'rate(prometheus_remote_storage_retried_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m]) or rate(prometheus_remote_storage_samples_retried_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])' % $._config
+            'rate(prometheus_remote_storage_retried_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]) or rate(prometheus_remote_storage_samples_retried_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])' % $._config
           )
           + prometheus.withFormat('time_series')
           + prometheus.withIntervalFactor(2)
@@ -756,7 +764,7 @@ local row = panel.row;
         + panel.timeSeries.queryOptions.withTargets([
           prometheus.new(
             '$datasource',
-            'rate(prometheus_remote_storage_enqueue_retries_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])' % $._config
+            'rate(prometheus_remote_storage_enqueue_retries_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])' % $._config
           )
           + prometheus.withFormat('time_series')
           + prometheus.withIntervalFactor(2)
@@ -771,7 +779,7 @@ local row = panel.row;
           prometheus.new(
             '$datasource',
             |||
-              histogram_quantile(0.95, sum by (le, %(clusterLabel)s, instance, remote_name, url) (rate(prometheus_remote_storage_sent_batch_duration_seconds_bucket{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])))
+              histogram_quantile(0.95, sum by (le, %(clusterLabel)s, instance, remote_name, url) (rate(prometheus_remote_storage_sent_batch_duration_seconds_bucket{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])))
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
@@ -780,7 +788,7 @@ local row = panel.row;
           prometheus.new(
             '$datasource',
             |||
-              histogram_quantile(0.99, sum by (le, %(clusterLabel)s, instance, remote_name, url) (rate(prometheus_remote_storage_sent_batch_duration_seconds_bucket{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])))
+              histogram_quantile(0.99, sum by (le, %(clusterLabel)s, instance, remote_name, url) (rate(prometheus_remote_storage_sent_batch_duration_seconds_bucket{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])))
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
@@ -791,7 +799,7 @@ local row = panel.row;
           prometheus.new(
             '$datasource',
             |||
-              histogram_quantile(0.95, sum by (%(clusterLabel)s, instance, remote_name, url) (rate(prometheus_remote_storage_sent_batch_duration_seconds{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])))
+              histogram_quantile(0.95, sum by (%(clusterLabel)s, instance, remote_name, url) (rate(prometheus_remote_storage_sent_batch_duration_seconds{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])))
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
@@ -800,7 +808,7 @@ local row = panel.row;
           prometheus.new(
             '$datasource',
             |||
-              histogram_quantile(0.99, sum by (%(clusterLabel)s, instance, remote_name, url) (rate(prometheus_remote_storage_sent_batch_duration_seconds{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[5m])))
+              histogram_quantile(0.99, sum by (%(clusterLabel)s, instance, remote_name, url) (rate(prometheus_remote_storage_sent_batch_duration_seconds{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])))
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
@@ -818,6 +826,7 @@ local row = panel.row;
         clusterVariable,
         instanceVariable,
         urlVariable,
+        intervalVariable,
       ])
       + dashboard.withPanels(
         grafana.util.grid.makeGrid([
