@@ -4316,6 +4316,16 @@ queue_config:
   # will not be sent to the remote storage. The default value is 0s,
   # which means that all samples are sent.
   [ sample_age_limit: <duration> | default = 0s ]
+  # EXPERIMENTAL: Optional list of label names used to assign series to shards
+  # instead of hashing by internal series reference ID. Evaluated after
+  # external_labels and write_relabel_configs are applied. Series sharing the
+  # same values for these labels are routed to the same shard, which improves
+  # batch locality and Remote Write 2.0 symbol-table deduplication. Series that
+  # have none of the specified labels fall back to sharding by series reference
+  # ID. Choose labels with enough cardinality across your shards (for example
+  # `[job, instance]` rather than a single low-cardinality label) to avoid
+  # overloading individual shards.
+  [ shard_by_labels: [ <labelname>, ... ] ]
 
 # Configures the sending of series metadata to remote storage
 # if the `prometheus.WriteRequest` message was chosen. When
