@@ -609,22 +609,8 @@ func BenchmarkNativeHistogramsCustomBuckets(b *testing.B) {
 	}
 }
 
-// nhcbAsClassicCase holds one query expressed for each way of storing and
-// querying the same histograms.
-type nhcbAsClassicCase struct {
-	name string
-	// Query over the stored classic histograms.
-	classic string
-	// Query over the stored NHCB with native PromQL.
-	nhcb string
-	// Query over the stored NHCB with classic PromQL, answered through the
-	// NHCB-as-classic compatibility layer.
-	nhcbAsClassic string
-}
-
-// BenchmarkNHCBAsClassic compares the same query over the same synthetic
-// latency histograms as classic histograms, NHCB and NHCB with
-// conversion to classic to benchmark usual histograms usage.
+// BenchmarkNHCBAsClassic compares equivalent queries over stored classic
+// histograms, native custom-bucket histograms, and NHCB converted to classic.
 func BenchmarkNHCBAsClassic(b *testing.B) {
 	const (
 		numSeries  = 1000
@@ -643,7 +629,12 @@ func BenchmarkNHCBAsClassic(b *testing.B) {
 	end := time.UnixMilli(int64(numSamples-1) * time.Minute.Milliseconds())
 	rangeStart := end.Add(-30 * time.Minute)
 
-	cases := []nhcbAsClassicCase{
+	cases := []struct {
+		name          string
+		classic       string
+		nhcb          string
+		nhcbAsClassic string
+	}{
 		{
 			name:          "count",
 			classic:       `sum(rate(bench_classic_seconds_count[5m]))`,
@@ -663,41 +654,41 @@ func BenchmarkNHCBAsClassic(b *testing.B) {
 			nhcbAsClassic: `histogram_quantile(0.99, sum by (le) (rate(bench_nhcb_seconds_bucket[5m])))`,
 		},
 	}
-	modes := []struct {
-		name   string
-		engine *promql.Engine
-		query  func(nhcbAsClassicCase) string
-	}{
-		{"classic", ng, func(c nhcbAsClassicCase) string { return c.classic }},
-		{"nhcb", ng, func(c nhcbAsClassicCase) string { return c.nhcb }},
-		{"nhcb_as_classic", compatEngine, func(c nhcbAsClassicCase) string { return c.nhcbAsClassic }},
-	}
-
-	// The compatibility layer must return what the stored classic histograms
-	// return, otherwise the timings below compare different work.
+	ctx := context.Background()
 	for _, tc := range cases {
-		classic := execInstantQuery(b, ng, testStorage, tc.classic, end)
-		converted := execInstantQuery(b, compatEngine, testStorage, tc.nhcbAsClassic, end)
-		require.Len(b, classic, 1, tc.name)
-		require.Len(b, converted, 1, tc.name)
-		require.InDelta(b, classic[0].F, converted[0].F, 1e-6*classic[0].F, tc.name)
-	}
+		// Check that conversion returns the same value as stored classic histograms
+		// so the timings compare equivalent queries.
+		classic := instantQueryValue(b, ng, testStorage, tc.classic, end)
+		converted := instantQueryValue(b, compatEngine, testStorage, tc.nhcbAsClassic, end)
+		require.InDelta(b, classic, converted, 1e-6*classic, tc.name)
 
-	for _, tc := range cases {
+		modes := []struct {
+			name   string
+			engine *promql.Engine
+			query  string
+		}{
+			{"classic", ng, tc.classic},
+			{"nhcb", ng, tc.nhcb},
+			{"nhcb_as_classic", compatEngine, tc.nhcbAsClassic},
+		}
 		for _, shape := range []string{"instant", "range_30m"} {
 			for _, m := range modes {
 				b.Run(tc.name+"/"+shape+"/"+m.name, func(b *testing.B) {
-					query := m.query(tc)
+					newQuery := func() (promql.Query, error) {
+						return m.engine.NewInstantQuery(ctx, testStorage, nil, m.query, end)
+					}
+					if shape == "range_30m" {
+						newQuery = func() (promql.Query, error) {
+							return m.engine.NewRangeQuery(ctx, testStorage, nil, m.query, rangeStart, end, time.Minute)
+						}
+					}
 					b.ReportAllocs()
 					for b.Loop() {
-						if shape == "instant" {
-							execInstantQuery(b, m.engine, testStorage, query, end)
-							continue
-						}
-						qry, err := m.engine.NewRangeQuery(context.Background(), testStorage, nil, query, rangeStart, end, time.Minute)
+						qry, err := newQuery()
 						require.NoError(b, err)
-						require.NoError(b, qry.Exec(context.Background()).Err)
+						res := qry.Exec(ctx)
 						qry.Close()
+						require.NoError(b, res.Err)
 					}
 				})
 			}
@@ -705,19 +696,18 @@ func BenchmarkNHCBAsClassic(b *testing.B) {
 	}
 }
 
-// execInstantQuery runs an instant query and returns its vector result.
-func execInstantQuery(tb testing.TB, ng *promql.Engine, q storage.Queryable, query string, ts time.Time) promql.Vector {
+func instantQueryValue(tb testing.TB, ng *promql.Engine, q storage.Queryable, query string, ts time.Time) float64 {
 	tb.Helper()
 
-	qry, err := ng.NewInstantQuery(context.Background(), q, nil, query, ts)
+	ctx := context.Background()
+	qry, err := ng.NewInstantQuery(ctx, q, nil, query, ts)
 	require.NoError(tb, err)
 	defer qry.Close()
 
-	res := qry.Exec(context.Background())
-	require.NoError(tb, res.Err)
-	v, err := res.Vector()
-	require.NoError(tb, err)
-	return v
+	v, err := qry.Exec(ctx).Vector()
+	require.NoError(tb, err, query)
+	require.Len(tb, v, 1, query)
+	return v[0].F
 }
 
 // newClassicAndNHCBStorage returns a storage holding numSeries synthetic
@@ -773,32 +763,22 @@ func appendClassicAndNHCBSeries(tb testing.TB, app storage.AppenderV2, id int, b
 	for j := range numSamples {
 		ts := int64(j) * time.Minute.Milliseconds()
 
-		// Per-bucket (non-cumulative) observation counts.
-		perBucket := make([]int64, len(bounds))
-		var total int64
-		for k := range perBucket {
-			perBucket[k] = int64(j+1) * int64(k%5+1)
-			total += perBucket[k]
+		// Classic buckets store cumulative counts. NHCB buckets store deltas
+		// between successive non-cumulative bucket counts.
+		deltas := make([]int64, len(bounds))
+		var total, prev int64
+		for k, lset := range bucketLabels {
+			count := int64(j+1) * int64(k%5+1)
+			total += count
+			appendFloat(lset, ts, float64(total))
+			deltas[k] = count - prev
+			prev = count
 		}
 		sum := float64(total) * 1.5
-
-		// Classic histograms store cumulative bucket counts.
-		var cumulative int64
-		for k := range perBucket {
-			cumulative += perBucket[k]
-			appendFloat(bucketLabels[k], ts, float64(cumulative))
-		}
 		appendFloat(infLabels, ts, float64(total))
 		appendFloat(countLabels, ts, float64(total))
 		appendFloat(sumLabels, ts, sum)
 
-		// Native histogram buckets are delta encoded.
-		deltas := make([]int64, len(bounds))
-		prev := int64(0)
-		for k := range perBucket {
-			deltas[k] = perBucket[k] - prev
-			prev = perBucket[k]
-		}
 		_, err := app.Append(0, nhcbLabels, 0, ts, 0, &histogram.Histogram{
 			Schema:          histogram.CustomBucketsSchema,
 			Count:           uint64(total),
