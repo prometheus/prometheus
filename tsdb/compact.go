@@ -803,7 +803,13 @@ func (c *LeveledCompactor) write(dest string, meta *BlockMeta, blockPopulator Bl
 	if err != nil {
 		return fmt.Errorf("open index writer: %w", err)
 	}
-	closers = append(closers, indexw)
+	// Abort before the outer defer removes tmp, so failed or empty compactions
+	// release mappings and files without building postings or syncing.
+	defer func() {
+		if indexw != nil {
+			err = errors.Join(err, indexw.Abort())
+		}
+	}()
 
 	if err := blockPopulator.PopulateBlock(c.ctx, c.metrics, c.logger, c.chunkPool, c.mergeFunc, blocks, meta, indexw, chunkw, AllSortedPostings); err != nil {
 		return fmt.Errorf("populate block: %w", err)
@@ -815,22 +821,24 @@ func (c *LeveledCompactor) write(dest string, meta *BlockMeta, blockPopulator Bl
 	default:
 	}
 
+	// Populated block is empty, so exit early and let defers abort and clean up tmp.
+	if meta.Stats.NumSamples == 0 {
+		return nil
+	}
+
 	// We are explicitly closing them here to check for error even
 	// though these are covered under defer. This is because in Windows,
 	// you cannot delete these unless they are closed and the defer is to
 	// make sure they are closed if the function exits due to an error above.
-	var errs []error
-	for _, w := range closers {
-		errs = append(errs, w.Close())
-	}
+	chunkErr := closeAll(closers)
 	closers = closers[:0] // Avoid closing the writers twice in the defer.
-	if err := errors.Join(errs...); err != nil {
-		return err
+	if chunkErr != nil {
+		return chunkErr
 	}
-
-	// Populated block is empty, so exit early.
-	if meta.Stats.NumSamples == 0 {
-		return nil
+	indexErr := indexw.Close()
+	indexw = nil
+	if indexErr != nil {
+		return indexErr
 	}
 
 	if _, err = writeMetaFile(c.logger, tmp, meta); err != nil {
