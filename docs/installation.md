@@ -58,11 +58,9 @@ docker run \
 
 ### Save your Prometheus data
 
-Prometheus stores its data in `/prometheus` inside the container. To preserve
-data beyond the container's lifetime, configure persistent storage using a
-[named volume](https://docs.docker.com/storage/volumes/) or bind mount at
-`/prometheus`, and reuse the same storage when replacing or upgrading the
-container.
+Prometheus stores its data in `/prometheus` inside the container. To keep the
+data when you replace the container, reuse the same persistent volume or bind
+mount at that path.
 
 Run Prometheus container with persistent storage:
 
