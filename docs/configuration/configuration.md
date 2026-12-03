@@ -4322,8 +4322,9 @@ queue_config:
   # same values for these labels are grouped into round-robin buckets of up to
   # max_samples_per_send series, which improves batch locality and Remote Write
   # 2.0 symbol-table deduplication while striping large targets or groups across
-  # shards. Series that have none of the specified labels fall back to sharding
-  # by series reference ID.
+  # shards. Series with only a subset of the specified labels are grouped by
+  # whichever specified labels are present; series with none of them fall back
+  # to sharding by series reference ID.
   [ shard_by_labels: [ <labelname>, ... ] ]
 
 # Configures the sending of series metadata to remote storage
