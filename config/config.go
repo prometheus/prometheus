@@ -1716,6 +1716,9 @@ func (c *QueueConfig) Validate() error {
 	if c.Capacity <= 0 {
 		return errors.New("remote write queue capacity must be positive")
 	}
+	if c.BatchSendDeadline <= 0 {
+		return errors.New("remote write queue batch_send_deadline must be positive")
+	}
 	if c.MaxBackoff < c.MinBackoff {
 		return errors.New("remote write queue max_backoff must not be less than min_backoff")
 	}
