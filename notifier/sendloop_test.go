@@ -41,7 +41,6 @@ func TestCustomDo(t *testing.T) {
 
 	var received bool
 	h := sendLoop{
-		cfg: &config.DefaultAlertmanagerConfig,
 		opts: &Options{
 			Do: func(_ context.Context, _ *http.Client, req *http.Request) (*http.Response, error) {
 				received = true
@@ -54,8 +53,7 @@ func TestCustomDo(t *testing.T) {
 				require.Equal(t, testURL, req.URL.String())
 
 				return &http.Response{
-					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(bytes.NewBuffer(nil)),
+					Body: io.NopCloser(bytes.NewBuffer(nil)),
 				}, nil
 			},
 		},
@@ -193,6 +191,8 @@ func TestMetrics(t *testing.T) {
 	require.Equal(t, 0.0, prom_testutil.ToFloat64(metrics.sent.WithLabelValues(alertmanagerURL)))
 }
 
+// TestSendAllTracingEnabled verifies that sendAll propagates the
+// OpenTelemetry "traceparent" header to Alertmanager correctly.
 func TestSendAllTracingEnabled(t *testing.T) {
 	originalTracerProvider := otel.GetTracerProvider()
 	originalPropagator := otel.GetTextMapPropagator()

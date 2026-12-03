@@ -244,11 +244,9 @@ func (s *sendLoop) sendAll(alerts []*Alert) bool {
 		}
 
 	default:
-		err = fmt.Errorf("invalid Alertmanager API version %q, expected one of %v", s.cfg.APIVersion, config.SupportedAlertmanagerAPIVersions)
-		s.logger.Error(
-			fmt.Sprintf("Invalid Alertmanager API version '%v', expected one of '%v'", s.cfg.APIVersion, config.SupportedAlertmanagerAPIVersions),
-			"err", err,
-		)
+		err = fmt.Errorf("invalid Alertmanager API version %q, expected one of %v",
+			s.cfg.APIVersion, config.SupportedAlertmanagerAPIVersions)
+		s.logger.Error("Encoding alerts for Alertmanager failed", "err", err)
 		return false
 	}
 
