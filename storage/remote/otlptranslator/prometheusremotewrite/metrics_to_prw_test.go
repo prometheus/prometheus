@@ -953,6 +953,60 @@ func TestFromMetrics(t *testing.T) {
 		require.Equal(t, "promoted-value", metricSamples[0].L.Get("custom_promoted_attr"), "metric should have promoted resource attribute")
 	})
 
+	t.Run("metric name that is not valid UTF-8 is rejected for every metric type", func(t *testing.T) {
+		// With UTF-8 allowed the metric name is kept as it is, and it becomes
+		// the __name__ of every series of the metric. Classic histogram and
+		// summary series get it from addLabels rather than from extras.
+		for _, tc := range []struct {
+			name       string
+			buildPoint func(pmetric.Metric)
+		}{
+			{
+				name: "gauge",
+				buildPoint: func(m pmetric.Metric) {
+					m.SetEmptyGauge().DataPoints().AppendEmpty().SetDoubleValue(1)
+				},
+			},
+			{
+				name: "histogram",
+				buildPoint: func(m pmetric.Metric) {
+					h := m.SetEmptyHistogram()
+					h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+					dp := h.DataPoints().AppendEmpty()
+					dp.ExplicitBounds().FromRaw([]float64{1})
+					dp.BucketCounts().FromRaw([]uint64{1, 1})
+					dp.SetCount(2)
+					dp.SetSum(3)
+				},
+			},
+			{
+				name: "summary",
+				buildPoint: func(m pmetric.Metric) {
+					dp := m.SetEmptySummary().DataPoints().AppendEmpty()
+					dp.SetCount(2)
+					dp.SetSum(3)
+					q := dp.QuantileValues().AppendEmpty()
+					q.SetQuantile(0.5)
+					q.SetValue(1)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				request := pmetricotlp.NewExportRequest()
+				m := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+				m.SetName("bad\xff\xfename")
+				tc.buildPoint(m)
+
+				appTest := teststorage.NewAppendable()
+				converter := NewPrometheusConverter(appTest.AppenderV2(t.Context()))
+				_, err := converter.FromMetrics(t.Context(), request.Metrics(), Settings{AllowUTF8: true})
+				require.ErrorIs(t, err, ErrInvalidLabels)
+				require.ErrorContains(t, err, "invalid metric name")
+				require.Empty(t, appTest.ResultSamples())
+			})
+		}
+	})
+
 	t.Run("target_info when resource only has identifying attributes", func(t *testing.T) {
 		for _, tc := range []struct {
 			name                              string

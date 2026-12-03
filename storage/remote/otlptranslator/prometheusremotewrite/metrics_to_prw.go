@@ -22,6 +22,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -192,6 +193,17 @@ func (c *PrometheusConverter) buildLabelName(label string) (string, error) {
 	return sanitized, nil
 }
 
+// buildPromotedLabelName is buildLabelName with a blank attribute key rejected
+// up front. The name builder rejects a blank key with an error that does not
+// identify the input as the cause, which answers the request with 500 rather
+// than 400.
+func (c *PrometheusConverter) buildPromotedLabelName(label string) (string, error) {
+	if label == "" {
+		return "", validateLabelName(label)
+	}
+	return c.buildLabelName(label)
+}
+
 func TranslatorMetricFromOtelMetric(metric pmetric.Metric) otlptranslator.Metric {
 	m := otlptranslator.Metric{
 		Name: metric.Name(),
@@ -307,6 +319,15 @@ func (c *PrometheusConverter) FromMetrics(ctx context.Context, md pmetric.Metric
 
 				promName, err := namer.Build(TranslatorMetricFromOtelMetric(metric))
 				if err != nil {
+					errs = errors.Join(errs, err)
+					continue
+				}
+				// The name is kept as it is when UTF-8 is allowed, so it has
+				// to be a valid metric name on its own. It is checked here
+				// rather than where the series are built, because addLabels
+				// derives the __name__ of classic histogram and summary series
+				// from it without going through extras.
+				if err := validateMetricName(promName); err != nil {
 					errs = errors.Join(errs, err)
 					continue
 				}
@@ -504,13 +525,32 @@ func (c *PrometheusConverter) setResourceContext(resource pcommon.Resource, sett
 		c.resourceLabels.instanceLabel = instance.AsString()
 	}
 
+	// These labels are merged into the label set of every datapoint of this
+	// resource, and nothing sanitizes the values, so check them once here
+	// instead of once per datapoint. The external labels come from the
+	// Prometheus configuration, which is validated when it is loaded.
+	if err := validateLabelValue(model.JobLabel, c.resourceLabels.jobLabel); err != nil {
+		c.clearResourceContext()
+		return err
+	}
+	if err := validateLabelValue(model.InstanceLabel, c.resourceLabels.instanceLabel); err != nil {
+		c.clearResourceContext()
+		return err
+	}
+
 	if settings.PromoteResourceAttributes != nil {
 		c.builder.Reset(labels.EmptyLabels())
-		if err := settings.PromoteResourceAttributes.addPromotedAttributes(c.builder, resourceAttrs, c.buildLabelName); err != nil {
+		if err := settings.PromoteResourceAttributes.addPromotedAttributes(c.builder, resourceAttrs, c.buildPromotedLabelName); err != nil {
 			c.clearResourceContext()
 			return err
 		}
 		c.resourceLabels.promotedLabels = c.builder.Labels()
+		// Promoted attribute keys keep their original form when UTF-8 is
+		// allowed, so the names need checking as well as the values.
+		if err := validateLabels(c.resourceLabels.promotedLabels); err != nil {
+			c.clearResourceContext()
+			return err
+		}
 	}
 	return nil
 }
@@ -546,6 +586,22 @@ func (c *PrometheusConverter) setScopeContext(scope scope, settings Settings) er
 	}
 
 	c.scopeLabels.scopeAttrs = c.builder.Labels()
+	// As in setResourceContext, these labels end up in every datapoint of this
+	// scope, so they are checked once here.
+	if err := validateLabels(c.scopeLabels.scopeAttrs); err != nil {
+		c.scopeLabels = nil
+		return err
+	}
+	for _, l := range []labels.Label{
+		{Name: "otel_scope_name", Value: scope.name},
+		{Name: "otel_scope_version", Value: scope.version},
+		{Name: "otel_scope_schema_url", Value: scope.schemaURL},
+	} {
+		if err := validateLabelValue(l.Name, l.Value); err != nil {
+			c.scopeLabels = nil
+			return err
+		}
+	}
 	return nil
 }
 
