@@ -1972,6 +1972,64 @@ func TestMergeQuerierWithSecondaries_ErrorHandling(t *testing.T) {
 	}
 }
 
+func TestMergeQuerierWithSecondaries_SelectAfterNext(t *testing.T) {
+	// The info function selects its info series once it has read its first argument, after the first Next of the
+	// sets selected before. A secondary querier panicked on such a Select, in the merge querier's goroutine.
+	errStorage := errors.New("storage error")
+	for _, tc := range []struct {
+		name string
+		// The secondary's error on the first Select, and on the one after the first set's first Next.
+		firstErr, secondErr error
+
+		expectedSeries           []labels.Labels
+		expectedWarnings         []error
+		expectedSecondarySelects int
+	}{
+		{
+			name:                     "secondary answers both",
+			expectedSeries:           []labels.Labels{labels.FromStrings("test", "a"), labels.FromStrings("test", "b")},
+			expectedSecondarySelects: 2,
+		},
+		{
+			// The second set's own failure is a warning, as the first set's would be.
+			name:                     "secondary fails the second",
+			secondErr:                errStorage,
+			expectedSeries:           []labels.Labels{labels.FromStrings("test", "a")},
+			expectedWarnings:         []error{errStorage},
+			expectedSecondarySelects: 2,
+		},
+		{
+			// The secondary's sets return all or nothing, so the second returns nothing either, without selecting.
+			// The first set reported the failure.
+			name:                     "secondary failed the first",
+			firstErr:                 errStorage,
+			expectedSeries:           []labels.Labels{labels.FromStrings("test", "a")},
+			expectedSecondarySelects: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &mockQuerier{resp: []string{"a"}}
+			secondary := &mockQuerier{resp: []string{"b"}, err: tc.firstErr}
+			q := NewMergeQuerier([]Querier{primary}, []Querier{secondary}, ChainedSeriesMerge)
+
+			// The first Next runs the secondary's check of its sets.
+			first := q.Select(t.Context(), false, nil)
+			require.True(t, first.Next())
+
+			secondary.err = tc.secondErr
+			second := q.Select(t.Context(), false, nil)
+			var lbls []labels.Labels
+			for second.Next() {
+				lbls = append(lbls, second.At().Labels())
+			}
+			require.NoError(t, second.Err())
+			require.Equal(t, tc.expectedSeries, lbls)
+			require.ElementsMatch(t, tc.expectedWarnings, second.Warnings().AsErrors())
+			require.Len(t, secondary.sortedSeriesRequested, tc.expectedSecondarySelects)
+		})
+	}
+}
+
 // Check slice but ignore difference between nil and empty.
 func requireEqualSlice[T any](t require.TestingT, a, b []T, msgAndArgs ...any) {
 	if len(a) == 0 {
