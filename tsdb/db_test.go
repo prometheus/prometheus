@@ -5661,6 +5661,24 @@ func TestOOOCompactedChunksNotReloadedAfterDeleteAndRestart(t *testing.T) {
 	dir := db.Dir()
 	require.NoError(t, db.Close())
 
+	ro, err := OpenDBReadOnly(dir, "", nil)
+	require.NoError(t, err)
+	roQuerier, err := ro.Querier(0, 5*hour)
+	require.NoError(t, err)
+	roSamples := query(t, roQuerier, labels.MustNewMatcher(labels.MatchEqual, "__name__", "m"))[m.String()]
+	require.NoError(t, ro.Close())
+	var roDeleted []int64
+	var roUncompacted []chunks.Sample
+	for _, s := range roSamples {
+		if s.T() <= hour {
+			roDeleted = append(roDeleted, s.T())
+		} else if s.T() == uncompactedTS {
+			roUncompacted = append(roUncompacted, s)
+		}
+	}
+	require.Empty(t, roDeleted, "read-only DB must not expose deleted compacted OOO samples")
+	require.Equal(t, []chunks.Sample{sample{t: uncompactedTS, f: 210.0}}, roUncompacted, "read-only DB must still return uncompacted OOO sample")
+
 	// Reopen DB (including CleanTombstones after first reopen) and verify deleted
 	// compacted OOO samples stay deleted while uncompacted OOO samples remain.
 	db2, err := Open(dir, nil, nil, opts, nil)

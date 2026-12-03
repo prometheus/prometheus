@@ -694,6 +694,13 @@ func (db *DBReadOnly) loadDataAsQueryable(maxt int64) (storage.SampleAndChunkQue
 	if err != nil {
 		return nil, err
 	}
+	if minOOOMmapRef, ok, err := wlog.ReadMinOOOMmapRef(db.dir); err != nil {
+		db.logger.Warn("Failed to read persisted min OOO mmap ref", "err", err)
+	} else if ok {
+		if err := wlog.WriteMinOOOMmapRef(db.sandboxDir, minOOOMmapRef); err != nil {
+			return nil, err
+		}
+	}
 	opts.ChunkDirRoot = db.sandboxDir
 	head, err := NewHead(nil, db.logger, nil, nil, opts, NewHeadStats())
 	if err != nil {
