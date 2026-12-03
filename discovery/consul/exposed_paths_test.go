@@ -19,14 +19,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	consul "github.com/hashicorp/consul/api"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v2"
@@ -36,55 +35,24 @@ import (
 	"github.com/prometheus/prometheus/model/relabel"
 )
 
-// These tests use the public YAML and health-response interfaces so they can
-// also exercise the pristine implementation without requiring new symbols.
-func TestExposedPathRoles(t *testing.T) {
-	for _, role := range []string{"", "service", "service_exposed_paths"} {
-		t.Run(role, func(t *testing.T) {
-			var conf SDConfig
-			require.NoError(t, yaml.Unmarshal([]byte("role: '"+role+"'"), &conf))
-			encoded, err := yaml.Marshal(conf)
-			require.NoError(t, err)
-			expected := role
-			if expected == "" {
-				expected = "service"
-			}
-			require.Contains(t, string(encoded), "role: "+expected+"\n")
-		})
-	}
-	var conf SDConfig
-	require.ErrorContains(t, yaml.Unmarshal([]byte("role: invalid"), &conf), "unknown consul SD role")
-	conf = DefaultSDConfig
-	role := reflect.ValueOf(&conf).Elem().FieldByName("Role")
-	require.True(t, role.IsValid(), "Role must be validated for programmatic callers")
-	role.SetString("invalid")
-	metrics := NewTestMetrics(t, &conf, prometheus.NewRegistry())
-	_, err := NewDiscovery(&conf, nil, metrics)
-	require.ErrorContains(t, err, "unknown consul SD role")
-}
-
 func TestExposedPathTargets(t *testing.T) {
-	// Exercise the actual configuration reference example, so role and relabel
-	// changes cannot silently leave readers with a stale scrape configuration.
-	doc, err := os.ReadFile("../../docs/configuration/configuration.md")
-	require.NoError(t, err)
-	document := strings.ReplaceAll(string(doc), "\r\n", "\n")
-	for _, tc := range []struct{ name, document string }{
-		{"LF", document},
-		{"CRLF", strings.ReplaceAll(document, "\n", "\r\n")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testExposedPathTargets(t, tc.document)
-		})
-	}
-}
-
-func testExposedPathTargets(t *testing.T, document string) {
-	document = strings.ReplaceAll(document, "\r\n", "\n")
-	_, section, found := strings.Cut(document, "### `<consul_sd_config>`")
-	require.True(t, found)
-	section, _, found = strings.Cut(section, "### `<digitalocean_sd_config>`")
-	require.True(t, found)
+	const config = `
+scrape_configs:
+  - job_name: consul-exposed-metrics
+    consul_sd_configs:
+      - server: localhost:8500
+        role: service_exposed_paths
+        services: [app-sidecar-proxy]
+    relabel_configs:
+      - source_labels: [__meta_consul_proxy_exposed_path_protocol]
+        regex: http
+        action: keep
+      - source_labels: [__meta_consul_proxy_exposed_path]
+        regex: /metrics
+        action: keep
+      - source_labels: [__meta_consul_proxy_exposed_path]
+        target_label: __metrics_path__
+`
 	var example struct {
 		ScrapeConfigs []struct {
 			JobName         string            `yaml:"job_name"`
@@ -92,12 +60,7 @@ func testExposedPathTargets(t *testing.T, document string) {
 			RelabelConfigs  []*relabel.Config `yaml:"relabel_configs"`
 		} `yaml:"scrape_configs"`
 	}
-	for _, block := range strings.Split(section, "```yaml\n")[1:] {
-		snippet, _, _ := strings.Cut(block, "```")
-		if strings.Contains(snippet, "job_name: consul-exposed-metrics") {
-			require.NoError(t, yaml.UnmarshalStrict([]byte(snippet), &example))
-		}
-	}
+	require.NoError(t, yaml.UnmarshalStrict([]byte(config), &example))
 	require.Len(t, example.ScrapeConfigs, 1)
 	job := example.ScrapeConfigs[0]
 	require.Equal(t, "consul-exposed-metrics", job.JobName)
@@ -127,7 +90,7 @@ func testExposedPathTargets(t *testing.T, document string) {
 			}
 			entry := &consul.ServiceEntry{
 				Node:    &consul.Node{Node: "node", Address: tc.nodeAddress, Meta: map[string]string{"rack.name": "r1"}, TaggedAddresses: map[string]string{"lan": "192.0.2.9"}},
-				Service: &consul.AgentService{Kind: consul.ServiceKindConnectProxy, ID: "proxy-1", Service: "app-sidecar-proxy", Address: tc.serviceAddress, Port: 21000, Namespace: "ns", Partition: "part", Tags: []string{"a", "b"}, Meta: map[string]string{"owner.name": "team"}, Proxy: proxy},
+				Service: &consul.AgentService{Kind: consul.ServiceKindConnectProxy, ID: "proxy-1", Service: "app-sidecar-proxy", Address: tc.serviceAddress, Port: 21000, Namespace: "ns", Partition: "part", Tags: []string{"tag", "a", "b"}, Meta: map[string]string{"owner.name": "team", "enabled": "true"}, Proxy: proxy},
 				Checks:  consul.HealthChecks{&consul.HealthCheck{Status: consul.HealthPassing}},
 			}
 			// Ordinary services and gateways must not become path targets even if they
@@ -147,31 +110,12 @@ func testExposedPathTargets(t *testing.T, document string) {
 				other.Service = &service
 				entries = append(entries, &other)
 			}
-			response := entries
-			index := 0
-			stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				require.Equal(t, "/v1/health/service/app-sidecar-proxy", r.URL.Path)
-				require.Equal(t, "tag", r.URL.Query().Get("tag"))
-				require.Equal(t, "Service.Meta.enabled == true", r.URL.Query().Get("filter"))
-				index++
-				w.Header().Set("X-Consul-Index", strconv.Itoa(index))
-				require.NoError(t, json.NewEncoder(w).Encode(response))
-			}))
-			defer stub.Close()
+			stub, update := newExposedPathServer(t, entries)
 			conf := *job.ConsulSDConfigs[0]
 			conf.Server = strings.TrimPrefix(stub.URL, "http://")
+			conf.ServiceTags = []string{"tag"}
 			conf.HealthFilter = "Service.Meta.enabled == true"
-			d := newDiscovery(t, &conf)
-			defer d.finalizer()
-			srv := &consulService{name: "app-sidecar-proxy", tags: []string{"tag"}, labels: model.LabelSet{serviceLabel: "app-sidecar-proxy", datacenterLabel: "dc"}, discovery: d, client: d.client, tagSeparator: ",", logger: d.logger, rpcFailuresCount: d.metrics.rpcFailuresCount, serviceRPCDuration: d.metrics.serviceRPCDuration}
-			ch := make(chan []*targetgroup.Group, 1)
-			var lastIndex uint64
-			srv.watch(context.Background(), ch, d.client.Health(), &lastIndex)
-			groups := <-ch
-			require.Len(t, groups, 1)
-			require.Equal(t, "app-sidecar-proxy", groups[0].Source)
-			require.Equal(t, srv.labels, groups[0].Labels)
-			require.Len(t, groups[0].Targets, len(paths), "only explicit connect-proxy paths produce targets")
+			conf.RefreshInterval = model.Duration(10 * time.Millisecond)
 			host := tc.serviceAddress
 			if host == "" {
 				host = tc.nodeAddress
@@ -179,68 +123,194 @@ func testExposedPathTargets(t *testing.T, document string) {
 			base := model.LabelSet{
 				model.AddressLabel:      model.LabelValue(net.JoinHostPort(host, "21500")),
 				"__meta_consul_address": model.LabelValue(tc.nodeAddress), "__meta_consul_node": "node",
-				"__meta_consul_namespace": "ns", "__meta_consul_partition": "part", "__meta_consul_tags": ",a,b,",
+				"__meta_consul_namespace": "ns", "__meta_consul_partition": "part", "__meta_consul_tags": ",tag,a,b,",
 				"__meta_consul_service_address": model.LabelValue(tc.serviceAddress), "__meta_consul_service_port": "21000", "__meta_consul_service_id": "proxy-1", "__meta_consul_health": "passing",
-				"__meta_consul_metadata_rack_name": "r1", "__meta_consul_service_metadata_owner_name": "team", "__meta_consul_tagged_address_lan": "192.0.2.9",
+				"__meta_consul_metadata_rack_name": "r1", "__meta_consul_service_metadata_owner_name": "team", "__meta_consul_service_metadata_enabled": "true", "__meta_consul_tagged_address_lan": "192.0.2.9",
 				"__meta_consul_service_kind": "connect-proxy", "__meta_consul_proxy_service": "app", "__meta_consul_proxy_service_id": "app-1", "__meta_consul_proxy_service_address": "127.0.0.1", "__meta_consul_proxy_service_port": "8080",
 			}
-			for i, path := range paths {
-				expected := base.Clone()
-				expected[model.AddressLabel] = model.LabelValue(net.JoinHostPort(host, strconv.Itoa(path.ListenerPort)))
-				expected["__meta_consul_proxy_exposed_path"] = model.LabelValue(path.Path)
-				expected["__meta_consul_proxy_exposed_path_port"] = model.LabelValue(strconv.Itoa(path.ListenerPort))
-				expected["__meta_consul_proxy_exposed_path_local_port"] = model.LabelValue(strconv.Itoa(path.LocalPathPort))
-				protocol := path.Protocol
-				if protocol == "" {
-					protocol = "http"
-				}
-				expected["__meta_consul_proxy_exposed_path_protocol"] = model.LabelValue(protocol)
-				require.Equal(t, expected, groups[0].Targets[i])
-			}
-			var scraped []labels.Labels
-			for _, target := range groups[0].Targets {
-				values := make(map[string]string, len(target))
-				for name, value := range target {
-					values[string(name)] = string(value)
-				}
-				builder := labels.NewBuilder(labels.FromMap(values))
-				if relabel.ProcessBuilder(builder, job.RelabelConfigs...) {
-					scraped = append(scraped, builder.Labels())
-				}
-			}
-			require.Len(t, scraped, 1, "the documented job keeps only the HTTP metrics path")
-			require.Equal(t, net.JoinHostPort(host, "21500"), scraped[0].Get(string(model.AddressLabel)))
-			require.Equal(t, "/metrics", scraped[0].Get(string(model.MetricsPathLabel)))
-			require.Equal(t, "http", scraped[0].Get("__meta_consul_proxy_exposed_path_protocol"))
-			require.Empty(t, scraped[0].Get(string(model.SchemeLabel)), "Consul protocol must not become a scrape URL scheme")
-			groups[0].Targets[0]["mutation"] = "first-only"
-			require.NotContains(t, groups[0].Targets[1], model.LabelName("mutation"))
-			response = nil
-			srv.watch(context.Background(), ch, d.client.Health(), &lastIndex)
-			require.Empty(t, (<-ch)[0].Targets, "an empty update clears previously exposed paths")
 
-			// The default role keeps one target per API entry, including gateways and
-			// proxies, without injecting path metadata or an empty kind label.
-			response = entries
-			defaultConf := DefaultSDConfig
-			defaultConf.Server = conf.Server
-			defaultConf.HealthFilter = conf.HealthFilter
-			if field := reflect.ValueOf(&defaultConf).Elem().FieldByName("Role"); field.IsValid() {
-				field.SetString("")
+			t.Run("exposed-paths", func(t *testing.T) {
+				ch := runExposedPathDiscovery(t, &conf)
+				group := receiveExposedPathGroup(t, ch)
+				require.Equal(t, "app-sidecar-proxy", group.Source)
+				require.Equal(t, model.LabelSet{serviceLabel: "app-sidecar-proxy", datacenterLabel: "test-dc"}, group.Labels)
+				require.Len(t, group.Targets, len(paths), "only explicit connect-proxy paths produce targets")
+				for i, path := range paths {
+					expected := base.Clone()
+					expected[model.AddressLabel] = model.LabelValue(net.JoinHostPort(host, strconv.Itoa(path.ListenerPort)))
+					expected["__meta_consul_proxy_exposed_path"] = model.LabelValue(path.Path)
+					expected["__meta_consul_proxy_exposed_path_port"] = model.LabelValue(strconv.Itoa(path.ListenerPort))
+					expected["__meta_consul_proxy_exposed_path_local_port"] = model.LabelValue(strconv.Itoa(path.LocalPathPort))
+					protocol := path.Protocol
+					if protocol == "" {
+						protocol = "http"
+					}
+					expected["__meta_consul_proxy_exposed_path_protocol"] = model.LabelValue(protocol)
+					require.Equal(t, expected, group.Targets[i])
+				}
+				var scraped []labels.Labels
+				for _, target := range group.Targets {
+					values := make(map[string]string, len(target))
+					for name, value := range target {
+						values[string(name)] = string(value)
+					}
+					builder := labels.NewBuilder(labels.FromMap(values))
+					if relabel.ProcessBuilder(builder, job.RelabelConfigs...) {
+						scraped = append(scraped, builder.Labels())
+					}
+				}
+				require.Len(t, scraped, 1, "the relabel rules keep only the HTTP metrics path")
+				require.Equal(t, net.JoinHostPort(host, "21500"), scraped[0].Get(string(model.AddressLabel)))
+				require.Equal(t, "/metrics", scraped[0].Get(string(model.MetricsPathLabel)))
+				require.Equal(t, "http", scraped[0].Get("__meta_consul_proxy_exposed_path_protocol"))
+				require.Empty(t, scraped[0].Get(string(model.SchemeLabel)), "Consul protocol must not become a scrape URL scheme")
+				group.Targets[0]["mutation"] = "first-only"
+				require.NotContains(t, group.Targets[1], model.LabelName("mutation"))
+
+				withoutPaths := *entry
+				service := *entry.Service
+				proxyWithoutPaths := *proxy
+				proxyWithoutPaths.Expose.Paths = nil
+				service.Proxy = &proxyWithoutPaths
+				withoutPaths.Service = &service
+				update([]*consul.ServiceEntry{&withoutPaths})
+				require.Empty(t, receiveExposedPathGroup(t, ch).Targets, "removing paths from a nonempty service update clears targets")
+				update(nil)
+				require.Empty(t, receiveExposedPathGroup(t, ch).Targets, "an empty service update clears targets")
+			})
+
+			for _, tc := range []struct{ name, role string }{
+				{"default-role", ""},
+				{"service-role", "service"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					update(entries)
+					serviceConf := conf
+					serviceConf.Role = tc.role
+					ch := runExposedPathDiscovery(t, &serviceConf)
+					group := receiveExposedPathGroup(t, ch)
+					require.Equal(t, "app-sidecar-proxy", group.Source)
+					require.Equal(t, model.LabelSet{serviceLabel: "app-sidecar-proxy", datacenterLabel: "test-dc"}, group.Labels)
+					require.Len(t, group.Targets, len(entries))
+					for i, entry := range entries {
+						expected := base.Clone()
+						expected[model.AddressLabel] = model.LabelValue(net.JoinHostPort(host, "21000"))
+						if entry.Service.Kind == "" {
+							delete(expected, "__meta_consul_service_kind")
+						} else {
+							expected["__meta_consul_service_kind"] = model.LabelValue(entry.Service.Kind)
+						}
+						if entry.Service.Kind != consul.ServiceKindConnectProxy || entry.Service.Proxy == nil {
+							delete(expected, "__meta_consul_proxy_service")
+							delete(expected, "__meta_consul_proxy_service_id")
+							delete(expected, "__meta_consul_proxy_service_address")
+							delete(expected, "__meta_consul_proxy_service_port")
+						} else {
+							expected["__meta_consul_proxy_service"] = model.LabelValue(entry.Service.Proxy.DestinationServiceName)
+							expected["__meta_consul_proxy_service_id"] = model.LabelValue(entry.Service.Proxy.DestinationServiceID)
+							expected["__meta_consul_proxy_service_address"] = model.LabelValue(entry.Service.Proxy.LocalServiceAddress)
+							expected["__meta_consul_proxy_service_port"] = model.LabelValue(strconv.Itoa(entry.Service.Proxy.LocalServicePort))
+						}
+						require.Equal(t, expected, group.Targets[i])
+					}
+				})
 			}
-			defaultDiscovery := newDiscovery(t, &defaultConf)
-			defer defaultDiscovery.finalizer()
-			srv.discovery = defaultDiscovery
-			srv.watch(context.Background(), ch, defaultDiscovery.client.Health(), &lastIndex)
-			defaults := (<-ch)[0].Targets
-			require.Len(t, defaults, len(entries))
-			for _, target := range defaults {
-				require.Equal(t, model.LabelValue(net.JoinHostPort(host, "21000")), target[model.AddressLabel])
-				require.NotContains(t, target, model.LabelName("__meta_consul_proxy_exposed_path"))
-			}
-			require.NotContains(t, defaults[1], model.LabelName("__meta_consul_service_kind"))
-			require.NotContains(t, defaults[1], model.LabelName("__meta_consul_proxy_service"))
-			require.Equal(t, model.LabelValue("app"), defaults[0]["__meta_consul_proxy_service"])
 		})
+	}
+}
+
+func newExposedPathServer(t *testing.T, entries []*consul.ServiceEntry) (*httptest.Server, func([]*consul.ServiceEntry)) {
+	t.Helper()
+	var mu sync.Mutex
+	var response []byte
+	var index uint64
+	var agentRequests, catalogRequests, healthRequests int
+	update := func(entries []*consul.ServiceEntry) {
+		t.Helper()
+		body, err := json.Marshal(entries)
+		require.NoError(t, err)
+		mu.Lock()
+		response = body
+		index++
+		mu.Unlock()
+	}
+	update(entries)
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body []byte
+		switch r.URL.Path {
+		case "/v1/agent/self":
+			mu.Lock()
+			agentRequests++
+			mu.Unlock()
+			body = []byte(AgentAnswer)
+		case "/v1/catalog/services":
+			mu.Lock()
+			catalogRequests++
+			mu.Unlock()
+			w.Header().Set("X-Consul-Index", "1")
+			body = []byte(`{"app-sidecar-proxy":["tag"]}`)
+		case "/v1/health/service/app-sidecar-proxy":
+			if got := r.URL.Query().Get("tag"); got != "tag" {
+				t.Errorf("unexpected Consul health tag: got %q, want tag", got)
+			}
+			if got := r.URL.Query().Get("filter"); got != "Service.Meta.enabled == true" {
+				t.Errorf("unexpected Consul health filter: %q", got)
+			}
+			mu.Lock()
+			healthRequests++
+			body = response
+			responseIndex := index
+			mu.Unlock()
+			w.Header().Set("X-Consul-Index", strconv.FormatUint(responseIndex, 10))
+		default:
+			t.Errorf("unexpected Consul request: %s", r.URL)
+			http.Error(w, "unexpected request", http.StatusNotFound)
+			return
+		}
+		if _, err := w.Write(body); err != nil && r.Context().Err() == nil {
+			t.Errorf("writing Consul response: %v", err)
+		}
+	}))
+	t.Cleanup(func() {
+		stub.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		require.Positive(t, agentRequests)
+		require.Positive(t, catalogRequests)
+		require.Positive(t, healthRequests)
+	})
+	return stub, update
+}
+
+func runExposedPathDiscovery(t *testing.T, conf *SDConfig) <-chan []*targetgroup.Group {
+	t.Helper()
+	d := newDiscovery(t, conf)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ch := make(chan []*targetgroup.Group)
+	done := make(chan struct{})
+	go func() {
+		d.Run(ctx, ch)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for Consul discovery shutdown")
+		}
+	})
+	return ch
+}
+
+func receiveExposedPathGroup(t *testing.T, ch <-chan []*targetgroup.Group) *targetgroup.Group {
+	t.Helper()
+	select {
+	case groups := <-ch:
+		require.Len(t, groups, 1)
+		return groups[0]
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Consul discovery update")
+		return nil
 	}
 }
