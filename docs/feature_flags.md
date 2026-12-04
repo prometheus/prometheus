@@ -266,6 +266,52 @@ This matches [Prometheus 3.0's scrape normalization](migration.md#le-and-quantil
 
 Clients can detect the feature through [`/api/v1/features`](querying/api.md#features), where it is reported as `openmetrics_float_labels` in the `otlp_receiver` category.
 
+## OTLP Resource Constant Labels
+
+`--enable-feature=otlp-resource-constant-labels`
+
+When enabled, Prometheus accepts the `otlp.resource_constant_labels` configuration block to select which OTLP resource attributes are promoted to Prometheus metric labels using OpenTelemetry `included` / `excluded` wildcard patterns. This aligns the OTLP receiver with OpenTelemetry Declarative Configuration and the OpenTelemetry Collector's Prometheus exporters, and is intended to replace `promote_resource_attributes`, `promote_all_resource_attributes`, and `ignore_resource_attributes` in Prometheus 4.0.
+
+```yaml
+otlp:
+  resource_constant_labels:
+    included:
+      - k8s.cluster.name
+      - deployment.environment.name
+      - k8s.namespace.*
+    excluded:
+      - k8s.pod.uid
+```
+
+### Pattern matching rules
+
+* Patterns are case-sensitive and matched against original OTLP resource attribute keys before Prometheus label name sanitization.
+* `*` matches zero or more characters (including newlines) and `?` matches any single character. There is no escape syntax for literal `*` or `?`.
+* `excluded` takes precedence over `included`.
+* If both `included` and `excluded` are omitted or empty (`{}`), no resource attributes are promoted.
+* If `included` is omitted or empty while `excluded` is non-empty, all resource attributes except those matched by `excluded` are promoted (equivalent to `included: ["*"]`).
+* `resource_constant_labels` cannot be configured simultaneously with `promote_resource_attributes`, `promote_all_resource_attributes`, or `ignore_resource_attributes`.
+* Promoting resource attributes does not remove them from the `target_info` metric.
+
+### Migration from Prometheus 3.x fields
+
+| Existing `otlp:` configuration | Equivalent `resource_constant_labels` |
+| --- | --- |
+| Omitted / empty | Omitted or `{}` |
+| `promote_resource_attributes: ["a", "b"]` | `included: ["a", "b"]` |
+| `promote_all_resource_attributes: true` | `included: ["*"]` |
+| `promote_all_resource_attributes: true` + `ignore_resource_attributes: ["c"]` | `included: ["*"]`, `excluded: ["c"]` |
+
+### Cardinality and series churn risks
+
+Overly broad resource attribute promotion can cause severe time-series churn and high memory usage in Prometheus:
+
+* Broad wildcards such as `included: ["*"]`, `k8s.*`, or `process.*` can unintentionally match volatile or high-cardinality resource attributes (such as `k8s.pod.uid`, `k8s.pod.name`, `container.id`, `process.pid`, or `host.id`).
+* Configuring `excluded` without `included` promotes every non-excluded resource attribute by default, including new attributes added later by SDKs or collectors.
+* Whenever a promoted resource attribute value changes, Prometheus creates a new time series for every metric emitted by that resource.
+
+Prefer explicit allowlists in `included` for stable, low-cardinality attributes (such as `k8s.cluster.name`, `k8s.namespace.name`, or `deployment.environment.name`), and explicitly exclude volatile keys when using wildcard prefixes.
+
 ## Metadata Relabeling
 
 `--enable-feature=metadata-relabeling`

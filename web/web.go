@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -259,6 +260,10 @@ func (h *Handler) ApplyConfig(conf *config.Config) error {
 	h.mtx.Lock()
 	defer h.mtx.Unlock()
 
+	if !h.options.EnableOTLPResourceConstantLabels && conf.OTLPConfig.ResourceConstantLabels != nil {
+		return errors.New("otlp.resource_constant_labels requires --enable-feature=otlp-resource-constant-labels")
+	}
+
 	h.config = conf
 	if conf.StorageConfig.TSDBConfig != nil && conf.StorageConfig.TSDBConfig.Retention != nil {
 		h.options.TSDBRetentionDuration = conf.StorageConfig.TSDBConfig.Retention.Time
@@ -316,6 +321,7 @@ type Options struct {
 	ConvertOTLPDelta                 bool
 	NativeOTLPDeltaIngestion         bool
 	EnableOTLPOpenMetricsFloatLabels bool
+	EnableOTLPResourceConstantLabels bool
 	IsAgent                          bool
 	EnableTypeAndUnitLabels          bool
 	AppendMetadata                   bool
@@ -463,6 +469,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		r.Set(features.OTLPReceiver, "delta_conversion", o.ConvertOTLPDelta)
 		r.Set(features.OTLPReceiver, "native_delta_ingestion", o.NativeOTLPDeltaIngestion)
 		r.Set(features.OTLPReceiver, "openmetrics_float_labels", o.EnableOTLPOpenMetricsFloatLabels)
+		r.Set(features.OTLPReceiver, "resource_constant_labels", o.EnableOTLPResourceConstantLabels)
 		r.Enable(features.API, "label_values_match") // match[] parameter for label values endpoint.
 		r.Enable(features.API, "query_warnings")     // warnings in query responses.
 		r.Enable(features.API, "query_stats")        // stats parameter for query endpoints.

@@ -1099,3 +1099,70 @@ func TestOTLPOpenMetricsFloatLabels(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyConfig_OTLPResourceConstantLabelsFeatureFlag(t *testing.T) {
+	extURL, err := url.Parse("http://localhost:9090")
+	require.NoError(t, err)
+
+	newHandler := func(enabled bool, reg features.Collector) *Handler {
+		return New(nil, &Options{
+			Context:                          t.Context(),
+			ListenAddresses:                  []string{":9090"},
+			ExternalURL:                      extURL,
+			RoutePrefix:                      "/",
+			EnableOTLPResourceConstantLabels: enabled,
+			FeatureRegistry:                  reg,
+		})
+	}
+
+	t.Run("feature flag disabled rejects resource_constant_labels and preserves previous config", func(t *testing.T) {
+		reg := features.NewRegistry()
+		h := newHandler(false, reg)
+		require.False(t, reg.Get()[features.OTLPReceiver]["resource_constant_labels"])
+
+		initialCfg := &config.Config{OTLPConfig: config.DefaultOTLPConfig}
+		require.NoError(t, h.ApplyConfig(initialCfg))
+
+		for _, tc := range []struct {
+			name string
+			rcl  *config.OTLPResourceConstantLabels
+		}{
+			{
+				name: "populated resource_constant_labels",
+				rcl:  &config.OTLPResourceConstantLabels{Included: []string{"k8s.*"}},
+			},
+			{
+				name: "empty resource_constant_labels block",
+				rcl:  &config.OTLPResourceConstantLabels{},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				badCfg := &config.Config{
+					OTLPConfig: config.OTLPConfig{
+						ResourceConstantLabels: tc.rcl,
+					},
+				}
+				err := h.ApplyConfig(badCfg)
+				require.EqualError(t, err, "otlp.resource_constant_labels requires --enable-feature=otlp-resource-constant-labels")
+				require.Same(t, initialCfg, h.config)
+			})
+		}
+	})
+
+	t.Run("feature flag enabled accepts resource_constant_labels", func(t *testing.T) {
+		reg := features.NewRegistry()
+		h := newHandler(true, reg)
+		require.True(t, reg.Get()[features.OTLPReceiver]["resource_constant_labels"])
+
+		cfg := &config.Config{
+			OTLPConfig: config.OTLPConfig{
+				ResourceConstantLabels: &config.OTLPResourceConstantLabels{
+					Included: []string{"k8s.*"},
+					Excluded: []string{"k8s.pod.uid"},
+				},
+			},
+		}
+		require.NoError(t, h.ApplyConfig(cfg))
+		require.Same(t, cfg, h.config)
+	})
+}

@@ -2323,7 +2323,8 @@ curl http://localhost:9090/api/v1/features
     "otlp_receiver": {
       "delta_conversion": false,
       "native_delta_ingestion": false,
-      "openmetrics_float_labels": false
+      "openmetrics_float_labels": false,
+      "resource_constant_labels": false
     },
     "prometheus": {
       "agent_mode": false,

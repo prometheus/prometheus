@@ -516,6 +516,112 @@ func TestOTLPWriteHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("resource_constant_labels promotes matching resource attributes", func(t *testing.T) {
+		request := pmetricotlp.NewExportRequest()
+		rm := request.Metrics().ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "checkout")
+		rm.Resource().Attributes().PutStr("service.instance.id", "inst-1")
+		rm.Resource().Attributes().PutStr("k8s.cluster.name", "prod")
+		rm.Resource().Attributes().PutStr("k8s.pod.uid", "pod-123")
+		rm.Resource().Attributes().PutStr("host.name", "node-1")
+
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("requests_total")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		dp.SetIntValue(42)
+
+		otlpCfg := config.DefaultOTLPConfig
+		otlpCfg.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
+			Included: []string{"k8s.*"},
+			Excluded: []string{"k8s.pod.uid"},
+		}
+		appendable := handleOTLP(t, request, otlpCfg, OTLPOptions{})
+
+		var gotMetric *teststorage.Sample
+		for _, s := range appendable.ResultSamples() {
+			if s.L.Get(labels.MetricName) == "requests_total" {
+				sample := s
+				gotMetric = &sample
+			}
+		}
+		require.NotNil(t, gotMetric)
+		require.Equal(t, "prod", gotMetric.L.Get("k8s_cluster_name"))
+		require.Empty(t, gotMetric.L.Get("k8s_pod_uid"))
+		require.Empty(t, gotMetric.L.Get("host_name"))
+	})
+
+	t.Run("promoteResourceAttributes caches across requests and rebuilds on config reload", func(t *testing.T) {
+		var mu sync.RWMutex
+		currentCfg := config.DefaultOTLPConfig
+		currentCfg.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
+			Included: []string{"k8s.*"},
+			Excluded: []string{"k8s.pod.uid"},
+		}
+		handler := NewOTLPWriteHandler(slog.New(slog.DiscardHandler), nil, discardAppendable{}, func() config.Config {
+			mu.RLock()
+			defer mu.RUnlock()
+			return config.Config{OTLPConfig: currentCfg}
+		}, OTLPOptions{})
+		ex := handler.(*otlpWriteHandler).defaultConsumer.(*rwExporter)
+
+		first := ex.promoteResourceAttributes(currentCfg)
+		second := ex.promoteResourceAttributes(currentCfg)
+		require.Same(t, first, second)
+
+		// Reloading with updated ResourceConstantLabels invalidates the cache.
+		updatedCfg := config.DefaultOTLPConfig
+		updatedCfg.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
+			Included: []string{"k8s.*", "host.*"},
+			Excluded: []string{"k8s.pod.uid"},
+		}
+		third := ex.promoteResourceAttributes(updatedCfg)
+		require.NotSame(t, first, third)
+		require.Same(t, third, ex.promoteResourceAttributes(updatedCfg))
+
+		// Switching back to nil ResourceConstantLabels invalidates the cache.
+		legacyCfg := config.DefaultOTLPConfig
+		legacyCfg.PromoteResourceAttributes = []string{"host.name"}
+		fourth := ex.promoteResourceAttributes(legacyCfg)
+		require.NotSame(t, third, fourth)
+		require.Same(t, fourth, ex.promoteResourceAttributes(legacyCfg))
+
+		// Concurrent ConsumeMetrics calls and config swaps remain race-free.
+		request := pmetricotlp.NewExportRequest()
+		rm := request.Metrics().ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "checkout")
+		rm.Resource().Attributes().PutStr("k8s.cluster.name", "prod")
+		rm.Resource().Attributes().PutStr("host.name", "node-1")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("requests_total")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		dp.SetIntValue(1)
+
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for j := range 20 {
+					if id == 0 && j%5 == 0 {
+						mu.Lock()
+						if j%10 == 0 {
+							currentCfg = updatedCfg
+						} else {
+							currentCfg = legacyCfg
+						}
+						mu.Unlock()
+					}
+					if err := ex.ConsumeMetrics(t.Context(), request.Metrics()); err != nil {
+						t.Errorf("ConsumeMetrics failed: %v", err)
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+	})
+
 	t.Run("future exemplar is dropped without failing request", func(t *testing.T) {
 		for _, exOffset := range []time.Duration{0, time.Hour} {
 			t.Run(exOffset.String(), func(t *testing.T) {
