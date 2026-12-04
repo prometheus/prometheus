@@ -2506,11 +2506,18 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			// Send current samples in various intervals.
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(sampleAgeLimit)
+			secondBatchTime := time.Now().Add(timeShift)
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(sampleAgeLimit / 10)
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(2 * sampleAgeLimit)
 			// Eventually all the above data must be ignored as 2x sampleAgeLimit passed.
+
+			// The first full batch is now entirely too old. Even with the endpoint still down,
+			// it must stop retrying and move the highest sent timestamp, or the WAL can't be truncated.
+			require.Eventually(t, func() bool {
+				return m.metrics.highestSentTimestamp.Get() >= float64(secondBatchTime.Unix())
+			}, sampleAgeLimit, 10*time.Millisecond, "highest sent timestamp did not advance past the dropped batch")
 
 			// Now send, quickly re-enable RW target and send another batch.
 			// We should expect all the data from those two below batches.

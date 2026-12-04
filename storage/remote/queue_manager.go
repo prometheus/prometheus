@@ -2398,6 +2398,12 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			if err != nil {
 				return err
 			}
+			// The stats start lowest at math.MaxInt64 (newTimeSeriesStats) and only lower it for
+			// data that survives the filter, so MaxInt64 means everything was too old and there is
+			// nothing left to retry.
+			if lowest == math.MaxInt64 {
+				return nil
+			}
 			req = req2
 		}
 
@@ -2503,6 +2509,12 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 			s.qm.buildRequestLimitTimestamp.Store(lowest)
 			if err != nil {
 				return err
+			}
+			// The stats start lowest at math.MaxInt64 (newTimeSeriesStats) and only lower it for
+			// data that survives the filter, so MaxInt64 means everything was too old and there is
+			// nothing left to retry.
+			if lowest == math.MaxInt64 {
+				return nil
 			}
 			req = req2
 			v2Req = v2Req2
