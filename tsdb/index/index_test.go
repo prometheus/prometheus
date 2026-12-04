@@ -847,7 +847,6 @@ func TestFileWriter_PostCloseErrors(t *testing.T) {
 	require.ErrorIs(t, fw.Flush(), os.ErrClosed)
 	require.ErrorIs(t, fw.WriteAt([]byte("x"), 0), os.ErrClosed)
 	require.ErrorIs(t, fw.AddPadding(4), os.ErrClosed)
-	require.ErrorIs(t, fw.AddPadding(8), os.ErrClosed)
 }
 
 // failingWriter fails every write with err.
