@@ -1461,6 +1461,11 @@ func FindMinMaxTime(s *parser.EvalStmt) (int64, int64) {
 				maxTimestamp = end
 			}
 		case *parser.VectorSelector:
+			if isInfoDataLabelSelector(n, path) {
+				// It isn't selected, and its window, at the evaluation time whatever the first argument's offset or @,
+				// would widen the range past the info series' own, included above.
+				break
+			}
 			start, end := getTimeRangesForSelector(s, n, path, evalRange)
 			if start < minTimestamp {
 				minTimestamp = start
@@ -1561,6 +1566,10 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 	parser.Inspect(s.Expr, func(node parser.Node, path []parser.Node) error {
 		switch n := node.(type) {
 		case *parser.VectorSelector:
+			if isInfoDataLabelSelector(n, path) {
+				// Nothing reads its series, and it would select every series carrying its labels, whatever their name.
+				break
+			}
 			start, end := getTimeRangesForSelector(s, n, path, evalRange)
 			interval := ng.getLastSubqueryInterval(path)
 			if interval == 0 {
@@ -1587,6 +1596,16 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 		}
 		return nil
 	})
+}
+
+// isInfoDataLabelSelector reports whether vs, reached by path, is the data label selector of an info call: its
+// matchers filter the info series, and it's never evaluated.
+func isInfoDataLabelSelector(vs *parser.VectorSelector, path []parser.Node) bool {
+	if len(path) == 0 {
+		return false
+	}
+	call, ok := path[len(path)-1].(*parser.Call)
+	return ok && call.Func.Name == "info" && len(call.Args) > 1 && call.Args[1] == vs
 }
 
 // extractFuncFromPath walks up the path and searches for the first instance of
