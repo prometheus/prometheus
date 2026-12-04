@@ -127,7 +127,7 @@ func TestCalculateDuration(t *testing.T) {
 				RHS: &parser.NumberLiteral{Val: 10},
 				Op:  parser.SUB,
 			},
-			errorMessage: "duration must be greater than 0",
+			errorMessage: "duration must be at least 1ms",
 		},
 		{
 			name: "multiplication",
@@ -293,7 +293,7 @@ func TestCalculateDuration(t *testing.T) {
 		{
 			name:         "duration rounds down to zero",
 			expr:         &parser.NumberLiteral{Val: 0.00025},
-			errorMessage: "duration must be greater than 0",
+			errorMessage: "duration must be at least 1ms",
 		},
 		{
 			name:                "zero after conversion is allowed for offsets",
