@@ -617,11 +617,17 @@ func PopulateDiscoveredLabels(lb *labels.Builder, cfg *config.ScrapeConfig, tLab
 		}
 	}
 
+	// Resolve the inherited timeout against the discovered interval before relabeling.
+	timeout := cfg.ScrapeTimeout
+	if interval, err := model.ParseDuration(lb.Get(model.ScrapeIntervalLabel)); err == nil && interval > 0 {
+		timeout = cfg.ScrapeTimeoutForInterval(interval)
+	}
+
 	// Copy labels into the labelset for the target if they are not set already.
 	scrapeLabels := []labels.Label{
 		{Name: model.JobLabel, Value: cfg.JobName},
 		{Name: model.ScrapeIntervalLabel, Value: cfg.ScrapeInterval.String()},
-		{Name: model.ScrapeTimeoutLabel, Value: cfg.ScrapeTimeout.String()},
+		{Name: model.ScrapeTimeoutLabel, Value: timeout.String()},
 		{Name: model.MetricsPathLabel, Value: cfg.MetricsPath},
 		{Name: model.SchemeLabel, Value: cfg.Scheme},
 		{Name: convertClassicHistogramsToNHCBLabel, Value: strconv.FormatBool(cfg.ConvertClassicHistogramsToNHCBEnabled())},
