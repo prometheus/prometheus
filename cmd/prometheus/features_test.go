@@ -177,3 +177,10 @@ func TestSetFeatureListOptions_OTLPDeltaToCumulativeDeprecated(t *testing.T) {
 	require.Contains(t, output.String(), "deprecated")
 	require.Contains(t, output.String(), "Use otlp-native-delta-ingestion instead")
 }
+
+func TestSetFeatureListOptions_OTLPResourceConstantLabels(t *testing.T) {
+	c := &flagConfig{featureList: []string{"otlp-resource-constant-labels"}}
+	require.NoError(t, c.setFeatureListOptions(promslog.NewNopLogger()))
+
+	require.True(t, c.web.EnableOTLPResourceConstantLabels)
+}

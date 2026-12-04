@@ -1082,6 +1082,68 @@ func TestFromMetrics(t *testing.T) {
 		require.Equal(t, "promoted-value", metricSamples[0].L.Get("custom_promoted_attr"), "metric should have promoted resource attribute")
 	})
 
+	t.Run("target_info keeps all resource attributes when ResourceConstantLabels is used", func(t *testing.T) {
+		request := pmetricotlp.NewExportRequest()
+		rm := request.Metrics().ResourceMetrics().AppendEmpty()
+
+		rm.Resource().Attributes().PutStr("service.name", "test-service")
+		rm.Resource().Attributes().PutStr("service.instance.id", "instance-1")
+		rm.Resource().Attributes().PutStr("k8s.cluster.name", "prod")
+		rm.Resource().Attributes().PutStr("k8s.namespace.name", "payments")
+		rm.Resource().Attributes().PutStr("k8s.pod.uid", "uid-123")
+		rm.Resource().Attributes().PutStr("host.name", "node-1")
+
+		ts := pcommon.NewTimestampFromTime(time.Now())
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetEmptyGauge()
+		m.SetName("test_gauge")
+		point := m.Gauge().DataPoints().AppendEmpty()
+		point.SetTimestamp(ts)
+		point.SetDoubleValue(1.0)
+
+		appTest := teststorage.NewAppendable()
+		app := appTest.AppenderV2(t.Context())
+		converter := NewPrometheusConverter(app)
+		annots, err := converter.FromMetrics(
+			context.Background(),
+			request.Metrics(),
+			Settings{
+				PromoteResourceAttributes: NewPromoteResourceAttributes(config.OTLPConfig{
+					ResourceConstantLabels: &config.OTLPResourceConstantLabels{
+						Included: []string{"k8s.*"},
+						Excluded: []string{"k8s.pod.*"},
+					},
+				}),
+				LookbackDelta: defaultLookbackDelta,
+			},
+		)
+		require.NoError(t, err)
+		require.Empty(t, annots)
+		require.NoError(t, app.Commit())
+
+		var targetInfoSamples, metricSamples []sample
+		for _, s := range appTest.ResultSamples() {
+			switch s.L.Get(labels.MetricName) {
+			case "target_info":
+				targetInfoSamples = append(targetInfoSamples, s)
+			case "test_gauge":
+				metricSamples = append(metricSamples, s)
+			}
+		}
+		require.NotEmpty(t, targetInfoSamples)
+		for _, s := range targetInfoSamples {
+			require.Equal(t, "prod", s.L.Get("k8s_cluster_name"))
+			require.Equal(t, "payments", s.L.Get("k8s_namespace_name"))
+			require.Equal(t, "uid-123", s.L.Get("k8s_pod_uid"))
+			require.Equal(t, "node-1", s.L.Get("host_name"))
+		}
+		require.Len(t, metricSamples, 1)
+		require.Equal(t, "prod", metricSamples[0].L.Get("k8s_cluster_name"))
+		require.Equal(t, "payments", metricSamples[0].L.Get("k8s_namespace_name"))
+		require.Empty(t, metricSamples[0].L.Get("k8s_pod_uid"))
+		require.Empty(t, metricSamples[0].L.Get("host_name"))
+	})
+
 	t.Run("target_info should include promoted attributes when KeepIdentifyingResourceAttributes is enabled", func(t *testing.T) {
 		// When both PromoteResourceAttributes and KeepIdentifyingResourceAttributes are configured,
 		// target_info should include both the promoted attributes and the identifying attributes.
