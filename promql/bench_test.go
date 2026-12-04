@@ -859,6 +859,12 @@ func BenchmarkInfoFunctionPushdown(b *testing.B) {
 			name:  "narrow base with broad literal filter",
 			query: `info(rate(http_server_request_duration_seconds_count{instance="pod-500:8080"}[2m]), {k8s_cluster_name="cluster-1"})`,
 		},
+		{
+			// One service's targets, a hundredth of them, with a filter every target_info matches, as a service's
+			// dashboard filtered by cluster would query.
+			name:  "service base with broad literal filter",
+			query: `info(rate(http_server_request_duration_seconds_count{job="namespace-3/service-3"}[2m]), {k8s_cluster_name="cluster-1"})`,
+		},
 	})
 }
 
