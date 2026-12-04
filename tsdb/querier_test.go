@@ -2608,7 +2608,7 @@ func (m mockIndex) Postings(ctx context.Context, name string, values ...string) 
 	return index.Merge(ctx, res...), nil
 }
 
-func (m mockIndex) SortedPostings(p index.Postings) index.Postings {
+func (m mockIndex) SortedPostings(_ context.Context, p index.Postings) index.Postings {
 	ep, err := index.ExpandPostings(p)
 	if err != nil {
 		return index.ErrPostings(fmt.Errorf("expand postings: %w", err))
@@ -2640,7 +2640,7 @@ func (m mockIndex) PostingsForAllLabelValues(ctx context.Context, name string) i
 	return index.Merge(ctx, res...)
 }
 
-func (m mockIndex) ShardedPostings(p index.Postings, shardIndex, shardCount uint64) index.Postings {
+func (m mockIndex) ShardedPostings(_ context.Context, p index.Postings, shardIndex, shardCount uint64) index.Postings {
 	out := make([]storage.SeriesRef, 0, 128)
 
 	for p.Next() {
@@ -3607,11 +3607,11 @@ func (mockMatcherIndex) Postings(context.Context, string, ...string) (index.Post
 	return index.EmptyPostings(), nil
 }
 
-func (mockMatcherIndex) SortedPostings(index.Postings) index.Postings {
+func (mockMatcherIndex) SortedPostings(context.Context, index.Postings) index.Postings {
 	return index.EmptyPostings()
 }
 
-func (mockMatcherIndex) ShardedPostings(ps index.Postings, _, _ uint64) index.Postings {
+func (mockMatcherIndex) ShardedPostings(_ context.Context, ps index.Postings, _, _ uint64) index.Postings {
 	return ps
 }
 
@@ -4179,11 +4179,11 @@ func (mockReaderOfLabels) Postings(context.Context, string, ...string) (index.Po
 	panic("Postings called")
 }
 
-func (mockReaderOfLabels) ShardedPostings(index.Postings, uint64, uint64) index.Postings {
+func (mockReaderOfLabels) ShardedPostings(context.Context, index.Postings, uint64, uint64) index.Postings {
 	panic("Postings called")
 }
 
-func (mockReaderOfLabels) SortedPostings(index.Postings) index.Postings {
+func (mockReaderOfLabels) SortedPostings(context.Context, index.Postings) index.Postings {
 	panic("SortedPostings called")
 }
 
@@ -4297,6 +4297,16 @@ func TestBlockBaseQuerierSearchLabelNames(t *testing.T) {
 		rs := q.SearchLabelNames(ctx, &storage.SearchHints{Limit: 1})
 		got := collectSearchResultSet(t, rs)
 		require.Len(t, got, 1)
+	})
+
+	t.Run("resume after skips earlier names", func(t *testing.T) {
+		rs := q.SearchLabelNames(ctx, &storage.SearchHints{ResumeAfter: "env", Limit: 1})
+		requireSearchValues(t, rs, []string{"job"})
+	})
+
+	t.Run("score resume after skips earlier names", func(t *testing.T) {
+		rs := q.SearchLabelNames(ctx, &storage.SearchHints{Filter: prefixFilter{""}, OrderBy: storage.OrderByScoreDesc, ResumeAfter: "env", ScoreAfter: 1.0, Limit: 1})
+		requireSearchValues(t, rs, []string{"job"})
 	})
 }
 
@@ -4476,9 +4486,8 @@ func TestSearchLabelValuesLimitAppliedAfterOrdering(t *testing.T) {
 		})
 	})
 
-	// ApplySearchHints documents that its input must be ascending by value. With
-	// a nil filter the score ordering degenerates to value ascending, so the
-	// index-level sort cannot be skipped.
+	// With a nil filter, score ordering degenerates to value ascending, so
+	// ApplySearchHints requires ascending input and the index-level sort cannot be skipped.
 	t.Run("OrderByScoreDesc without a filter", func(t *testing.T) {
 		forEachSearchBackend(t, unorderedInsertion, func(t *testing.T, q storage.Searcher) {
 			rs := q.SearchLabelValues(t.Context(), "__name__", &storage.SearchHints{
@@ -4500,6 +4509,107 @@ func TestSearchLabelValuesLimitAppliedAfterOrdering(t *testing.T) {
 			requireSearchValues(t, rs, []string{"z_metric", "m_metric"})
 		})
 	})
+
+	// The limit pushdown must count from ResumeAfter. If it counted from the
+	// first value, a ResumeAfter hint would then drop every value it kept.
+	t.Run("ResumeAfter no matchers", func(t *testing.T) {
+		forEachSearchBackend(t, unorderedInsertion, func(t *testing.T, q storage.Searcher) {
+			for _, filter := range []storage.Filter{nil, prefixFilter{""}} {
+				rs := q.SearchLabelValues(t.Context(), "__name__", &storage.SearchHints{
+					OrderBy:     storage.OrderByValueAsc,
+					Limit:       1,
+					Filter:      filter,
+					ResumeAfter: "a_metric",
+				})
+				requireSearchValues(t, rs, []string{"m_metric"}, "asc, filter: %T", filter)
+
+				rs = q.SearchLabelValues(t.Context(), "__name__", &storage.SearchHints{
+					OrderBy:     storage.OrderByValueDesc,
+					Limit:       1,
+					Filter:      filter,
+					ResumeAfter: "z_metric",
+				})
+				requireSearchValues(t, rs, []string{"m_metric"}, "desc, filter: %T", filter)
+			}
+		})
+	})
+
+	t.Run("ResumeAfter matcher on another label", func(t *testing.T) {
+		forEachSearchBackend(t, unorderedSeriesRefs, func(t *testing.T, q storage.Searcher) {
+			rs := q.SearchLabelValues(t.Context(), "pod", &storage.SearchHints{
+				OrderBy:     storage.OrderByValueAsc,
+				Limit:       1,
+				ResumeAfter: "a_pod",
+			}, jobAPI...)
+			requireSearchValues(t, rs, []string{"m_pod"})
+		})
+	})
+}
+
+// postingsRecordingIndexReader records the values of name that Postings is
+// asked for. With ignoreStartAfter, LabelValues ignores hints.StartAfter,
+// which a reader can do when the hints have no Limit.
+type postingsRecordingIndexReader struct {
+	IndexReader
+	name             string
+	ignoreStartAfter bool
+	values           []string
+}
+
+func (r *postingsRecordingIndexReader) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
+	if r.ignoreStartAfter && hints != nil {
+		h := *hints
+		h.StartAfter = ""
+		hints = &h
+	}
+	return r.IndexReader.LabelValues(ctx, name, hints, matchers...)
+}
+
+func (r *postingsRecordingIndexReader) Postings(ctx context.Context, name string, values ...string) (index.Postings, error) {
+	if name == r.name {
+		r.values = append(r.values, values...)
+	}
+	return r.IndexReader.Postings(ctx, name, values...)
+}
+
+// TestLabelValuesWithMatchersStartAfter checks that values at or before
+// StartAfter get no postings lookup, which is the cost a cursor page saves,
+// and that Limit counts from StartAfter.
+func TestLabelValuesWithMatchersStartAfter(t *testing.T) {
+	head, _ := newTestHead(t, 1000, compression.None, false)
+	app := head.AppenderV2(t.Context())
+	// The series references follow this order, and the early stop collects
+	// values in series reference order, so a_metric comes first.
+	for _, name := range []string{"a_metric", "z_metric", "c_metric", "m_metric"} {
+		_, err := app.Append(0, labels.FromStrings("__name__", name, "job", "api"), 0, 2100, 1, nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+	ir, err := head.Index()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ir.Close()) })
+
+	for _, tc := range []struct {
+		name         string
+		hints        storage.LabelHints
+		want         []string
+		wantPostings []string
+	}{
+		{"smallest limit", storage.LabelHints{StartAfter: "c_metric", Limit: 1, LimitSmallest: true}, []string{"m_metric"}, []string{"m_metric", "z_metric"}},
+		{"early stop", storage.LabelHints{StartAfter: "a_metric", Limit: 2}, []string{"c_metric", "z_metric"}, []string{"c_metric", "m_metric", "z_metric"}},
+	} {
+		for _, ignore := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/ignoreStartAfter=%v", tc.name, ignore), func(t *testing.T) {
+				r := &postingsRecordingIndexReader{IndexReader: ir, name: "__name__", ignoreStartAfter: ignore}
+				hints := tc.hints
+				got, err := labelValuesWithMatchers(t.Context(), r, "__name__", &hints, labels.MustNewMatcher(labels.MatchEqual, "job", "api"))
+				require.NoError(t, err)
+				require.ElementsMatch(t, tc.want, got)
+				slices.Sort(r.values)
+				require.Equal(t, tc.wantPostings, r.values)
+			})
+		}
+	}
 }
 
 // TestSearchLabelValuesLimitAcrossMergedQueriers checks the merged case. The
@@ -4522,9 +4632,10 @@ func TestSearchLabelValuesLimitAcrossMergedQueriers(t *testing.T) {
 	require.NoError(t, err)
 
 	// Appended in descending order so the head's value list is unordered.
+	// p_metric is in both queriers, so a resume point can be a shared value.
 	head, _ := newTestHead(t, 1000, compression.None, false)
 	app = head.AppenderV2(ctx)
-	for _, name := range []string{"z_metric", "m_metric", "a_metric"} {
+	for _, name := range []string{"z_metric", "p_metric", "m_metric", "a_metric"} {
 		_, err := app.Append(0, labels.FromStrings("__name__", name, "job", "api"), 0, 2100, 1, nil, nil, storage.AOptions{})
 		require.NoError(t, err)
 	}
@@ -4540,4 +4651,229 @@ func TestSearchLabelValuesLimitAcrossMergedQueriers(t *testing.T) {
 		Limit:   2,
 	})
 	requireSearchValues(t, rs, []string{"a_metric", "m_metric"})
+
+	rs = q.(storage.Searcher).SearchLabelValues(ctx, "__name__", &storage.SearchHints{
+		OrderBy:     storage.OrderByValueAsc,
+		Limit:       2,
+		ResumeAfter: "m_metric",
+	})
+	requireSearchValues(t, rs, []string{"n_metric", "p_metric"})
+
+	rs = q.(storage.Searcher).SearchLabelValues(ctx, "__name__", &storage.SearchHints{
+		OrderBy:     storage.OrderByValueAsc,
+		Limit:       2,
+		ResumeAfter: "p_metric",
+	})
+	requireSearchValues(t, rs, []string{"r_metric", "z_metric"}, "resume at a value in both queriers")
+
+	rs = q.(storage.Searcher).SearchLabelValues(ctx, "__name__", &storage.SearchHints{
+		OrderBy:     storage.OrderByValueDesc,
+		Limit:       2,
+		ResumeAfter: "p_metric",
+	})
+	requireSearchValues(t, rs, []string{"n_metric", "m_metric"}, "descending resume at a value in both queriers")
+
+	// Score order is m, p, r at 1.0, then a, n, z at 0.5.
+	scoreFilter := halfScoreFilter{prefixes: []string{"a", "n", "z"}}
+	for _, tc := range []struct {
+		limit int
+		want  [][]string
+	}{
+		{limit: 0, want: [][]string{{"m_metric", "p_metric", "r_metric", "a_metric", "n_metric", "z_metric"}}},
+		{limit: 2, want: [][]string{{"m_metric", "p_metric"}, {"r_metric", "a_metric"}, {"n_metric", "z_metric"}}},
+		{limit: 4, want: [][]string{{"m_metric", "p_metric", "r_metric", "a_metric"}, {"n_metric", "z_metric"}}},
+	} {
+		hints := storage.SearchHints{Filter: scoreFilter, OrderBy: storage.OrderByScoreDesc, Limit: tc.limit}
+		var got [][]string
+		for range 4 {
+			page := collectSearchResultSet(t, q.(storage.Searcher).SearchLabelValues(ctx, "__name__", &hints))
+			if len(page) == 0 {
+				break
+			}
+			values := make([]string, len(page))
+			for i, r := range page {
+				values[i] = r.Value
+			}
+			got = append(got, values)
+			last := page[len(page)-1]
+			hints.ResumeAfter, hints.ScoreAfter = last.Value, last.Score
+		}
+		require.Equal(t, tc.want, got, "score pages with limit %d", tc.limit)
+	}
+}
+
+// halfScoreFilter accepts every value. A value with one of the prefixes scores
+// 0.5, and every other value scores 1.0.
+type halfScoreFilter struct{ prefixes []string }
+
+func (f halfScoreFilter) Accept(v string) (bool, float64) {
+	for _, p := range f.prefixes {
+		if strings.HasPrefix(v, p) {
+			return true, 0.5
+		}
+	}
+	return true, 1.0
+}
+
+// countingPostingsIndexReader counts Postings lookups per label name.
+type countingPostingsIndexReader struct {
+	IndexReader
+	calls map[string]int
+}
+
+func (r *countingPostingsIndexReader) Postings(ctx context.Context, name string, values ...string) (index.Postings, error) {
+	r.calls[name]++
+	return r.IndexReader.Postings(ctx, name, values...)
+}
+
+type countingFilter struct {
+	inner storage.Filter
+	calls int
+}
+
+func (f *countingFilter) Accept(v string) (bool, float64) {
+	f.calls++
+	return f.inner.Accept(v)
+}
+
+func TestLabelValuesWithMatchersValueFilter(t *testing.T) {
+	var (
+		labelSets []labels.Labels
+		allPods   []string
+		evenPods  []string
+	)
+	for i := range 2 * checkContextEveryNIterations {
+		pod := fmt.Sprintf("pod%03d", i)
+		labelSets = append(labelSets, labels.FromStrings("__name__", "up", "job", "api", "pod", pod))
+		allPods = append(allPods, pod)
+		if i%2 == 0 {
+			evenPods = append(evenPods, pod)
+		}
+	}
+	isEven := func(v string) bool {
+		n, err := strconv.Atoi(strings.TrimPrefix(v, "pod"))
+		return err == nil && n%2 == 0
+	}
+	jobAPI := labels.MustNewMatcher(labels.MatchEqual, "job", "api")
+
+	h, _ := newTestHead(t, 1000, compression.None, false)
+	app := h.AppenderV2(t.Context())
+	for _, ls := range labelSets {
+		_, err := app.Append(0, ls, 0, 2100, 1, nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+
+	block, err := OpenBlock(nil, createBlockFromHead(t, t.TempDir(), h), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, block.Close()) })
+
+	for _, backend := range []struct {
+		name   string
+		reader BlockReader
+	}{
+		{"Head", h},
+		{"Block", block},
+	} {
+		t.Run(backend.name, func(t *testing.T) {
+			ir, err := backend.reader.Index()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, ir.Close()) })
+
+			t.Run("drops rejected values before their postings lookups", func(t *testing.T) {
+				r := &countingPostingsIndexReader{IndexReader: ir, calls: map[string]int{}}
+				got, err := labelValuesWithMatchers(t.Context(), r, "pod", &storage.LabelHints{ValueFilter: isEven}, jobAPI)
+				require.NoError(t, err)
+				slices.Sort(got)
+				require.Equal(t, evenPods, got)
+				require.Equal(t, len(evenPods), r.calls["pod"])
+			})
+
+			t.Run("skips all postings work when it rejects every value", func(t *testing.T) {
+				r := &countingPostingsIndexReader{IndexReader: ir, calls: map[string]int{}}
+				rejectAll := func(string) bool { return false }
+				got, err := labelValuesWithMatchers(t.Context(), r, "pod", &storage.LabelHints{ValueFilter: rejectAll}, jobAPI)
+				require.NoError(t, err)
+				require.Empty(t, got)
+				require.Empty(t, r.calls)
+			})
+
+			t.Run("is not consulted without matchers for other labels", func(t *testing.T) {
+				calls := 0
+				countAll := func(string) bool {
+					calls++
+					return false
+				}
+				podMatcher := labels.MustNewMatcher(labels.MatchRegexp, "pod", "pod.*")
+				got, err := labelValuesWithMatchers(t.Context(), ir, "pod", &storage.LabelHints{ValueFilter: countAll}, podMatcher)
+				require.NoError(t, err)
+				slices.Sort(got)
+				require.Equal(t, allPods, got)
+				require.Zero(t, calls)
+			})
+
+			t.Run("is set by SearchLabelValues from its filter", func(t *testing.T) {
+				q, err := NewBlockQuerier(backend.reader, 1500, 2500)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, q.Close()) })
+
+				f := &countingFilter{inner: prefixFilter{"pod00"}}
+				rs := q.(storage.Searcher).SearchLabelValues(t.Context(), "pod", &storage.SearchHints{Filter: f}, jobAPI)
+				want := []string{"pod000", "pod001", "pod002", "pod003", "pod004", "pod005", "pod006", "pod007", "pod008", "pod009"}
+				requireSearchValues(t, rs, want)
+				// The pre-filter sees every value; ApplySearchHints then scores the survivors.
+				require.Equal(t, len(allPods)+len(want), f.calls)
+			})
+
+			t.Run("stops when the context is cancelled", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				calls := 0
+				cancelOnFirstCall := func(string) bool {
+					calls++
+					cancel()
+					return true
+				}
+				_, err := labelValuesWithMatchers(ctx, ir, "pod", &storage.LabelHints{ValueFilter: cancelOnFirstCall}, jobAPI)
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, checkContextEveryNIterations-1, calls)
+			})
+		})
+	}
+}
+
+func TestSearchLabelValuesFilterWithMatchersForOtherLabels(t *testing.T) {
+	var labelSets []labels.Labels
+	for i := range 20 {
+		labelSets = append(labelSets, labels.FromStrings("__name__", "up", "job", "api", "pod", fmt.Sprintf("pod%03d", i)))
+	}
+	labelSets = append(labelSets, labels.FromStrings("__name__", "up", "job", "db", "pod", "pod00_db"))
+	jobAPI := labels.MustNewMatcher(labels.MatchEqual, "job", "api")
+	want := []string{"pod000", "pod001", "pod002", "pod003", "pod004", "pod005", "pod006", "pod007", "pod008", "pod009"}
+
+	forEachSearchBackend(t, labelSets, func(t *testing.T, q storage.Searcher) {
+		t.Run("ascending", func(t *testing.T) {
+			rs := q.SearchLabelValues(t.Context(), "pod", &storage.SearchHints{Filter: prefixFilter{"pod00"}}, jobAPI)
+			requireSearchValues(t, rs, want)
+		})
+
+		t.Run("descending", func(t *testing.T) {
+			rs := q.SearchLabelValues(t.Context(), "pod", &storage.SearchHints{Filter: prefixFilter{"pod00"}, OrderBy: storage.OrderByValueDesc}, jobAPI)
+			reversed := slices.Clone(want)
+			slices.Reverse(reversed)
+			requireSearchValues(t, rs, reversed)
+		})
+
+		t.Run("by score", func(t *testing.T) {
+			rs := q.SearchLabelValues(t.Context(), "pod", &storage.SearchHints{Filter: prefixFilter{"pod00"}, OrderBy: storage.OrderByScoreDesc}, jobAPI)
+			got := collectSearchResultSet(t, rs)
+			gotValues := make([]string, len(got))
+			for i, r := range got {
+				gotValues[i] = r.Value
+				require.Equal(t, 1.0, r.Score)
+			}
+			slices.Sort(gotValues)
+			require.Equal(t, want, gotValues)
+		})
+	})
 }

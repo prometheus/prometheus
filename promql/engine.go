@@ -1813,6 +1813,8 @@ type EvalNodeHelper struct {
 	// funcHistogramQuantiles for histograms.
 	quantileStrs                  map[float64]string
 	signatureToLabelsWithQuantile map[string]map[float64]labels.Labels
+	// Scratch space for funcQuantileOverTime, reused across series and steps.
+	quantileValues []float64
 
 	lb           *labels.Builder
 	lblBuf       []byte
@@ -1834,6 +1836,77 @@ type EvalNodeHelper struct {
 
 	// StartTimestamps optionally provides sample start timestamps aligned with matrix samples.
 	StartTimestamps *StartTimestamps
+
+	// floatWinScan optionally caches incremental pair scans over a non-anchored,
+	// non-smoothed sliding float window.
+	floatWinScan *floatWinScan
+}
+
+// floatWinScan tracks incremental pair-scan state over a sliding floatWindow so
+// range-vector functions only scan newly appended adjacent float pairs.
+type floatWinScan struct {
+	win                floatWindow
+	seriesID           uint64
+	nextPairSeq        int
+	eventSeqs          []int
+	eventOff           int
+	lastOverlapCurrSeq int // 1-based pair end seq (seq+1); 0 means no overlap recorded.
+}
+
+// advance synchronizes cached pair-scan state with floats, evicts events that
+// slid out of the left side of the window, advances nextPairSeq past newly
+// appended pairs, and returns the half-open logical sequence range [fromSeq, toSeq)
+// to scan. It returns ok == false if floats does not match s.win's active slice.
+func (s *floatWinScan) advance(floats []FPoint) (fromSeq, toSeq int, ok bool) {
+	w := &s.win
+	if len(floats) != w.endSeq-w.startSeq || len(w.buf)-w.off != len(floats) || (len(floats) > 0 && &floats[0] != &w.buf[w.off]) {
+		return 0, 0, false
+	}
+	if w.seriesID != s.seriesID || s.nextPairSeq < w.startSeq || s.nextPairSeq > w.endSeq {
+		s.seriesID = w.seriesID
+		s.nextPairSeq = w.startSeq
+		s.eventSeqs = s.eventSeqs[:0]
+		s.eventOff = 0
+		s.lastOverlapCurrSeq = 0
+	} else {
+		for s.eventOff < len(s.eventSeqs) && s.eventSeqs[s.eventOff] < w.startSeq {
+			s.eventOff++
+		}
+		if s.eventOff == len(s.eventSeqs) {
+			s.eventSeqs = s.eventSeqs[:0]
+			s.eventOff = 0
+		}
+	}
+	fromSeq = s.nextPairSeq
+	if w.endSeq > w.startSeq {
+		toSeq = w.endSeq - 1
+		s.nextPairSeq = max(s.nextPairSeq, toSeq)
+	} else {
+		toSeq = fromSeq
+	}
+	return fromSeq, toSeq, true
+}
+
+// appendEvent records the logical sequence index of a pair event in the active window.
+func (s *floatWinScan) appendEvent(seq int) {
+	if s.eventSeqs == nil {
+		s.eventSeqs = getWinEventSeqs(16)
+	}
+	if len(s.eventSeqs) == cap(s.eventSeqs) && s.eventOff > 0 {
+		n := len(s.eventSeqs) - s.eventOff
+		if s.eventOff >= n/4 {
+			copy(s.eventSeqs, s.eventSeqs[s.eventOff:])
+			s.eventSeqs = s.eventSeqs[:n]
+			s.eventOff = 0
+		} else {
+			newSeqs := make([]int, n, n+max(n/2, 16))
+			copy(newSeqs, s.eventSeqs[s.eventOff:])
+			putWinEventSeqs(s.eventSeqs)
+			s.eventSeqs = newSeqs
+			s.eventOff = 0
+		}
+	}
+	s.eventSeqs = append(s.eventSeqs, seq)
 }
 
 func (enh *EvalNodeHelper) resetSigsPresent() []bool {
@@ -2313,6 +2386,7 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 	var chkIter chunkenc.Iterator
 	mat := make(Matrix, 0, len(series))
 	var annos annotations.Annotations
+	var floatsWin floatWindow
 
 	for _, s := range series {
 		ss := Series{Metric: s.Labels()}
@@ -2320,7 +2394,7 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 		chkIter = s.Iterator(chkIter)
 		it.Reset(chkIter)
 
-		var floats []FPoint
+		floatsWin.reset(nil)
 		var hists []HPoint
 		metricName := s.Labels().Get(labels.MetricName)
 
@@ -2330,7 +2404,8 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 			matrixStart := dataTS - lb
 			matrixEnd := dataTS + lb
 
-			floats, hists, _ = ev.matrixIterSlice(ctx, it, matrixStart, matrixEnd, floats, hists, nil, int((evalTS-ev.startTimestamp)/ev.interval))
+			var floats []FPoint
+			floats, hists, _ = ev.matrixIterSlice(ctx, it, matrixStart, matrixEnd, &floatsWin, hists, nil, int((evalTS-ev.startTimestamp)/ev.interval))
 			if len(floats) == 0 && len(hists) == 0 {
 				continue
 			}
@@ -2411,6 +2486,7 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 			mat = append(mat, ss)
 		}
 	}
+	putFPointSlice(floatsWin.buf)
 
 	return mat, annos
 }
@@ -2457,7 +2533,7 @@ func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, of
 			if atTimestamp != nil {
 				lookupTS = *atTimestamp
 			}
-			_, origT, f, h, ok := ev.vectorSelectorSingle(it, offset, lookupTS)
+			_, origT, f, h, ok := ev.vectorSelectorSingle(it, offset, lookupTS, false)
 			if !ok {
 				continue
 			}
@@ -2727,15 +2803,16 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		return result, warnings
 
 	case *parser.Call:
-		call := FunctionCalls[e.Func.Name]
 		if e.Func.Name == "timestamp" || e.Func.Name == "start_timestamp" {
 			// Matrix evaluation always returns the evaluation time,
 			// so this function needs special handling when given
 			// a vector selector.
 			if vs, ok := e.Args[0].(*parser.VectorSelector); ok {
-				return ev.rangeEvalTimestampFunctionOverVectorSelector(ctx, vs, call, e)
+				return ev.rangeEvalTimestampFunctionOverVectorSelector(ctx, vs, e)
 			}
 		}
+
+		call := FunctionCalls[e.Func.Name]
 
 		// Check if the function has a matrix argument.
 		var (
@@ -2790,11 +2867,19 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		}
 
 		if !matrixArg {
+			if fn, ok := inPlaceFloatUnaryFuncs[e.Func.Name]; ok && len(e.Args) == 1 {
+				return ev.evalInPlaceFloatUnary(ctx, e.Args[0], fn)
+			}
+
 			// Does not have a matrix argument.
-			return ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-				vec, annos := call(v, nil, e.Args, enh)
-				return vec, warnings.Merge(annos)
+			// rangeEval merges the annotations of each step. Do not also merge them into warnings
+			// in the callback: rangeEval would then merge the total of the earlier steps again on
+			// each step, and the counts in mergeable annotations, such as the histogram_quantile
+			// forced monotonicity info, would be wrong.
+			mat, ws := ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+				return call(v, nil, e.Args, enh)
 			}, e.Args...)
+			return mat, warnings.Merge(ws)
 		}
 
 		// Evaluate any non-matrix arguments.
@@ -2842,11 +2927,24 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		}
 
 		// Reuse objects across steps to save memory allocations.
+		var localFloatsWin floatWindow
+		floatsWin := &localFloatsWin
 		var floats []FPoint
 		var histograms []HPoint
 		var prevSS *Series
 		inMatrix := make(Matrix, 1)
 		enh := &EvalNodeHelper{Out: make(Vector, 0, 1), LookbackDelta: ev.lookbackDelta, enableDelayedNameRemoval: ev.enableDelayedNameRemoval}
+		// Only allocate incremental pair-scan state when consecutive steps can share
+		// float window samples and the function uses it; single-step and non-overlapping
+		// queries stay on the zero-allocation fallback loop.
+		if numSteps > 1 && (selRange > ev.interval || selVS.Timestamp != nil) && !selVS.Anchored && !selVS.Smoothed {
+			switch e.Func.Name {
+			case "rate", "increase", "resets", "changes":
+				scan := &floatWinScan{}
+				enh.floatWinScan = scan
+				floatsWin = &scan.win
+			}
+		}
 		// Process all the calls for one time series at a time.
 		// For anchored and smoothed selectors, we need to iterate over a
 		// larger range than the query range to account for the lookback delta.
@@ -2881,15 +2979,14 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 				ev.error(err)
 			}
 			ev.currentSamples -= len(floats) + totalHPointSize(histograms)
-			if floats != nil {
-				floats = floats[:0]
-			}
 			if histograms != nil {
 				histograms = histograms[:0]
 			}
 			if startTimestamps != nil {
 				startTimestamps.Reset()
 			}
+			floatsWin.reset(startTimestamps)
+			floats = floatsWin.activeSlice()
 			chkIter = s.Iterator(chkIter)
 			it.Reset(chkIter)
 
@@ -2945,7 +3042,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 					if matrixFromSubquery {
 						readStep = -1
 					}
-					floats, histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, floats, histograms, startTimestamps, readStep)
+					floats, histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, floatsWin, histograms, startTimestamps, readStep)
 				}
 				if len(floats)+len(histograms) == 0 {
 					continue
@@ -3038,7 +3135,10 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		ev.samplesStats.UpdatePeak(ev.currentSamples)
 
 		ev.currentSamples -= len(floats) + totalHPointSize(histograms)
-		putFPointSlice(floats)
+		putFPointSlice(floatsWin.buf)
+		if enh.floatWinScan != nil {
+			putWinEventSeqs(enh.floatWinScan.eventSeqs)
+		}
 		putMatrixSelectorHPointSlice(histograms)
 
 		// The absent_over_time function returns 0 or 1 series. So far, the matrix
@@ -3292,88 +3392,158 @@ func reuseOrGetFPointSlices(prevSS *Series, numSteps int) (r []FPoint) {
 	return getFPointSlice(numSteps)
 }
 
-func (ev *evaluator) rangeEvalTimestampFunctionOverVectorSelector(ctx context.Context, vs *parser.VectorSelector, call FunctionCall, e *parser.Call) (parser.Value, annotations.Annotations) {
+func (ev *evaluator) evalInPlaceFloatUnary(ctx context.Context, arg parser.Expr, fn func(float64) float64) (Matrix, annotations.Annotations) {
+	originalNumSamples := ev.currentSamples
+	val, ws := ev.eval(ctx, arg)
+	mat := val.(Matrix)
+	outIdx := 0
+	totalFloats := 0
+	for i := range mat {
+		if err := contextDone(ctx, "expression evaluation"); err != nil {
+			ev.error(err)
+		}
+		if mat[i].Histograms != nil {
+			putHPointSlice(mat[i].Histograms)
+			mat[i].Histograms = nil
+		}
+		if len(mat[i].Floats) == 0 {
+			putFPointSlice(mat[i].Floats)
+			continue
+		}
+		if !ev.enableDelayedNameRemoval {
+			mat[i].Metric = mat[i].Metric.DropReserved(schema.IsMetadataLabel)
+		}
+		mat[i].DropName = true
+		floats := mat[i].Floats
+		for j := range floats {
+			floats[j].F = fn(floats[j].F)
+		}
+		totalFloats += len(floats)
+		mat[outIdx] = mat[i]
+		outIdx++
+	}
+	clear(mat[outIdx:])
+	mat = mat[:outIdx]
+	// Reconcile currentSamples like rangeEval rather than subtracting dropped
+	// histogram sizes so children like smoothSeries or absent_over_time cannot
+	// leave currentSamples skewed or negative.
+	ev.currentSamples = originalNumSamples + totalFloats
+	ev.samplesStats.UpdatePeak(ev.currentSamples)
+	if ev.currentSamples > ev.maxSamples {
+		ev.error(ErrTooManySamples(env))
+	}
+	if !ev.enableDelayedNameRemoval {
+		mat = ev.mergeSeriesWithSameLabelset(mat)
+	}
+	return mat, ws
+}
+
+func (ev *evaluator) rangeEvalTimestampFunctionOverVectorSelector(ctx context.Context, vs *parser.VectorSelector, e *parser.Call) (parser.Value, annotations.Annotations) {
 	ws, err := ev.checkAndExpandSeriesSet(ctx, vs)
 	if err != nil {
 		ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), ws})
 	}
 
-	seriesIterators := make([]*storage.MemoizedSeriesIterator, len(vs.Series))
-	for i, s := range vs.Series {
-		it := s.Iterator(nil)
-		if ev.budget != nil {
-			it = ev.newQueryIterator(ctx, it)
-		}
-		seriesIterators[i] = storage.NewMemoizedIterator(it, durationMilliseconds(ev.lookbackDelta)-1)
+	isStartTS := e.Func.Name == "start_timestamp"
+	emitSamples := !isStartTS || ev.useStartTimestamps
+	needST := isStartTS && ev.useStartTimestamps
+	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
+
+	mat := Matrix{}
+	if emitSamples {
+		mat = make(Matrix, 0, len(vs.Series))
+	}
+	var prevSS *Series
+	it := storage.NewMemoizedEmptyIterator(durationMilliseconds(ev.lookbackDelta) - 1)
+	var chkIter chunkenc.Iterator
+	var budgetedIterator *queryIterator
+	if ev.budget != nil {
+		budgetedIterator = ev.newQueryIterator(ctx, nil)
 	}
 
-	return ev.rangeEval(ctx, nil, func(_ []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-		if vs.Timestamp != nil {
-			// This is a special case for "timestamp()" when the @ modifier is used, to ensure that
-			// we return a point for each time step in this case.
-			// See https://github.com/prometheus/prometheus/issues/8433.
-			vs.Offset = time.Duration(enh.Ts-*vs.Timestamp) * time.Millisecond
+	baseOffset := vs.Offset
+	for _, s := range vs.Series {
+		if err := contextDone(ctx, "expression evaluation"); err != nil {
+			ev.error(err)
 		}
 
-		vec := make(Vector, 0, len(vs.Series))
-
-		propagateSTs := e.Func.Name == "start_timestamp" && ev.useStartTimestamps
-
-		var sts []int64
-		if propagateSTs {
-			if enh.StartTimestamps != nil {
-				sts = enh.StartTimestamps.Floats[:0]
-			}
-			sts = slices.Grow(sts, len(vs.Series))[:0]
+		chkIter = s.Iterator(chkIter)
+		if budgetedIterator != nil {
+			budgetedIterator.Iterator = chkIter
+			it.Reset(budgetedIterator)
+		} else {
+			it.Reset(chkIter)
 		}
-		for i, s := range vs.Series {
-			if ev.budget != nil {
-				if err := contextDone(ctx, env); err != nil {
+
+		var floats []FPoint
+		for ts, step := ev.startTimestamp, -1; ts <= ev.endTimestamp; ts += ev.interval {
+			step++
+			if budgetedIterator != nil {
+				budgetedIterator.checkContext()
+			} else if step&1023 == 1023 {
+				// Without a budgeted iterator, check cancellation periodically so a
+				// single series over many steps (e.g. disabled start_timestamp) cannot
+				// spin past context cancellation or timeout.
+				if err := contextDone(ctx, "expression evaluation"); err != nil {
 					ev.error(err)
 				}
 			}
-			it := seriesIterators[i]
-			st, t, _, _, ok := ev.vectorSelectorSingle(it, vs.Offset, enh.Ts)
+			stepOffset := baseOffset
+			if vs.Timestamp != nil {
+				// This is a special case for "timestamp()" when the @ modifier is used, to ensure that
+				// we return a point for each time step in this case.
+				// See https://github.com/prometheus/prometheus/issues/8433.
+				stepOffset = time.Duration(ts-*vs.Timestamp) * time.Millisecond
+			}
+			st, t, _, _, ok := ev.vectorSelectorSingle(it, stepOffset, ts, needST)
 			if !ok {
 				continue
 			}
 
-			// Note that we ignore the sample values because call only cares about the timestamp.
-			vec = append(vec, Sample{
-				Metric: s.Labels(),
-				T:      t,
-			})
-			if propagateSTs {
-				sts = append(sts, st)
+			ev.samplesStats.IncrementSamplesAtStep(step, 1)
+			ev.samplesStats.IncrementSamplesReadAtStep(step, 1)
+			ev.consumeSamples(1)
+			if !emitSamples {
+				continue
 			}
 
 			ev.currentSamples++
-			ev.samplesStats.IncrementSamplesAtTimestamp(enh.Ts, 1)
-			ev.samplesStats.IncrementSamplesReadAtTimestamp(enh.Ts, 1)
-			ev.consumeSamples(1)
 			if ev.currentSamples > ev.maxSamples {
 				ev.error(ErrTooManySamples(env))
 			}
-		}
-
-		if propagateSTs {
-			if enh.StartTimestamps == nil {
-				enh.StartTimestamps = &StartTimestamps{}
+			if floats == nil {
+				floats = reuseOrGetFPointSlices(prevSS, numSteps)
 			}
-			enh.StartTimestamps.Floats = sts
-		} else if enh.StartTimestamps != nil {
-			// Clear the slice in case it wasn't empty.
-			enh.StartTimestamps.Floats = enh.StartTimestamps.Floats[:0]
+			outT := t
+			if isStartTS {
+				outT = st
+			}
+			floats = append(floats, FPoint{F: float64(outT) / 1000, T: ts})
 		}
 
-		ev.samplesStats.UpdatePeak(ev.currentSamples)
-		vec, annos := call([]Vector{vec}, nil, e.Args, enh)
-		return vec, ws.Merge(annos)
-	})
+		if len(floats) > 0 {
+			metric := s.Labels()
+			if !ev.enableDelayedNameRemoval {
+				metric = metric.DropReserved(schema.IsMetadataLabel)
+			}
+			mat = append(mat, Series{
+				Metric:   metric,
+				Floats:   floats,
+				DropName: true,
+			})
+			prevSS = &mat[len(mat)-1]
+		}
+	}
+
+	if !ev.enableDelayedNameRemoval {
+		mat = ev.mergeSeriesWithSameLabelset(mat)
+	}
+	ev.samplesStats.UpdatePeak(ev.currentSamples)
+	return mat, ws
 }
 
 // vectorSelectorSingle evaluates an instant vector for the iterator of one time series.
-func (ev *evaluator) vectorSelectorSingle(it *storage.MemoizedSeriesIterator, offset time.Duration, ts int64) (
+func (ev *evaluator) vectorSelectorSingle(it *storage.MemoizedSeriesIterator, offset time.Duration, ts int64, needST bool) (
 	int64, int64, float64, *histogram.FloatHistogram, bool,
 ) {
 	refTime := ts - durationMilliseconds(offset)
@@ -3389,10 +3559,14 @@ func (ev *evaluator) vectorSelectorSingle(it *storage.MemoizedSeriesIterator, of
 		}
 	case chunkenc.ValFloat:
 		t, v = it.At()
-		st = it.AtST()
+		if needST && t <= refTime {
+			st = it.AtST()
+		}
 	case chunkenc.ValFloatHistogram:
 		t, h = it.AtFloatHistogram()
-		st = it.AtST()
+		if needST && t <= refTime {
+			st = it.AtST()
+		}
 	default:
 		panic(fmt.Errorf("unknown value type %v", valueType))
 	}
@@ -3419,7 +3593,26 @@ var (
 	// histogram pointer since histogram objects are reused across query evaluation
 	// steps.
 	matrixSelectorHPool zeropool.Pool[[]HPoint]
+
+	// winEventSeqsPool holds reusable event-index slices for floatWinScan.
+	winEventSeqsPool zeropool.Pool[[]int]
 )
+
+const maxWinEventSeqsPoolCap = 1 << 16
+
+func getWinEventSeqs(sz int) []int {
+	if p := winEventSeqsPool.Get(); p != nil {
+		return p
+	}
+	return make([]int, 0, sz)
+}
+
+func putWinEventSeqs(p []int) {
+	// Drop unusually large slices so pathological queries do not pin excess memory in the pool.
+	if p != nil && cap(p) <= maxWinEventSeqsPoolCap {
+		winEventSeqsPool.Put(p[:0])
+	}
+}
 
 func getFPointSlice(sz int) []FPoint {
 	if p := fPointPool.Get(); p != nil {
@@ -3431,6 +3624,104 @@ func getFPointSlice(sz int) []FPoint {
 	}
 
 	return make([]FPoint, 0, sz)
+}
+
+// floatWindow maintains a sliding window of float points (and optional aligned
+// float start timestamps) over a pooled backing slice so advancing the left
+// boundary avoids shifting the slice on every evaluation step.
+// Callers must pass a consistently nil or non-nil startTimestamps across
+// drop and append calls between reset calls so stBuf stays aligned with buf.
+type floatWindow struct {
+	buf      []FPoint
+	stBuf    []int64
+	off      int
+	startSeq int
+	endSeq   int
+	seriesID uint64
+}
+
+func (w *floatWindow) activeSlice() []FPoint {
+	if w.buf == nil {
+		return nil
+	}
+	return w.buf[w.off:]
+}
+
+func (w *floatWindow) checkStartTimestamps(startTimestamps *StartTimestamps) {
+	if (startTimestamps != nil && len(w.stBuf) != len(w.buf)) || (startTimestamps == nil && len(w.stBuf) != 0) {
+		panic("floatWindow: startTimestamps nil-ness must remain constant between reset calls")
+	}
+}
+
+func (w *floatWindow) drop(n int, startTimestamps *StartTimestamps) {
+	w.checkStartTimestamps(startTimestamps)
+	w.off += n
+	w.startSeq += n
+	if startTimestamps != nil {
+		startTimestamps.Floats = w.stBuf[w.off:]
+	}
+}
+
+func (w *floatWindow) reset(startTimestamps *StartTimestamps) {
+	if w.buf != nil {
+		w.buf = w.buf[:0]
+	}
+	if w.stBuf != nil {
+		w.stBuf = w.stBuf[:0]
+	}
+	w.off = 0
+	w.startSeq = 0
+	w.endSeq = 0
+	w.seriesID++
+	if startTimestamps != nil {
+		startTimestamps.Floats = w.stBuf
+	}
+}
+
+func (w *floatWindow) append(pt FPoint, st int64, startTimestamps *StartTimestamps) {
+	w.checkStartTimestamps(startTimestamps)
+	if w.buf == nil {
+		w.buf = getFPointSlice(16)
+	}
+	if startTimestamps != nil && w.stBuf == nil {
+		w.stBuf = make([]int64, 0, 16)
+	}
+	if w.off > 0 && (len(w.buf) == cap(w.buf) || (startTimestamps != nil && len(w.stBuf) == cap(w.stBuf))) {
+		n := len(w.buf) - w.off
+		newCap := 0
+		if w.off < n/4 {
+			// Grow to 1.5x so subsequent step slides have O(n) tail slack without
+			// doubling peak memory; compact in place any slice whose capacity already
+			// meets newCap (e.g. a large pooled w.buf paired with a smaller w.stBuf).
+			newCap = n + max(n/2, 16)
+		}
+		if cap(w.buf) < newCap {
+			newBuf := make([]FPoint, n, newCap)
+			copy(newBuf, w.buf[w.off:])
+			putFPointSlice(w.buf)
+			w.buf = newBuf
+		} else {
+			copy(w.buf, w.buf[w.off:])
+			w.buf = w.buf[:n]
+		}
+		if startTimestamps != nil {
+			if cap(w.stBuf) < newCap {
+				newST := make([]int64, n, newCap)
+				copy(newST, w.stBuf[w.off:])
+				w.stBuf = newST
+			} else {
+				copy(w.stBuf, w.stBuf[w.off:])
+				w.stBuf = w.stBuf[:n]
+			}
+		}
+		w.off = 0
+	}
+	w.buf = append(w.buf, pt)
+	w.endSeq++
+	if startTimestamps != nil {
+		w.stBuf = append(w.stBuf, st)
+		startTimestamps.Floats = w.stBuf[w.off:]
+	}
 }
 
 // putFPointSlice will return a FPoint slice of size max(maxPointsSliceSize, sz).
@@ -3525,7 +3816,8 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 		if ev.useStartTimestamps && retrieveStartTimestamps {
 			startTimestamps = &StartTimestamps{}
 		}
-		ss.Floats, ss.Histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, nil, nil, startTimestamps, 0)
+		var floatsWin floatWindow
+		ss.Floats, ss.Histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, &floatsWin, nil, startTimestamps, 0)
 		switch {
 		case vs.Anchored:
 			if ss.Histograms != nil {
@@ -3573,19 +3865,21 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 //
 // This function will also optionally track corresponding StartTimestamps for
 // each float/histogram datapoint if the passed-in startTimestamps is non-nil.
-// In this case, the caller must always pass in startTimestamps with fields
-// whose lengths exactly match those of the "floats" and "histograms" slices.
-// Typically this is accomplished by passing in either all empty slices or the
-// values returned by a previous call.
+// Float points and float start timestamps are owned by floatsWin (whose backing
+// slice floatsWin.buf, not the returned offset subslice, must be passed to
+// putFPointSlice when finished). For histograms, the caller must keep
+// startTimestamps.Histograms length-aligned with histograms (typically by
+// passing empty slices or the values returned by a previous call).
 // ReadStep attributes newly consumed storage points to their evaluation step.
 // A negative value skips charging matrices materialized by a subquery, which
 // already charged its storage reads during evaluation.
 func (ev *evaluator) matrixIterSlice(
 	ctx context.Context, it *matrixIterator, mint, maxt int64,
-	floats []FPoint, histograms []HPoint, startTimestamps *StartTimestamps, readStep int,
+	floatsWin *floatWindow, histograms []HPoint, startTimestamps *StartTimestamps, readStep int,
 ) ([]FPoint, []HPoint, *StartTimestamps) {
 	it.beginFrame(ctx, readStep)
 	mintFloats, mintHistograms := mint, mint
+	floats := floatsWin.activeSlice()
 
 	// First floats...
 	if len(floats) > 0 && floats[len(floats)-1].T > mint {
@@ -3598,26 +3892,13 @@ func (ev *evaluator) matrixIterSlice(
 		for drop = 0; floats[drop].T <= mint; drop++ {
 		}
 		ev.currentSamples -= drop
-		copy(floats, floats[drop:])
-		floats = floats[:len(floats)-drop]
+		floatsWin.drop(drop, startTimestamps)
+		floats = floatsWin.activeSlice()
 		// Only append points with timestamps after the last timestamp we have.
 		mintFloats = floats[len(floats)-1].T
-
-		if startTimestamps != nil {
-			// Truncate startTimestamps at the same drop point.
-			copy(startTimestamps.Floats, startTimestamps.Floats[drop:])
-			startTimestamps.Floats = startTimestamps.Floats[:len(startTimestamps.Floats)-drop]
-		}
 	} else {
 		ev.currentSamples -= len(floats)
-		if floats != nil {
-			floats = floats[:0]
-		}
-
-		if startTimestamps != nil {
-			// Clear the startTimestamps since we are clearing floats now.
-			startTimestamps.Floats = startTimestamps.Floats[:0]
-		}
+		floatsWin.reset(startTimestamps)
 	}
 
 	// ...then the same for histograms. TODO(beorn7): Use generics?
@@ -3661,7 +3942,7 @@ func (ev *evaluator) matrixIterSlice(
 
 	if mint == maxt {
 		// Empty range: return the empty slices.
-		return floats, histograms, startTimestamps
+		return floatsWin.activeSlice(), histograms, startTimestamps
 	}
 
 	soughtValueType := it.seek(mintFloats, mintHistograms, maxt)
@@ -3718,14 +3999,11 @@ loop:
 				if ev.currentSamples > ev.maxSamples {
 					ev.error(ErrTooManySamples(env))
 				}
-				if floats == nil {
-					floats = getFPointSlice(16)
-				}
-				floats = append(floats, FPoint{T: t, F: f})
-
+				var st int64
 				if startTimestamps != nil {
-					startTimestamps.Floats = append(startTimestamps.Floats, buf.AtST())
+					st = buf.AtST()
 				}
+				floatsWin.append(FPoint{T: t, F: f}, st, startTimestamps)
 			}
 		}
 	}
@@ -3772,19 +4050,16 @@ loop:
 			if ev.currentSamples > ev.maxSamples {
 				ev.error(ErrTooManySamples(env))
 			}
-			if floats == nil {
-				floats = getFPointSlice(16)
-			}
-			floats = append(floats, FPoint{T: t, F: f})
-
+			var st int64
 			if startTimestamps != nil {
-				startTimestamps.Floats = append(startTimestamps.Floats, it.AtST())
+				st = it.AtST()
 			}
+			floatsWin.append(FPoint{T: t, F: f}, st, startTimestamps)
 		}
 	}
 	it.checkContext()
 	ev.samplesStats.UpdatePeak(ev.currentSamples)
-	return floats, histograms, startTimestamps
+	return floatsWin.activeSlice(), histograms, startTimestamps
 }
 
 func (*evaluator) VectorAnd(lhs, rhs Vector, matching *parser.VectorMatching, lhsh, rhsh []EvalSeriesHelper, enh *EvalNodeHelper) Vector {
@@ -4307,6 +4582,7 @@ type groupedAggregation struct {
 	histogramKahanC *histogram.FloatHistogram // Compensation histogram for Kahan summation.
 	groupCount      float64
 	heap            vectorByValueHeap
+	quantileValues  []float64
 
 	// All bools together for better packing within the struct.
 	seen                     bool // Was this output groups seen in the input at this timestamp.
@@ -4383,8 +4659,7 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 					group.seen = false
 					annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("quantile", e.Expr.PositionRange()))
 				}
-				group.heap = make(vectorByValueHeap, 1)
-				group.heap[0] = Sample{F: f}
+				group.quantileValues = []float64{f}
 			case parser.GROUP:
 				group.floatValue = 1
 			case parser.MIN, parser.MAX:
@@ -4591,7 +4866,7 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 				annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("quantile", e.Expr.PositionRange()))
 				continue
 			}
-			group.heap = append(group.heap, Sample{F: f})
+			group.quantileValues = append(group.quantileValues, f)
 
 		default:
 			panic(fmt.Errorf("expected aggregation operator but got %q", op))
@@ -4649,7 +4924,7 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 			aggr.floatValue = math.Sqrt(aggr.floatValue / aggr.groupCount)
 
 		case parser.QUANTILE:
-			aggr.floatValue = quantile(q, aggr.heap)
+			aggr.floatValue = quantile(q, aggr.quantileValues)
 
 		case parser.SUM:
 			if aggr.hasFloat && aggr.hasHistogram {
@@ -5429,69 +5704,118 @@ func detectHistogramStatsDecoding(expr parser.Expr) {
 		if !ok {
 			return nil
 		}
-
-	pathLoop:
-		for _, v := range slices.Backward(path) { // Walk backwards up the path.
-			switch p := v.(type) {
-			case *parser.SubqueryExpr:
-				// If we ever see a subquery in the path, we
-				// will not skip the buckets. We need the
-				// buckets for correct counter reset detection.
-				n.SkipHistogramBuckets = false
-				break pathLoop
-
-			case *parser.Call:
-				switch p.Func.Name {
-				case "histogram_count", "histogram_sum", "histogram_avg", "timestamp", "start_timestamp", "absent":
-					// These functions only need the count and sum
-					// of a histogram (histogram_count, histogram_sum,
-					// histogram_avg), or do not look at sample values
-					// at all (timestamp, start_timestamp, absent).
-					// We allow skipping buckets preliminarily. But
-					// we will continue through the path to see if
-					// we find a subquery (or a histogram function)
-					// further up (the latter wouldn't make sense,
-					// but no harm in detecting it).
-					n.SkipHistogramBuckets = true
-				case "histogram_quantile", "histogram_quantiles", "histogram_fraction", "histogram_stddev", "histogram_stdvar":
-					// If we ever see a function that needs the
-					// whole histogram, we will not skip the
-					// buckets.
-					n.SkipHistogramBuckets = false
-					break pathLoop
-				case "changes":
-					// Detecting a change compares whole
-					// histograms, including their buckets.
-					n.SkipHistogramBuckets = false
-					break pathLoop
-				}
-
-			case *parser.AggregateExpr:
-				if p.Op == parser.COUNT_VALUES {
-					// The value label is the string
-					// representation of the whole histogram,
-					// including its buckets.
-					n.SkipHistogramBuckets = false
-					break pathLoop
-				}
-
-			case *parser.BinaryExpr:
-				switch p.Op {
-				case parser.TRIM_UPPER, parser.TRIM_LOWER:
-					// Trimming depends on buckets, we will not skip them.
-					n.SkipHistogramBuckets = false
-					break pathLoop
-				case parser.EQLC, parser.NEQ:
-					// Comparing histograms for (in)equality
-					// takes the buckets into account, we will
-					// not skip them.
-					n.SkipHistogramBuckets = false
-					break pathLoop
-				}
-			}
-		}
+		n.SkipHistogramBuckets = canSkipHistogramBuckets(path)
 		return nil
 	})
+}
+
+// histogramStatsSafeFunctions lists the functions that may appear between a
+// vector selector and a histogram statistics function (see
+// canSkipHistogramBuckets) without requiring histogram buckets. They either
+// pass histograms through, combine them using only count and sum, or only look
+// at timestamps and labels. Any function not listed here is assumed to need
+// the buckets. Functions that ignore histograms are not listed, as below a
+// histogram statistics function they always give an empty result.
+var histogramStatsSafeFunctions = map[string]struct{}{
+	// Counter reset detection, where needed, happens in
+	// HistogramStatsIterator, which still sees the buckets.
+	"rate":     {},
+	"increase": {},
+	"irate":    {},
+	"delta":    {},
+	"idelta":   {},
+
+	"sum_over_time":         {},
+	"avg_over_time":         {},
+	"first_over_time":       {},
+	"last_over_time":        {},
+	"count_over_time":       {},
+	"present_over_time":     {},
+	"absent_over_time":      {},
+	"ts_of_first_over_time": {},
+	"ts_of_last_over_time":  {},
+
+	"label_replace":      {},
+	"label_join":         {},
+	"sort_by_label":      {},
+	"sort_by_label_desc": {},
+
+	// info only adds labels from the info series, and passes the
+	// histograms through unchanged.
+	"info": {},
+}
+
+// canSkipHistogramBuckets reports whether a vector selector with the given
+// path (from the root to the parent of the selector) only needs histogram
+// statistics. Only nodes known not to look at buckets may appear between the
+// selector and a histogram statistics function, so that any new function or
+// operator needs buckets by default, rather than silently giving wrong results.
+func canSkipHistogramBuckets(path []parser.Node) bool {
+	statsFuncFound := false
+	for _, v := range slices.Backward(path) { // Walk backwards up the path.
+		if _, ok := v.(*parser.SubqueryExpr); ok {
+			// If we ever see a subquery in the path, we will not
+			// skip the buckets. We need the buckets for correct
+			// counter reset detection.
+			// TODO: handle cases when counter resets don't matter, e.g.:
+			// count_over_time, last_over_time, present_over_time.
+			return false
+		}
+		if statsFuncFound {
+			// Only floats flow above the histogram statistics
+			// function, so only subqueries are relevant from here.
+			continue
+		}
+		switch p := v.(type) {
+		case *parser.Call:
+			switch p.Func.Name {
+			case "histogram_count", "histogram_sum", "histogram_avg", "timestamp", "start_timestamp", "absent":
+				// These histogram statistics functions only need
+				// the count and sum of a histogram
+				// (histogram_count, histogram_sum, histogram_avg),
+				// or do not look at sample values at all
+				// (timestamp, start_timestamp, absent), and return
+				// floats.
+				statsFuncFound = true
+				continue
+			}
+			if _, ok := histogramStatsSafeFunctions[p.Func.Name]; !ok {
+				return false
+			}
+
+		case *parser.AggregateExpr:
+			switch p.Op {
+			case parser.SUM, parser.AVG, parser.COUNT, parser.GROUP, parser.LIMITK, parser.LIMIT_RATIO:
+				// Do nothing.
+			default:
+				// Notably, count_values uses the string
+				// representation of the whole histogram, and the
+				// others ignore histograms.
+				return false
+			}
+
+		case *parser.BinaryExpr:
+			switch p.Op {
+			case parser.MUL, parser.DIV, parser.LAND, parser.LOR, parser.LUNLESS:
+				// Do nothing.
+			default:
+				// Notably, == and != compare the buckets, trimming
+				// changes them, and the others drop histograms.
+				// Adding or subtracting histograms drops the
+				// result on conflicting counter resets, and
+				// HistogramStatsIterator sets more explicit counter
+				// reset hints than full decoding does.
+				return false
+			}
+
+		case *parser.ParenExpr, *parser.UnaryExpr, *parser.StepInvariantExpr, *parser.MatrixSelector:
+			// Do nothing.
+
+		default:
+			return false
+		}
+	}
+	return statsFuncFound
 }
 
 func makeInt64Pointer(val int64) *int64 {

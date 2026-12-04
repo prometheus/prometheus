@@ -832,6 +832,89 @@ func TestEngineShutdown(t *testing.T) {
 	require.ErrorAs(t, res2.Err, &e, "expected cancellation error but got: %s", res2.Err)
 }
 
+func TestFastPathCancellationWithoutBudget(t *testing.T) {
+	stor := promqltest.LoadedStorage(t, `
+load 10s
+  metric{a="1"} 1+1x300
+  metric{a="2"} 1+1x300
+`)
+	engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples:         promqltest.DefaultMaxSamplesPerQuery,
+		Timeout:            10 * time.Second,
+		UseStartTimestamps: false,
+		Parser:             parser.NewParser(promqltest.TestParserOpts),
+	})
+
+	// Test both timestamp() and disabled start_timestamp(): when UseStartTimestamps
+	// is false, start_timestamp emits no samples so MaxSamples cannot bound the step
+	// loop, making periodic context cancellation checks the only exit path.
+	cases := []struct {
+		name            string
+		expr            string
+		end             time.Time // Zero value runs an instant query at Unix(0, 0).
+		wantSamplesRead int64
+	}{
+		{
+			name:            "periodic check/timestamp",
+			expr:            `timestamp(metric{a="1"})`,
+			end:             time.Unix(3000, 0),
+			wantSamplesRead: 1023, // Stops at step 1023 (step&1023 == 1023) before reading step 1023.
+		},
+		{
+			name:            "periodic check/disabled start_timestamp",
+			expr:            `start_timestamp(metric{a="1"})`,
+			end:             time.Unix(3000, 0),
+			wantSamplesRead: 1023,
+		},
+		{
+			name:            "per-series check/timestamp",
+			expr:            `timestamp(metric)`,
+			end:             time.Unix(20, 0),
+			wantSamplesRead: 21, // Completes series 1 (21 steps) and cancels before iterating series 2.
+		},
+		{
+			// Instant queries skip execEvalStmt's post-eval contextDone check, so only
+			// evalInPlaceFloatUnary's per-series check catches cancellation after the child read.
+			name:            "per-series check/abs",
+			expr:            `abs(metric{a="1"})`,
+			wantSamplesRead: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			counted := &sampleReadQueryable{Queryable: stor}
+			counted.onRead = func() {
+				if counted.reads == 1 {
+					cancel()
+				}
+			}
+
+			var (
+				q   promql.Query
+				err error
+			)
+			if tc.end.IsZero() {
+				q, err = engine.NewInstantQuery(ctx, counted, nil, tc.expr, time.Unix(0, 0))
+			} else {
+				q, err = engine.NewRangeQuery(ctx, counted, nil, tc.expr, time.Unix(0, 0), tc.end, time.Second)
+			}
+			require.NoError(t, err)
+			t.Cleanup(q.Close)
+
+			res := q.Exec(ctx)
+			var canceled promql.ErrQueryCanceled
+			require.ErrorAs(t, res.Err, &canceled)
+			// Verify evaluation actually halted inside the loop rather than completing
+			// and being caught by execEvalStmt's post-eval contextDone check.
+			require.Equal(t, tc.wantSamplesRead, q.Stats().Samples.SamplesRead)
+		})
+	}
+}
+
 func TestEngineEvalStmtTimestamps(t *testing.T) {
 	storage := promqltest.LoadedStorage(t, `
 load 10s
@@ -1019,7 +1102,7 @@ load 10s
 			// timestamp function has a special handling.
 			Query:        "timestamp(metricWith1SampleEvery10Seconds)",
 			Start:        time.Unix(21, 0),
-			PeakSamples:  2,
+			PeakSamples:  1,
 			TotalSamples: 1, // 1 sample / 10 seconds
 			TotalSamplesPerStep: stats.TotalSamplesPerStep{
 				21000: 1,
@@ -1032,8 +1115,21 @@ load 10s
 		{
 			Query:        "timestamp(metricWith1HistogramEvery10Seconds)",
 			Start:        time.Unix(21, 0),
-			PeakSamples:  2,
+			PeakSamples:  1,
 			TotalSamples: 1, // 1 float sample (because of timestamp) / 10 seconds
+			TotalSamplesPerStep: stats.TotalSamplesPerStep{
+				21000: 1,
+			},
+			SamplesRead: 1,
+			SamplesReadPerStep: stats.TotalSamplesPerStep{
+				21000: 1,
+			},
+		},
+		{
+			Query:        "start_timestamp(metricWith1SampleEvery10Seconds)",
+			Start:        time.Unix(21, 0),
+			PeakSamples:  1,
+			TotalSamples: 1,
 			TotalSamplesPerStep: stats.TotalSamplesPerStep{
 				21000: 1,
 			},
@@ -1437,7 +1533,7 @@ load 10s
 			Start:        time.Unix(201, 0),
 			End:          time.Unix(220, 0),
 			Interval:     5 * time.Second,
-			PeakSamples:  5,
+			PeakSamples:  4,
 			TotalSamples: 4, // 1 sample per query * 4 steps
 			TotalSamplesPerStep: stats.TotalSamplesPerStep{
 				201000: 1,
@@ -1459,7 +1555,7 @@ load 10s
 			Start:        time.Unix(201, 0),
 			End:          time.Unix(220, 0),
 			Interval:     5 * time.Second,
-			PeakSamples:  5,
+			PeakSamples:  4,
 			TotalSamples: 4, // 1 sample per query * 4 steps
 			TotalSamplesPerStep: stats.TotalSamplesPerStep{
 				201000: 1,
@@ -1473,6 +1569,114 @@ load 10s
 				206000: 1,
 				211000: 1,
 				216000: 1,
+			},
+		},
+		{
+			Query:        "start_timestamp(metricWith1SampleEvery10Seconds)",
+			Start:        time.Unix(201, 0),
+			End:          time.Unix(220, 0),
+			Interval:     5 * time.Second,
+			PeakSamples:  4,
+			TotalSamples: 4,
+			TotalSamplesPerStep: stats.TotalSamplesPerStep{
+				201000: 1,
+				206000: 1,
+				211000: 1,
+				216000: 1,
+			},
+			SamplesRead: 4,
+			SamplesReadPerStep: stats.TotalSamplesPerStep{
+				201000: 1,
+				206000: 1,
+				211000: 1,
+				216000: 1,
+			},
+		},
+		{
+			Query:        "start_timestamp(metricWith1HistogramEvery10Seconds)",
+			Start:        time.Unix(201, 0),
+			End:          time.Unix(220, 0),
+			Interval:     5 * time.Second,
+			PeakSamples:  4,
+			TotalSamples: 4,
+			TotalSamplesPerStep: stats.TotalSamplesPerStep{
+				201000: 1,
+				206000: 1,
+				211000: 1,
+				216000: 1,
+			},
+			SamplesRead: 4,
+			SamplesReadPerStep: stats.TotalSamplesPerStep{
+				201000: 1,
+				206000: 1,
+				211000: 1,
+				216000: 1,
+			},
+		},
+		{
+			// inPlaceFloatUnaryFuncs evaluates in place on the child Matrix without a second Matrix allocation.
+			Query:        "abs(metricWith1SampleEvery10Seconds)",
+			Start:        time.Unix(201, 0),
+			End:          time.Unix(220, 0),
+			Interval:     5 * time.Second,
+			PeakSamples:  4,
+			TotalSamples: 4,
+			TotalSamplesPerStep: stats.TotalSamplesPerStep{
+				201000: 1,
+				206000: 1,
+				211000: 1,
+				216000: 1,
+			},
+			SamplesRead: 4,
+			SamplesReadPerStep: stats.TotalSamplesPerStep{
+				201000: 1,
+				206000: 1,
+				211000: 1,
+				216000: 1,
+			},
+		},
+		{
+			// Dropping histogram samples in inPlaceFloatUnaryFuncs reclaims currentSamples before evaluating RHS.
+			Query:        "abs(metricWith1HistogramEvery10Seconds) or metricWith1SampleEvery10Seconds",
+			Start:        time.Unix(201, 0),
+			End:          time.Unix(220, 0),
+			Interval:     5 * time.Second,
+			PeakSamples:  52,
+			TotalSamples: 56,
+			TotalSamplesPerStep: stats.TotalSamplesPerStep{
+				201000: 14,
+				206000: 14,
+				211000: 14,
+				216000: 14,
+			},
+			SamplesRead: 56,
+			SamplesReadPerStep: stats.TotalSamplesPerStep{
+				201000: 14,
+				206000: 14,
+				211000: 14,
+				216000: 14,
+			},
+		},
+		{
+			// Evaluating abs() on the RHS retains LHS samples in currentSamples reconciliation.
+			Query:        "metricWith1SampleEvery10Seconds + abs(metricWith1SampleEvery10Seconds)",
+			Start:        time.Unix(201, 0),
+			End:          time.Unix(220, 0),
+			Interval:     5 * time.Second,
+			PeakSamples:  14,
+			TotalSamples: 8,
+			TotalSamplesPerStep: stats.TotalSamplesPerStep{
+				201000: 2,
+				206000: 2,
+				211000: 2,
+				216000: 2,
+			},
+			SamplesRead: 8,
+			SamplesReadPerStep: stats.TotalSamplesPerStep{
+				201000: 2,
+				206000: 2,
+				211000: 2,
+				216000: 2,
 			},
 		},
 		{
@@ -2354,6 +2558,31 @@ load 10s
 			Query:      "max_over_time(metricWith1HistogramEvery10Seconds[61s])[20s:5s]",
 			MaxSamples: 91,
 			Start:      time.Unix(201, 0),
+		},
+		{
+			// abs() reconciles currentSamples after absent_over_time synthesizes points.
+			Query:      "abs(absent_over_time(nonexistent[10s]))",
+			MaxSamples: 5,
+			Start:      time.Unix(0, 0),
+			End:        time.Unix(4, 0),
+			Interval:   time.Second,
+		},
+		{
+			// abs() on the RHS retains prior LHS samples when reconciling currentSamples.
+			Query:      "bigmetric or abs(absent_over_time(nonexistent[10s]))",
+			MaxSamples: 33,
+			Start:      time.Unix(0, 0),
+			End:        time.Unix(4, 0),
+			Interval:   time.Second,
+		},
+		{
+			// Dropping smoothed histograms in abs() must not underflow currentSamples
+			// and bypass MaxSamples for subsequent sibling expressions.
+			Query:      "abs(metricWith1HistogramEvery10Seconds smoothed) or bigmetric",
+			MaxSamples: 2002,
+			Start:      time.Unix(0, 0),
+			End:        time.Unix(998, 0),
+			Interval:   2 * time.Second,
 		},
 	}
 
@@ -5301,9 +5530,8 @@ func TestPreprocessExpr(t *testing.T) {
 								Func: parser.MustGetFunction("abs"),
 								Args: parser.Expressions{
 									&parser.VectorSelector{
-										Name:                 "metric",
-										Timestamp:            makeInt64Pointer(10000),
-										SkipHistogramBuckets: true,
+										Name:      "metric",
+										Timestamp: makeInt64Pointer(10000),
 										LabelMatchers: []*labels.Matcher{
 											parser.MustLabelMatcher(labels.MatchEqual, "__name__", "metric"),
 										},
@@ -5420,6 +5648,9 @@ func TestDetectHistogramStatsDecoding(t *testing.T) {
 		// expectSkip is whether the vector selector in the expression is
 		// expected to have SkipHistogramBuckets set after preprocessing.
 		expectSkip bool
+		// expectSkipBySelector overrides expectSkip for the vector
+		// selectors with the given metric names.
+		expectSkipBySelector map[string]bool
 	}{
 		{expr: `metric`, expectSkip: false},
 		{expr: `histogram_count(metric)`, expectSkip: true},
@@ -5427,6 +5658,23 @@ func TestDetectHistogramStatsDecoding(t *testing.T) {
 		{expr: `histogram_avg(metric)`, expectSkip: true},
 		{expr: `histogram_count(rate(metric[1m]))`, expectSkip: true},
 		{expr: `histogram_count(sum(rate(metric[1m])))`, expectSkip: true},
+		{expr: `histogram_avg(sum by (job) (increase(metric[5m] @ 100)))`, expectSkip: true},
+		{expr: `histogram_count(-metric * 2 / 3)`, expectSkip: true},
+		{expr: `histogram_count((metric or other) unless third)`, expectSkip: true},
+		{expr: `histogram_count(label_replace(last_over_time(metric[5m]), "x", "$1", "y", "(.*)"))`, expectSkip: true},
+		{expr: `histogram_count(limitk(1, avg_over_time(metric[5m])))`, expectSkip: true},
+		{expr: `histogram_count(metric and count_over_time(other[5m]))`, expectSkip: true},
+		{expr: `histogram_count(irate(metric[5m]) and delta(other[5m]) unless idelta(third[5m]))`, expectSkip: true},
+		{expr: `histogram_count(sum_over_time(metric[5m]) or first_over_time(other[5m]))`, expectSkip: true},
+		{expr: `histogram_count(metric and present_over_time(other[5m]) unless absent_over_time(third[5m]))`, expectSkip: true},
+		{expr: `histogram_count(metric and ts_of_first_over_time(other[5m]) and ts_of_last_over_time(third[5m]))`, expectSkip: true},
+		{expr: `histogram_count(sort_by_label(label_join(metric, "x", "-", "job"), "x") or sort_by_label_desc(other, "job"))`, expectSkip: true},
+		{expr: `histogram_count(avg(metric) and on() count(other) and on() group(third))`, expectSkip: true},
+		{expr: `histogram_count(limit_ratio(0.5, metric))`, expectSkip: true},
+		{expr: `histogram_count(info(rate(metric[5m])))`, expectSkip: true},
+		{expr: `histogram_avg(info(metric, {env="prod"}))`, expectSkip: true},
+		// Functions not known to be safe need the buckets.
+		{expr: `histogram_count(sort(metric))`, expectSkip: false},
 		{expr: `histogram_quantile(0.9, metric)`, expectSkip: false},
 		{expr: `histogram_fraction(0, 0.5, metric)`, expectSkip: false},
 		// timestamp(), start_timestamp() and absent() do not look at
@@ -5443,15 +5691,38 @@ func TestDetectHistogramStatsDecoding(t *testing.T) {
 		{expr: `timestamp(histogram_stdvar(metric))`, expectSkip: false},
 		// Buckets are needed for counter reset detection inside subqueries.
 		{expr: `histogram_count(last_over_time(metric[5m:1m]))`, expectSkip: false},
+		{expr: `max_over_time(histogram_count(metric)[5m:1m])`, expectSkip: false},
 		// Comparing histograms for (in)equality needs the buckets.
 		{expr: `histogram_count(metric == other)`, expectSkip: false},
+		{expr: `histogram_count(metric != other)`, expectSkip: false},
 		{expr: `timestamp(metric != other)`, expectSkip: false},
 		{expr: `absent(metric == other)`, expectSkip: false},
-		// Other binary operators do not prevent skipping buckets.
-		{expr: `histogram_count(metric + other)`, expectSkip: true},
+		// Adding or subtracting histograms can drop the result on
+		// conflicting counter resets, and the counter reset hints
+		// depend on whether the buckets are decoded.
+		{expr: `histogram_count(metric + other)`, expectSkip: false},
+		{expr: `histogram_count(first_over_time(metric[2m]) - last_over_time(metric[2m]))`, expectSkip: false},
+		{expr: `histogram_count(metric + (other - third))`, expectSkip: false},
 		// Detecting changes and counting distinct values needs the buckets.
 		{expr: `timestamp(changes(metric[5m]))`, expectSkip: false},
 		{expr: `timestamp(count_values("value", metric))`, expectSkip: false},
+		// Some resets of gauge histograms are only visible in the buckets.
+		{expr: `timestamp(resets(metric[5m]) > 0)`, expectSkip: false},
+		{expr: `absent(resets(metric[5m]) > 0)`, expectSkip: false},
+		{expr: `histogram_count(metric and changes(other[5m]) > 0)`, expectSkip: true, expectSkipBySelector: map[string]bool{"other": false}},
+		{expr: `histogram_count(metric and on() count_values("value", other))`, expectSkip: true, expectSkipBySelector: map[string]bool{"other": false}},
+		{expr: `histogram_count(metric) + histogram_quantile(0.9, other)`, expectSkip: true, expectSkipBySelector: map[string]bool{"other": false}},
+		// Trimming changes the buckets.
+		{expr: `histogram_sum(metric </ 5)`, expectSkip: false},
+		// Only floats flow above the histogram statistics functions.
+		{expr: `histogram_count(increase(metric[5m])) == 0`, expectSkip: true},
+		{expr: `histogram_sum(rate(metric[5m])) != 0`, expectSkip: true},
+		{expr: `histogram_count(metric) > 0`, expectSkip: true},
+		{expr: `histogram_count(metric) == histogram_count(other)`, expectSkip: true},
+		{expr: `histogram_count(metric) != histogram_sum(other)`, expectSkip: true},
+		{expr: `count_values("value", histogram_sum(metric))`, expectSkip: true},
+		{expr: `timestamp(metric) == 0`, expectSkip: true},
+		{expr: `histogram_quantile(0.9, histogram_count(metric))`, expectSkip: true},
 	}
 
 	// start_timestamp is an experimental function.
@@ -5471,8 +5742,81 @@ func TestDetectHistogramStatsDecoding(t *testing.T) {
 			})
 			require.NotEmpty(t, selectors)
 			for _, vs := range selectors {
-				require.Equal(t, tc.expectSkip, vs.SkipHistogramBuckets, "error on input '%s'", tc.expr)
+				expectSkip := tc.expectSkip
+				if v, ok := tc.expectSkipBySelector[vs.Name]; ok {
+					expectSkip = v
+				}
+				require.Equal(t, expectSkip, vs.SkipHistogramBuckets, "error on input '%s', selector %s", tc.expr, vs.Name)
 			}
+		})
+	}
+}
+
+// TestSkipHistogramBucketsKeepsResults checks that skipping histogram buckets
+// does not change query results. The histograms of the two series have the
+// same count and sum but different buckets and schemas, and some counter
+// resets are only visible in the buckets. TestDetectHistogramStatsDecoding
+// checks which vector selectors skip the buckets.
+func TestSkipHistogramBucketsKeepsResults(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+load 1m
+  hist{job="a"} {{schema:0 count:4 sum:10 buckets:[1 2 1]}} {{schema:0 count:6 sum:14 buckets:[2 3 1]}} {{schema:0 count:7 sum:15 buckets:[4 1 2]}} {{schema:0 count:9 sum:20 buckets:[5 2 2]}} {{schema:0 count:12 sum:26 buckets:[6 3 3]}}
+  hist{job="b"} {{schema:1 count:4 sum:10 buckets:[1 1 1 1]}} {{schema:1 count:6 sum:14 buckets:[1 2 1 2]}} {{schema:1 count:7 sum:15 buckets:[2 2 1 2]}} {{schema:1 count:9 sum:20 buckets:[3 2 2 2]}} {{schema:1 count:12 sum:26 buckets:[5 1 2 4]}}
+  gauge {{schema:0 count:4 sum:10 buckets:[1 2 1] counter_reset_hint:gauge}} {{schema:0 count:3 sum:5 buckets:[2 0 1] counter_reset_hint:gauge}} {{schema:0 count:6 sum:12 buckets:[1 4 1] counter_reset_hint:gauge}} {{schema:0 count:2 sum:3 buckets:[0 1 1] counter_reset_hint:gauge}} {{schema:0 count:5 sum:9 buckets:[3 1 1] counter_reset_hint:gauge}}
+  target_info{job="a", env="prod"} 1x4
+  target_info{job="b", env="dev"} 1x4
+`)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	engine := promqltest.NewTestEngine(t, false, 0, promqltest.DefaultMaxSamplesPerQuery)
+
+	for _, qs := range []string{
+		`histogram_count(rate(hist[2m]))`,
+		`histogram_sum(increase(hist[3m]))`,
+		`histogram_count(irate(hist[2m]))`,
+		`histogram_avg(delta(gauge[3m]))`,
+		`histogram_count(idelta(gauge[2m]))`,
+		`histogram_count(sum_over_time(hist[2m]))`,
+		`histogram_sum(avg_over_time(hist[3m]))`,
+		`histogram_count(first_over_time(hist[2m]) - last_over_time(hist[2m]))`,
+		`histogram_count(hist and on(job) count_over_time(hist[2m]) unless on(job) absent_over_time(hist[2m]))`,
+		`histogram_count(hist and on(job) present_over_time(hist[2m]) and on(job) ts_of_first_over_time(hist[2m]) and on(job) ts_of_last_over_time(hist[2m]))`,
+		`histogram_count(sort_by_label(label_replace(hist, "x", "$1", "job", "(.*)"), "x"))`,
+		`histogram_sum(sort_by_label_desc(label_join(hist, "x", "-", "job"), "x"))`,
+		`histogram_count(info(rate(hist[2m])))`,
+		`histogram_avg(info(hist, {env="prod"}))`,
+		`histogram_count(sum(rate(hist[2m])))`,
+		`histogram_sum(avg by (job) (hist))`,
+		`histogram_count(hist and on(job) count by (job) (hist) and on(job) group by (job) (hist))`,
+		// Select all series, as the selection is not deterministic otherwise.
+		`histogram_count(limitk(2, hist)) + histogram_count(limit_ratio(1, hist))`,
+		`histogram_avg(hist{job="a"} + ignoring(job) hist{job="b"})`,
+		`histogram_sum(-hist * 2 / 4 - hist)`,
+		`histogram_count(hist{job="a"} or hist{job="b"})`,
+		`timestamp(hist)`,
+		`histogram_count(rate(hist[2m])) != 0`,
+		`count_values("value", histogram_sum(hist))`,
+		`timestamp(resets(gauge[2m]) > 0)`,
+		`histogram_count(hist) + ignoring(le) histogram_quantile(0.5, hist)`,
+	} {
+		t.Run(qs, func(t *testing.T) {
+			exec := func(skipBuckets bool) parser.Value {
+				q, err := engine.NewRangeQuery(t.Context(), storage, nil, qs, time.Unix(0, 0), time.Unix(240, 0), time.Minute)
+				require.NoError(t, err)
+				t.Cleanup(q.Close)
+				parser.Inspect(q.Statement().(*parser.EvalStmt).Expr, func(node parser.Node, _ []parser.Node) error {
+					if vs, ok := node.(*parser.VectorSelector); ok {
+						vs.SkipHistogramBuckets = vs.SkipHistogramBuckets && skipBuckets
+					}
+					return nil
+				})
+				res := q.Exec(t.Context())
+				require.NoError(t, res.Err)
+				require.NotEmpty(t, res.Value.(promql.Matrix))
+				return res.Value
+			}
+			// Compare string representations, as reflection does not
+			// treat NaN as equal to NaN.
+			require.Equal(t, exec(false).String(), exec(true).String())
 		})
 	}
 }
@@ -6668,6 +7012,45 @@ func TestQueryStartTimestampsOverride(t *testing.T) {
 	}
 }
 
+func TestEngine_InfoWithSecondaryStorage(t *testing.T) {
+	// Secondary storage stands in for a remote-read endpoint behind the fanout, which is how cmd/prometheus wires local
+	// and remote storage. info() selects its info series once it has read its first argument, and that Select used to
+	// panic in the fanout's goroutine, crashing the process. Each series' info series is in its own storage.
+	primary := promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="a", job="1"} 1 2 3
+	target_info{instance="a", job="1", node="n1"} 1 1 1
+`)
+	secondary := promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="b", job="1"} 1 2 3
+	target_info{instance="b", job="1", node="n2"} 1 1 1
+`)
+	fanout := storage.NewFanout(promslog.NewNopLogger(), primary, secondary)
+	ng := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples: 1000,
+		Timeout:    10 * time.Second,
+		Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+	})
+
+	q, err := ng.NewInstantQuery(t.Context(), fanout, nil, `info(metric, {node=~".+"})`, time.Unix(120, 0))
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+	res := q.Exec(t.Context())
+	require.NoError(t, res.Err)
+	vec, err := res.Vector()
+	require.NoError(t, err)
+
+	got := make([]string, 0, len(vec))
+	for _, s := range vec {
+		got = append(got, s.Metric.String())
+	}
+	require.ElementsMatch(t, []string{
+		`{__name__="metric", instance="a", job="1", node="n1"}`,
+		`{__name__="metric", instance="b", job="1", node="n2"}`,
+	}, got)
+}
+
 func TestEngine_NativeHistogramsAsClassic(t *testing.T) {
 	const load = `
 load 1m
@@ -6717,6 +7100,57 @@ load 1m
 			require.False(t, ss.Next())
 			require.NoError(t, ss.Err())
 		})
+	}
+}
+
+func TestEngine_NativeHistogramsAsClassicCancellation(t *testing.T) {
+	const load = `
+load 1s
+	%s {{schema:-53 sum:5 count:4 custom_values:[1 2] buckets:[1 2 1]}}x1000
+`
+	primary := promqltest.LoadedStorage(t, fmt.Sprintf(load, "local_seconds"))
+	t.Cleanup(func() { require.NoError(t, primary.Close()) })
+	secondary := promqltest.LoadedStorage(t, fmt.Sprintf(load, "remote_seconds"))
+	t.Cleanup(func() { require.NoError(t, secondary.Close()) })
+	fanout := storage.NewFanout(promslog.NewNopLogger(), primary, secondary)
+
+	for _, name := range []string{"local_seconds", "remote_seconds"} {
+		for _, le := range []string{"", `{le="99"}`} {
+			for _, timeout := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s%s/timeout=%v", name, le, timeout), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						ctx, cancel := context.WithCancel(t.Context())
+						defer cancel()
+						counted := &sampleReadQueryable{Queryable: fanout}
+						counted.onRead = func() {
+							if counted.reads == 3 {
+								if timeout {
+									time.Sleep(2 * time.Second)
+								} else {
+									cancel()
+								}
+							}
+						}
+						engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+							MaxSamples:                      10000,
+							Timeout:                         time.Second,
+							EnableNativeHistogramsAsClassic: true,
+						})
+						q, err := engine.NewInstantQuery(ctx, counted, nil, name+"_bucket"+le+"[20m]", time.Unix(1000, 0))
+						require.NoError(t, err)
+						defer q.Close()
+						res := q.Exec(ctx)
+						require.Nil(t, res.Value)
+						if timeout {
+							require.ErrorIs(t, res.Err, context.DeadlineExceeded)
+						} else {
+							require.ErrorIs(t, res.Err, context.Canceled)
+						}
+						require.Equal(t, 3, counted.reads, "cancelled query must stop converting the history")
+					})
+				})
+			}
+		}
 	}
 }
 
@@ -6792,11 +7226,16 @@ load 10s
 	t.Cleanup(func() { s.Close() })
 	engine := newQueryCostEngine(t)
 	for _, tc := range []struct {
-		query  string
-		reads  int64
-		totals []int64
+		query    string
+		enableST bool
+		reads    int64
+		totals   []int64
 	}{
 		{query: "metric", reads: 8, totals: []int64{2, 2, 2, 2}},
+		{query: "abs(metric)", reads: 8, totals: []int64{2, 2, 2, 2}},
+		{query: "timestamp(metric)", reads: 8, totals: []int64{2, 2, 2, 2}},
+		{query: "start_timestamp(metric)", reads: 8, totals: []int64{2, 2, 2, 2}},
+		{query: "start_timestamp(metric)", enableST: true, reads: 8, totals: []int64{2, 2, 2, 2}},
 		{query: "rate(metric[20s])", reads: 16, totals: []int64{4, 4, 4, 4}},
 		{query: "metric + metric @ 100", reads: 10, totals: []int64{4, 4, 4, 4}},
 		// All child reads count against the budget, but totals include only consumed windows.
@@ -6816,13 +7255,31 @@ load 10s
 		{query: "quantile_over_time(time() / 1000, metric[20s:10s] @ end())", reads: 4, totals: []int64{4, 4, 4, 4}},
 	} {
 		for _, perStep := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/perStep=%t", tc.query, perStep), func(t *testing.T) {
+			name := fmt.Sprintf("%s/perStep=%t", tc.query, perStep)
+			if tc.enableST {
+				name += "/enableST=true"
+			}
+			t.Run(name, func(t *testing.T) {
 				engine.SetQueryLimits(0, uint64(tc.reads), 0)
-				opts := promql.NewPrometheusQueryOpts(perStep, 0, nil)
+				var useST *bool
+				if tc.enableST {
+					v := true
+					useST = &v
+				}
+				opts := promql.NewPrometheusQueryOpts(perStep, 0, useST)
 				q, err := engine.NewRangeQuery(context.Background(), s, opts, tc.query, time.Unix(100, 0), time.Unix(200, 0), 30*time.Second)
 				require.NoError(t, err)
 				defer q.Close()
-				require.NoError(t, q.Exec(context.Background()).Err)
+				res := q.Exec(context.Background())
+				require.NoError(t, res.Err)
+				if tc.enableST {
+					mat, err := res.Matrix()
+					require.NoError(t, err)
+					require.Len(t, mat, 2)
+					for _, series := range mat {
+						require.Len(t, series.Floats, 4)
+					}
+				}
 				st := q.Stats().Samples
 				series := int64(2)
 				if tc.query == "metric + metric @ 100" {

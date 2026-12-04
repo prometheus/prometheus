@@ -103,7 +103,11 @@ func (q *blockBaseQuerier) SearchLabelNames(ctx context.Context, hints *storage.
 		return storage.ErrSearchResultSet(err)
 	}
 
-	return storage.NewSearchResultSetFromSlice(storage.ApplySearchHints(names, hints), nil)
+	results, err := storage.ApplySearchHints(ctx, names, hints)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
 // SearchLabelValues implements storage.Searcher.
@@ -115,19 +119,29 @@ func (q *blockBaseQuerier) SearchLabelValues(ctx context.Context, name string, h
 	// Limit pushdown is only correct when natural (ascending) index order
 	// is preserved all the way to the output and no filtering discards
 	// values ahead of the limit. LimitSmallest is also set to true to ensure
-	// we obtain the smallest N results not just N results.
+	// we obtain the smallest N results not just N results. StartAfter keeps
+	// the limit counting from the resume point.
 	labelHints := &storage.LabelHints{}
-	if hints.OrderBy == storage.OrderByValueAsc && hints.Filter == nil {
-		labelHints.Limit = hints.Limit
-		labelHints.LimitSmallest = true
+	if hints.OrderBy == storage.OrderByValueAsc {
+		labelHints.StartAfter = hints.ResumeAfter
+		if hints.Filter == nil {
+			labelHints.Limit = hints.Limit
+			labelHints.LimitSmallest = true
+		}
+	}
+	if hints.Filter != nil {
+		filter := hints.Filter
+		labelHints.ValueFilter = func(v string) bool {
+			accepted, _ := filter.Accept(v)
+			return accepted
+		}
 	}
 
 	var (
 		values []string
 		err    error
 	)
-	// ApplySearchHints needs the values ascending by value.
-	// OrderByScore relies on the score calculated by the filter.
+	// ApplySearchHints needs ascending values except for score ordering with a filter.
 	if hints.OrderBy == storage.OrderByScoreDesc && hints.Filter != nil {
 		values, err = q.index.LabelValues(ctx, name, labelHints, matchers...)
 	} else {
@@ -137,7 +151,11 @@ func (q *blockBaseQuerier) SearchLabelValues(ctx context.Context, name string, h
 		return storage.ErrSearchResultSet(err)
 	}
 
-	return storage.NewSearchResultSetFromSlice(storage.ApplySearchHints(values, hints), nil)
+	results, err := storage.ApplySearchHints(ctx, values, hints)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
 func (q *blockBaseQuerier) Close() error {
@@ -203,10 +221,10 @@ func selectSeriesSet(ctx context.Context, sortSeries bool, hints *storage.Select
 		return storage.ErrSeriesSet(err)
 	}
 	if sharded {
-		p = index.ShardedPostings(p, hints.ShardIndex, hints.ShardCount)
+		p = index.ShardedPostings(ctx, p, hints.ShardIndex, hints.ShardCount)
 	}
 	if sortSeries {
-		p = index.SortedPostings(p)
+		p = index.SortedPostings(ctx, p)
 	}
 
 	if hints != nil {
@@ -263,10 +281,10 @@ func selectChunkSeriesSet(ctx context.Context, sortSeries bool, hints *storage.S
 		return storage.ErrChunkSeriesSet(err)
 	}
 	if sharded {
-		p = index.ShardedPostings(p, hints.ShardIndex, hints.ShardCount)
+		p = index.ShardedPostings(ctx, p, hints.ShardIndex, hints.ShardCount)
 	}
 	if sortSeries {
-		p = index.SortedPostings(p)
+		p = index.SortedPostings(ctx, p)
 	}
 	return NewBlockChunkSeriesSet(blockID, index, chunks, tombstones, p, mint, maxt, disableTrimming)
 }
@@ -472,10 +490,29 @@ func inversePostingsForMatcher(ctx context.Context, ix IndexReader, m *labels.Ma
 }
 
 func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	// Limit is applied at the end, after filtering.
-	allValues, err := r.LabelValues(ctx, name, nil)
+	// Limit is applied at the end, after filtering. StartAfter is also passed
+	// to the reader, so that values before it need no postings lookup.
+	var (
+		readHints  *storage.LabelHints
+		startAfter string
+	)
+	if hints != nil && hints.StartAfter != "" {
+		startAfter = hints.StartAfter
+		readHints = &storage.LabelHints{StartAfter: startAfter}
+		// The values are past startAfter after the drop below, so the
+		// limit does not have to filter and copy them again.
+		limitHints := *hints
+		limitHints.StartAfter = ""
+		hints = &limitHints
+	}
+	allValues, err := r.LabelValues(ctx, name, readHints)
 	if err != nil {
 		return nil, fmt.Errorf("fetching values of label %s: %w", name, err)
+	}
+	if startAfter != "" {
+		// readHints has no Limit, so the reader can ignore StartAfter. The
+		// early stop below then needs the values before it gone.
+		allValues = slices.DeleteFunc(allValues, func(v string) bool { return v <= startAfter })
 	}
 
 	// If we have a matcher for the label name, we can filter out values that don't match
@@ -512,6 +549,22 @@ func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hi
 	if !hasMatchersForOtherLabels {
 		allValues, _ = hints.ApplyLimit(allValues)
 		return allValues, nil
+	}
+
+	if hints != nil && hints.ValueFilter != nil {
+		filteredValues := allValues[:0]
+		for i, v := range allValues {
+			if (i+1)%checkContextEveryNIterations == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if hints.ValueFilter(v) {
+				filteredValues = append(filteredValues, v)
+			}
+		}
+		allValues = filteredValues
+		if len(allValues) == 0 {
+			return nil, nil
+		}
 	}
 
 	p, err := PostingsForMatchers(ctx, r, matchers...)

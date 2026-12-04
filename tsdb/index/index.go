@@ -71,6 +71,14 @@ func (s indexWriterSeriesSlice) Less(i, j int) bool {
 	return labels.Compare(s[i].labels, s[j].labels) < 0
 }
 
+type indexWriterState uint8
+
+const (
+	writerStateOpen indexWriterState = iota
+	writerStateCommitted
+	writerStateAborted
+)
+
 type indexWriterStage uint8
 
 const (
@@ -139,6 +147,7 @@ type Writer struct {
 
 	toc           TOC
 	stage         indexWriterStage
+	state         indexWriterState
 	postingsStart uint64 // Due to padding, can differ from TOC entry.
 
 	// Reusable memory.
@@ -226,15 +235,15 @@ func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncode
 	// Temporary file for postings.
 	fP, err := NewFileWriter(fn + "_tmp_p")
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, closeAndRemoveFileWriters(f))
 	}
 	// Temporary file for posting offset table.
 	fPO, err := NewFileWriter(fn + "_tmp_po")
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, closeAndRemoveFileWriters(f, fP))
 	}
 	if err := df.Sync(); err != nil {
-		return nil, fmt.Errorf("sync dir: %w", err)
+		return nil, errors.Join(fmt.Errorf("sync dir: %w", err), closeAndRemoveFileWriters(f, fP, fPO))
 	}
 
 	iw := &Writer{
@@ -254,7 +263,7 @@ func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncode
 		postingsEncoder: encoder,
 	}
 	if err := iw.writeMeta(); err != nil {
-		return nil, err
+		return nil, errors.Join(err, iw.Abort())
 	}
 	return iw, nil
 }
@@ -302,6 +311,9 @@ func (fw *FileWriter) Pos() uint64 {
 }
 
 func (fw *FileWriter) Write(bufs ...[]byte) error {
+	if fw.f == nil {
+		return os.ErrClosed
+	}
 	for _, b := range bufs {
 		n, err := fw.fbuf.Write(b)
 		fw.pos += uint64(n)
@@ -320,6 +332,9 @@ func (fw *FileWriter) Write(bufs ...[]byte) error {
 }
 
 func (fw *FileWriter) Flush() error {
+	if fw.f == nil {
+		return os.ErrClosed
+	}
 	return fw.fbuf.Flush()
 }
 
@@ -333,6 +348,9 @@ func (fw *FileWriter) WriteAt(buf []byte, pos uint64) error {
 
 // AddPadding adds zero byte padding until the file size is a multiple size.
 func (fw *FileWriter) AddPadding(size int) error {
+	if fw.f == nil {
+		return os.ErrClosed
+	}
 	p := fw.pos % uint64(size)
 	if p == 0 {
 		return nil
@@ -346,13 +364,46 @@ func (fw *FileWriter) AddPadding(size int) error {
 }
 
 func (fw *FileWriter) Close() error {
-	if err := fw.Flush(); err != nil {
-		return err
+	if fw.f == nil {
+		return nil
 	}
-	if err := fw.f.Sync(); err != nil {
-		return err
+	flushErr := fw.Flush()
+	var syncErr error
+	if flushErr == nil {
+		syncErr = fw.f.Sync()
 	}
-	return fw.f.Close()
+	closeErr := fw.f.Close()
+	fw.f = nil
+	return errors.Join(flushErr, syncErr, closeErr)
+}
+
+func (fw *FileWriter) closeNoSync() error {
+	if fw.f == nil {
+		return nil
+	}
+	err := fw.f.Close()
+	fw.f = nil
+	return err
+}
+
+func closeAndRemoveFileWriters(files ...*FileWriter) error {
+	var errs []error
+	// Close all handles before removing files (required on Windows).
+	for _, fw := range files {
+		if fw == nil {
+			continue
+		}
+		errs = append(errs, fw.closeNoSync())
+	}
+	for _, fw := range files {
+		if fw == nil {
+			continue
+		}
+		if err := fw.Remove(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (fw *FileWriter) Remove() error {
@@ -362,6 +413,13 @@ func (fw *FileWriter) Remove() error {
 // ensureStage handles transitions between write stages and ensures that IndexWriter
 // methods are called in an order valid for the implementation.
 func (w *Writer) ensureStage(s indexWriterStage) error {
+	switch w.state {
+	case writerStateAborted:
+		return errors.New("index writer aborted")
+	case writerStateCommitted:
+		return errors.New("index writer closed")
+	}
+
 	select {
 	case <-w.ctx.Done():
 		return w.ctx.Err()
@@ -910,29 +968,74 @@ func (w *Writer) writePostings() error {
 	return nil
 }
 
-func (w *Writer) Close() error {
-	// Even if this fails, we need to close all the files.
-	ensureErr := w.ensureStage(idxStageDone)
-
-	if w.symbolFile != nil {
-		if err := w.symbolFile.Close(); err != nil {
-			return err
-		}
+// Abort releases all open mappings and files without finalizing, flushing, or
+// syncing the index, and removes the partial index and temporary files.
+// Abort is a no-op if Close or Abort has already been called.
+func (w *Writer) Abort() error {
+	if w.state != writerStateOpen {
+		return nil
 	}
+	w.state = writerStateAborted
+
+	var symbolErr error
+	if w.symbolFile != nil {
+		symbolErr = w.symbolFile.Close()
+		w.symbolFile = nil
+		w.symbols = nil
+	}
+	fP, fPO, f := w.fP, w.fPO, w.f
+	w.fP, w.fPO, w.f = nil, nil, nil
+	return errors.Join(symbolErr, closeAndRemoveFileWriters(fP, fPO, f))
+}
+
+// Close finalizes the index, flushes and syncs all pending data, and closes
+// the underlying files. If finalization fails, Close aborts the writer and
+// removes partial and temporary files.
+func (w *Writer) Close() error {
+	switch w.state {
+	case writerStateCommitted:
+		return nil
+	case writerStateAborted:
+		return errors.New("index writer aborted")
+	}
+
+	if ensureErr := w.ensureStage(idxStageDone); ensureErr != nil {
+		return errors.Join(ensureErr, w.Abort())
+	}
+
+	var symbolErr error
+	if w.symbolFile != nil {
+		symbolErr = w.symbolFile.Close()
+		w.symbolFile = nil
+		w.symbols = nil
+	}
+	var fPErr, fPOErr, fErr error
 	if w.fP != nil {
-		if err := w.fP.Close(); err != nil {
-			return err
-		}
+		fPErr = w.fP.Close()
+		w.fP = nil
 	}
 	if w.fPO != nil {
-		if err := w.fPO.Close(); err != nil {
-			return err
+		fPOErr = w.fPO.Close()
+		w.fPO = nil
+	}
+	f := w.f
+	w.f = nil
+	if f != nil {
+		fErr = f.Close()
+	}
+
+	closeErr := errors.Join(symbolErr, fPErr, fPOErr, fErr)
+	if closeErr != nil {
+		w.state = writerStateAborted
+		if f != nil {
+			if rmErr := f.Remove(); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				closeErr = errors.Join(closeErr, rmErr)
+			}
 		}
+		return closeErr
 	}
-	if err := w.f.Close(); err != nil {
-		return err
-	}
-	return ensureErr
+	w.state = writerStateCommitted
+	return nil
 }
 
 // StringIter iterates over a sorted list of strings.
@@ -1380,6 +1483,10 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 			if earlyLimit && len(values) >= hints.Limit {
 				break
 			}
+			// Without an early stop, ApplyLimit below drops these values.
+			if earlyLimit && hints.StartAfter != "" && k <= hints.StartAfter {
+				continue
+			}
 			values = append(values, k)
 		}
 		if !earlyLimit {
@@ -1395,19 +1502,49 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 		return nil, nil
 	}
 
-	valuesLength := len(e) * symbolFactor
+	startAfter := ""
+	if hints != nil {
+		startAfter = hints.StartAfter
+	}
+	start := 0
+	if startAfter != "" {
+		// e is ascending and ends with the last value, so the traversal can
+		// begin at the last sampled entry that is not greater than startAfter.
+		start = sort.Search(len(e), func(i int) bool { return e[i].value > startAfter })
+		if start == len(e) {
+			return nil, nil
+		}
+		if start > 0 {
+			start--
+		}
+	}
+
+	valuesLength := (len(e) - start) * symbolFactor
 	if hints != nil && hints.Limit > 0 && valuesLength > hints.Limit {
 		valuesLength = hints.Limit
 	}
 	values := make([]string, 0, valuesLength)
 	lastVal := e[len(e)-1].value
-	err := r.traversePostingOffsets(ctx, e[0].off, func(val string, _ uint64) (bool, error) {
+	collect := func(val string, _ uint64) (bool, error) {
 		if hints != nil && hints.Limit > 0 && len(values) >= hints.Limit {
 			return false, nil
 		}
 		values = append(values, val)
 		return val != lastVal, nil
-	})
+	}
+	// The skip runs in its own callback, so a read without startAfter does
+	// not pay for the comparison on every value.
+	cb := collect
+	if startAfter != "" {
+		cb = func(val string, off uint64) (bool, error) {
+			if val <= startAfter {
+				// lastVal is greater than startAfter, so the traversal goes on.
+				return true, nil
+			}
+			return collect(val, off)
+		}
+	}
+	err := r.traversePostingOffsets(ctx, e[start].off, cb)
 	return values, err
 }
 
@@ -1682,18 +1819,21 @@ func (r *Reader) postingsForLabelMatchingV1(ctx context.Context, name string, ma
 
 // SortedPostings returns the given postings list reordered so that the backing series
 // are sorted.
-func (*Reader) SortedPostings(p Postings) Postings {
+func (*Reader) SortedPostings(_ context.Context, p Postings) Postings {
 	return p
 }
 
 // ShardedPostings returns a postings list filtered by the provided shardIndex out of shardCount.
-func (r *Reader) ShardedPostings(p Postings, shardIndex, shardCount uint64) Postings {
+func (r *Reader) ShardedPostings(ctx context.Context, p Postings, shardIndex, shardCount uint64) Postings {
 	var (
 		out     = make([]storage.SeriesRef, 0, 128)
 		bufLbls = labels.ScratchBuilder{}
 	)
 
-	for p.Next() {
+	for i := 0; p.Next(); i++ {
+		if i%checkContextEveryNIterations == 0 && ctx.Err() != nil {
+			return ErrPostings(ctx.Err())
+		}
 		id := p.At()
 
 		// Get the series labels (no chunks).

@@ -53,7 +53,6 @@ export const decodePanelOptionsFromURLParams = (query: string): Panel[] => {
           panel.visualizer.activeTab = "explain";
           break;
         default:
-          console.log("Unknown tab", value);
       }
     });
     decodeSetting("display_mode", (value) => {
@@ -115,7 +114,6 @@ export const decodePanelOptionsFromURLParams = (query: string): Panel[] => {
           });
           break;
         default:
-          console.log("Unknown resolution type", value);
       }
     });
     decodeSetting("moment_input", (value) => {

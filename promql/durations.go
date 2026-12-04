@@ -82,7 +82,7 @@ func (v *durationVisitor) Visit(node parser.Node, _ []parser.Node) (parser.Visit
 
 // calculateDuration returns the float value of a duration expression as
 // time.Duration or an error if the duration is invalid.
-func (v *durationVisitor) calculateDuration(expr parser.Expr, allowedNegative bool) (time.Duration, error) {
+func (v *durationVisitor) calculateDuration(expr parser.Expr, allowZeroOrNegative bool) (time.Duration, error) {
 	duration, err := v.evaluateDurationExpr(expr)
 	if err != nil {
 		return 0, err
@@ -94,7 +94,7 @@ func (v *durationVisitor) calculateDuration(expr parser.Expr, allowedNegative bo
 	if math.IsNaN(duration) || math.IsInf(duration, 0) {
 		return 0, fmt.Errorf("%d:%d: duration is NaN or infinite", expr.PositionRange().Start, expr.PositionRange().End)
 	}
-	if duration <= 0 && !allowedNegative {
+	if duration <= 0 && !allowZeroOrNegative {
 		return 0, fmt.Errorf("%d:%d: duration must be greater than 0", expr.PositionRange().Start, expr.PositionRange().End)
 	}
 	// Duration expressions are carried as float64 seconds, and a value such
@@ -109,7 +109,14 @@ func (v *durationVisitor) calculateDuration(expr parser.Expr, allowedNegative bo
 	if milliseconds > float64(math.MaxInt64/int64(time.Millisecond)) || milliseconds < -float64(math.MaxInt64/int64(time.Millisecond)) {
 		return 0, fmt.Errorf("%d:%d: duration is out of range", expr.PositionRange().Start, expr.PositionRange().End)
 	}
-	return time.Duration(milliseconds) * time.Millisecond, nil
+	result := time.Duration(milliseconds) * time.Millisecond
+	// A positive expression can round down to zero milliseconds. For ranges and
+	// explicit subquery steps that is equivalent to the rejected literal 0s, so
+	// reject it after the conversion as well. Offsets may legitimately be zero.
+	if result <= 0 && !allowZeroOrNegative {
+		return 0, fmt.Errorf("%d:%d: duration must be greater than 0", expr.PositionRange().Start, expr.PositionRange().End)
+	}
+	return result, nil
 }
 
 // evaluateDurationExpr recursively evaluates a duration expression to a float64 value.
@@ -141,9 +148,17 @@ func (v *durationVisitor) evaluateDurationExpr(expr parser.Expr) (float64, error
 		case parser.RANGE:
 			return float64(v.queryRange.Seconds()), nil
 		case parser.MIN_OF:
-			return math.Min(lhs, rhs), nil
+			// Match the min aggregator: NaN is only returned if both values are NaN.
+			if lhs > rhs || math.IsNaN(lhs) {
+				lhs = rhs
+			}
+			return lhs, nil
 		case parser.MAX_OF:
-			return math.Max(lhs, rhs), nil
+			// Match the max aggregator: NaN is only returned if both values are NaN.
+			if lhs < rhs || math.IsNaN(lhs) {
+				lhs = rhs
+			}
+			return lhs, nil
 		case parser.ADD:
 			if n.LHS == nil {
 				// Unary positive duration expression.
