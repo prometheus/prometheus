@@ -360,35 +360,59 @@ func (it *xorIterator) Next() ValueType {
 		// dod != 0: fall through to the normal path below.
 	}
 
-	var d byte
-	// read delta-of-delta
-	for range 4 {
-		d <<= 1
-		bit, err := it.br.readBitFast()
-		if err != nil {
-			bit, err = it.br.readBit()
-		}
-		if err != nil {
-			it.err = err
-			return ValNone
-		}
-		if bit == zero {
-			break
-		}
-		d |= 1
-	}
 	var sz uint8
 	var dod int64
-	switch d {
-	case 0b0:
-		// dod == 0
-	case 0b10:
-		sz = 14
-	case 0b110:
-		sz = 17
-	case 0b1110:
-		sz = 20
-	case 0b1111:
+	// read delta-of-delta
+	if it.br.valid >= 4 {
+		// Read the prefix with one look at the buffer. The fast path above
+		// returns when the first bit is 0, so top4 is at least 0b1000 here.
+		top4 := uint8(it.br.buffer>>(it.br.valid-4)) & 0xf
+		switch {
+		case top4 < 0b1100:
+			sz = 14
+			it.br.valid -= 2
+		case top4 < 0b1110:
+			sz = 17
+			it.br.valid -= 3
+		case top4 == 0b1110:
+			sz = 20
+			it.br.valid -= 4
+		default:
+			sz = 64
+			it.br.valid -= 4
+		}
+	} else {
+		var d byte
+		for range 4 {
+			d <<= 1
+			bit, err := it.br.readBitFast()
+			if err != nil {
+				bit, err = it.br.readBit()
+			}
+			if err != nil {
+				it.err = err
+				return ValNone
+			}
+			if bit == zero {
+				break
+			}
+			d |= 1
+		}
+		switch d {
+		case 0b0:
+			// dod == 0
+		case 0b10:
+			sz = 14
+		case 0b110:
+			sz = 17
+		case 0b1110:
+			sz = 20
+		case 0b1111:
+			sz = 64
+		}
+	}
+
+	if sz == 64 {
 		// Do not use fast because it's very unlikely it will succeed.
 		bits, err := it.br.readBits(64)
 		if err != nil {
@@ -397,9 +421,7 @@ func (it *xorIterator) Next() ValueType {
 		}
 
 		dod = int64(bits)
-	}
-
-	if sz != 0 {
+	} else if sz != 0 {
 		bits, err := it.br.readBitsFast(sz)
 		if err != nil {
 			bits, err = it.br.readBits(sz)
