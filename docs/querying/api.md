@@ -869,7 +869,8 @@ Common URL query parameters:
 - `batch_size=<number>`: Preferred number of results per NDJSON batch.
   Optional. Default is 100. Clamped to 1000 and the effective result limit.
 - `cursor=<string>`: The `next_cursor` of the previous page. Optional. It must
-  be the only parameter.
+  not be combined with any other search parameter, including `label`. Unknown
+  parameters are ignored.
 
 The `start` and `end` parameters narrow results to the selected time window.
 Results may include values from series active slightly outside that window,
