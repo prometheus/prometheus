@@ -2515,6 +2515,12 @@ func TestSearchCursorPagination(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown parameter is ignored", func(t *testing.T) {
+		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
+		got, _ := searchPage(t, api, "/search/label_names", url.Values{"cursor": {trailer.NextCursor}, "requestId": {"Q100"}})
+		require.Equal(t, []string{"instance"}, got)
+	})
+
 	t.Run("POST form", func(t *testing.T) {
 		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
 		r := route.New()
@@ -2574,6 +2580,7 @@ func TestSearchCursorRejected(t *testing.T) {
 		wantErr string
 	}{
 		{"other parameter", "/search/label_values", url.Values{"cursor": {trailer.NextCursor}, "limit": {"5"}}, "cursor and other search parameters are mutually exclusive"},
+		{"other parameter with empty value", "/search/label_values", url.Values{"cursor": {trailer.NextCursor}, "match[]": {""}}, "cursor and other search parameters are mutually exclusive"},
 		{"cursor twice", "/search/label_values", url.Values{"cursor": {trailer.NextCursor, trailer.NextCursor}}, "cursor must be given once"},
 		{"empty cursor", "/search/label_values", url.Values{"cursor": {""}}, "invalid cursor"},
 		{"too long", "/search/label_values", url.Values{"cursor": {strings.Repeat("A", maxSearchCursorBytes+1)}}, "exceeds maximum of 16384 bytes"},

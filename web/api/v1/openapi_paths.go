@@ -290,7 +290,7 @@ func commonSearchParams() []*v3.Parameter {
 		queryParamWithExample("sort_by", "Sort mode. Supported values are alpha and score.", false, enumStringSchema("alpha", "score"), nil),
 		queryParamWithExample("sort_dir", "Sort direction. Only valid with sort_by=alpha. Supported values are asc and dsc.", false, enumStringSchema("asc", "dsc"), nil),
 		queryParamWithExample("include_score", "Include the relevance score in each result.", false, booleanSchema(), []example{{"example", true}}),
-		queryParamWithExample("cursor", "The next_cursor from the trailer of the previous page. It must be the only parameter, and it is only valid for the search that returned it.", false, stringSchema(), nil),
+		queryParamWithExample("cursor", "The next_cursor from the trailer of the previous page. It must not be combined with other search parameters, and it is only valid for the search that returned it.", false, stringSchema(), nil),
 	}
 }
 

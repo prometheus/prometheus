@@ -32,9 +32,10 @@ package v1
 //     trailer for forward compatibility.
 //
 // Pagination: when "has_more" is true, the trailer carries a "next_cursor".
-// The client sends it back as the only "cursor" parameter to get the next
-// page. The cursor holds every parameter of the search that produced it, so it
-// is only valid for that search. It is unsigned: the server parses every field
+// The client sends it back as the "cursor" parameter, without the other search
+// parameters, to get the next page. Like the other endpoints, the search
+// endpoints ignore unknown parameters. The cursor holds every parameter of the
+// search that produced it, so it is only valid for that search. It is unsigned: the server parses every field
 // again with the same validation as a fresh request. For sort_by=score, the
 // cursor also holds the score of the last result. The trailer carries a
 // warning instead of a cursor when the cursor would exceed
@@ -100,6 +101,28 @@ const searchCursorVersion = 1
 // limit of net/http, so a GET request to the Prometheus server can carry the
 // cursor.
 const maxSearchCursorBytes = 16 << 10
+
+// searchRequestParams lists every parameter that the search endpoints read. A
+// cursor stands for all of them, so a cursor request must not carry any of
+// them. Like the other endpoints, a cursor request ignores any other
+// parameter.
+var searchRequestParams = []string{
+	"start",
+	"end",
+	"match[]",
+	"search[]",
+	"search_expr",
+	"fuzz_threshold",
+	"fuzz_alg",
+	"case_sensitive",
+	"sort_by",
+	"sort_dir",
+	"include_score",
+	"include_metadata",
+	"limit",
+	"batch_size",
+	"label",
+}
 
 var (
 	errSearchCursorTooLarge   = fmt.Errorf("next_cursor omitted: the cursor for this search exceeds %d bytes; narrow match[], search[] or search_expr to paginate", maxSearchCursorBytes)
@@ -398,10 +421,12 @@ type searchCursor struct {
 // decodeSearchCursor decodes the cursor parameter of form and checks the
 // fields that the request parser does not see. The cursor is unsigned, so the
 // caller must also parse formValues with the same validation as a fresh
-// request.
+// request. Parameters that are not in searchRequestParams are ignored.
 func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error) {
-	if len(form) != 1 {
-		return nil, errors.New("cursor and other search parameters are mutually exclusive")
+	for _, name := range searchRequestParams {
+		if _, ok := form[name]; ok {
+			return nil, errors.New("cursor and other search parameters are mutually exclusive")
+		}
 	}
 	values := form["cursor"]
 	if len(values) != 1 {
