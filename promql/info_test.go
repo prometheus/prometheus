@@ -1,0 +1,1051 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package promql_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	config_util "github.com/prometheus/common/config"
+	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
+	"github.com/stretchr/testify/require"
+
+	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/promql/promqltest"
+	"github.com/prometheus/prometheus/storage"
+	promremote "github.com/prometheus/prometheus/storage/remote"
+	"github.com/prometheus/prometheus/util/annotations"
+)
+
+// The tests of info's narrowing of its first argument compare a query's run with narrowing to its run with the cap set
+// to 0, which turns narrowing off, as info ran before it.
+
+// infoPushdownTestMaxSeries is the cap of the runs with narrowing but those setting their own, above the info series
+// their lookups match, so that the tests don't depend on the default.
+const infoPushdownTestMaxSeries = 10
+
+// infoPushdownTestLoad has targets a and c with node="X", and b with node="Y". Target d has node="X" only in its first
+// minutes, so that a lookup over too narrow or shifted a range misses it, dropping d where the query reaches back.
+const infoPushdownTestLoad = `
+load 1m
+	metric{instance="a", job="1"} 0+1x10
+	metric{instance="b", job="1"} 0+1x10
+	metric{instance="c", job="2"} 0+1x10
+	metric{instance="d", job="2"} 0+1x10
+	build_info{instance="a", job="1", version="1"} 1x10
+	target_info{instance="a", job="1", node="X"} 1x10
+	target_info{instance="b", job="1", node="Y"} 1x10
+	target_info{instance="c", job="2", node="X"} 1x10
+	target_info{instance="d", job="2", node="X"} 1x2
+	target_info{instance="d", job="2", node="Y"} _x3 1x7
+`
+
+func newInfoPushdownTestEngine(t *testing.T, delayedNameRemoval bool) *promql.Engine {
+	return promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples:               promqltest.DefaultMaxSamplesPerQuery,
+		Timeout:                  10 * time.Second,
+		NoStepSubqueryIntervalFn: func(int64) int64 { return time.Minute.Milliseconds() },
+		EnableAtModifier:         true,
+		EnableNegativeOffset:     true,
+		EnableDelayedNameRemoval: delayedNameRemoval,
+		Parser:                   parser.NewParser(promqltest.TestParserOpts),
+	})
+}
+
+// infoQuery is a query run as an instant query at start if step is 0, otherwise as a range query.
+type infoQuery struct {
+	expr       string
+	start, end time.Time
+	step       time.Duration
+}
+
+func instantInfoQuery(expr string, ts time.Duration) infoQuery {
+	return infoQuery{expr: expr, start: time.Unix(0, 0).Add(ts)}
+}
+
+func rangeInfoQuery(expr string, start, end, step time.Duration) infoQuery {
+	return infoQuery{expr: expr, start: time.Unix(0, 0).Add(start), end: time.Unix(0, 0).Add(end), step: step}
+}
+
+// execInfoQuery runs q with the cap set to maxSeries.
+func execInfoQuery(t *testing.T, engine *promql.Engine, queryable storage.Queryable, q infoQuery, maxSeries int) *promql.Result {
+	t.Helper()
+	defer promql.SetInfoPushdownMaxSeries(maxSeries)()
+	var (
+		qry promql.Query
+		err error
+	)
+	if q.step == 0 {
+		qry, err = engine.NewInstantQuery(t.Context(), queryable, nil, q.expr, q.start)
+	} else {
+		qry, err = engine.NewRangeQuery(t.Context(), queryable, nil, q.expr, q.start, q.end, q.step)
+	}
+	require.NoError(t, err)
+	t.Cleanup(qry.Close)
+	return qry.Exec(t.Context())
+}
+
+// requireSameInfoResult requires got to have want's value, or fail with its error.
+func requireSameInfoResult(t *testing.T, want, got *promql.Result) {
+	t.Helper()
+	if want.Err != nil {
+		require.EqualError(t, got.Err, want.Err.Error())
+		return
+	}
+	require.NoError(t, got.Err)
+	require.Equal(t, sortedInfoResult(want), sortedInfoResult(got))
+}
+
+// sortedInfoResult returns res's value as a string, its series sorted by labels, as info returns them in no order.
+func sortedInfoResult(res *promql.Result) string {
+	switch v := res.Value.(type) {
+	case promql.Vector:
+		v = slices.Clone(v)
+		slices.SortFunc(v, func(a, b promql.Sample) int { return labels.Compare(a.Metric, b.Metric) })
+		return v.String()
+	case promql.Matrix:
+		v = slices.Clone(v)
+		slices.SortFunc(v, func(a, b promql.Series) int { return labels.Compare(a.Metric, b.Metric) })
+		return v.String()
+	}
+	return res.Value.String()
+}
+
+func resultWarnings(res *promql.Result) []string {
+	warnings, _ := res.Warnings.AsStrings("", 0, 0)
+	return warnings
+}
+
+// recordedSelect is a Select made through a selectRecorder.
+type recordedSelect struct {
+	matchers []string // Sorted, as the lookup's data matchers come from a map.
+	hints    storage.SelectHints
+}
+
+func (s recordedSelect) has(matcher string) bool {
+	return slices.Contains(s.matchers, matcher)
+}
+
+// isLookup reports whether s is info's lookup of the info series, the only select naming its match-alls.
+func (s recordedSelect) isLookup() bool {
+	return s.has(`instance=~".*"`) && s.has(`job=~".*"`)
+}
+
+func (s recordedSelect) String() string {
+	return "{" + strings.Join(s.matchers, ", ") + "}"
+}
+
+func selectsOf(selects []recordedSelect, name string) []recordedSelect {
+	var of []recordedSelect
+	for _, s := range selects {
+		if s.has(`__name__="` + name + `"`) {
+			of = append(of, s)
+		}
+	}
+	return of
+}
+
+// selectRecorder records the Selects made through its queriers, and lets a test replace the series set one returns.
+type selectRecorder struct {
+	storage.Queryable
+	selects []recordedSelect
+	// replace, if set, returns the series set to return for sel, made under ctx, given set, the queryable's.
+	replace func(ctx context.Context, sel recordedSelect, set storage.SeriesSet) storage.SeriesSet
+}
+
+// take returns the selects recorded since the last take.
+func (r *selectRecorder) take() []recordedSelect {
+	selects := r.selects
+	r.selects = nil
+	return selects
+}
+
+func (r *selectRecorder) Querier(mint, maxt int64) (storage.Querier, error) {
+	querier, err := r.Queryable.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return &recordingQuerier{Querier: querier, r: r}, nil
+}
+
+type recordingQuerier struct {
+	storage.Querier
+	r *selectRecorder
+}
+
+func (q *recordingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	sel := recordedSelect{}
+	for _, m := range matchers {
+		sel.matchers = append(sel.matchers, m.String())
+	}
+	slices.Sort(sel.matchers)
+	if hints != nil {
+		sel.hints = *hints
+	}
+	q.r.selects = append(q.r.selects, sel)
+	set := q.Querier.Select(ctx, sortSeries, hints, matchers...)
+	if q.r.replace != nil {
+		return q.r.replace(ctx, sel, set)
+	}
+	return set
+}
+
+// warningSeriesSet adds a warning to a series set's.
+type warningSeriesSet struct {
+	storage.SeriesSet
+	warning error
+}
+
+func (s warningSeriesSet) Warnings() annotations.Annotations {
+	ws := s.SeriesSet.Warnings()
+	return ws.Add(s.warning)
+}
+
+// TestEngine_InfoPushdownNarrowsSelects checks that an eligible info call's first argument is selected with the job
+// and instance values of the info series its data label selector matches, which info's lookup selects once with the
+// hints of the select that it replaces, and that the answer is info's without narrowing. The cases are the shapes of the
+// lookup's range, all reaching d's node="X" but the first two.
+func TestEngine_InfoPushdownNarrowsSelects(t *testing.T) {
+	recorder := &selectRecorder{Queryable: promqltest.LoadedStorage(t, infoPushdownTestLoad)}
+	engine := newInfoPushdownTestEngine(t, true)
+	withD := []string{`instance=~"a|c|d"`, `job=~"1|2"`}
+
+	for _, tc := range []struct {
+		name  string
+		query infoQuery
+		// pushed are the matchers the first argument's select gets besides its own.
+		pushed []string
+	}{
+		{
+			name:   "vector selector",
+			query:  instantInfoQuery(`info(metric, {node="X"})`, 10*time.Minute),
+			pushed: []string{`instance=~"a|c"`, `job=~"1|2"`},
+		},
+		{
+			name:   "range function",
+			query:  instantInfoQuery(`info(rate(metric[2m]), {node="X"})`, 10*time.Minute),
+			pushed: []string{`instance=~"a|c"`, `job=~"1|2"`},
+		},
+		{
+			name:   "range query",
+			query:  rangeInfoQuery(`info(metric, {node="X"})`, 5*time.Minute, 10*time.Minute, time.Minute),
+			pushed: withD,
+		},
+		{
+			name:   "offset",
+			query:  instantInfoQuery(`info(metric offset 7m, {node="X"})`, 10*time.Minute),
+			pushed: withD,
+		},
+		{
+			name:   "@",
+			query:  instantInfoQuery(`info(metric @ 180, {node="X"})`, 10*time.Minute),
+			pushed: withD,
+		},
+		{
+			// A range query of a call with @ runs in a step-invariant evaluator, which must reach the deferred select.
+			name:   "@ in a range query",
+			query:  rangeInfoQuery(`info(metric @ 180, {node="X"})`, 5*time.Minute, 10*time.Minute, time.Minute),
+			pushed: withD,
+		},
+		{
+			// The subquery's evaluator's range reaches back to d's node="X", the outer evaluator's doesn't.
+			name:   "subquery",
+			query:  instantInfoQuery(`max_over_time(info(metric, {node="X"})[5m:1m])`, 10*time.Minute),
+			pushed: withD,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := execInfoQuery(t, engine, recorder, tc.query, 0)
+			unnarrowed := recorder.take()
+			got := execInfoQuery(t, engine, recorder, tc.query, infoPushdownTestMaxSeries)
+			selects := recorder.take()
+			requireSameInfoResult(t, want, got)
+			require.NotEmpty(t, sortedInfoResult(got), "an empty answer would show nothing")
+
+			unnarrowedInfo := selectsOf(unnarrowed, "target_info")
+			require.Len(t, unnarrowedInfo, 1, "one select of target_info without narrowing, in %v", unnarrowed)
+			info := selectsOf(selects, "target_info")
+			require.Len(t, info, 1, "target_info is selected once, by the lookup, in %v", selects)
+			require.True(t, info[0].isLookup(), "the lookup names both identifying labels: %v", info[0])
+			require.Equal(t, unnarrowedInfo[0].hints, info[0].hints)
+
+			unnarrowedBase := selectsOf(unnarrowed, "metric")
+			require.Len(t, unnarrowedBase, 1)
+			base := selectsOf(selects, "metric")
+			require.Len(t, base, 1)
+			require.ElementsMatch(t, append(slices.Clone(unnarrowedBase[0].matchers), tc.pushed...), base[0].matchers)
+		})
+	}
+}
+
+// TestEngine_InfoPushdownNotNarrowed checks that the info calls whose answer narrowing would change, or which it would
+// gain little for, make the selects they make without narrowing, but for the lookup where info decides not to narrow
+// only after it. Each case is one excluded shape.
+func TestEngine_InfoPushdownNotNarrowed(t *testing.T) {
+	recorder := &selectRecorder{Queryable: promqltest.LoadedStorage(t, infoPushdownTestLoad)}
+
+	for _, tc := range []struct {
+		name  string
+		query string
+		// disableDelayedNameRemoval has range functions drop the name right away, so that info sees empty names.
+		disableDelayedNameRemoval bool
+		// maxSeries, if set, is the cap in place of infoPushdownTestMaxSeries.
+		maxSeries int
+		// lookupWarning, if set, is added to the lookup's warnings.
+		lookupWarning error
+		// lookup is whether info looks up the info series before deciding not to narrow.
+		lookup bool
+	}{
+		{
+			// It matches nearly every info series, which would push their every value for little.
+			name:  "presence-only filter",
+			query: `info(metric, {node=~".+"})`,
+		},
+		{
+			// info keeps the base series no info series joins, which narrowing would drop.
+			name:  "filter matching the empty string",
+			query: `info(metric, {node=~"X|"})`,
+		},
+		{
+			// The output's instance isn't the selected series'.
+			name:  "first argument rewriting instance",
+			query: `info(label_replace(metric, "instance", "a", "instance", ".*"), {node="X"})`,
+		},
+		{
+			// Which series topk returns depends on all the selected ones.
+			name:  "aggregation as first argument",
+			query: `info(topk(1, metric), {node="X"})`,
+		},
+		{
+			// info passes the base series through as info series, joined or not.
+			name:  "selector the name matchers match",
+			query: `info(build_info, {__name__=~".+_info", node="X"})`,
+		},
+		{
+			// rate's output has no name, which the name matcher matches, so info passes it through as an info series.
+			name:                      "name matcher matching a range function's empty name",
+			query:                     `info(rate(metric[5m]), {__name__=~"target_info|", node="X"})`,
+			disableDelayedNameRemoval: true,
+		},
+		{
+			// Of a and c's info series, the lookup reads one, and stops at the other.
+			name:      "lookup over the cap",
+			query:     `info(metric, {node="X"})`,
+			maxSeries: 1,
+			lookup:    true,
+		},
+		{
+			// A warning, such as a secondary querier's failure, means the lookup may have missed info series.
+			name:          "lookup with a warning",
+			query:         `info(metric, {node="X"})`,
+			lookupWarning: errors.New("lookup warning"),
+			lookup:        true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := newInfoPushdownTestEngine(t, !tc.disableDelayedNameRemoval)
+			query := instantInfoQuery(tc.query, 10*time.Minute)
+			maxSeries := infoPushdownTestMaxSeries
+			if tc.maxSeries != 0 {
+				maxSeries = tc.maxSeries
+			}
+			recorder.replace = func(_ context.Context, sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+				if tc.lookupWarning != nil && sel.isLookup() {
+					return warningSeriesSet{SeriesSet: set, warning: tc.lookupWarning}
+				}
+				return set
+			}
+
+			want := execInfoQuery(t, engine, recorder, query, 0)
+			unnarrowed := recorder.take()
+			got := execInfoQuery(t, engine, recorder, query, maxSeries)
+			selects := recorder.take()
+			requireSameInfoResult(t, want, got)
+			if tc.lookupWarning != nil {
+				require.Contains(t, resultWarnings(got), tc.lookupWarning.Error())
+			}
+
+			if tc.lookup {
+				require.NotEmpty(t, selects)
+				require.True(t, selects[0].isLookup(), "the first select is the lookup: %v", selects)
+				selects = selects[1:]
+			}
+			require.Equal(t, unnarrowed, selects)
+		})
+	}
+}
+
+// contextBoundSeriesSet ends once its context is canceled, reporting the cancellation as its error, as a remote read's
+// stream does.
+type contextBoundSeriesSet struct {
+	storage.SeriesSet
+	ctx context.Context
+}
+
+func (s contextBoundSeriesSet) Next() bool {
+	return s.ctx.Err() == nil && s.SeriesSet.Next()
+}
+
+func (s contextBoundSeriesSet) Err() error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	return s.SeriesSet.Err()
+}
+
+// TestEngine_InfoPushdownCancelsLookupAtCap checks that a lookup that stops at the cap cancels its select without
+// reading it on, before the first argument is selected, so that a remote read's stream ends and its cancellation
+// doesn't fail the query.
+func TestEngine_InfoPushdownCancelsLookupAtCap(t *testing.T) {
+	recorder := &selectRecorder{Queryable: promqltest.LoadedStorage(t, infoPushdownTestLoad)}
+	engine := newInfoPushdownTestEngine(t, true)
+	query := instantInfoQuery(`info(metric, {node="X"})`, 10*time.Minute)
+	// Of a and c's info series, the lookup reads one, and stops at the other.
+	const maxSeries = 1
+
+	var (
+		lookupErr            func() error // The lookup's context's Err.
+		canceledAtNextSelect *bool
+	)
+	recorder.replace = func(ctx context.Context, sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+		switch {
+		case sel.isLookup():
+			lookupErr = ctx.Err
+			return contextBoundSeriesSet{SeriesSet: set, ctx: ctx}
+		case lookupErr != nil && canceledAtNextSelect == nil:
+			canceled := lookupErr() != nil
+			canceledAtNextSelect = &canceled
+		}
+		return set
+	}
+
+	want := execInfoQuery(t, engine, recorder, query, 0)
+	got := execInfoQuery(t, engine, recorder, query, maxSeries)
+	requireSameInfoResult(t, want, got)
+	require.NotNil(t, lookupErr, "a lookup")
+	require.NotNil(t, canceledAtNextSelect, "a select after the lookup")
+	require.True(t, *canceledAtNextSelect, "the lookup was canceled by the next select")
+}
+
+// TestEngine_InfoPushdownSkipsLabelSomeInfoSeriesLack checks that an identifying label some of the info series lack
+// isn't pushed, as the base series they join lack it too.
+func TestEngine_InfoPushdownSkipsLabelSomeInfoSeriesLack(t *testing.T) {
+	recorder := &selectRecorder{Queryable: promqltest.LoadedStorage(t, `
+load 1m
+	metric{job="1"} 1
+	metric{instance="a", job="2"} 1
+	metric{instance="b", job="3"} 1
+	target_info{job="1", node="X"} 1
+	target_info{instance="a", job="2", node="X"} 1
+	target_info{instance="b", job="3", node="Y"} 1
+`)}
+	engine := newInfoPushdownTestEngine(t, true)
+	query := instantInfoQuery(`info(metric, {node="X"})`, 0)
+
+	want := execInfoQuery(t, engine, recorder, query, 0)
+	recorder.take()
+	got := execInfoQuery(t, engine, recorder, query, infoPushdownTestMaxSeries)
+	requireSameInfoResult(t, want, got)
+	require.Contains(t, sortedInfoResult(got), `{__name__="metric", job="1", node="X"}`, "the base series without instance")
+
+	base := selectsOf(recorder.take(), "metric")
+	require.Len(t, base, 1)
+	require.ElementsMatch(t, []string{`__name__="metric"`, `job=~"1|2"`}, base[0].matchers)
+}
+
+// TestEngine_InfoPushdownWithoutJoinableInfoSeries checks that when no info series the data label selector matches has
+// an identifying label, so none joins a base series, the first argument isn't selected, yet still evaluated.
+func TestEngine_InfoPushdownWithoutJoinableInfoSeries(t *testing.T) {
+	recorder := &selectRecorder{Queryable: promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="a", job="1"} 0+1x10
+	target_info{instance="a", job="1", node="X"} 1x10
+	target_info{node="W"} 1x10
+`)}
+	engine := newInfoPushdownTestEngine(t, true)
+
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{name: "no info series", query: `info(metric, {node="Z"})`},
+		{name: "info series with neither identifying label", query: `info(metric, {node="W"})`},
+		{
+			// The first argument's evaluation errors are raised as without narrowing.
+			name:  "first argument failing",
+			query: `info(irate(metric[3m] anchored), {node="Z"})`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := instantInfoQuery(tc.query, 10*time.Minute)
+			want := execInfoQuery(t, engine, recorder, query, 0)
+			recorder.take()
+			got := execInfoQuery(t, engine, recorder, query, infoPushdownTestMaxSeries)
+			requireSameInfoResult(t, want, got)
+			require.Empty(t, selectsOf(recorder.take(), "metric"))
+		})
+	}
+}
+
+// TestEngine_InfoPushdownChangesOnlyWhatDroppedSeriesCause pins what narrowing changes: what only the base series it
+// drops, which no info series passing the filter joins, caused without it, or the values these add to the info series'
+// select, which matches the cross product of the base series' job and instance values. Each case is one such effect, or
+// shows one isn't lost for the series narrowing keeps.
+func TestEngine_InfoPushdownChangesOnlyWhatDroppedSeriesCause(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		load  string
+		query infoQuery
+		// unnarrowedErr is in the error the query fails with without narrowing, if set.
+		unnarrowedErr string
+		// narrowed is the answer with narrowing, if not the same result as without it.
+		narrowed string
+		// unnarrowedWarning is a warning only without narrowing, if set.
+		unnarrowedWarning string
+	}{
+		{
+			// The pair is selected for metric{instance="b"}'s job, and metric{instance="a"}'s instance.
+			name: "duplicate info series through the cross product",
+			load: `
+load 1m
+	metric{instance="a", job="1"} 1
+	metric{instance="b", job="2"} 1
+	target_info{instance="a", job="1", node="X"} 1
+	target_info{instance="a", job="2", node="X", v="1"} 1
+	target_info{instance="a", job="2", node="X", v="2"} 1
+`,
+			query:         instantInfoQuery(`info(metric, {node="X"})`, 0),
+			unnarrowedErr: "found duplicate series for info metric",
+			narrowed:      `{__name__="metric", instance="a", job="1", node="X"} => 1 @[0]`,
+		},
+		{
+			// The pair is a's, but conflicts only after a's last sample, at 8m, where only b has one: info checks for
+			// duplicates at the steps where the base has samples.
+			name: "duplicate info series at a dropped series' steps",
+			load: `
+load 1m
+	metric{instance="a", job="1"} 1 1
+	metric{instance="b", job="2"} 1x9
+	target_info{instance="a", job="1", node="X", v="1"} 1x9
+	target_info{instance="a", job="1", node="X", v="2"} _x8 1
+`,
+			query:         rangeInfoQuery(`info(metric, {node="X"})`, 0, 9*time.Minute, time.Minute),
+			unnarrowedErr: "found duplicate series for info metric",
+			narrowed:      "{__name__=\"metric\", instance=\"a\", job=\"1\", node=\"X\"} =>\n1 @[0]\n1 @[60000]\n1 @[120000]\n1 @[180000]\n1 @[240000]\n1 @[300000]",
+		},
+		{
+			// A kept series' duplicate fails the query either way, the same pair reported.
+			name: "duplicate info series of a kept series",
+			load: `
+load 1m
+	metric{instance="a", job="1"} 1
+	target_info{instance="a", job="1", node="X", v="1"} 1
+	target_info{instance="a", job="1", node="X", v="2"} 1
+`,
+			query:         instantInfoQuery(`info(metric, {node="X"})`, 0),
+			unnarrowedErr: "found duplicate series for info metric",
+		},
+		{
+			// Like the first case's duplicates, the histogram is selected through the cross product.
+			name: "histogram-valued info series",
+			load: `
+load 1m
+	metric{instance="a", job="1"} 1
+	metric{instance="b", job="2"} 1
+	metric{instance="c", job="1"} 1
+	target_info{instance="a", job="1", node="X"} 1
+	target_info{instance="b", job="1", node="X"} {{schema:0 sum:1 count:1}}
+`,
+			query:         instantInfoQuery(`info(metric, {node="X"})`, 0),
+			unnarrowedErr: "this should be an info metric, with float samples",
+			narrowed:      `{__name__="metric", instance="a", job="1", node="X"} => 1 @[0]`,
+		},
+		{
+			name: "mix of floats and histograms in a dropped series",
+			load: `
+load 1m
+	metric{instance="a", job="1"} 0+1x5
+	metric{instance="b", job="1"} 0 1 2 {{schema:0 sum:1 count:1}} {{schema:0 sum:2 count:2}} {{schema:0 sum:3 count:3}}
+	target_info{instance="a", job="1", node="X"} 1x5
+	target_info{instance="b", job="1", node="Y"} 1x5
+`,
+			query:             instantInfoQuery(`info(rate(metric[5m]), {node="X"})`, 5*time.Minute),
+			unnarrowedWarning: `encountered a mix of histograms and floats for metric name "metric"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testStorage := promqltest.LoadedStorage(t, tc.load)
+			engine := newInfoPushdownTestEngine(t, true)
+
+			want := execInfoQuery(t, engine, testStorage, tc.query, 0)
+			got := execInfoQuery(t, engine, testStorage, tc.query, infoPushdownTestMaxSeries)
+			if tc.unnarrowedErr != "" {
+				require.ErrorContains(t, want.Err, tc.unnarrowedErr)
+			} else {
+				require.NoError(t, want.Err)
+			}
+			if tc.narrowed != "" {
+				require.NoError(t, got.Err)
+				require.Equal(t, tc.narrowed, sortedInfoResult(got))
+			} else {
+				requireSameInfoResult(t, want, got)
+			}
+			if tc.unnarrowedWarning != "" {
+				require.Contains(t, strings.Join(resultWarnings(want), "\n"), tc.unnarrowedWarning)
+				require.NotContains(t, strings.Join(resultWarnings(got), "\n"), tc.unnarrowedWarning)
+			}
+		})
+	}
+}
+
+// TestEngine_InfoPushdownJoinsInfoSeriesInSelectOrder checks that info joins the info series the lookup read in the
+// order of the selects they replace, one per identifying label presence pattern, job only before both, so that of two
+// conflicting pairs it reports the one it reports without narrowing.
+func TestEngine_InfoPushdownJoinsInfoSeriesInSelectOrder(t *testing.T) {
+	// The pair with both labels is loaded first, so that storage, and the lookup, return it first.
+	testStorage := promqltest.LoadedStorage(t, `
+load 1m
+	target_info{instance="b", job="1", node="X", v="1"} 1
+	target_info{instance="b", job="1", node="X", v="2"} 1
+
+load 1m
+	metric{job="1"} 1
+	metric{instance="b", job="1"} 1
+	target_info{job="1", node="X", v="1"} 1
+	target_info{job="1", node="X", v="2"} 1
+`)
+	querier, err := testStorage.Querier(0, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, querier.Close()) })
+	set := querier.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "target_info"))
+	require.True(t, set.Next())
+	require.Equal(t, "b", set.At().Labels().Get("instance"), "storage returns the pair with both labels first")
+
+	engine := newInfoPushdownTestEngine(t, true)
+	query := instantInfoQuery(`info(metric, {node="X"})`, 0)
+	want := execInfoQuery(t, engine, testStorage, query, 0)
+	got := execInfoQuery(t, engine, testStorage, query, infoPushdownTestMaxSeries)
+	require.ErrorContains(t, want.Err, `found duplicate series for info metric: existing {__name__="target_info", job="1", node="X"`)
+	requireSameInfoResult(t, want, got)
+}
+
+// TestEngine_InfoPushdownSelectFailures checks that the deferred select's warnings and errors surface as the first
+// argument's select's do without narrowing, and that the lookup's error fails the query, as narrowing by part of the
+// info series would drop base series.
+func TestEngine_InfoPushdownSelectFailures(t *testing.T) {
+	recorder := &selectRecorder{Queryable: promqltest.LoadedStorage(t, infoPushdownTestLoad)}
+	engine := newInfoPushdownTestEngine(t, true)
+	query := instantInfoQuery(`info(metric, {node="X"})`, 10*time.Minute)
+	errSelect := errors.New("select failed")
+
+	for _, tc := range []struct {
+		name string
+		// replace returns the series set for a select of the first argument, or of the lookup, given set.
+		replace func(sel recordedSelect, set storage.SeriesSet) storage.SeriesSet
+		check   func(t *testing.T, want, got *promql.Result)
+	}{
+		{
+			name: "first argument's select warning",
+			replace: func(sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+				if !sel.has(`__name__="metric"`) {
+					return set
+				}
+				return warningSeriesSet{SeriesSet: set, warning: errSelect}
+			},
+			check: func(t *testing.T, want, got *promql.Result) {
+				requireSameInfoResult(t, want, got)
+				require.Equal(t, resultWarnings(want), resultWarnings(got))
+				require.Contains(t, resultWarnings(got), errSelect.Error())
+			},
+		},
+		{
+			name: "first argument's select error",
+			replace: func(sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+				if !sel.has(`__name__="metric"`) {
+					return set
+				}
+				return storage.ErrSeriesSet(errSelect)
+			},
+			check: func(t *testing.T, want, got *promql.Result) {
+				require.EqualError(t, want.Err, "expanding series: "+errSelect.Error())
+				requireSameInfoResult(t, want, got)
+			},
+		},
+		{
+			name: "lookup error",
+			replace: func(sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+				if !sel.isLookup() {
+					return set
+				}
+				return storage.ErrSeriesSet(errSelect)
+			},
+			check: func(t *testing.T, want, got *promql.Result) {
+				require.NoError(t, want.Err)
+				require.ErrorIs(t, got.Err, errSelect)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder.replace = func(_ context.Context, sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+				return tc.replace(sel, set)
+			}
+			want := execInfoQuery(t, engine, recorder, query, 0)
+			got := execInfoQuery(t, engine, recorder, query, infoPushdownTestMaxSeries)
+			tc.check(t, want, got)
+		})
+	}
+}
+
+// TestEngine_InfoPushdownChargesLookupSeries checks that the info series the lookup reads count against the query's
+// series: of a narrow first argument and a broad filter, up to the cap it charges them all, and the join reuses them,
+// and past it, those it read before stopping, and the join's own.
+func TestEngine_InfoPushdownChargesLookupSeries(t *testing.T) {
+	testStorage := promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="a", job="1"} 1
+	metric{instance="b", job="1"} 1
+	metric{instance="c", job="1"} 1
+	metric{instance="d", job="1"} 1
+	metric{instance="e", job="1"} 1
+	target_info{instance="a", job="1", node="X"} 1
+	target_info{instance="b", job="1", node="X"} 1
+	target_info{instance="c", job="1", node="X"} 1
+	target_info{instance="d", job="1", node="X"} 1
+	target_info{instance="e", job="1", node="X"} 1
+`)
+	engine := newQueryCostEngine(t)
+	query := instantInfoQuery(`info(metric{instance="a"}, {node="X"})`, 0)
+
+	for _, tc := range []struct {
+		name      string
+		maxSeries int
+		// series are those charged: the lookup's, the base series, and those of the join's own select.
+		series int64
+	}{
+		{name: "without narrowing", maxSeries: 0, series: 2},
+		{name: "under the cap", maxSeries: infoPushdownTestMaxSeries, series: 5 + 1},
+		{name: "over the cap", maxSeries: 3, series: 3 + 1 + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer promql.SetInfoPushdownMaxSeries(tc.maxSeries)()
+			qry, err := engine.NewInstantQuery(t.Context(), testStorage, nil, query.expr, query.start)
+			require.NoError(t, err)
+			t.Cleanup(qry.Close)
+			require.NoError(t, qry.Exec(t.Context()).Err)
+			require.Equal(t, tc.series, qry.Stats().Samples.TotalSeries)
+		})
+	}
+}
+
+// failingSelectQueryable fails the selects fail matches on their first Next, as a remote read does that gets an error.
+// Unlike selectRecorder, it's safe for a merge querier's concurrent selects.
+type failingSelectQueryable struct {
+	storage.Queryable
+	fail func(sel recordedSelect) bool
+	err  error
+}
+
+func (q failingSelectQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
+	querier, err := q.Queryable.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return failingSelectQuerier{Querier: querier, q: q}, nil
+}
+
+type failingSelectQuerier struct {
+	storage.Querier
+	q failingSelectQueryable
+}
+
+func (q failingSelectQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	sel := recordedSelect{}
+	for _, m := range matchers {
+		sel.matchers = append(sel.matchers, m.String())
+	}
+	if q.q.fail(sel) {
+		return storage.ErrSeriesSet(q.q.err)
+	}
+	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
+}
+
+// secondaryTestStorage is a fanout's secondary storage, querying queryable, through a merge querier if merged, as
+// remote storage wraps each endpoint's querier, which makes two layers of secondary querier.
+type secondaryTestStorage struct {
+	storage.Storage
+	queryable storage.Queryable
+	merged    bool
+}
+
+func (s secondaryTestStorage) Querier(mint, maxt int64) (storage.Querier, error) {
+	querier, err := s.queryable.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	if s.merged {
+		return storage.NewMergeQuerier(nil, []storage.Querier{querier}, storage.ChainedSeriesMerge), nil
+	}
+	return querier, nil
+}
+
+func infoResultSeries(t *testing.T, res *promql.Result) []string {
+	t.Helper()
+	require.NoError(t, res.Err)
+	vec, err := res.Vector()
+	require.NoError(t, err)
+	series := make([]string, 0, len(vec))
+	for _, s := range vec {
+		series = append(series, s.Metric.String())
+	}
+	slices.Sort(series)
+	return series
+}
+
+// TestEngine_InfoPushdownWithSecondaryStorage checks info's narrowing over a fanout with a secondary storage, as
+// cmd/prometheus wires remote read. A secondary querier turns a select's failure into a warning. Of the selects made
+// before any is read, the first one read reads them all, and if one fails, empties the others, as it does the selects
+// made after: so a lookup failing where info's own selects wouldn't costs the query the secondary's series. Which select
+// the warning goes to differs by wiring, and so whether info narrows, but not the answer. The targets with node="X"
+// are p, on the primary, and s, on the secondary.
+func TestEngine_InfoPushdownWithSecondaryStorage(t *testing.T) {
+	primary := promqltest.LoadedStorage(t, `
+load 1m
+	a{instance="p", job="1"} 1
+	a{instance="q", job="1"} 1
+	b{instance="p", job="1"} 1
+	target_info{instance="p", job="1", node="X"} 1
+	target_info{instance="q", job="1", node="Y"} 1
+`)
+	secondary := promqltest.LoadedStorage(t, `
+load 1m
+	a{instance="s", job="1"} 1
+	b{instance="s", job="1"} 1
+	target_info{instance="s", job="1", node="X"} 1
+`)
+	errSecondary := errors.New("secondary failed")
+	failNone := func(recordedSelect) bool { return false }
+	failLookup := recordedSelect.isLookup
+	// The narrowed select of a names a pushed instance.
+	failNarrowed := func(sel recordedSelect) bool {
+		return sel.has(`__name__="a"`) && slices.ContainsFunc(sel.matchers, func(m string) bool {
+			return strings.HasPrefix(m, `instance=~`) && m != `instance=~".*"`
+		})
+	}
+	var (
+		a  = []string{`{__name__="a", instance="p", job="1", node="X"}`}
+		as = []string{`{__name__="a", instance="s", job="1", node="X"}`}
+		b  = []string{`{__name__="b", instance="p", job="1"}`}
+		bs = []string{`{__name__="b", instance="s", job="1"}`}
+	)
+
+	for _, tc := range []struct {
+		name  string
+		query string
+		fail  func(sel recordedSelect) bool
+		want  []string
+		// warns is whether the secondary's failure is reported.
+		warns bool
+	}{
+		{
+			name:  "no failure",
+			query: `info(a, {node="X"})`,
+			fail:  failNone,
+			want:  slices.Concat(a, as),
+		},
+		{
+			// The secondary's other selects come after the failure, so they return nothing.
+			name:  "lookup failing",
+			query: `info(a, {node="X"})`,
+			fail:  failLookup,
+			want:  a,
+			warns: true,
+		},
+		{
+			// b's select is made, and on two layers read, with the lookup's, so it returns nothing either.
+			name:  "lookup failing before another select",
+			query: `info(a, {node="X"}) or b`,
+			fail:  failLookup,
+			want:  slices.Concat(a, b),
+			warns: true,
+		},
+		{
+			// b's select is read before the lookup's is made, so only the lookup fails.
+			name:  "lookup failing after another select",
+			query: `b or info(a, {node="X"})`,
+			fail:  failLookup,
+			want:  slices.Concat(a, as, b, bs),
+			warns: true,
+		},
+		{
+			// The narrowed select is made after the others were read, so it fails alone.
+			name:  "narrowed select failing",
+			query: `info(a, {node="X"}) or b`,
+			fail:  failNarrowed,
+			want:  slices.Concat(a, b, bs),
+			warns: true,
+		},
+	} {
+		for _, merged := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/merged=%t", tc.name, merged), func(t *testing.T) {
+				fanout := storage.NewFanout(promslog.NewNopLogger(), primary, secondaryTestStorage{
+					queryable: failingSelectQueryable{Queryable: secondary, fail: tc.fail, err: errSecondary},
+					merged:    merged,
+				})
+				engine := newInfoPushdownTestEngine(t, true)
+				got := execInfoQuery(t, engine, fanout, instantInfoQuery(tc.query, 0), infoPushdownTestMaxSeries)
+				require.Equal(t, slices.Sorted(slices.Values(tc.want)), infoResultSeries(t, got))
+				if tc.warns {
+					require.Equal(t, []string{errSecondary.Error()}, resultWarnings(got))
+				} else {
+					require.Empty(t, resultWarnings(got))
+				}
+			})
+		}
+	}
+}
+
+// newRemoteReadTestQueryable returns a queryable reading remote over remote read, with externalLabels as this
+// server's, and remoteExternalLabels as the remote's.
+func newRemoteReadTestQueryable(t *testing.T, remote storage.SampleAndChunkQueryable, externalLabels, remoteExternalLabels labels.Labels) storage.Queryable {
+	handler := promremote.NewReadHandler(nil, nil, remote, func() config.Config {
+		return config.Config{GlobalConfig: config.GlobalConfig{ExternalLabels: remoteExternalLabels}}
+	}, 1e6, 1, 1048576)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	client, err := promremote.NewReadClient("test", &promremote.ClientConfig{
+		URL:              &config_util.URL{URL: u},
+		Timeout:          model.Duration(10 * time.Second),
+		ChunkedReadLimit: config.DefaultChunkedReadLimit,
+	})
+	require.NoError(t, err)
+	return promremote.NewSampleAndChunkQueryableClient(client, externalLabels, nil, true, func() (int64, error) { return 0, nil })
+}
+
+// TestEngine_InfoPushdownWithRemoteRead checks info's narrowing over remote read, where external labels named job make
+// the remote's answer depend on which labels a select names. With this server's, remote read adds an equality matcher
+// for each one a select doesn't name, and strips the label from the series. With the remote's, the remote adds its
+// labels to the series lacking them, but matches its own data by a regexp matcher, such as the pushed ones.
+func TestEngine_InfoPushdownWithRemoteRead(t *testing.T) {
+	// Enough info series that the remote's stream outlasts what the client buffers, about 8KiB, so that reading it on
+	// after its context is canceled reads the canceled connection.
+	var manyInfoSeries strings.Builder
+	for i := range 300 {
+		fmt.Fprintf(&manyInfoSeries, "\ttarget_info{instance=\"%d\", job=\"1\", node=\"X\"} 1\n", i)
+	}
+
+	for _, tc := range []struct {
+		name                                 string
+		local, remote                        string
+		externalLabels, remoteExternalLabels labels.Labels
+		// maxSeries, if set, is the cap in place of infoPushdownTestMaxSeries.
+		maxSeries int
+		// narrowed is the answer with narrowing, if not the same as without it.
+		narrowed []string
+	}{
+		{
+			// The lookup names job, as info's own selects do, so that it finds the remote's info series, rather than
+			// none with job="ext".
+			name: "external label, base series local",
+			local: `
+load 1m
+	metric{instance="a", job="1"} 1
+`,
+			remote: `
+load 1m
+	target_info{instance="a", job="1", node="X"} 1
+`,
+			externalLabels: labels.FromStrings("job", "ext"),
+		},
+		{
+			// Without narrowing, the base select doesn't name job, so it selects the remote's series with job="ext",
+			// whose label is stripped, and which then joins none of its info series. The narrowed one names job.
+			name: "external label, base series remote",
+			remote: `
+load 1m
+	metric{instance="a", job="1"} 1
+	metric{instance="b", job="ext"} 1
+	target_info{instance="a", job="1", node="X"} 1
+	target_info{instance="b", job="ext", node="X"} 1
+`,
+			externalLabels: labels.FromStrings("job", "ext"),
+			narrowed: []string{
+				`{__name__="metric", instance="a", job="1", node="X"}`,
+				`{__name__="metric", instance="b", job="ext", node="X"}`,
+			},
+		},
+		{
+			// The base series carries job="v" only from the remote's external labels, so the pushed job=~"v" doesn't
+			// match it in the remote's data.
+			name: "remote's external label",
+			local: `
+load 1m
+	target_info{instance="a", job="v", node="X"} 1
+`,
+			remote: `
+load 1m
+	metric{instance="a"} 1
+`,
+			remoteExternalLabels: labels.FromStrings("job", "v"),
+			narrowed:             []string{},
+		},
+		{
+			// The lookup stops reading the remote's stream, which then reports its cancellation from Next.
+			name: "lookup over the cap",
+			remote: `
+load 1m
+	metric{instance="0", job="1"} 1
+	metric{instance="1", job="1"} 1
+` + manyInfoSeries.String(),
+			maxSeries: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := promqltest.LoadedStorage(t, tc.local)
+			remote := promqltest.LoadedStorage(t, tc.remote)
+			fanout := storage.NewFanout(promslog.NewNopLogger(), local, secondaryTestStorage{
+				queryable: newRemoteReadTestQueryable(t, remote, tc.externalLabels, tc.remoteExternalLabels),
+				merged:    true,
+			})
+			engine := newInfoPushdownTestEngine(t, true)
+			query := instantInfoQuery(`info(metric, {node="X"})`, 0)
+			maxSeries := infoPushdownTestMaxSeries
+			if tc.maxSeries != 0 {
+				maxSeries = tc.maxSeries
+			}
+
+			want := infoResultSeries(t, execInfoQuery(t, engine, fanout, query, 0))
+			got := infoResultSeries(t, execInfoQuery(t, engine, fanout, query, maxSeries))
+			if tc.narrowed == nil {
+				require.NotEmpty(t, want)
+				require.Equal(t, want, got)
+				return
+			}
+			require.NotEqual(t, want, tc.narrowed, "the answer without narrowing differs")
+			require.Equal(t, tc.narrowed, got)
+		})
+	}
+}
