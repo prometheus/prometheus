@@ -519,6 +519,126 @@ something_bucket{a="b",le="+Inf"} 9 # {id="something-test"} 2e100 123.000
 	requireEntries(t, exp, got)
 }
 
+// TestNHCBParserClassicHistogramTimestamps verifies that each converted NHCB
+// carries the timestamp of the first classic histogram series it was built
+// from, and no timestamp if that series had none, even when the parser has
+// already read the first series of the following label set when the converted
+// histogram is emitted. See https://github.com/prometheus/prometheus/issues/20711
+func TestNHCBParserClassicHistogramTimestamps(t *testing.T) {
+	histAB := &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           2,
+		Sum:             42.0,
+		PositiveSpans:   []histogram.Span{{Length: 2}},
+		PositiveBuckets: []int64{1, 0}, // 1, 1 (one sample in le=1.0, one in +Inf).
+		CustomValues:    []float64{1.0},
+	}
+	histCD := &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           3,
+		Sum:             7.0,
+		PositiveSpans:   []histogram.Span{{Length: 2}},
+		PositiveBuckets: []int64{2, -1}, // 2, 1 (two samples in le=1.0, one in +Inf).
+		CustomValues:    []float64{1.0},
+	}
+
+	tests := []struct {
+		name  string
+		input string
+		// Expected timestamps of the first (a="b") and second (c="d")
+		// converted NHCB in milliseconds; nil if the corresponding classic
+		// series had no timestamp.
+		tsAB, tsCD *int64
+	}{
+		{
+			name: "consecutive label sets with distinct explicit timestamps",
+			input: `# TYPE hist histogram
+hist_count{a="b"} 2 1000
+hist_sum{a="b"} 42.0 1000
+hist_bucket{a="b",le="1.0"} 1 1000
+hist_count{c="d"} 3 2000
+hist_sum{c="d"} 7.0 2000
+hist_bucket{c="d",le="1.0"} 2 2000
+# EOF
+`,
+			tsAB: int64p(1000),
+			tsCD: int64p(2000),
+		},
+		{
+			name: "first label set has a timestamp, second does not",
+			input: `# TYPE hist histogram
+hist_count{a="b"} 2 1000
+hist_sum{a="b"} 42.0 1000
+hist_bucket{a="b",le="1.0"} 1 1000
+hist_count{c="d"} 3
+hist_sum{c="d"} 7.0
+hist_bucket{c="d",le="1.0"} 2
+# EOF
+`,
+			tsAB: int64p(1000),
+		},
+		{
+			name: "first label set has no timestamp, second does",
+			input: `# TYPE hist histogram
+hist_count{a="b"} 2
+hist_sum{a="b"} 42.0
+hist_bucket{a="b",le="1.0"} 1
+hist_count{c="d"} 3 2000
+hist_sum{c="d"} 7.0 2000
+hist_bucket{c="d",le="1.0"} 2 2000
+# EOF
+`,
+			tsCD: int64p(2000),
+		},
+	}
+
+	// The OpenMetrics parser interprets series timestamps as seconds, the
+	// Prometheus text parser as milliseconds.
+	for _, ct := range []struct {
+		name        string
+		contentType string
+		tsScale     int64
+		// The Prometheus text parser returns the "# EOF" line as a comment.
+		expEOFComment bool
+	}{
+		{name: "OpenMetrics", contentType: "application/openmetrics-text", tsScale: 1000},
+		{name: "PrometheusText", contentType: "text/plain", tsScale: 1, expEOFComment: true},
+	} {
+		t.Run(ct.name, func(t *testing.T) {
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					exp := []parsedEntry{
+						{m: "hist", typ: model.MetricTypeHistogram},
+						{
+							m:    `hist{a="b"}`,
+							lset: labels.FromStrings("__name__", "hist", "a", "b"),
+							shs:  histAB,
+						}, {
+							m:    `hist{c="d"}`,
+							lset: labels.FromStrings("__name__", "hist", "c", "d"),
+							shs:  histCD,
+						},
+					}
+					if tc.tsAB != nil {
+						exp[1].t = int64p(*tc.tsAB * ct.tsScale)
+					}
+					if tc.tsCD != nil {
+						exp[2].t = int64p(*tc.tsCD * ct.tsScale)
+					}
+					if ct.expEOFComment {
+						exp = append(exp, parsedEntry{comment: "# EOF"})
+					}
+
+					p, err := New([]byte(tc.input), ct.contentType, labels.NewSymbolTable(), ParserOptions{ConvertClassicHistogramsToNHCB: true})
+					require.NoError(t, err)
+					got := testParse(t, p)
+					requireEntries(t, exp, got)
+				})
+			}
+		})
+	}
+}
+
 func TestNHCBParser_DoesNotConvertSumOnlyHistogram(t *testing.T) {
 	tests := []struct {
 		name        string
