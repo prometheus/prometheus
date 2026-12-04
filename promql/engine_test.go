@@ -7012,6 +7012,45 @@ func TestQueryStartTimestampsOverride(t *testing.T) {
 	}
 }
 
+func TestEngine_InfoWithSecondaryStorage(t *testing.T) {
+	// Secondary storage stands in for a remote-read endpoint behind the fanout, which is how cmd/prometheus wires local
+	// and remote storage. info() selects its info series once it has read its first argument, and that Select used to
+	// panic in the fanout's goroutine, crashing the process. Each series' info series is in its own storage.
+	primary := promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="a", job="1"} 1 2 3
+	target_info{instance="a", job="1", node="n1"} 1 1 1
+`)
+	secondary := promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="b", job="1"} 1 2 3
+	target_info{instance="b", job="1", node="n2"} 1 1 1
+`)
+	fanout := storage.NewFanout(promslog.NewNopLogger(), primary, secondary)
+	ng := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples: 1000,
+		Timeout:    10 * time.Second,
+		Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+	})
+
+	q, err := ng.NewInstantQuery(t.Context(), fanout, nil, `info(metric, {node=~".+"})`, time.Unix(120, 0))
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+	res := q.Exec(t.Context())
+	require.NoError(t, res.Err)
+	vec, err := res.Vector()
+	require.NoError(t, err)
+
+	got := make([]string, 0, len(vec))
+	for _, s := range vec {
+		got = append(got, s.Metric.String())
+	}
+	require.ElementsMatch(t, []string{
+		`{__name__="metric", instance="a", job="1", node="n1"}`,
+		`{__name__="metric", instance="b", job="1", node="n2"}`,
+	}, got)
+}
+
 func TestEngine_NativeHistogramsAsClassic(t *testing.T) {
 	const load = `
 load 1m
