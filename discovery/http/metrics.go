@@ -24,9 +24,10 @@ var _ discovery.DiscovererMetrics = (*httpMetrics)(nil)
 type httpMetrics struct {
 	refreshMetrics discovery.RefreshMetricsInstantiator
 
-	failuresCount      prometheus.Counter
-	requestsCount      *prometheus.CounterVec
-	responseBytesTotal prometheus.Counter
+	failuresCount         prometheus.Counter
+	requestsCount         *prometheus.CounterVec
+	responseBytesTotal    prometheus.Counter
+	staleExpirationsTotal prometheus.Counter
 
 	metricRegisterer discovery.MetricRegisterer
 }
@@ -53,12 +54,19 @@ func newDiscovererMetrics(reg prometheus.Registerer, rmi discovery.RefreshMetric
 				Help: "Total number of uncompressed response bytes processed by HTTP service discovery.",
 			},
 		),
+		staleExpirationsTotal: prometheus.NewCounter(
+			prometheus.CounterOpts{
+				Name: "prometheus_sd_http_stale_expirations_total",
+				Help: "Total number of times cached HTTP service discovery targets were cleared after max_stale_duration elapsed.",
+			},
+		),
 	}
 
 	m.metricRegisterer = discovery.NewMetricRegisterer(reg, []prometheus.Collector{
 		m.failuresCount,
 		m.requestsCount,
 		m.responseBytesTotal,
+		m.staleExpirationsTotal,
 	})
 
 	return m
