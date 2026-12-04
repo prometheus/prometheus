@@ -14,6 +14,7 @@
 package index
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -847,6 +848,31 @@ func TestFileWriter_PostCloseErrors(t *testing.T) {
 	require.ErrorIs(t, fw.WriteAt([]byte("x"), 0), os.ErrClosed)
 	require.ErrorIs(t, fw.AddPadding(4), os.ErrClosed)
 	require.ErrorIs(t, fw.AddPadding(8), os.ErrClosed)
+}
+
+// failingWriter fails every write with err.
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestFileWriter_Close_FlushError(t *testing.T) {
+	fw, err := NewFileWriter(filepath.Join(t.TempDir(), indexFilename))
+	require.NoError(t, err)
+	f := fw.f
+	// No exported API can make a flush fail, so buffer the write in front of a
+	// failing writer. Close used to return before closing the file when the
+	// flush failed, leaking the handle.
+	errFlush := errors.New("flush failed")
+	fw.fbuf = bufio.NewWriter(failingWriter{err: errFlush})
+	require.NoError(t, fw.Write([]byte("abcd")))
+
+	require.ErrorIs(t, fw.Close(), errFlush)
+	// Closing the file again fails only if Close closed it.
+	require.ErrorIs(t, f.Close(), os.ErrClosed)
 }
 
 // createFileReader creates a temporary index file. It writes the provided input to this file.
