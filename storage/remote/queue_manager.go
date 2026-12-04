@@ -2377,7 +2377,10 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
-	// parameters for sendSamplesWithBackoff/3.
+	// parameters for sendSamplesWithBackoff/3. It records what sample_age_limit trims
+	// on retries in trimmedAll and trimmedStats.
+	trimmedAll := false
+	var trimmedStats WriteResponseStats
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
@@ -2385,6 +2388,7 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			// the filtered slice: the rest of the backing array is zeroed and must not be sent again.
 			var stats *timeSeriesStats
 			samples, stats = buildTimeSeries(samples, isTimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit)))
+			trimmedStats = trimmedStats.Add(WriteResponseStats{Samples: stats.droppedSamples, Histograms: stats.droppedHistograms, Exemplars: stats.droppedExemplars})
 			if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
 				s.qm.logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
 			}
@@ -2397,6 +2401,7 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			// data that survives the filter, so MaxInt64 means everything was too old and there is
 			// nothing left to retry.
 			if lowest == math.MaxInt64 {
+				trimmedAll = true
 				return nil
 			}
 			req = req2
@@ -2434,7 +2439,9 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 		return accumulatedStats, err
 	}
 
-	s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	if !trimmedAll {
+		s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	}
 	s.qm.metrics.highestSentTimestamp.Set(float64(highest / 1000))
 
 	if err == nil && !accumulatedStats.Confirmed {
@@ -2446,7 +2453,9 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			Exemplars:  exemplarCount,
 		}, nil
 	}
-	return accumulatedStats, err
+	// Data trimmed for its age is already counted as dropped, so don't count it as failed too.
+	// Add keeps accumulatedStats.Confirmed.
+	return trimmedStats.Add(accumulatedStats), err
 }
 
 // sendV2SamplesWithBackoff to the remote storage with backoff for recoverable errors.
@@ -2485,20 +2494,22 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
-	// parameters for sendSamplesWithBackoff/3.
+	// parameters for sendSamplesWithBackoff/3. It records what sample_age_limit trims
+	// on retries in trimmedAll and trimmedStats.
+	trimmedAll := false
+	var trimmedStats WriteResponseStats
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
-			// This will filter out old samples during retries.
-			req2, v2Req2, _, newLowest, err := buildV2WriteRequest(
-				s.qm.logger,
-				samples,
-				labels,
-				pBuf,
-				isV2TimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), s.qm.mode),
-				buf,
-				compr,
-			)
+			// This will filter out old samples during retries. Filtering happens in place, so keep
+			// the filtered slice.
+			var stats *timeSeriesStats
+			samples, stats = buildV2TimeSeries(samples, isV2TimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), s.qm.mode))
+			trimmedStats = trimmedStats.Add(WriteResponseStats{Samples: stats.droppedSamples, Histograms: stats.droppedHistograms, Exemplars: stats.droppedExemplars})
+			if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
+				s.qm.logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
+			}
+			req2, v2Req2, _, newLowest, err := buildV2WriteRequest(s.qm.logger, samples, labels, pBuf, nil, buf, compr)
 			if err != nil {
 				return err
 			}
@@ -2507,11 +2518,11 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 			// data that survives the filter, so MaxInt64 means everything was too old and there is
 			// nothing left to retry.
 			if lowest == math.MaxInt64 {
+				trimmedAll = true
 				return nil
 			}
 			req = req2
 			v2Req = v2Req2
-			samples = v2Req2.Timeseries
 		}
 
 		cl := s.qm.client()
@@ -2563,9 +2574,13 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		return accumulatedStats, err
 	}
 
-	s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	if !trimmedAll {
+		s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	}
 	s.qm.metrics.highestSentTimestamp.Set(float64(highest / 1000))
-	return accumulatedStats, err
+	// Data trimmed for its age is already counted as dropped, so don't count it as failed too.
+	// Add keeps accumulatedStats.Confirmed.
+	return trimmedStats.Add(accumulatedStats), err
 }
 
 func initV2TimeSeriesMetadata(ts *writev2.TimeSeries, symbolTable *writev2.SymbolsTable, d *timeSeries, enableTypeAndUnitLabels bool) {

@@ -963,6 +963,8 @@ type TestWriteClient struct {
 	retry                   bool
 
 	storeWait time.Duration
+	// confirmStats marks successful responses as confirmed, like a receiver that sends the written-count headers.
+	confirmStats bool
 	// TODO(npazosmendez): maybe replaceable with injectedErrs?
 	returnError error
 }
@@ -1254,6 +1256,7 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 	}
 
 	c.writesReceived++
+	rs.Confirmed = c.confirmStats
 	return rs, nil
 }
 
@@ -2522,6 +2525,10 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return m.metrics.highestSentTimestamp.Get() >= float64(secondBatchTime.Unix())
 			}, sampleAgeLimit, 10*time.Millisecond, "highest sent timestamp did not advance past the dropped batch")
+			// Those samples count as dropped for their age, not as failed or sent.
+			require.Positive(t, client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.sentBytesTotal))
 
 			// Now send, quickly re-enable RW target and send another batch.
 			// We should expect all the data from those two below batches.
@@ -2607,6 +2614,8 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
 			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
 			c := NewTestWriteClient(protoMsg)
+			// Without confirmed stats RW1 assumes the whole batch was written, which would hide trimmed data counted as failed.
+			c.confirmStats = true
 			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, time.Second, c, protoMsg)
 
 			// One batch whose samples age out 800ms apart, at now+1s, now+1.8s and now+2.6s.
@@ -2632,6 +2641,11 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			c.expectSamples(recs.Samples[2:], recs.Series)
 			c.SetReturnError(nil)
 			c.waitForExpectedData(t, 10*time.Second)
+			// The batch's metrics are updated after the send returns, pending last.
+			require.Eventually(t, func() bool {
+				return client_testutil.ToFloat64(m.metrics.pendingSamples) == 0
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
 
 			c.mtx.Lock()
 			defer c.mtx.Unlock()
