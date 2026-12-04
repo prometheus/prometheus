@@ -1,6 +1,7 @@
 # Changelog
 
 ## main / unreleased
+- [BUGFIX] OTLP translator: Keep only the staleness marker itself for a native histogram data point flagged `NoRecordedValue`, instead of the marker as an integer count plus the unrecorded buckets. #20721
 
 ## 3.17.0-rc.0 / 2026-11-30
 - [SECURITY] Build: Bump Go to 1.26.10 (CVE-2026-111943). #20156
