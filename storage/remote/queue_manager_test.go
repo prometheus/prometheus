@@ -5025,135 +5025,110 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 	}
 }
 
-type sampleAgeRaceClient struct {
-	*TestWriteClient
-	staleFirstSeen chan struct{}
-	staleOnce      sync.Once
-	freshStored    chan struct{}
-	freshOnce      sync.Once
-	backoff        time.Duration
-}
-
-func (c *sampleAgeRaceClient) Store(ctx context.Context, req []byte, retryCount int) (WriteResponseStats, error) {
-	reqBuf, err := compression.Decode(compression.Snappy, req, nil)
-	if err != nil {
-		return WriteResponseStats{}, err
-	}
-
-	var hasStale, hasFresh bool
-	switch c.protoMsg {
-	case remoteapi.WriteV1MessageType:
-		var r prompb.WriteRequest
-		if err := proto.Unmarshal(reqBuf, &r); err == nil {
-			for _, ts := range r.Timeseries {
-				for _, l := range ts.Labels {
-					if l.Name == labels.MetricName && l.Value == "stale_series" {
-						hasStale = true
-					}
-					if l.Name == labels.MetricName && l.Value == "fresh_series" {
-						hasFresh = true
-					}
-				}
-			}
-		}
-	case remoteapi.WriteV2MessageType:
-		var r writev2.Request
-		if err := proto.Unmarshal(reqBuf, &r); err == nil {
-			for _, sym := range r.Symbols {
-				if sym == "stale_series" {
-					hasStale = true
-				}
-				if sym == "fresh_series" {
-					hasFresh = true
-				}
-			}
-		}
-	}
-
-	if hasStale {
-		first := false
-		c.staleOnce.Do(func() {
-			first = true
-			close(c.staleFirstSeen)
-		})
-		if first {
-			return WriteResponseStats{}, RecoverableError{context.DeadlineExceeded, model.Duration(c.backoff)}
-		}
-	}
-
-	stats, err := c.TestWriteClient.Store(ctx, req, retryCount)
-	if err == nil && hasFresh {
-		c.freshOnce.Do(func() {
-			close(c.freshStored)
-		})
-	}
-	return stats, err
-}
-
-func TestSampleAgeLimitMultiShardOverwrite(t *testing.T) {
-	t.Parallel()
+// Regression test for https://github.com/prometheus/prometheus/issues/20652.
+// Expired samples were sent instead of dropped when two shards ran concurrently.
+//
+// Shards shared state for tracking the oldest pending timestamp. A faster shard
+// overwrote it with a fresher value, so a slower shard skipped the age check
+// and sent an expired sample. The fix isolated that state per shard.
+func TestSampleAgeLimitCrossShardRace(t *testing.T) {
 	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
-		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
-			sampleAgeLimit := 200 * time.Millisecond
-			backoff := 250 * time.Millisecond
+		t.Run(string(protoMsg), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					// backoff > sampleAgeLimit, so the sample expires during the wait.
+					// backoff - gap <= sampleAgeLimit, so the other shard's sample still looks fresh.
+					backoff        = 6 * time.Minute
+					sampleAgeLimit = 5 * time.Minute
+					gap            = 2 * time.Minute
+				)
 
-			cfg := config.DefaultQueueConfig
-			cfg.MinShards = 2
-			cfg.MaxShards = 2
-			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
-			cfg.BatchSendDeadline = model.Duration(5 * time.Millisecond)
-			cfg.MinBackoff = model.Duration(backoff)
-			cfg.MaxBackoff = model.Duration(backoff)
-			cfg.MaxSamplesPerSend = 10
+				var attempt atomic.Int32
+				var receivedTimestamps sync.Map
 
-			c := &sampleAgeRaceClient{
-				TestWriteClient: NewTestWriteClient(protoMsg),
-				staleFirstSeen:  make(chan struct{}),
-				freshStored:     make(chan struct{}),
-				backoff:         backoff,
-			}
-			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, 2*time.Second, c, protoMsg)
+				client := &MockWriteClient{
+					NameFunc:     func() string { return "test" },
+					EndpointFunc: func() string { return "http://test" },
+					StoreFunc: func(_ context.Context, req []byte, _ int) (WriteResponseStats, error) {
+						// First call fails, putting one shard into the retry path.
+						if attempt.Add(1) == 1 {
+							return WriteResponseStats{}, RecoverableError{error: errors.New("temporary")}
+						}
+						buf, err := compression.Decode(compression.Snappy, req, nil)
+						if err != nil {
+							return WriteResponseStats{}, err
+						}
+						switch protoMsg {
+						case remoteapi.WriteV1MessageType:
+							var wr prompb.WriteRequest
+							if err := proto.Unmarshal(buf, &wr); err != nil {
+								return WriteResponseStats{}, err
+							}
+							for _, ts := range wr.Timeseries {
+								for _, s := range ts.Samples {
+									receivedTimestamps.Store(s.Timestamp, true)
+								}
+							}
+						case remoteapi.WriteV2MessageType:
+							var wr writev2.Request
+							if err := proto.Unmarshal(buf, &wr); err != nil {
+								return WriteResponseStats{}, err
+							}
+							for _, ts := range wr.Timeseries {
+								for _, s := range ts.Samples {
+									receivedTimestamps.Store(s.Timestamp, true)
+								}
+							}
+						default:
+							return WriteResponseStats{}, fmt.Errorf("unexpected protoMsg %q", protoMsg)
+						}
+						return WriteResponseStats{Samples: 1, Confirmed: true}, nil
+					},
+				}
 
-			// Ref 0 hashes to shard 0 (0 % 2 == 0); Ref 1 hashes to shard 1 (1 % 2 == 1).
-			staleSeries := record.RefSeries{Ref: 0, Labels: labels.FromStrings(labels.MetricName, "stale_series")}
-			freshSeries := record.RefSeries{Ref: 1, Labels: labels.FromStrings(labels.MetricName, "fresh_series")}
-			m.StoreSeries([]record.RefSeries{staleSeries, freshSeries}, 0)
+				cfg := config.DefaultQueueConfig
+				cfg.MaxShards = 2
+				cfg.MinShards = 2
+				cfg.MaxSamplesPerSend = 1
+				cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+				cfg.MinBackoff = model.Duration(backoff)
+				cfg.MaxBackoff = model.Duration(backoff)
 
-			m.Start()
-			defer m.Stop()
+				m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, defaultFlushDeadline, client, protoMsg)
+				m.StoreSeries([]record.RefSeries{
+					{Ref: 0, Labels: labels.FromStrings("__name__", "shard0_metric")},
+					{Ref: 1, Labels: labels.FromStrings("__name__", "shard1_metric")},
+				}, 0)
+				m.Start()
+				defer m.Stop()
 
-			// Send a sample that is initially within SampleAgeLimit (100ms < 200ms).
-			// Shard 0 fails the first Store attempt and sleeps for 250ms backoff,
-			// after which this sample is ~350ms old (> 200ms SampleAgeLimit) and must be dropped.
-			require.True(t, m.Append([]record.RefSample{{
-				Ref: staleSeries.Ref,
-				T:   time.Now().Add(-100 * time.Millisecond).UnixMilli(),
-				V:   1,
-			}}))
+				// t=0: shard 0 picks up a sample, tries to send, fails and waits.
+				t0 := time.Now().UnixMilli()
+				m.Append([]record.RefSample{{Ref: 0, T: t0, V: 1}})
+				synctest.Wait()
 
-			<-c.staleFirstSeen
+				// t=gap: shard 1 picks up a newer sample and sends it successfully.
+				// The gap gives shard 1 a different (fresher) timestamp than shard 0.
+				time.Sleep(gap)
+				t1 := time.Now().UnixMilli()
+				m.Append([]record.RefSample{{Ref: 1, T: t1, V: 2}})
+				synctest.Wait()
 
-			// Wait 180ms (while shard 0 is still in backoff), then send a fresh sample on shard 1.
-			// Shard 1 updates the shared QueueManager.buildRequestLimitTimestamp with this fresh timestamp,
-			// which is only ~70ms old when shard 0 wakes up at ~250ms.
-			time.Sleep(180 * time.Millisecond)
-			require.True(t, m.Append([]record.RefSample{{
-				Ref: freshSeries.Ref,
-				T:   time.Now().UnixMilli(),
-				V:   2,
-			}}))
+				// t=backoff: shard 0's wait is over, it retries.
+				// Its sample is backoff old; past sampleAgeLimit, it should be dropped.
+				time.Sleep(backoff - gap)
+				synctest.Wait()
 
-			<-c.freshStored
-			// Allow shard 0 to wake up from backoff and attempt retry.
-			time.Sleep(200 * time.Millisecond)
+				// Shard 1's sample arrived; sanity check.
+				_, got1 := receivedTimestamps.Load(t1)
+				require.True(t, got1, "fresh sample must be received")
 
-			c.mtx.Lock()
-			receivedStale := append([]writev2.Sample(nil), c.receivedSamples[staleSeries.Labels.String()]...)
-			receivedFresh := append([]writev2.Sample(nil), c.receivedSamples[freshSeries.Labels.String()]...)
-			c.mtx.Unlock()
-
-			require.Len(t, receivedFresh, 1, "fresh sample on shard 1 should be delivered")
-			require.Empty(t, receivedStale, "expired sample on shard 0 should have been dropped by SampleAgeLimit on retry")
+				// Shard 0's expired sample must NOT have been sent.
+				_, got0 := receivedTimestamps.Load(t0)
+				require.False(t, got0, "expired sample must be dropped, not sent")
+				dropped := client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld))
+				require.Equal(t, 1.0, dropped, "retry must drop the expired sample via the too old filter")
+			})
 		})
 	}
 }
