@@ -14,6 +14,7 @@
 package index
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -698,6 +699,62 @@ func TestReader_PostingsForAllLabelValues(t *testing.T) {
 	require.Equal(t, []storage.SeriesRef{3, 4, 5, 6, 7, 8, 9, 10, 11}, refs)
 }
 
+// TestReader_PostingsHonorsContextCancelFromDecoder covers a scan that is
+// canceled while it decodes a postings list. No decode may follow the one that
+// canceled, and a cancel on the last value must still be reported, although the
+// traversal stops on that value.
+func TestReader_PostingsHonorsContextCancelFromDecoder(t *testing.T) {
+	// More values than checkContextEveryNIterations, so a check that runs only
+	// every checkContextEveryNIterations decodes is caught.
+	const seriesCount = 2 * checkContextEveryNIterations
+	var input indexWriterSeriesSlice
+	for i := range seriesCount {
+		input = append(input, &indexWriterSeries{
+			labels: labels.FromStrings("__name__", fmt.Sprintf("%03d", i)),
+			chunks: []chunks.Meta{{Ref: 1, MinTime: 0, MaxTime: 10}},
+		})
+	}
+	_, filename, _ := createFileReader(context.Background(), t, input)
+
+	allValues := func(ctx context.Context, r *Reader) Postings {
+		return r.PostingsForAllLabelValues(ctx, "__name__")
+	}
+	matchAll := func(ctx context.Context, r *Reader) Postings {
+		return r.PostingsForLabelMatching(ctx, "__name__", func(string) bool { return true })
+	}
+	for _, tc := range []struct {
+		name     string
+		read     func(context.Context, *Reader) Postings
+		cancelAt int
+	}{
+		{name: "PostingsForAllLabelValues/first decode", read: allValues, cancelAt: 1},
+		{name: "PostingsForAllLabelValues/last decode", read: allValues, cancelAt: seriesCount},
+		{name: "PostingsForLabelMatching/first decode", read: matchAll, cancelAt: 1},
+		{name: "PostingsForLabelMatching/last decode", read: matchAll, cancelAt: seriesCount},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			decoded := 0
+			r, err := NewFileReader(filename, func(d encoding.Decbuf) (int, Postings, error) {
+				decoded++
+				if decoded == tc.cancelAt {
+					cancel()
+				}
+				return DecodePostingsRaw(d)
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+			p := tc.read(ctx, r)
+			require.ErrorIs(t, p.Err(), context.Canceled)
+			require.False(t, p.Next())
+			require.Equal(t, tc.cancelAt, decoded)
+		})
+	}
+}
+
 func TestReader_PostingsForLabelMatchingHonorsContextCancel(t *testing.T) {
 	const seriesCount = 1000
 	var input indexWriterSeriesSlice
@@ -743,6 +800,134 @@ func TestReader_LabelNamesForHonorsContextCancel(t *testing.T) {
 	_, err = ir.LabelNamesFor(ctx, p)
 	require.Error(t, err)
 	require.Equal(t, failAfter, ctx.Count())
+}
+
+func TestWriter_Abort(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *Writer)
+	}{
+		{
+			name:  "fresh",
+			setup: func(*testing.T, *Writer) {},
+		},
+		{
+			name: "after_symbols",
+			setup: func(t *testing.T, w *Writer) {
+				require.NoError(t, w.AddSymbol("a"))
+				require.NoError(t, w.AddSymbol("b"))
+			},
+		},
+		{
+			name: "after_series",
+			setup: func(t *testing.T, w *Writer) {
+				require.NoError(t, w.AddSymbol("a"))
+				require.NoError(t, w.AddSymbol("b"))
+				require.NoError(t, w.AddSeries(0, labels.FromStrings("a", "b")))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), indexFilename)
+			encoded := false
+			w, err := NewWriterWithEncoder(t.Context(), path, func(e *encoding.Encbuf, refs []uint32) error {
+				encoded = true
+				return EncodePostingsRaw(e, refs)
+			})
+			require.NoError(t, err)
+			tc.setup(t, w)
+
+			require.NoError(t, w.Abort())
+			require.False(t, encoded)
+			for _, p := range []string{path, path + "_tmp_p", path + "_tmp_po"} {
+				_, err := os.Stat(p)
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+			// Repeat Abort is a no-op; subsequent Close and writes must fail.
+			require.NoError(t, w.Abort())
+			require.Error(t, w.Close())
+			require.Error(t, w.AddSymbol("c"))
+			require.Error(t, w.AddSeries(1, labels.FromStrings("a", "b")))
+		})
+	}
+
+	t.Run("after_committed_close", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), indexFilename)
+		w, err := NewWriter(t.Context(), path)
+		require.NoError(t, err)
+		require.NoError(t, w.AddSymbol("a"))
+		require.NoError(t, w.AddSymbol("b"))
+		require.NoError(t, w.AddSeries(0, labels.FromStrings("a", "b")))
+		require.NoError(t, w.Close())
+		// A deferred Abort after a committed Close must not remove the index.
+		require.NoError(t, w.Abort())
+		require.NoError(t, w.Close())
+
+		r, err := NewFileReader(path, DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+		p, err := r.Postings(t.Context(), "a", "b")
+		require.NoError(t, err)
+		require.True(t, p.Next())
+		require.NoError(t, p.Err())
+	})
+
+	t.Run("failed_close_cleans_up", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), indexFilename)
+		errEncode := errors.New("encode failed")
+		w, err := NewWriterWithEncoder(t.Context(), path, func(*encoding.Encbuf, []uint32) error {
+			return errEncode
+		})
+		require.NoError(t, err)
+		require.NoError(t, w.AddSymbol("a"))
+		require.NoError(t, w.AddSymbol("b"))
+		require.NoError(t, w.AddSeries(0, labels.FromStrings("a", "b")))
+
+		require.ErrorIs(t, w.Close(), errEncode)
+		for _, p := range []string{path, path + "_tmp_p", path + "_tmp_po"} {
+			_, err := os.Stat(p)
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+		require.Error(t, w.Close())
+		require.NoError(t, w.Abort())
+	})
+}
+
+func TestFileWriter_PostCloseErrors(t *testing.T) {
+	fw, err := NewFileWriter(filepath.Join(t.TempDir(), indexFilename))
+	require.NoError(t, err)
+	require.NoError(t, fw.Write([]byte("abcd")))
+	require.NoError(t, fw.Close())
+	require.NoError(t, fw.Close())
+	require.ErrorIs(t, fw.Write([]byte("x")), os.ErrClosed)
+	require.ErrorIs(t, fw.Flush(), os.ErrClosed)
+	require.ErrorIs(t, fw.WriteAt([]byte("x"), 0), os.ErrClosed)
+	require.ErrorIs(t, fw.AddPadding(4), os.ErrClosed)
+}
+
+// failingWriter fails every write with err.
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestFileWriter_Close_FlushError(t *testing.T) {
+	fw, err := NewFileWriter(filepath.Join(t.TempDir(), indexFilename))
+	require.NoError(t, err)
+	f := fw.f
+	// No exported API can make a flush fail, so buffer the write in front of a
+	// failing writer. Close used to return before closing the file when the
+	// flush failed, leaking the handle.
+	errFlush := errors.New("flush failed")
+	fw.fbuf = bufio.NewWriter(failingWriter{err: errFlush})
+	require.NoError(t, fw.Write([]byte("abcd")))
+
+	require.ErrorIs(t, fw.Close(), errFlush)
+	// Closing the file again fails only if Close closed it.
+	require.ErrorIs(t, f.Close(), os.ErrClosed)
 }
 
 // createFileReader creates a temporary index file. It writes the provided input to this file.

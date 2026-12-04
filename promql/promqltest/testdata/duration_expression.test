@@ -149,6 +149,18 @@ eval instant at 1000s metric1_total offset (-2 ^ 2)
 
 clear
 
+load 1ms
+  m 0+1x4000
+
+# A duration expression offset selects the same sample as the equivalent
+# plain duration: offset (1s1ms) is 1001ms, so at 3s it selects the sample
+# at 1999ms, whose value is 1999 (truncating the offset to 1000ms would
+# select the sample at 2000ms instead).
+eval range from 3s to 3s step 1ms m offset (1s1ms)
+  m{} 1999
+
+clear
+
 load 1s
   metric1_total 0+1x100
 
@@ -273,3 +285,14 @@ eval instant at 10s count_over_time(duration_metric[max_of(5s, (-1)^0.5)])
 
 # Two NaNs still produce an invalid duration.
 eval_fail instant at 10s count_over_time(duration_metric[max_of((-1)^0.5, (-1)^0.5)])
+
+# Subquery ranges and explicit steps that truncate to zero milliseconds must fail.
+eval_fail instant at 10s count_over_time(duration_metric[(1ms/4)])
+
+eval_fail instant at 10s count_over_time(duration_metric[1m:(1ms/4)])
+
+eval_fail instant at 10s count_over_time(duration_metric[(1ms/4):1m])
+
+# Offsets still evaluate to zero.
+eval instant at 10s duration_metric offset (1ms/4)
+  duration_metric 10

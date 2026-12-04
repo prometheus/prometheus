@@ -176,6 +176,28 @@ type CostSamplingQueryable interface {
 	CostSamplingQueryable() (SampleAndChunkQueryable, bool)
 }
 
+// CostSamplingStats holds measurements from bounded storage sampling.
+// They do not imply that any complete series was sampled.
+type CostSamplingStats struct {
+	// IntervalMilliseconds is the measured average interval between samples.
+	// Zero keeps the configured scrape interval.
+	IntervalMilliseconds float64
+	// AveragePointCost is the measured average cost of a point, in the sample
+	// units of promql.CostEstimate.SamplesRead. Zero means nothing was measured,
+	// so both the configured scrape interval and float-sized points are used.
+	AveragePointCost float64
+}
+
+// CostStatsQueryable optionally returns sampling measurements computed by the
+// storage itself, e.g. by remote backends that cannot cheaply expose chunks.
+// It takes precedence over CostSamplingQueryable. It is only detected on the
+// queryable passed to the estimator: wrappers such as the fanout storage do not
+// forward it. Implementations must bound their own work. Unsupported selectors
+// return ErrCostSamplingUnsupported; other errors fail the estimate.
+type CostStatsQueryable interface {
+	SampleQueryCost(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (CostSamplingStats, annotations.Annotations, error)
+}
+
 // ChunkQuerier provides querying access over time series data of a fixed time range.
 type ChunkQuerier interface {
 	LabelQuerier
@@ -422,10 +444,18 @@ type SearchHints struct {
 
 	// ResumeAfter, when non-empty, restricts results to the values that come
 	// after it in OrderBy order: greater values for OrderByValueAsc, smaller
-	// values for OrderByValueDesc. ResumeAfter itself is excluded. Limit
-	// counts only the values after ResumeAfter. It is ignored for
-	// OrderByScoreDesc. Every Searcher must apply it, see Searcher.
+	// values for OrderByValueDesc. ResumeAfter itself is excluded. For
+	// OrderByScoreDesc, results come after the pair (ScoreAfter, ResumeAfter):
+	// a result is excluded if its score is greater than ScoreAfter, or equal
+	// to ScoreAfter with a value that is not greater than ResumeAfter. Limit
+	// counts only the results after the resume point. Every Searcher must
+	// apply it, see Searcher.
 	ResumeAfter string
+
+	// ScoreAfter is the score of the resume point for OrderByScoreDesc. It
+	// must be in [0, 1], and it must be 0 when ResumeAfter is empty. Value
+	// orderings ignore it.
+	ScoreAfter float64
 }
 
 // SearchResult represents a single search result with its relevance score.
@@ -447,8 +477,9 @@ type SearchResult struct {
 // Implementations must stop on context cancellation and report the context error through Err.
 // Composites may convert errors from best-effort secondary storage into warnings.
 //
-// Every implementation must apply SearchHints.ResumeAfter, because the
-// search API pages with it and does not check the results again.
+// Every implementation must apply SearchHints.ResumeAfter and, for
+// OrderByScoreDesc, SearchHints.ScoreAfter, because the search API pages with
+// them and does not check the results again.
 type Searcher interface {
 	// SearchLabelNames returns an iterator over label names matching the search criteria.
 	// Results include relevance scores based on the Filter.

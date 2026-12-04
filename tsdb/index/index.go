@@ -71,6 +71,14 @@ func (s indexWriterSeriesSlice) Less(i, j int) bool {
 	return labels.Compare(s[i].labels, s[j].labels) < 0
 }
 
+type indexWriterState uint8
+
+const (
+	writerStateOpen indexWriterState = iota
+	writerStateCommitted
+	writerStateAborted
+)
+
 type indexWriterStage uint8
 
 const (
@@ -139,6 +147,7 @@ type Writer struct {
 
 	toc           TOC
 	stage         indexWriterStage
+	state         indexWriterState
 	postingsStart uint64 // Due to padding, can differ from TOC entry.
 
 	// Reusable memory.
@@ -226,15 +235,15 @@ func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncode
 	// Temporary file for postings.
 	fP, err := NewFileWriter(fn + "_tmp_p")
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, closeAndRemoveFileWriters(f))
 	}
 	// Temporary file for posting offset table.
 	fPO, err := NewFileWriter(fn + "_tmp_po")
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, closeAndRemoveFileWriters(f, fP))
 	}
 	if err := df.Sync(); err != nil {
-		return nil, fmt.Errorf("sync dir: %w", err)
+		return nil, errors.Join(fmt.Errorf("sync dir: %w", err), closeAndRemoveFileWriters(f, fP, fPO))
 	}
 
 	iw := &Writer{
@@ -254,7 +263,7 @@ func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncode
 		postingsEncoder: encoder,
 	}
 	if err := iw.writeMeta(); err != nil {
-		return nil, err
+		return nil, errors.Join(err, iw.Abort())
 	}
 	return iw, nil
 }
@@ -302,6 +311,9 @@ func (fw *FileWriter) Pos() uint64 {
 }
 
 func (fw *FileWriter) Write(bufs ...[]byte) error {
+	if fw.f == nil {
+		return os.ErrClosed
+	}
 	for _, b := range bufs {
 		n, err := fw.fbuf.Write(b)
 		fw.pos += uint64(n)
@@ -320,6 +332,9 @@ func (fw *FileWriter) Write(bufs ...[]byte) error {
 }
 
 func (fw *FileWriter) Flush() error {
+	if fw.f == nil {
+		return os.ErrClosed
+	}
 	return fw.fbuf.Flush()
 }
 
@@ -333,6 +348,9 @@ func (fw *FileWriter) WriteAt(buf []byte, pos uint64) error {
 
 // AddPadding adds zero byte padding until the file size is a multiple size.
 func (fw *FileWriter) AddPadding(size int) error {
+	if fw.f == nil {
+		return os.ErrClosed
+	}
 	p := fw.pos % uint64(size)
 	if p == 0 {
 		return nil
@@ -346,13 +364,46 @@ func (fw *FileWriter) AddPadding(size int) error {
 }
 
 func (fw *FileWriter) Close() error {
-	if err := fw.Flush(); err != nil {
-		return err
+	if fw.f == nil {
+		return nil
 	}
-	if err := fw.f.Sync(); err != nil {
-		return err
+	flushErr := fw.Flush()
+	var syncErr error
+	if flushErr == nil {
+		syncErr = fw.f.Sync()
 	}
-	return fw.f.Close()
+	closeErr := fw.f.Close()
+	fw.f = nil
+	return errors.Join(flushErr, syncErr, closeErr)
+}
+
+func (fw *FileWriter) closeNoSync() error {
+	if fw.f == nil {
+		return nil
+	}
+	err := fw.f.Close()
+	fw.f = nil
+	return err
+}
+
+func closeAndRemoveFileWriters(files ...*FileWriter) error {
+	var errs []error
+	// Close all handles before removing files (required on Windows).
+	for _, fw := range files {
+		if fw == nil {
+			continue
+		}
+		errs = append(errs, fw.closeNoSync())
+	}
+	for _, fw := range files {
+		if fw == nil {
+			continue
+		}
+		if err := fw.Remove(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (fw *FileWriter) Remove() error {
@@ -362,6 +413,13 @@ func (fw *FileWriter) Remove() error {
 // ensureStage handles transitions between write stages and ensures that IndexWriter
 // methods are called in an order valid for the implementation.
 func (w *Writer) ensureStage(s indexWriterStage) error {
+	switch w.state {
+	case writerStateAborted:
+		return errors.New("index writer aborted")
+	case writerStateCommitted:
+		return errors.New("index writer closed")
+	}
+
 	select {
 	case <-w.ctx.Done():
 		return w.ctx.Err()
@@ -910,29 +968,74 @@ func (w *Writer) writePostings() error {
 	return nil
 }
 
-func (w *Writer) Close() error {
-	// Even if this fails, we need to close all the files.
-	ensureErr := w.ensureStage(idxStageDone)
-
-	if w.symbolFile != nil {
-		if err := w.symbolFile.Close(); err != nil {
-			return err
-		}
+// Abort releases all open mappings and files without finalizing, flushing, or
+// syncing the index, and removes the partial index and temporary files.
+// Abort is a no-op if Close or Abort has already been called.
+func (w *Writer) Abort() error {
+	if w.state != writerStateOpen {
+		return nil
 	}
+	w.state = writerStateAborted
+
+	var symbolErr error
+	if w.symbolFile != nil {
+		symbolErr = w.symbolFile.Close()
+		w.symbolFile = nil
+		w.symbols = nil
+	}
+	fP, fPO, f := w.fP, w.fPO, w.f
+	w.fP, w.fPO, w.f = nil, nil, nil
+	return errors.Join(symbolErr, closeAndRemoveFileWriters(fP, fPO, f))
+}
+
+// Close finalizes the index, flushes and syncs all pending data, and closes
+// the underlying files. If finalization fails, Close aborts the writer and
+// removes partial and temporary files.
+func (w *Writer) Close() error {
+	switch w.state {
+	case writerStateCommitted:
+		return nil
+	case writerStateAborted:
+		return errors.New("index writer aborted")
+	}
+
+	if ensureErr := w.ensureStage(idxStageDone); ensureErr != nil {
+		return errors.Join(ensureErr, w.Abort())
+	}
+
+	var symbolErr error
+	if w.symbolFile != nil {
+		symbolErr = w.symbolFile.Close()
+		w.symbolFile = nil
+		w.symbols = nil
+	}
+	var fPErr, fPOErr, fErr error
 	if w.fP != nil {
-		if err := w.fP.Close(); err != nil {
-			return err
-		}
+		fPErr = w.fP.Close()
+		w.fP = nil
 	}
 	if w.fPO != nil {
-		if err := w.fPO.Close(); err != nil {
-			return err
+		fPOErr = w.fPO.Close()
+		w.fPO = nil
+	}
+	f := w.f
+	w.f = nil
+	if f != nil {
+		fErr = f.Close()
+	}
+
+	closeErr := errors.Join(symbolErr, fPErr, fPOErr, fErr)
+	if closeErr != nil {
+		w.state = writerStateAborted
+		if f != nil {
+			if rmErr := f.Remove(); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				closeErr = errors.Join(closeErr, rmErr)
+			}
 		}
+		return closeErr
 	}
-	if err := w.f.Close(); err != nil {
-		return err
-	}
-	return ensureErr
+	w.state = writerStateCommitted
+	return nil
 }
 
 // StringIter iterates over a sorted list of strings.
@@ -1541,12 +1644,16 @@ func (r *Reader) traversePostingOffsets(ctx context.Context, off int, cb func(st
 		}
 		v := yoloString(d.UvarintBytes()) // Label value.
 		postingsOff := d.Uvarint64()      // Offset.
-		if ok, err := cb(v, postingsOff); err != nil {
+		ok, err := cb(v, postingsOff)
+		if err != nil {
 			return err
-		} else if !ok {
+		}
+		// Read the context before the break: a callback that stops the scan can
+		// have canceled it, and the caller has to hear about that.
+		ctxErr = ctx.Err()
+		if !ok {
 			break
 		}
-		ctxErr = ctx.Err()
 	}
 	if d.Err() != nil {
 		return fmt.Errorf("get postings offset entry: %w", d.Err())
@@ -1658,30 +1765,100 @@ func (r *Reader) postingsForLabelMatching(ctx context.Context, name string, matc
 		return EmptyPostings()
 	}
 
-	postingsEstimate := 0
-	if match == nil {
-		// The caller wants all postings for name.
-		postingsEstimate = len(e) * symbolFactor
-	}
-
 	lastVal := e[len(e)-1].value
-	its := make([]Postings, 0, postingsEstimate)
-	if err := r.traversePostingOffsets(ctx, e[0].off, func(val string, postingsOff uint64) (bool, error) {
-		if match == nil || match(val) {
-			// We want this postings iterator since the value is a match.
-			postingsDec := encoding.NewDecbufAt(r.b, int(postingsOff), castagnoliTable)
-			_, p, err := r.dec.DecodePostings(postingsDec)
+
+	if match == nil {
+		// The caller wants every value, so the number of iterators is already
+		// known well enough to size the slice, and each one is decoded as the
+		// scan reaches it. traversePostingOffsets checks the context after each
+		// decode.
+		its := make([]Postings, 0, len(e)*symbolFactor)
+		if err := r.traversePostingOffsets(ctx, e[0].off, func(val string, postingsOff uint64) (bool, error) {
+			p, err := r.decodePostingsAt(postingsOff)
 			if err != nil {
-				return false, fmt.Errorf("decode postings: %w", err)
+				return false, err
 			}
 			its = append(its, p)
+			return val != lastVal, nil
+		}); err != nil {
+			return ErrPostings(err)
 		}
+		return Merge(ctx, its...)
+	}
+
+	// The number of matches is not known before the scan. Collect the offsets of
+	// the matching values, so the iterator slice below is allocated once at the
+	// exact size: growing it one match at a time allocates more in total, and one
+	// scan combined for several matchers on the same label matches many values.
+	// Most scans match few values, so the first offsets go to a stack buffer.
+	// The rest go to heap chunks that double in size. A full chunk is kept as it
+	// is, so no offset is copied again when the scan outgrows a chunk.
+	var first [32]uint64
+	nFirst := 0
+	// 16 doubling chunks hold about four million offsets before rest itself
+	// has to grow on the heap.
+	var restBuf [16][]uint64
+	rest := restBuf[:0]
+	if err := r.traversePostingOffsets(ctx, e[0].off, func(val string, postingsOff uint64) (bool, error) {
+		if !match(val) {
+			return val != lastVal, nil
+		}
+		if nFirst < len(first) {
+			first[nFirst] = postingsOff
+			nFirst++
+			return val != lastVal, nil
+		}
+		if len(rest) == 0 || len(rest[len(rest)-1]) == cap(rest[len(rest)-1]) {
+			rest = append(rest, make([]uint64, 0, len(first)<<(len(rest)+1)))
+		}
+		rest[len(rest)-1] = append(rest[len(rest)-1], postingsOff)
 		return val != lastVal, nil
 	}); err != nil {
 		return ErrPostings(err)
 	}
 
+	// Each decode verifies the checksum of a whole postings list, so the context
+	// is checked before each one, as traversePostingOffsets does between lists.
+	if ctx.Err() != nil {
+		return ErrPostings(ctx.Err())
+	}
+	n := nFirst
+	for _, c := range rest {
+		n += len(c)
+	}
+	its := make([]Postings, 0, n)
+	for k := -1; k < len(rest); k++ {
+		offsets := first[:nFirst]
+		if k >= 0 {
+			offsets = rest[k]
+		}
+		for _, off := range offsets {
+			if ctx.Err() != nil {
+				return ErrPostings(ctx.Err())
+			}
+			p, err := r.decodePostingsAt(off)
+			if err != nil {
+				return ErrPostings(err)
+			}
+			its = append(its, p)
+		}
+	}
+	// The last decode can cancel the context.
+	if ctx.Err() != nil {
+		return ErrPostings(ctx.Err())
+	}
+
 	return Merge(ctx, its...)
+}
+
+// decodePostingsAt reads the postings list that starts at off.
+func (r *Reader) decodePostingsAt(off uint64) (Postings, error) {
+	d := encoding.NewDecbufAt(r.b, int(off), castagnoliTable)
+	_, p, err := r.dec.DecodePostings(d)
+	if err != nil {
+		return nil, fmt.Errorf("decode postings: %w", err)
+	}
+	return p, nil
 }
 
 func (r *Reader) postingsForLabelMatchingV1(ctx context.Context, name string, match func(string) bool) Postings {

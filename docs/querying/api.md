@@ -808,9 +808,9 @@ Clients must tolerate an abrupt EOF without a trailer (for example, on
 transport failure or server shutdown) and must ignore unknown fields in the
 trailer for forward compatibility.
 
-When `has_more` is `true` and the results are in alphabetical order (`sort_by`
-is unset or `alpha`), the trailer also has a `next_cursor` string. To get the
-next page, send it back as the `cursor` parameter, with no other parameters:
+When `has_more` is `true`, the trailer also has a `next_cursor` string. To get
+the next page, send it back as the `cursor` parameter, with no other
+parameters:
 
 ```bash
 curl -g 'http://localhost:9090/api/v1/search/label_values?cursor=<next_cursor>'
@@ -821,9 +821,12 @@ resolved `start` and `end`, so it is only valid for that search and on the same
 endpoint. The pages do not come from one snapshot of the data. The cursor keeps
 the resolved `start` and `end` of the first page. The in-memory head still
 returns every value it holds when its data overlaps that range. A value that
-appears after a page and sorts after its last result can be on a later page. A
+appears after a page and sorts after its last result in the order of the
+search can be on a later page. A
 value that appears after a page and sorts before its last result is not on a
-later page. A request that sends `cursor` with any
+later page. With `sort_by=score`, the results sort by score, highest first,
+and then by name or value, so the cursor resumes after the score and the value
+of the last result. A request that sends `cursor` with any
 other parameter fails with HTTP 400. The cursor is opaque and unsigned: the
 server parses each field again with the same validation as a fresh request, so
 a cursor fails if the operator lowered `--web.search.max-limit` below its
@@ -831,9 +834,7 @@ a cursor fails if the operator lowered `--web.search.max-limit` below its
 length, send the cursor in the body of a POST request. If the cursor for a
 search would be longer, the search holds text that is not valid UTF-8, or the
 last result of the page is an empty string, the trailer has no `next_cursor`
-and has a warning instead. `sort_by=score` has no cursor:
-to get more results, raise `limit` (subject to `--web.search.max-limit`) or
-narrow the request via `match[]`.
+and has a warning instead.
 
 Common URL query parameters:
 
@@ -850,8 +851,12 @@ Common URL query parameters:
   expression syntax below.
 - `fuzz_threshold=<number>`: Fuzzy threshold from 0 to 100. Optional. A value
   of 0 is the lowest fuzzy threshold.
-- `fuzz_alg=<subsequence | jarowinkler>`: Matching algorithm. Optional. Default
-  is `subsequence`.
+- `fuzz_alg=<subsequence | jarowinkler | substring | substring_left>`: Matching
+  algorithm. Optional. Default is `subsequence`. `substring` and
+  `substring_left` accept only values that contain the search term, and they
+  ignore `fuzz_threshold`. With `substring`, every match scores 1. With
+  `substring_left`, a prefix match scores 1, and a match further from the start
+  scores less, down to 0.1.
 - `case_sensitive=<bool>`: Toggle case-sensitive matching. Optional.
 - `sort_by=<string>`: Sort mode. Supported values depend on the endpoint.
 - `sort_dir=<asc | dsc>`: Sort direction. Optional. Only valid with
