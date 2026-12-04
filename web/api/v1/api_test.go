@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -741,6 +742,96 @@ func TestGetSeries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMetadataResponseReleasesHeadReader(t *testing.T) {
+	db := promqltest.LoadedStorage(t, `
+		load 1m
+		up{job="node"} 1
+		up{job="prometheus"} 1
+	`)
+	api := newTestAPI(t, testhelpers.APIConfig{
+		Queryable: testhelpers.NewLazyLoader(func() storage.SampleAndChunkQueryable { return db }),
+	})
+
+	for _, tc := range []struct {
+		name, method, path, form, body string
+	}{
+		{
+			name: "series", method: http.MethodGet, path: "/api/v1/series?match%5B%5D=up",
+			body: `{"status":"success","data":[{"__name__":"up","job":"node"},{"__name__":"up","job":"prometheus"}]}`,
+		},
+		{
+			name: "limited series", method: http.MethodPost, path: "/api/v1/series",
+			form: url.Values{"match[]": {"up", `{job="node"}`}, "limit": {"1"}}.Encode(),
+			body: `{"status":"success","data":[{"__name__":"up","job":"node"}],"warnings":["results truncated due to limit"]}`,
+		},
+		{
+			name: "label values", method: http.MethodGet, path: "/api/v1/label/job/values",
+			body: `{"status":"success","data":["node","prometheus"]}`,
+		},
+		{
+			name: "label names", method: http.MethodGet, path: "/api/v1/labels",
+			body: `{"status":"success","data":["__name__","job"]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.form))
+				if tc.form != "" {
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				}
+				inWrite := make(chan struct{})
+				unblock := make(chan struct{})
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					api.Handler.ServeHTTP(&blockingMetadataWriter{rec, inWrite, unblock}, req)
+				}()
+				synctest.Wait()
+				writing := false
+				select {
+				case <-inWrite:
+					writing = true
+				default:
+				}
+
+				readersReleased := make(chan struct{})
+				go func() {
+					db.Head().WaitForPendingReadersInTimeRange(0, 1)
+					close(readersReleased)
+				}()
+				synctest.Wait()
+				releasedBeforeWrite := false
+				select {
+				case <-readersReleased:
+					releasedBeforeWrite = true
+				default:
+				}
+
+				close(unblock)
+				<-done
+				<-readersReleased
+				require.True(t, writing, "expected the handler to reach the response body write")
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.JSONEq(t, tc.body, rec.Body.String())
+				require.True(t, releasedBeforeWrite, "Head still has a pending reader while the metadata response write is blocked")
+			})
+		})
+	}
+}
+
+type blockingMetadataWriter struct {
+	http.ResponseWriter
+	inWrite chan<- struct{}
+	unblock <-chan struct{}
+}
+
+func (w *blockingMetadataWriter) Write(b []byte) (int, error) {
+	close(w.inWrite)
+	<-w.unblock
+	return w.ResponseWriter.Write(b)
 }
 
 func TestQueryExemplars(t *testing.T) {
