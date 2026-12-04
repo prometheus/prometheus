@@ -24,6 +24,7 @@ import (
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	common_config "github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/config"
@@ -602,6 +603,47 @@ func TestWriteStorageApplyConfig_ValidateRemoteWriteFeatures(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Len(t, s.queues, 1)
+		})
+	}
+}
+
+func TestWriteStorageApplyConfig_SendNativeHistograms(t *testing.T) {
+	const yamlPrefix = "remote_write:\n  - url: http://localhost\n    protobuf_message: "
+	type reload struct {
+		option string
+		want   bool
+	}
+	for _, tc := range []struct {
+		name    string
+		message remoteapi.WriteMessageType
+		steps   []reload
+	}{
+		{
+			name:    "v1 honors the option",
+			message: remoteapi.WriteV1MessageType,
+			steps:   []reload{{"", false}, {"    send_native_histograms: true\n", true}},
+		},
+		{
+			name:    "v2 defaults to true and can opt out on reload",
+			message: remoteapi.WriteV2MessageType,
+			steps:   []reload{{"", true}, {"    send_native_histograms: false\n", false}, {"", true}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewWriteStorage(nil, nil, t.TempDir(), time.Millisecond, nil, false, false, false)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+			var previous *QueueManager
+			for _, step := range tc.steps {
+				cfg, err := config.Load(yamlPrefix+string(tc.message)+"\n"+step.option, promslog.NewNopLogger())
+				require.NoError(t, err)
+				require.NoError(t, s.ApplyConfig(cfg))
+				require.Len(t, s.queues, 1)
+				for _, qm := range s.queues {
+					require.NotSame(t, previous, qm, "a change in send_native_histograms must replace the queue")
+					require.Equal(t, step.want, qm.sendNativeHistograms)
+					previous = qm
+				}
+			}
 		})
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"slices"
@@ -61,6 +62,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/record"
+	"github.com/prometheus/prometheus/tsdb/wlog"
 	"github.com/prometheus/prometheus/util/compression"
 	"github.com/prometheus/prometheus/util/runutil"
 	"github.com/prometheus/prometheus/util/testutil"
@@ -3836,6 +3838,77 @@ func TestAppendHistogramsWithStartTimestamp(t *testing.T) {
 	require.True(t, m.AppendFloatHistograms(floatHistograms))
 
 	c.waitForExpectedData(t, 30*time.Second)
+}
+
+// TestV2ReadsNativeHistogramsFromWAL exercises the path from config loading to
+// delivery, without bypassing the WAL watcher by calling AppendHistograms.
+func TestV2ReadsNativeHistogramsFromWAL(t *testing.T) {
+	protoMsg := remoteapi.WriteV2MessageType
+	dir := t.TempDir()
+
+	series := []record.RefSeries{
+		{
+			Ref:    chunks.HeadSeriesRef(0),
+			Labels: labels.FromStrings("__name__", "test_histogram"),
+		},
+	}
+	histograms := []record.RefHistogramSample{
+		{
+			Ref: chunks.HeadSeriesRef(0),
+			// The watcher starts at the wall clock of Start(); use a future
+			// timestamp so a pre-written record is not filtered out.
+			T: time.Now().Add(time.Hour).UnixMilli(),
+			H: &histogram.Histogram{
+				Schema:          0,
+				ZeroThreshold:   1e-128,
+				Count:           1,
+				Sum:             0,
+				PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+				PositiveBuckets: []int64{1},
+			},
+		},
+	}
+
+	w, err := wlog.New(nil, nil, filepath.Join(dir, "wal"), compression.None)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, w.Close()) }()
+
+	enc := record.Encoder{}
+	require.NoError(t, w.Log(enc.Series(series, nil)))
+
+	cfg, err := config.Load(`
+remote_write:
+  - url: http://localhost
+    protobuf_message: io.prometheus.write.v2.Request
+    queue_config:
+      max_shards: 1
+      batch_send_deadline: 100ms
+`, promslog.NewNopLogger())
+	require.NoError(t, err)
+	s := NewWriteStorage(nil, nil, dir, time.Second, nil, false, false, false)
+	defer func() { require.NoError(t, s.Close()) }()
+	require.NoError(t, s.ApplyConfig(cfg))
+	hash, err := toHash(cfg.RemoteWriteConfigs[0])
+	require.NoError(t, err)
+	m := s.queues[hash]
+	require.NotNil(t, m)
+	require.True(t, m.sendNativeHistograms)
+
+	c := NewTestWriteClient(protoMsg)
+	c.expectHistograms(histograms, series)
+	m.SetClient(c)
+	hs, cbHs := enc.HistogramSamples(histograms, nil)
+	require.Empty(t, cbHs)
+	require.NoError(t, w.Log(hs))
+
+	// Notify is non-blocking and can be missed while the watcher starts.
+	require.Eventually(t, func() bool {
+		m.watcher.Notify()
+		c.mtx.Lock()
+		defer c.mtx.Unlock()
+		return deepLen(c.receivedHistograms) > 0
+	}, 10*time.Second, 10*time.Millisecond)
+	c.waitForExpectedData(t, time.Second)
 }
 
 type nhcbQueueTestOptions struct {

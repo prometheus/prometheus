@@ -1517,14 +1517,17 @@ func CheckTargetAddress(address model.LabelValue) error {
 
 // RemoteWriteConfig is the configuration for writing to remote storage.
 type RemoteWriteConfig struct {
-	URL                  *config.URL       `yaml:"url"`
-	RemoteTimeout        model.Duration    `yaml:"remote_timeout,omitempty"`
-	Headers              map[string]string `yaml:"headers,omitempty"`
-	WriteRelabelConfigs  []*relabel.Config `yaml:"write_relabel_configs,omitempty"`
-	Name                 string            `yaml:"name,omitempty"`
-	SendExemplars        bool              `yaml:"send_exemplars,omitempty"`
-	SendNativeHistograms bool              `yaml:"send_native_histograms,omitempty"`
-	RoundRobinDNS        bool              `yaml:"round_robin_dns,omitempty"`
+	URL                 *config.URL       `yaml:"url"`
+	RemoteTimeout       model.Duration    `yaml:"remote_timeout,omitempty"`
+	Headers             map[string]string `yaml:"headers,omitempty"`
+	WriteRelabelConfigs []*relabel.Config `yaml:"write_relabel_configs,omitempty"`
+	Name                string            `yaml:"name,omitempty"`
+	SendExemplars       bool              `yaml:"send_exemplars,omitempty"`
+	// SendNativeHistograms controls forwarding of native histograms. YAML
+	// configs default to true for Remote Write 2.0 and false for Remote Write 1.0.
+	// Preserve explicit false when marshaling so that the RW2 opt-out survives reloads.
+	SendNativeHistograms bool `yaml:"send_native_histograms"`
+	RoundRobinDNS        bool `yaml:"round_robin_dns,omitempty"`
 	// ProtobufMessage specifies the protobuf message to use against the remote
 	// receiver as specified in https://prometheus.io/docs/specs/remote_write_spec_2_0/
 	ProtobufMessage remoteapi.WriteMessageType `yaml:"protobuf_message,omitempty"`
@@ -1563,6 +1566,15 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err := unmarshal((*plain)(c)); err != nil {
 		return err
 	}
+	if c.ProtobufMessage == remoteapi.WriteV2MessageType && !c.SendNativeHistograms {
+		// Unmarshal into a typed probe so YAML merges still work in strict mode.
+		// A false value overwrites the default; an absent value leaves it intact.
+		probe := plain{SendNativeHistograms: true}
+		if err := unmarshal(&probe); err != nil {
+			return err
+		}
+		c.SendNativeHistograms = probe.SendNativeHistograms
+	}
 	if c.URL == nil {
 		return errors.New("url for remote_write is empty")
 	}
@@ -1586,14 +1598,9 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		if c.ConvertNHCBToClassic {
 			return fmt.Errorf("convert_nhcb_to_classic cannot be enabled when remote_write mode is %q", c.Mode)
 		}
-		var raw map[string]any
-		if err := unmarshal(&raw); err != nil {
-			return err
-		}
-		if _, set := raw["send_native_histograms"]; set && !c.SendNativeHistograms {
+		if !c.SendNativeHistograms {
 			return fmt.Errorf("send_native_histograms cannot be false when remote_write mode is %q", c.Mode)
 		}
-		c.SendNativeHistograms = true
 	}
 
 	// The UnmarshalYAML method of HTTPClientConfig is not being called because it's not a pointer.

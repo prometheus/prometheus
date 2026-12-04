@@ -155,12 +155,13 @@ var expectedConf = &Config{
 			},
 		},
 		{
-			URL:             mustParseURL("http://remote2/push"),
-			ProtobufMessage: remoteapi.WriteV2MessageType,
-			RemoteTimeout:   model.Duration(30 * time.Second),
-			QueueConfig:     DefaultQueueConfig,
-			MetadataConfig:  DefaultMetadataConfig,
-			Name:            "rw_tls",
+			URL:                  mustParseURL("http://remote2/push"),
+			ProtobufMessage:      remoteapi.WriteV2MessageType,
+			SendNativeHistograms: true,
+			RemoteTimeout:        model.Duration(30 * time.Second),
+			QueueConfig:          DefaultQueueConfig,
+			MetadataConfig:       DefaultMetadataConfig,
+			Name:                 "rw_tls",
 			HTTPClientConfig: config.HTTPClientConfig{
 				TLSConfig: config.TLSConfig{
 					CertFile: filepath.FromSlash("testdata/valid_cert_file"),
@@ -2297,6 +2298,7 @@ func TestLoadConfig(t *testing.T) {
 		cmpopts.IgnoreUnexported(regexp.Regexp{}),
 		cmpopts.IgnoreUnexported(hetzner.SDConfig{}),
 		cmpopts.IgnoreUnexported(Config{}),
+		cmpopts.IgnoreUnexported(RemoteWriteConfig{}),
 	})
 }
 
@@ -3792,7 +3794,7 @@ remote_write:
     protobuf_message: io.prometheus.write.v2.Request
 `,
 			expectMode:                 remoteapi.WriteModeNone,
-			expectSendNativeHistograms: false,
+			expectSendNativeHistograms: true,
 		},
 		{
 			name: "explicit none mode with v2",
@@ -3803,7 +3805,7 @@ remote_write:
     mode: none
 `,
 			expectMode:                 remoteapi.WriteModeNone,
-			expectSendNativeHistograms: false,
+			expectSendNativeHistograms: true,
 		},
 		{
 			name: "explicit none mode with v1",
@@ -3942,6 +3944,33 @@ remote_write:
 			require.Len(t, cfg.RemoteWriteConfigs, 1)
 			require.Equal(t, tc.expectMode, cfg.RemoteWriteConfigs[0].Mode)
 			require.Equal(t, tc.expectSendNativeHistograms, cfg.RemoteWriteConfigs[0].SendNativeHistograms)
+		})
+	}
+}
+
+func TestRemoteWriteConfigSendNativeHistogramsYAML(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"v2 unset", "url: http://example.com\nprotobuf_message: io.prometheus.write.v2.Request\n", true},
+		{"v2 explicit false", "url: http://example.com\nprotobuf_message: io.prometheus.write.v2.Request\nsend_native_histograms: false\n", false},
+		{"v2 explicit true", "url: http://example.com\nprotobuf_message: io.prometheus.write.v2.Request\nsend_native_histograms: true\n", true},
+		{"v2 merge override", "url: http://example.com\nprotobuf_message: io.prometheus.write.v2.Request\n<<: {send_native_histograms: true}\nsend_native_histograms: false\n", false},
+		{"v1 unset", "url: http://example.com\n", false},
+		{"v1 explicit true", "url: http://example.com\nsend_native_histograms: true\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c RemoteWriteConfig
+			require.NoError(t, yaml.UnmarshalStrict([]byte(tc.yaml), &c))
+			require.Equal(t, tc.want, c.SendNativeHistograms)
+
+			encoded, err := yaml.Marshal(&c)
+			require.NoError(t, err)
+			var roundTrip RemoteWriteConfig
+			require.NoError(t, yaml.UnmarshalStrict(encoded, &roundTrip))
+			require.Equal(t, tc.want, roundTrip.SendNativeHistograms)
 		})
 	}
 }
