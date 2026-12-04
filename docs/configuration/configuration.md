@@ -2690,6 +2690,20 @@ Available meta labels:
 * `__meta_kubernetes_pod_cronjob_name`: Name of the cronjob the pod belongs to. Requires `attach_metadata: {cronjob: true}`.
 * `__meta_kubernetes_pod_job_name`: Name of the job the pod belongs to. Requires `attach_metadata: {job: true}`.
 
+Completed Job pods can remain in discovery while Kubernetes retains their pod
+objects. If Kubernetes reuses a completed pod's IP, its target can scrape the
+new pod with the completed pod's labels. To drop targets for pods in a terminal
+phase, add this rule to the scrape job:
+
+```yaml
+relabel_configs:
+  - source_labels: [__meta_kubernetes_pod_phase]
+    regex: Succeeded|Failed
+    action: drop
+```
+
+The rule takes effect once service discovery reports the pod's new phase.
+
 #### `endpoints`
 
 The `endpoints` role discovers targets from listed endpoints of a service. For each endpoint
