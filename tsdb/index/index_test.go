@@ -14,6 +14,7 @@
 package index
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -743,6 +744,134 @@ func TestReader_LabelNamesForHonorsContextCancel(t *testing.T) {
 	_, err = ir.LabelNamesFor(ctx, p)
 	require.Error(t, err)
 	require.Equal(t, failAfter, ctx.Count())
+}
+
+func TestWriter_Abort(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *Writer)
+	}{
+		{
+			name:  "fresh",
+			setup: func(*testing.T, *Writer) {},
+		},
+		{
+			name: "after_symbols",
+			setup: func(t *testing.T, w *Writer) {
+				require.NoError(t, w.AddSymbol("a"))
+				require.NoError(t, w.AddSymbol("b"))
+			},
+		},
+		{
+			name: "after_series",
+			setup: func(t *testing.T, w *Writer) {
+				require.NoError(t, w.AddSymbol("a"))
+				require.NoError(t, w.AddSymbol("b"))
+				require.NoError(t, w.AddSeries(0, labels.FromStrings("a", "b")))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), indexFilename)
+			encoded := false
+			w, err := NewWriterWithEncoder(t.Context(), path, func(e *encoding.Encbuf, refs []uint32) error {
+				encoded = true
+				return EncodePostingsRaw(e, refs)
+			})
+			require.NoError(t, err)
+			tc.setup(t, w)
+
+			require.NoError(t, w.Abort())
+			require.False(t, encoded)
+			for _, p := range []string{path, path + "_tmp_p", path + "_tmp_po"} {
+				_, err := os.Stat(p)
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+			// Repeat Abort is a no-op; subsequent Close and writes must fail.
+			require.NoError(t, w.Abort())
+			require.Error(t, w.Close())
+			require.Error(t, w.AddSymbol("c"))
+			require.Error(t, w.AddSeries(1, labels.FromStrings("a", "b")))
+		})
+	}
+
+	t.Run("after_committed_close", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), indexFilename)
+		w, err := NewWriter(t.Context(), path)
+		require.NoError(t, err)
+		require.NoError(t, w.AddSymbol("a"))
+		require.NoError(t, w.AddSymbol("b"))
+		require.NoError(t, w.AddSeries(0, labels.FromStrings("a", "b")))
+		require.NoError(t, w.Close())
+		// A deferred Abort after a committed Close must not remove the index.
+		require.NoError(t, w.Abort())
+		require.NoError(t, w.Close())
+
+		r, err := NewFileReader(path, DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+		p, err := r.Postings(t.Context(), "a", "b")
+		require.NoError(t, err)
+		require.True(t, p.Next())
+		require.NoError(t, p.Err())
+	})
+
+	t.Run("failed_close_cleans_up", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), indexFilename)
+		errEncode := errors.New("encode failed")
+		w, err := NewWriterWithEncoder(t.Context(), path, func(*encoding.Encbuf, []uint32) error {
+			return errEncode
+		})
+		require.NoError(t, err)
+		require.NoError(t, w.AddSymbol("a"))
+		require.NoError(t, w.AddSymbol("b"))
+		require.NoError(t, w.AddSeries(0, labels.FromStrings("a", "b")))
+
+		require.ErrorIs(t, w.Close(), errEncode)
+		for _, p := range []string{path, path + "_tmp_p", path + "_tmp_po"} {
+			_, err := os.Stat(p)
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+		require.Error(t, w.Close())
+		require.NoError(t, w.Abort())
+	})
+}
+
+func TestFileWriter_PostCloseErrors(t *testing.T) {
+	fw, err := NewFileWriter(filepath.Join(t.TempDir(), indexFilename))
+	require.NoError(t, err)
+	require.NoError(t, fw.Write([]byte("abcd")))
+	require.NoError(t, fw.Close())
+	require.NoError(t, fw.Close())
+	require.ErrorIs(t, fw.Write([]byte("x")), os.ErrClosed)
+	require.ErrorIs(t, fw.Flush(), os.ErrClosed)
+	require.ErrorIs(t, fw.WriteAt([]byte("x"), 0), os.ErrClosed)
+	require.ErrorIs(t, fw.AddPadding(4), os.ErrClosed)
+}
+
+// failingWriter fails every write with err.
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestFileWriter_Close_FlushError(t *testing.T) {
+	fw, err := NewFileWriter(filepath.Join(t.TempDir(), indexFilename))
+	require.NoError(t, err)
+	f := fw.f
+	// No exported API can make a flush fail, so buffer the write in front of a
+	// failing writer. Close used to return before closing the file when the
+	// flush failed, leaking the handle.
+	errFlush := errors.New("flush failed")
+	fw.fbuf = bufio.NewWriter(failingWriter{err: errFlush})
+	require.NoError(t, fw.Write([]byte("abcd")))
+
+	require.ErrorIs(t, fw.Close(), errFlush)
+	// Closing the file again fails only if Close closed it.
+	require.ErrorIs(t, f.Close(), os.ErrClosed)
 }
 
 // createFileReader creates a temporary index file. It writes the provided input to this file.
