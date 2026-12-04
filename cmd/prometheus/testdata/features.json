@@ -22,7 +22,8 @@
   },
   "otlp_receiver": {
     "delta_conversion": false,
-    "native_delta_ingestion": false
+    "native_delta_ingestion": false,
+    "openmetrics_float_labels": false
   },
   "prometheus": {
     "agent_mode": false,

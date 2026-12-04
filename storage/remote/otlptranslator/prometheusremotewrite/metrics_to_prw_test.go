@@ -752,6 +752,134 @@ func TestFromMetrics(t *testing.T) {
 		require.Empty(t, ws)
 	})
 
+	t.Run("openmetrics float formatting for le and quantile labels", func(t *testing.T) {
+		ts := pcommon.NewTimestampFromTime(time.Unix(1000, 0))
+		tsMs := convertTimeStamp(ts)
+		staleVal := math.Float64frombits(value.StaleNaN)
+
+		for _, tc := range []struct {
+			name          string
+			enableOMFloat bool
+			wantHistLE    []string
+			wantNegZeroLE string
+			wantQuantiles []string
+		}{
+			{
+				name:          "disabled",
+				enableOMFloat: false,
+				wantHistLE:    []string{"-1", "0", "0.00001", "0.5", "1", "10", "1000000", "+Inf"},
+				wantNegZeroLE: "-0",
+				wantQuantiles: []string{"0", "0.00001", "0.5", "0.99", "1"},
+			},
+			{
+				name:          "enabled",
+				enableOMFloat: true,
+				wantHistLE:    []string{"-1.0", "0.0", "1e-05", "0.5", "1.0", "10.0", "1e+06", "+Inf"},
+				wantNegZeroLE: "0.0",
+				wantQuantiles: []string{"0.0", "1e-05", "0.5", "0.99", "1.0"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				request := pmetricotlp.NewExportRequest()
+				ms := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+
+				// Classic histogram with integer, scientific-notation, and negative-zero bounds.
+				hm := ms.AppendEmpty()
+				hm.SetName("test_hist")
+				h := hm.SetEmptyHistogram()
+				h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+				hdp := h.DataPoints().AppendEmpty()
+				hdp.SetTimestamp(ts)
+				hdp.SetCount(8)
+				hdp.SetSum(12.5)
+				hdp.ExplicitBounds().FromRaw([]float64{-1, 0, 0.00001, 0.5, 1, 10, 1e6})
+				hdp.BucketCounts().FromRaw([]uint64{1, 1, 1, 1, 1, 1, 1, 1})
+
+				// Stale classic histogram data point with negative-zero bound.
+				staleHDP := h.DataPoints().AppendEmpty()
+				staleHDP.SetTimestamp(ts)
+				staleHDP.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				staleHDP.Attributes().PutStr("kind", "stale")
+				staleHDP.ExplicitBounds().FromRaw([]float64{math.Copysign(0, -1)})
+				staleHDP.BucketCounts().FromRaw([]uint64{0, 0})
+
+				// Summary with boundary and scientific-notation quantiles, plus a stale data point.
+				sm := ms.AppendEmpty()
+				sm.SetName("test_summary")
+				s := sm.SetEmptySummary()
+
+				sdp := s.DataPoints().AppendEmpty()
+				sdp.SetTimestamp(ts)
+				sdp.SetCount(5)
+				sdp.SetSum(10)
+				for i, q := range []float64{0, 0.00001, 0.5, 0.99, 1} {
+					qv := sdp.QuantileValues().AppendEmpty()
+					qv.SetQuantile(q)
+					qv.SetValue(float64(i + 1))
+				}
+
+				staleSDP := s.DataPoints().AppendEmpty()
+				staleSDP.SetTimestamp(ts)
+				staleSDP.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				staleSDP.Attributes().PutStr("kind", "stale")
+				staleQV := staleSDP.QuantileValues().AppendEmpty()
+				staleQV.SetQuantile(1)
+				staleQV.SetValue(0)
+
+				appTest := teststorage.NewAppendable()
+				app := appTest.AppenderV2(t.Context())
+				converter := NewPrometheusConverter(app)
+				annots, err := converter.FromMetrics(t.Context(), request.Metrics(), Settings{
+					EnableOpenMetricsFloatLabels: tc.enableOMFloat,
+				})
+				require.NoError(t, err)
+				require.Empty(t, annots)
+				require.NoError(t, app.Commit())
+
+				histMeta := metadata.Metadata{Type: model.MetricTypeHistogram}
+				summaryMeta := metadata.Metadata{Type: model.MetricTypeSummary}
+
+				want := []sample{
+					{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_sum"), T: tsMs, V: 12.5},
+					{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_count"), T: tsMs, V: 8},
+				}
+				for i, le := range tc.wantHistLE {
+					want = append(want, sample{
+						MF: "test_hist",
+						M:  histMeta,
+						L:  labels.FromStrings(model.MetricNameLabel, "test_hist_bucket", model.BucketLabel, le),
+						T:  tsMs,
+						V:  float64(i + 1),
+					})
+				}
+				want = append(want,
+					sample{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_count", "kind", "stale"), T: tsMs, V: staleVal},
+					sample{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_bucket", "kind", "stale", model.BucketLabel, tc.wantNegZeroLE), T: tsMs, V: staleVal},
+					sample{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_bucket", "kind", "stale", model.BucketLabel, "+Inf"), T: tsMs, V: staleVal},
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_sum"), T: tsMs, V: 10},
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_count"), T: tsMs, V: 5},
+				)
+				for i, q := range tc.wantQuantiles {
+					want = append(want, sample{
+						MF: "test_summary",
+						M:  summaryMeta,
+						L:  labels.FromStrings(model.MetricNameLabel, "test_summary", model.QuantileLabel, q),
+						T:  tsMs,
+						V:  float64(i + 1),
+					})
+				}
+				want = append(want,
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_sum", "kind", "stale"), T: tsMs, V: staleVal},
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_count", "kind", "stale"), T: tsMs, V: staleVal},
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary", "kind", "stale", model.QuantileLabel, tc.wantQuantiles[len(tc.wantQuantiles)-1]), T: tsMs, V: staleVal},
+				)
+
+				teststorage.RequireEqual(t, want, appTest.ResultSamples())
+			})
+		}
+	})
+
 	t.Run("target_info's samples starts at the earliest metric sample timestamp and ends at the latest sample timestamp of the corresponding resource, with one sample every lookback delta/2 timestamps between", func(t *testing.T) {
 		request := pmetricotlp.NewExportRequest()
 		rm := request.Metrics().ResourceMetrics().AppendEmpty()
