@@ -495,3 +495,53 @@ load 1m
 
 eval range from 0m to 2m step 1m info(metric, {__name__=~".+_info"})
 	expect fail regex: conflicting label
+
+clear
+
+# A data label selector naming values narrows the first argument to the instance and job values of
+# the info series it matches, over the range the info series are selected for. Target d has
+# node="X" only up to 2m, so only the queries reaching back there return it. The IPv6 instance's
+# brackets must be matched literally.
+load 1m
+	metric{instance="a", job="1"} 0+1x10
+	metric{instance="b", job="1"} 0+1x10
+	metric{instance="d", job="2"} 0+1x10
+	metric{instance="[::1]:9100", job="2"} 0+1x10
+	target_info{instance="a", job="1", node="X"} 1x10
+	target_info{instance="b", job="1", node="Y"} 1x10
+	target_info{instance="d", job="2", node="X"} 1x2
+	target_info{instance="d", job="2", node="Y"} _x3 1x7
+	target_info{instance="[::1]:9100", job="2", node="X"} 1x10
+
+eval instant at 10m info(metric, {node="X"})
+	metric{instance="a", job="1", node="X"} 10
+	metric{instance="[::1]:9100", job="2", node="X"} 10
+
+eval instant at 10m info(rate(metric[2m]), {node="X"})
+	{instance="a", job="1", node="X"} 0.016666666666666666
+	{instance="[::1]:9100", job="2", node="X"} 0.016666666666666666
+
+eval range from 5m to 10m step 1m info(metric, {node="X"})
+	metric{instance="a", job="1", node="X"} 5 6 7 8 9 10
+	metric{instance="d", job="2", node="X"} 5 6 _ _ _ _
+	metric{instance="[::1]:9100", job="2", node="X"} 5 6 7 8 9 10
+
+eval instant at 10m info(metric offset 7m, {node="X"})
+	metric{instance="a", job="1", node="X"} 3
+	metric{instance="d", job="2", node="X"} 3
+	metric{instance="[::1]:9100", job="2", node="X"} 3
+
+eval instant at 10m info(metric @ 180, {node="X"})
+	metric{instance="a", job="1", node="X"} 3
+	metric{instance="d", job="2", node="X"} 3
+	metric{instance="[::1]:9100", job="2", node="X"} 3
+
+eval range from 5m to 10m step 1m info(metric @ 180, {node="X"})
+	metric{instance="a", job="1", node="X"} 3 3 3 3 3 3
+	metric{instance="d", job="2", node="X"} 3 3 3 3 3 3
+	metric{instance="[::1]:9100", job="2", node="X"} 3 3 3 3 3 3
+
+eval instant at 10m max_over_time(info(metric, {node="X"})[5m:1m])
+	{instance="a", job="1", node="X"} 10
+	{instance="d", job="2", node="X"} 6
+	{instance="[::1]:9100", job="2", node="X"} 10

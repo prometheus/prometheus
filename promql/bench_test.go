@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
@@ -32,6 +34,7 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/util/teststorage"
 )
@@ -671,6 +674,297 @@ func BenchmarkInfoFunction(b *testing.B) {
 
 	// Report allocations.
 	b.ReportAllocs()
+}
+
+// BenchmarkInfoFunctionPromotedDataLabels measures info() whose data label selector names labels the data series
+// carry too, as OTLP's promoted resource attributes put them there, so that the selector alone matches every series of
+// the cluster or namespace, whatever its name.
+func BenchmarkInfoFunctionPromotedDataLabels(b *testing.B) {
+	benchmarkInfoFunctionQueries(b, generatePromotedDataLabelSeries, []infoBenchmarkCase{
+		{
+			// One service's 100 series, a hundredth of them, filtered by cluster, which all 11,000 series carry.
+			name:  "service base with cluster filter",
+			query: `info(rate(http_server_request_duration_seconds_count{job="namespace-3/service-3"}[2m]), {k8s_cluster_name="cluster-1"})`,
+		},
+		{
+			// The same base, filtered by its namespace, which 550 series carry.
+			name:  "service base with namespace filter",
+			query: `info(rate(http_server_request_duration_seconds_count{job="namespace-3/service-3"}[2m]), {k8s_namespace_name="namespace-3"})`,
+		},
+	})
+}
+
+type infoBenchmarkCase struct {
+	name  string
+	query string
+}
+
+// benchmarkInfoFunctionQueries runs each case's query as a range query over the 2h of series generate appends, both
+// with the head alone (merged=false) and with the first hour compacted into a block (merged=true), so that the querier
+// merges the two and asks the head for sorted series, as it does with a block in range or remote read configured.
+func benchmarkInfoFunctionQueries(b *testing.B, generate func(tb testing.TB, stor *teststorage.TestStorage, start, end int64), cases []infoBenchmarkCase) {
+	const (
+		start = 0
+		end   = 2 * 60 * 60 * 1000
+		step  = 30 * time.Second
+	)
+	for _, merged := range []bool{false, true} {
+		b.Run(fmt.Sprintf("merged=%t", merged), func(b *testing.B) {
+			// Records whether a select on the head's querier asked for sorted series, which is what makes the head sort
+			// them, so that the setup can't silently measure the other wiring.
+			var headSortedSelect atomic.Bool
+			testStorage := teststorage.New(b, func(opts *tsdb.Options) {
+				opts.BlockQuerierFunc = func(br tsdb.BlockReader, mint, maxt int64) (storage.Querier, error) {
+					q, err := tsdb.NewBlockQuerier(br, mint, maxt)
+					if _, isHead := br.(*tsdb.RangeHead); err != nil || !isHead {
+						return q, err
+					}
+					return &headSortRecordingQuerier{Querier: q, sorted: &headSortedSelect}, nil
+				}
+			})
+			generate(b, testStorage, start, end)
+			if merged {
+				// teststorage's 24h blocks make Compact a no-op on 2h of data, so compact the older half explicitly.
+				require.NoError(b, testStorage.CompactHead(tsdb.NewRangeHead(testStorage.Head(), start, end/2-1)))
+			}
+
+			engine := promql.NewEngine(promql.EngineOpts{
+				MaxSamples:           50000000,
+				Timeout:              100 * time.Second,
+				EnableAtModifier:     true,
+				EnableNegativeOffset: true,
+				Parser:               parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+			})
+			for _, tc := range cases {
+				b.Run(tc.name, func(b *testing.B) {
+					headSortedSelect.Store(false)
+					runQuery := func() {
+						qry, err := engine.NewRangeQuery(b.Context(), testStorage, nil, tc.query, timestamp.Time(start), timestamp.Time(end), step)
+						require.NoError(b, err)
+						result := qry.Exec(b.Context())
+						require.NoError(b, result.Err)
+						qry.Close()
+					}
+					runQuery()
+					require.Equal(b, merged, headSortedSelect.Load(), "whether the head was asked for sorted series")
+
+					b.ReportAllocs()
+					for b.Loop() {
+						runQuery()
+					}
+				})
+			}
+		})
+	}
+}
+
+type headSortRecordingQuerier struct {
+	storage.Querier
+	sorted *atomic.Bool
+}
+
+func (q *headSortRecordingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	if sortSeries {
+		q.sorted.Store(true)
+	}
+	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
+}
+
+// generatePromotedDataLabelSeries appends 1000 targets in one cluster, across 20 namespaces and 10 nodes, each with a
+// target_info series and 10 counter series carrying the promoted k8s_cluster_name and k8s_namespace_name, scraped every
+// 30s over [start, end]. Series are created in shuffled order, as targets come and go in no order, since the head sorts
+// presorted series far faster than shuffled ones.
+func generatePromotedDataLabelSeries(tb testing.TB, stor *teststorage.TestStorage, start, end int64) {
+	tb.Helper()
+
+	const (
+		numNodes   = 10
+		numTargets = 1000
+		interval   = 30 * 1000
+	)
+	routes := []string{"/", "/api", "/health", "/login", "/metrics"}
+	statusCodes := []string{"200", "500"}
+
+	type target struct {
+		series []labels.Labels
+		refs   []storage.SeriesRef
+	}
+	targets := make([]*target, 0, numTargets)
+	for i := range numTargets {
+		namespace := "namespace-" + strconv.Itoa(i%20)
+		instance := "pod-" + strconv.Itoa(i) + ":8080"
+		job := namespace + "/service-" + strconv.Itoa(i%100)
+		t := &target{series: []labels.Labels{labels.FromStrings(
+			"__name__", "target_info",
+			"instance", instance,
+			"job", job,
+			"k8s_cluster_name", "cluster-1",
+			"k8s_namespace_name", namespace,
+			"k8s_node_name", "node-"+strconv.Itoa(i%numNodes),
+			"k8s_pod_name", "pod-"+strconv.Itoa(i),
+		)}}
+		for _, route := range routes {
+			for _, code := range statusCodes {
+				t.series = append(t.series, labels.FromStrings(
+					"__name__", "http_server_request_duration_seconds_count",
+					"instance", instance,
+					"job", job,
+					"http_route", route,
+					"http_status_code", code,
+					"k8s_cluster_name", "cluster-1",
+					"k8s_namespace_name", namespace,
+				))
+			}
+		}
+		t.refs = make([]storage.SeriesRef, len(t.series))
+		targets = append(targets, t)
+	}
+	rng := rand.New(rand.NewSource(1))
+	rng.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
+
+	for ts := start; ts <= end; ts += interval {
+		app := stor.AppenderV2(tb.Context())
+		for _, t := range targets {
+			for j, lset := range t.series {
+				v := float64(ts / interval)
+				if j == 0 {
+					v = 1
+				}
+				ref, err := app.Append(t.refs[j], lset, 0, ts, v, nil, nil, storage.AOptions{})
+				require.NoError(tb, err)
+				t.refs[j] = ref
+			}
+		}
+		require.NoError(tb, app.Commit())
+	}
+	stor.ForceHeadMMap()
+}
+
+// BenchmarkInfoFunctionPushdown measures info() over many targets spread across nodes, some replaced halfway through
+// the range, with OTel-style target_info series.
+func BenchmarkInfoFunctionPushdown(b *testing.B) {
+	benchmarkInfoFunctionQueries(b, generateInfoPushdownBenchmarkSeries, []infoBenchmarkCase{
+		{
+			// The filter matches the 110 targets that ran on one of 10 nodes.
+			name:  "one node",
+			query: `info(rate(http_server_request_duration_seconds_count[2m]), {k8s_node_name="node-3"})`,
+		},
+		{
+			// The filter names no values, so every target_info matches.
+			name:  "presence-only filter",
+			query: `info(rate(http_server_request_duration_seconds_count[2m]), {k8s_node_name=~".+"})`,
+		},
+		{
+			// One target's series, with a filter every target_info matches.
+			name:  "narrow base with broad literal filter",
+			query: `info(rate(http_server_request_duration_seconds_count{instance="pod-500:8080"}[2m]), {k8s_cluster_name="cluster-1"})`,
+		},
+		{
+			// One service's targets, a hundredth of them, with a filter every target_info matches, as a service's
+			// dashboard filtered by cluster would query.
+			name:  "service base with broad literal filter",
+			query: `info(rate(http_server_request_duration_seconds_count{job="namespace-3/service-3"}[2m]), {k8s_cluster_name="cluster-1"})`,
+		},
+	})
+}
+
+// generateInfoPushdownBenchmarkSeries appends 1000 targets across 10 nodes, each with a target_info series and 10
+// counter series, scraped every 30s over [start, end]. The first 100 targets are replaced halfway through by 100 new
+// ones on the same nodes. Series are created in shuffled order, as targets come and go in no order, since the head
+// sorts presorted series far faster than shuffled ones.
+func generateInfoPushdownBenchmarkSeries(tb testing.TB, stor *teststorage.TestStorage, start, end int64) {
+	tb.Helper()
+
+	const (
+		numNodes    = 10
+		numTargets  = 1000
+		numReplaced = 100
+		interval    = 30 * 1000
+	)
+	routes := []string{"/", "/api", "/health", "/login", "/metrics"}
+	statusCodes := []string{"200", "500"}
+
+	type target struct {
+		index  int
+		series []labels.Labels
+		refs   []storage.SeriesRef
+	}
+	newTarget := func(i int) *target {
+		node := "node-" + strconv.Itoa(i%numNodes)
+		instance := "pod-" + strconv.Itoa(i) + ":8080"
+		job := "namespace-" + strconv.Itoa(i%20) + "/service-" + strconv.Itoa(i%100)
+		t := &target{index: i, series: []labels.Labels{labels.FromStrings(
+			"__name__", "target_info",
+			"cloud_account_id", "123456789012",
+			"cloud_availability_zone", "zone-"+strconv.Itoa(i%numNodes%3),
+			"cloud_platform", "kubernetes",
+			"cloud_provider", "cloud",
+			"cloud_region", "region-1",
+			"container_id", fmt.Sprintf("%064x", i),
+			"deployment_environment", "prod",
+			"host_arch", "amd64",
+			"host_name", node,
+			"instance", instance,
+			"job", job,
+			"k8s_cluster_name", "cluster-1",
+			"k8s_namespace_name", "namespace-"+strconv.Itoa(i%20),
+			"k8s_node_name", node,
+			"k8s_pod_name", "pod-"+strconv.Itoa(i),
+			"os_type", "linux",
+			"service_name", "service-"+strconv.Itoa(i%100),
+			"service_version", "1.0.0",
+			"telemetry_sdk_language", "go",
+		)}}
+		for _, route := range routes {
+			for _, code := range statusCodes {
+				t.series = append(t.series, labels.FromStrings(
+					"__name__", "http_server_request_duration_seconds_count",
+					"instance", instance,
+					"job", job,
+					"http_route", route,
+					"http_status_code", code,
+				))
+			}
+		}
+		t.refs = make([]storage.SeriesRef, len(t.series))
+		return t
+	}
+
+	rng := rand.New(rand.NewSource(1))
+	shuffled := func(from, to int) []*target {
+		targets := make([]*target, 0, to-from)
+		for i := from; i < to; i++ {
+			targets = append(targets, newTarget(i))
+		}
+		rng.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
+		return targets
+	}
+	original := shuffled(0, numTargets)
+	// After mid, the first numReplaced targets are gone, and their replacements have started.
+	afterMid := append(slices.DeleteFunc(slices.Clone(original), func(t *target) bool { return t.index < numReplaced }),
+		shuffled(numTargets, numTargets+numReplaced)...)
+
+	mid := start + (end-start)/2
+	for ts := start; ts <= end; ts += interval {
+		app := stor.AppenderV2(context.Background())
+		live := original
+		if ts >= mid {
+			live = afterMid
+		}
+		for _, t := range live {
+			for j, lset := range t.series {
+				v := float64(ts / interval)
+				if j == 0 {
+					v = 1
+				}
+				ref, err := app.Append(t.refs[j], lset, 0, ts, v, nil, nil, storage.AOptions{})
+				require.NoError(tb, err)
+				t.refs[j] = ref
+			}
+		}
+		require.NoError(tb, app.Commit())
+	}
+	stor.ForceHeadMMap()
 }
 
 // Helper function to generate target_info and http_server_request_duration_seconds_count series for info function benchmarking.
