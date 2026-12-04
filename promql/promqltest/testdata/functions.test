@@ -1592,6 +1592,16 @@ eval instant at 70s mad_over_time(metric_histogram{type="mix"}[70s])
 	expect info
 	{type="mix"} 0
 
+# The values of a window must not leak into the next step or series.
+clear
+load 1m
+	metric{series="long"} 5 1 4 2 3 9
+	metric{series="short"} _ _ 7 _ _ 6
+
+eval range from 2m to 5m step 1m mad_over_time(metric[3m])
+	{series="long"} 1 1 1 1
+	{series="short"} 0 0 0 0
+
 # Tests for ts_of_max_over_time and ts_of_min_over_time. Using odd scrape interval to test for rounding bugs.
 clear
 load 10s53ms
