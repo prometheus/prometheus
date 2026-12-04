@@ -1,6 +1,7 @@
 # Changelog
 
 ## main / unreleased
+- [BUGFIX] Remote Write 2.0: Treat a `202 Accepted` without the Written headers as an asynchronous accept, rather than as a write of nothing. #20720
 
 ## 3.17.0-rc.0 / 2026-11-30
 - [SECURITY] Build: Bump Go to 1.26.10 (CVE-2026-111943). #20156
