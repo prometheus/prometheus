@@ -857,6 +857,13 @@ func (g *Group) RestoreForState(ts time.Time) {
 			continue
 		}
 
+		// Restoration only changes alerts that are already active. Skip the
+		// ALERTS_FOR_STATE query for a rule that has no active alerts.
+		if alertRule.ActiveAlertsCount() == 0 {
+			alertRule.SetRestored(true)
+			continue
+		}
+
 		alertHoldDuration := alertRule.HoldDuration()
 
 		sset, err := alertRule.QueryForStateSeries(g.opts.Context, q)
