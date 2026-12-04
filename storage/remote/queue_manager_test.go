@@ -954,6 +954,7 @@ type TestWriteClient struct {
 	receivedMetadata        map[string][]prompb.MetricMetadata
 	expectedMetadata        map[string][]prompb.MetricMetadata
 	receivedV2Requests      []*writev2.Request
+	receivedEmptySeries     int
 	writesReceived          int
 	mtx                     sync.Mutex
 	protoMsg                remoteapi.WriteMessageType
@@ -1208,6 +1209,9 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 	b := labels.NewScratchBuilder(0)
 	for i, ts := range reqProto.Timeseries {
 		labels := ts.ToLabels(&b, nil)
+		if labels.IsEmpty() {
+			c.receivedEmptySeries++
+		}
 		tsID := labels.String()
 		for j, s := range ts.Samples {
 			st := int64(0)
@@ -2584,6 +2588,55 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
 			c.mtx.Lock()
 			defer c.mtx.Unlock()
 			require.Equal(t, c.expectedSamples, c.receivedSamples)
+		})
+	}
+}
+
+// Simulates the endpoint being down while one batch is trimmed by the age limit twice, partially each time.
+// The retried request must only carry the samples that are left, never empty series.
+func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			sampleAgeLimit := 2 * time.Second
+
+			cfg := config.DefaultQueueConfig
+			cfg.MaxShards = 1
+			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+			cfg.BatchSendDeadline = model.Duration(50 * time.Millisecond)
+			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
+			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
+			c := NewTestWriteClient(protoMsg)
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, time.Second, c, protoMsg)
+
+			// One batch whose samples age out 800ms apart, at now+1s, now+1.8s and now+2.6s.
+			now := time.Now()
+			recs := testwal.GenerateRecords(recCase{
+				NoST:             protoMsg == remoteapi.WriteV1MessageType,
+				Series:           3,
+				SamplesPerSeries: 1,
+				TsFn: func(ref, _ int) int64 {
+					return now.Add(-time.Second + time.Duration(ref)*800*time.Millisecond).UnixMilli()
+				},
+			})
+			m.StoreSeries(recs.Series, 0)
+
+			m.Start()
+			defer m.Stop()
+
+			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			require.True(t, m.Append(recs.Samples))
+			// The first two samples are trimmed on separate retries, the last one is still fresh.
+			time.Sleep(time.Until(now.Add(2200 * time.Millisecond)))
+
+			c.expectSamples(recs.Samples[2:], recs.Series)
+			c.SetReturnError(nil)
+			c.waitForExpectedData(t, 10*time.Second)
+
+			c.mtx.Lock()
+			defer c.mtx.Unlock()
+			require.Equal(t, c.expectedSamples, c.receivedSamples)
+			require.Zero(t, c.receivedEmptySeries)
 		})
 	}
 }
