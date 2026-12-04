@@ -2691,9 +2691,10 @@ Available meta labels:
 * `__meta_kubernetes_pod_job_name`: Name of the job the pod belongs to. Requires `attach_metadata: {job: true}`.
 
 Completed Job pods can remain in discovery while Kubernetes retains their pod
-objects. If Kubernetes reuses a completed pod's IP, its target can scrape the
-new pod with the completed pod's labels. To drop targets for pods in a terminal
-phase, add this rule to the scrape job:
+objects. If a retained target still points to an IP that Kubernetes has
+reassigned, Prometheus can scrape the new pod with the old pod's labels.
+The following scrape job relabeling rule drops targets for pods in a terminal
+phase.
 
 ```yaml
 relabel_configs:
@@ -2702,7 +2703,7 @@ relabel_configs:
     action: drop
 ```
 
-The rule takes effect once service discovery reports the pod's new phase.
+The rule takes effect after the scrape manager applies the discovery update.
 
 #### `endpoints`
 
