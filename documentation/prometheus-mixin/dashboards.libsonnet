@@ -550,7 +550,6 @@ local row = panel.row;
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}::{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -570,7 +569,6 @@ local row = panel.row;
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -591,7 +589,6 @@ local row = panel.row;
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -605,7 +602,6 @@ local row = panel.row;
             'prometheus_remote_storage_shards{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -619,7 +615,6 @@ local row = panel.row;
             'prometheus_remote_storage_shards_max{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -633,7 +628,6 @@ local row = panel.row;
             'prometheus_remote_storage_shards_min{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -647,7 +641,6 @@ local row = panel.row;
             'prometheus_remote_storage_shards_desired{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -661,7 +654,6 @@ local row = panel.row;
             'prometheus_remote_storage_shard_capacity{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -675,7 +667,6 @@ local row = panel.row;
             'prometheus_remote_storage_pending_samples{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"} or prometheus_remote_storage_samples_pending{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -691,7 +682,6 @@ local row = panel.row;
             'prometheus_tsdb_wal_segment_current{%(clusterLabel)s=~"$cluster", instance=~"$instance"}' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}}' % $._config),
         ]);
 
@@ -707,7 +697,6 @@ local row = panel.row;
             'prometheus_wal_watcher_current_segment{%(clusterLabel)s=~"$cluster", instance=~"$instance"}' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{consumer}}' % $._config),
         ]);
 
@@ -722,7 +711,6 @@ local row = panel.row;
             'rate(prometheus_remote_storage_dropped_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]) or rate(prometheus_remote_storage_samples_dropped_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -737,7 +725,6 @@ local row = panel.row;
             'rate(prometheus_remote_storage_failed_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]) or rate(prometheus_remote_storage_samples_failed_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -752,7 +739,6 @@ local row = panel.row;
             'rate(prometheus_remote_storage_retried_samples_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval]) or rate(prometheus_remote_storage_samples_retried_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -767,7 +753,6 @@ local row = panel.row;
             'rate(prometheus_remote_storage_enqueue_retries_total{%(clusterLabel)s=~"$cluster", instance=~"$instance", url=~"$url"}[$__rate_interval])' % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}}' % $._config),
         ]);
 
@@ -783,7 +768,6 @@ local row = panel.row;
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}} p95' % $._config),
           prometheus.new(
             '$datasource',
@@ -792,7 +776,6 @@ local row = panel.row;
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}} p99' % $._config),
           // Native histograms, including NHCB, expose no _bucket series, so the queries above
           // match nothing there. Exactly one pair returns data for a given scrape configuration.
@@ -803,7 +786,6 @@ local row = panel.row;
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}} p95 (native)' % $._config),
           prometheus.new(
             '$datasource',
@@ -812,7 +794,6 @@ local row = panel.row;
             ||| % $._config
           )
           + prometheus.withFormat('time_series')
-          + prometheus.withIntervalFactor(2)
           + prometheus.withLegendFormat('{{%(clusterLabel)s}}:{{instance}} {{remote_name}}:{{url}} p99 (native)' % $._config),
         ]);
 
