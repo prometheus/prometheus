@@ -1,4 +1,4 @@
-// Copyright 2023 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -162,7 +162,7 @@ func formatSeriesName(metricName string, lbs model.LabelSet) string {
 }
 
 func querySamples(ctx context.Context, api v1.API, query string, end time.Time) (model.Matrix, error) {
-	values, _, err := api.Query(ctx, query, end)
+	values, _, _, err := api.Query(ctx, query, end)
 	if err != nil {
 		return nil, err
 	}

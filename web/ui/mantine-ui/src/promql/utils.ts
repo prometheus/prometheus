@@ -37,10 +37,15 @@ const binOpPrecedence = {
   [binaryOperatorType.lss]: 4,
   [binaryOperatorType.gte]: 4,
   [binaryOperatorType.lte]: 4,
+  [binaryOperatorType.trimLower]: 4,
+  [binaryOperatorType.trimUpper]: 4,
   [binaryOperatorType.and]: 5,
   [binaryOperatorType.or]: 6,
   [binaryOperatorType.unless]: 5,
   [binaryOperatorType.atan2]: 2,
+  [binaryOperatorType.bitand]: 2,
+  [binaryOperatorType.bitor]: 2,
+  [binaryOperatorType.bitxor]: 2,
 };
 
 export const maybeParenthesizeBinopChild = (
@@ -278,8 +283,14 @@ export const labelNameContainsExtendedCharset = (str: string) => {
   return !labelNameCharsetRe.test(str);
 };
 
+// Escapes a string for use inside a double-quoted PromQL string. Besides
+// backslashes and double quotes, line breaks have to be escaped as well, since
+// PromQL does not allow a raw newline inside a double-quoted string.
 export const escapeString = (str: string) => {
-  return str.replace(/([\\"])/g, "\\$1");
+  return str
+    .replace(/([\\"])/g, "\\$1")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r");
 };
 
 export const maybeQuoteLabelName = (str: string) => {

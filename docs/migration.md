@@ -43,14 +43,19 @@ This document offers guidance on migrating from Prometheus 2.x to Prometheus 3.0
   Prometheus v3 will log a warning if you continue to pass these to
   `--enable-feature`.
 
+- Starting from v3.9, the feature flag `native-histograms` is a no-op. Native
+  histograms are a stable feature now, but scraping them has to be enabled via
+  the `scrape_native_histograms` global or per-scrape configuration option
+  (added in v3.8).
+
 ## Configuration
 
-- The scrape job level configuration option `scrape_classic_histograms` has been
-  renamed to `always_scrape_classic_histograms`. If you use the
-  `--enable-feature=native-histograms` feature flag to ingest native histograms
-  and you also want to ingest classic histograms that an endpoint might expose
-  along with native histograms, be sure to add this configuration or change your
-  configuration from the old name.
+- The scrape job level configuration option `scrape_classic_histograms` has
+  been renamed to `always_scrape_classic_histograms`. If you use the
+  `scrape_native_histograms` scrape configuration option to ingest native
+  histograms and you also want to ingest classic histograms that an endpoint
+  might expose along with native histograms, be sure to add this configuration
+  or change your configuration from the old name.
 - The `http_config.enable_http2` in `remote_write` items default has been
   changed to `false`. In Prometheus v2 the remote write http client would
   default to use http2. In order to parallelize multiple remote write queues
@@ -129,8 +134,15 @@ If a scrape target is not providing the correct Content-Type header the
 fallback protocol can be specified using the `fallback_scrape_protocol`
 parameter. See [Prometheus scrape_config documentation.](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#scrape_config)
 
-This is a breaking change as scrapes that may have succeeded with Prometheus v2
-may now fail if this fallback protocol is not specified.
+This is a **breaking change** as scrapes that may have succeeded with Prometheus v2
+may now fail if this fallback protocol is not specified. Make sure your scrape 
+endpoints respond with one of the supported Content-type headers:
+
+- `application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited`
+- `text/plain;version=0.0.4`
+- `text/plain;version=1.0.0`
+- `application/openmetrics-text;version=0.0.1`
+- `application/openmetrics-text;version=1.0.0`
 
 ## Miscellaneous
 

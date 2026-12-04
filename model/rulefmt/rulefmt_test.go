@@ -1,4 +1,4 @@
-// Copyright 2017 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -14,25 +14,35 @@
 package rulefmt
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"testing"
 
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
+
+	"github.com/prometheus/prometheus/promql/parser"
+)
+
+var (
+	testParser = parser.NewParser(parser.Options{})
+	testLogger = promslog.NewNopLogger()
 )
 
 func TestParseFileSuccess(t *testing.T) {
-	_, errs := ParseFile("testdata/test.yaml", false, model.UTF8Validation)
+	_, errs := ParseFile("testdata/test.yaml", false, model.UTF8Validation, testParser, testLogger)
 	require.Empty(t, errs, "unexpected errors parsing file")
 
-	_, errs = ParseFile("testdata/utf-8_lname.good.yaml", false, model.UTF8Validation)
+	_, errs = ParseFile("testdata/utf-8_lname.good.yaml", false, model.UTF8Validation, testParser, testLogger)
 	require.Empty(t, errs, "unexpected errors parsing file")
-	_, errs = ParseFile("testdata/utf-8_annotation.good.yaml", false, model.UTF8Validation)
+	_, errs = ParseFile("testdata/utf-8_annotation.good.yaml", false, model.UTF8Validation, testParser, testLogger)
 	require.Empty(t, errs, "unexpected errors parsing file")
-	_, errs = ParseFile("testdata/legacy_validation_annotation.good.yaml", false, model.LegacyValidation)
+	_, errs = ParseFile("testdata/legacy_validation_annotation.good.yaml", false, model.LegacyValidation, testParser, testLogger)
 	require.Empty(t, errs, "unexpected errors parsing file")
 }
 
@@ -41,7 +51,7 @@ func TestParseFileSuccessWithAliases(t *testing.T) {
 /
 sum without(instance) (rate(requests_total[5m]))
 `
-	rgs, errs := ParseFile("testdata/test_aliases.yaml", false, model.UTF8Validation)
+	rgs, errs := ParseFile("testdata/test_aliases.yaml", false, model.UTF8Validation, testParser, testLogger)
 	require.Empty(t, errs, "unexpected errors parsing file")
 	for _, rg := range rgs.Groups {
 		require.Equal(t, "HighAlert", rg.Rules[0].Alert)
@@ -119,7 +129,7 @@ func TestParseFileFailure(t *testing.T) {
 			if c.nameValidationScheme == model.UnsetValidation {
 				c.nameValidationScheme = model.UTF8Validation
 			}
-			_, errs := ParseFile(filepath.Join("testdata", c.filename), false, c.nameValidationScheme)
+			_, errs := ParseFile(filepath.Join("testdata", c.filename), false, c.nameValidationScheme, testParser, testLogger)
 			require.NotEmpty(t, errs, "Expected error parsing %s but got none", c.filename)
 			require.ErrorContainsf(t, errs[0], c.errMsg, "Expected error for %s.", c.filename)
 		})
@@ -215,7 +225,7 @@ groups:
 	}
 
 	for _, tst := range tests {
-		rgs, errs := Parse([]byte(tst.ruleString), false, model.UTF8Validation)
+		rgs, errs := Parse([]byte(tst.ruleString), false, model.UTF8Validation, testParser, testLogger)
 		require.NotNil(t, rgs, "Rule parsing, rule=\n"+tst.ruleString)
 		passed := (tst.shouldPass && len(errs) == 0) || (!tst.shouldPass && len(errs) > 0)
 		require.True(t, passed, "Rule validation failed, rule=\n"+tst.ruleString)
@@ -242,7 +252,7 @@ groups:
     annotations:
       summary: "Instance {{ $labels.instance }} up"
 `
-	_, errs := Parse([]byte(group), false, model.UTF8Validation)
+	_, errs := Parse([]byte(group), false, model.UTF8Validation, testParser, testLogger)
 	require.Len(t, errs, 2, "Expected two errors")
 	var err00 *Error
 	require.ErrorAs(t, errs[0], &err00)
@@ -384,6 +394,166 @@ func TestErrorUnwrap(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.wrappedError.Error(), func(t *testing.T) {
 			require.ErrorIs(t, tt.wrappedError, tt.unwrappedError)
+		})
+	}
+}
+
+func TestMultiDocParse(t *testing.T) {
+	const (
+		valid = `
+groups:
+- name: example
+  rules:
+  - alert: InstanceDown
+    expr: up == 0
+`
+		multi = `
+groups:
+- name: example
+  rules:
+  - alert: InstanceDown
+    expr: up == 0
+---
+groups:
+- name: example2
+  rules:
+  - alert: InstanceDown2
+    expr: up == 0
+`
+		multiEmpty = `
+groups:
+- name: example
+  rules:
+  - alert: InstanceDown
+    expr: up == 0
+---
+`
+		invalid = `
+groups:
+- name: example
+  rules:
+  - alert: InstanceDown
+    expr: up == 0
+    labels: [
+`
+	)
+
+	var buf bytes.Buffer
+	bufLogger := slog.New(slog.NewTextHandler(&buf, nil))
+
+	rgs, errs := Parse([]byte(valid), false, model.UTF8Validation, testParser, bufLogger)
+	require.Empty(t, errs)
+	require.NotNil(t, rgs)
+	require.Len(t, rgs.Groups, 1)
+	require.NotContains(t, buf.String(), "Multiple document yaml rules files are not supported")
+	buf.Reset()
+
+	rgs, errs = Parse([]byte(multi), false, model.UTF8Validation, testParser, bufLogger)
+	require.Empty(t, errs)
+	require.NotNil(t, rgs)
+	require.Len(t, rgs.Groups, 1)
+	require.Contains(t, buf.String(), "Multiple document yaml rules files are not supported")
+	buf.Reset()
+
+	rgs, errs = Parse([]byte(multiEmpty), false, model.UTF8Validation, testParser, bufLogger)
+	require.Empty(t, errs)
+	require.NotNil(t, rgs)
+	require.Len(t, rgs.Groups, 1)
+	require.Contains(t, buf.String(), "Multiple document yaml rules files are not supported")
+	buf.Reset()
+
+	// A syntax error in a single document must not be reported as a second document.
+	rgs, errs = Parse([]byte(invalid), false, model.UTF8Validation, testParser, bufLogger)
+	require.NotEmpty(t, errs)
+	require.Nil(t, rgs)
+	require.NotContains(t, buf.String(), "Multiple document yaml rules files are not supported")
+}
+
+func TestRecordingRuleMetadataFields(t *testing.T) {
+	t.Run("valid recording rule metadata", func(t *testing.T) {
+		for _, typ := range []model.MetricType{
+			model.MetricTypeCounter,
+			model.MetricTypeGauge,
+			model.MetricTypeHistogram,
+			model.MetricTypeGaugeHistogram,
+			model.MetricTypeSummary,
+			model.MetricTypeInfo,
+			model.MetricTypeStateset,
+			model.MetricTypeUnknown,
+		} {
+			t.Run("type="+string(typ), func(t *testing.T) {
+				content := `
+groups:
+- name: example
+  rules:
+  - record: job:http_requests:rate5m
+    expr: sum by (job) (rate(http_requests_total[5m]))
+    metadata:
+      help: Per-job HTTP request rate over 5 minutes.
+      type: ` + string(typ) + `
+      unit: requests_per_second
+`
+				rgs, errs := Parse([]byte(content), false, model.UTF8Validation, testParser, testLogger)
+				require.Empty(t, errs)
+				require.Len(t, rgs.Groups, 1)
+				require.Len(t, rgs.Groups[0].Rules, 1)
+				got := rgs.Groups[0].Rules[0]
+				require.NotNil(t, got.Metadata)
+				require.Equal(t, "Per-job HTTP request rate over 5 minutes.", got.Metadata.Help)
+				require.Equal(t, typ, got.Metadata.Type)
+				require.Equal(t, "requests_per_second", got.Metadata.Unit)
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		yaml   string
+		errMsg string
+	}{
+		{
+			name: "invalid metric type in recording rule",
+			yaml: `
+groups:
+- name: example
+  rules:
+  - record: job:http_requests:rate5m
+    expr: rate(http_requests_total[5m])
+    metadata:
+      type: untyped
+`,
+			errMsg: `8:13: group "example", rule 1, "job:http_requests:rate5m": invalid metric type "untyped" in recording rule`,
+		},
+		{
+			name: "metadata in alerting rule",
+			yaml: `
+groups:
+- name: example
+  rules:
+  - alert: InstanceDown
+    expr: up == 0
+    metadata:
+      help: Instance is down
+`,
+			errMsg: `8:7: group "example", rule 1, "InstanceDown": invalid field 'metadata' in alerting rule`,
+		},
+		{
+			name: "empty metadata in alerting rule",
+			yaml: `
+groups:
+- name: example
+  rules:
+  - alert: InstanceDown
+    expr: up == 0
+    metadata: {}
+`,
+			errMsg: `7:15: group "example", rule 1, "InstanceDown": invalid field 'metadata' in alerting rule`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := Parse([]byte(tc.yaml), false, model.UTF8Validation, testParser, testLogger)
+			require.Len(t, errs, 1)
+			require.EqualError(t, errs[0], tc.errMsg)
 		})
 	}
 }

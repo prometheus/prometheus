@@ -1,4 +1,4 @@
-// Copyright 2020 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -25,7 +26,6 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
-	tsdb_errors "github.com/prometheus/prometheus/tsdb/errors"
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
@@ -43,6 +43,8 @@ type mergeGenericQuerier struct {
 // See NewFanout commentary to learn more about primary vs secondary differences.
 //
 // In case of overlaps between the data given by primaries' and secondaries' Selects, merge function will be used.
+// The returned Querier implements Searcher when every non-noop primary does.
+// Unsupported secondary searches return warnings instead of results.
 func NewMergeQuerier(primaries, secondaries []Querier, mergeFn VerticalSeriesMergeFunc) Querier {
 	primaries = filterQueriers(primaries)
 	secondaries = filterQueriers(secondaries)
@@ -53,11 +55,15 @@ func NewMergeQuerier(primaries, secondaries []Querier, mergeFn VerticalSeriesMer
 	case len(primaries) == 1 && len(secondaries) == 0:
 		return primaries[0]
 	case len(primaries) == 0 && len(secondaries) == 1:
-		return &querierAdapter{newSecondaryQuerierFrom(secondaries[0])}
+		return newQuerierAdapter(newSecondaryQuerierFrom(secondaries[0]), true)
 	}
 
 	queriers := make([]genericQuerier, 0, len(primaries)+len(secondaries))
+	supportsSearch := true
 	for _, q := range primaries {
+		if _, ok := q.(Searcher); !ok {
+			supportsSearch = false
+		}
 		queriers = append(queriers, newGenericQuerierFrom(q))
 	}
 	for _, q := range secondaries {
@@ -66,11 +72,11 @@ func NewMergeQuerier(primaries, secondaries []Querier, mergeFn VerticalSeriesMer
 
 	concurrentSelect := len(secondaries) > 0
 
-	return &querierAdapter{&mergeGenericQuerier{
+	return newQuerierAdapter(&mergeGenericQuerier{
 		mergeFn:          (&seriesMergerAdapter{VerticalSeriesMergeFunc: mergeFn}).Merge,
 		queriers:         queriers,
 		concurrentSelect: concurrentSelect,
-	}}
+	}, supportsSearch)
 }
 
 func filterQueriers(qs []Querier) []Querier {
@@ -269,13 +275,13 @@ func (q *mergeGenericQuerier) LabelNames(ctx context.Context, hints *LabelHints,
 
 // Close releases the resources of the generic querier.
 func (q *mergeGenericQuerier) Close() error {
-	errs := tsdb_errors.NewMulti()
+	var errs []error
 	for _, querier := range q.queriers {
 		if err := querier.Close(); err != nil {
-			errs.Add(err)
+			errs = append(errs, err)
 		}
 	}
-	return errs.Err()
+	return errors.Join(errs...)
 }
 
 func truncateToLimit(s []string, hints *LabelHints) []string {
@@ -470,6 +476,62 @@ func ChainedSeriesMerge(series ...Series) Series {
 	}
 }
 
+// SampleTieBreaker decides which sample to keep when two iterators are at samples with the same timestamp.
+type SampleTieBreaker interface {
+	// Prefer returns true if the current sample of a must be kept instead of the current sample of b. It is called
+	// only when a and b are at samples with the same timestamp.
+	//
+	// It must be a strict weak ordering of the samples, otherwise the sample that is kept can depend on the order of
+	// the iterators. A float value can be NaN, for example a stale marker. NaN is not lower or higher than any value,
+	// so compare NaNs separately, for example by their bits.
+	//
+	// It must not move a or b. To get the type of the current sample, use Seek with the current timestamp, for example
+	// a.Seek(a.AtT()), which does not move the iterator.
+	Prefer(a, b chunkenc.Iterator) bool
+}
+
+// SampleTieBreakFunc is a SampleTieBreaker that has no state.
+type SampleTieBreakFunc func(a, b chunkenc.Iterator) bool
+
+// Prefer calls f(a, b).
+func (f SampleTieBreakFunc) Prefer(a, b chunkenc.Iterator) bool {
+	return f(a, b)
+}
+
+// ChainedSeriesMergeWithTieBreak returns a VerticalSeriesMergeFunc that is like ChainedSeriesMerge, but if two or
+// more series have a sample with the same timestamp, it keeps the sample that the tie-break prefers.
+//
+// newTieBreak is called once for each iterator of a merged series, and the iterator uses only the tie-break that it
+// returns. So the tie-break can keep state between calls, for example buffers to read histograms into, without
+// synchronization. If the tie-break has no state, newTieBreak can return the same tie-break each time.
+//
+// When Series.Iterator is given an iterator to reuse, prev is the tie-break of that iterator, so that newTieBreak can
+// return prev to reuse its state. Otherwise prev is nil. prev can come from a different newTieBreak, so check its type
+// before reusing it.
+//
+// Use it when overlapping series can have different samples at the same timestamp, and the result must not depend on
+// the order of the series, for example when the order depends on which of many sources responds first.
+func ChainedSeriesMergeWithTieBreak(newTieBreak func(prev SampleTieBreaker) SampleTieBreaker) VerticalSeriesMergeFunc {
+	return func(series ...Series) Series {
+		if len(series) == 0 {
+			return nil
+		}
+		return &SeriesEntry{
+			Lset: series[0].Labels(),
+			SampleIteratorFn: func(it chunkenc.Iterator) chunkenc.Iterator {
+				// Get the tie-break before ChainSampleIteratorFromSeries resets the iterator.
+				var prev SampleTieBreaker
+				if csi, ok := it.(*chainSampleIterator); ok {
+					prev = csi.h.tieBreak
+				}
+				csi := ChainSampleIteratorFromSeries(it, series).(*chainSampleIterator)
+				csi.h.tieBreak = newTieBreak(prev)
+				return csi
+			},
+		}
+	}
+}
+
 // chainSampleIterator is responsible to iterate over samples from different iterators of the same time series in timestamps
 // order. If one or more samples overlap, one sample from random overlapped ones is kept and all others with the same
 // timestamp are dropped. It's optimized for non-overlap cases as well.
@@ -496,7 +558,7 @@ func getChainSampleIterator(it chunkenc.Iterator, length int) *chainSampleIterat
 	} else {
 		csi.iterators = csi.iterators[:length]
 	}
-	csi.h = nil
+	csi.h = samplesIteratorHeap{}
 	csi.lastT = math.MinInt64
 	return csi
 }
@@ -531,7 +593,7 @@ func (c *chainSampleIterator) Seek(t int64) chunkenc.ValueType {
 	// Don't bother to find out if the next sample is consecutive. Callers
 	// of Seek usually aren't interested anyway.
 	c.consecutive = false
-	c.h = samplesIteratorHeap{}
+	c.h.its = []chunkenc.Iterator{}
 	for _, iter := range c.iterators {
 		if iter.Seek(t) == chunkenc.ValNone {
 			if iter.Err() != nil {
@@ -542,7 +604,7 @@ func (c *chainSampleIterator) Seek(t int64) chunkenc.ValueType {
 		}
 		heap.Push(&c.h, iter)
 	}
-	if len(c.h) > 0 {
+	if len(c.h.its) > 0 {
 		c.curr = heap.Pop(&c.h).(chunkenc.Iterator)
 		c.lastT = c.curr.AtT()
 		return c.curr.Seek(c.lastT)
@@ -599,15 +661,22 @@ func (c *chainSampleIterator) AtT() int64 {
 	return c.curr.AtT()
 }
 
+func (c *chainSampleIterator) AtST() int64 {
+	if c.curr == nil {
+		panic("chainSampleIterator.AtST called before first .Next or after .Next returned false.")
+	}
+	return c.curr.AtST()
+}
+
 func (c *chainSampleIterator) Next() chunkenc.ValueType {
 	var (
 		currT           int64
 		currValueType   chunkenc.ValueType
 		iteratorChanged bool
 	)
-	if c.h == nil {
+	if c.h.its == nil {
 		iteratorChanged = true
-		c.h = samplesIteratorHeap{}
+		c.h.its = []chunkenc.Iterator{}
 		// We call c.curr.Next() as the first thing below.
 		// So, we don't call Next() on it here.
 		c.curr = c.iterators[0]
@@ -637,7 +706,7 @@ func (c *chainSampleIterator) Next() chunkenc.ValueType {
 				return chunkenc.ValNone
 			}
 
-			if len(c.h) == 0 {
+			if len(c.h.its) == 0 {
 				// No iterator left to iterate.
 				c.curr = nil
 				return chunkenc.ValNone
@@ -648,19 +717,20 @@ func (c *chainSampleIterator) Next() chunkenc.ValueType {
 				// Ignoring sample for the same timestamp.
 				continue
 			}
-			if len(c.h) == 0 {
+			if len(c.h.its) == 0 {
 				// curr is the only iterator remaining,
 				// no need to check with the heap.
 				break
 			}
 
 			// Check current iterator with the top of the heap.
-			nextT := c.h[0].AtT()
+			nextT := c.h.its[0].AtT()
 			if currT < nextT {
 				// Current iterator has smaller timestamp than the heap.
 				break
 			}
-			// Current iterator does not hold the smallest timestamp.
+			// Current iterator does not hold the smallest timestamp, or holds it together with other iterators.
+			// In both cases, the heap decides which sample comes next.
 			heap.Push(&c.h, c.curr)
 		}
 
@@ -679,31 +749,41 @@ func (c *chainSampleIterator) Next() chunkenc.ValueType {
 }
 
 func (c *chainSampleIterator) Err() error {
-	errs := tsdb_errors.NewMulti()
+	var errs []error
 	for _, iter := range c.iterators {
-		errs.Add(iter.Err())
+		errs = append(errs, iter.Err())
 	}
-	return errs.Err()
+	return errors.Join(errs...)
 }
 
-type samplesIteratorHeap []chunkenc.Iterator
+// samplesIteratorHeap orders iterators by the timestamp of their current sample. If tieBreak is set, it also orders
+// iterators whose current samples have the same timestamp.
+type samplesIteratorHeap struct {
+	// its is nil until the heap is initialized by chainSampleIterator.Next or chainSampleIterator.Seek.
+	its      []chunkenc.Iterator
+	tieBreak SampleTieBreaker
+}
 
-func (h samplesIteratorHeap) Len() int      { return len(h) }
-func (h samplesIteratorHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *samplesIteratorHeap) Len() int      { return len(h.its) }
+func (h *samplesIteratorHeap) Swap(i, j int) { h.its[i], h.its[j] = h.its[j], h.its[i] }
 
-func (h samplesIteratorHeap) Less(i, j int) bool {
-	return h[i].AtT() < h[j].AtT()
+func (h *samplesIteratorHeap) Less(i, j int) bool {
+	ti, tj := h.its[i].AtT(), h.its[j].AtT()
+	if ti != tj || h.tieBreak == nil {
+		return ti < tj
+	}
+	return h.tieBreak.Prefer(h.its[i], h.its[j])
 }
 
 func (h *samplesIteratorHeap) Push(x any) {
-	*h = append(*h, x.(chunkenc.Iterator))
+	h.its = append(h.its, x.(chunkenc.Iterator))
 }
 
 func (h *samplesIteratorHeap) Pop() any {
-	old := *h
+	old := h.its
 	n := len(old)
 	x := old[n-1]
-	*h = old[0 : n-1]
+	h.its = old[0 : n-1]
 	return x
 }
 
@@ -715,6 +795,15 @@ func (h *samplesIteratorHeap) Pop() any {
 // NOTE: Use the returned merge function only when you see potentially overlapping series, as this introduces small a overhead
 // to handle overlaps between series.
 func NewCompactingChunkSeriesMerger(mergeFunc VerticalSeriesMergeFunc) VerticalChunkSeriesMergeFunc {
+	return NewCompactingChunkSeriesMergerWithFloatEncoding(mergeFunc, nil)
+}
+
+// NewCompactingChunkSeriesMergerWithFloatEncoding is like
+// NewCompactingChunkSeriesMerger, but chunks re-encoded while compacting overlaps
+// use the float encoding returned by floatEncoding. It is consulted once per merged
+// series, so it may be backed by runtime-reloadable configuration. Nil means EncXOR.
+// Samples carrying a start timestamp always use XOR2 regardless of floatEncoding.
+func NewCompactingChunkSeriesMergerWithFloatEncoding(mergeFunc VerticalSeriesMergeFunc, floatEncoding func() chunkenc.Encoding) VerticalChunkSeriesMergeFunc {
 	return func(series ...ChunkSeries) ChunkSeries {
 		if len(series) == 0 {
 			return nil
@@ -726,9 +815,14 @@ func NewCompactingChunkSeriesMerger(mergeFunc VerticalSeriesMergeFunc) VerticalC
 				for _, s := range series {
 					iterators = append(iterators, s.Iterator(nil))
 				}
+				enc := chunkenc.EncXOR
+				if floatEncoding != nil {
+					enc = floatEncoding()
+				}
 				return &compactChunkIterator{
-					mergeFunc: mergeFunc,
-					iterators: iterators,
+					mergeFunc:     mergeFunc,
+					iterators:     iterators,
+					floatEncoding: enc,
 				}
 			},
 		}
@@ -741,6 +835,9 @@ func NewCompactingChunkSeriesMerger(mergeFunc VerticalSeriesMergeFunc) VerticalC
 type compactChunkIterator struct {
 	mergeFunc VerticalSeriesMergeFunc
 	iterators []chunks.Iterator
+	// floatEncoding is the chunk encoding used for float samples when chunks are
+	// re-encoded because of overlaps.
+	floatEncoding chunkenc.Encoding
 
 	h chunkIteratorHeap
 
@@ -806,7 +903,7 @@ func (c *compactChunkIterator) Next() bool {
 	}
 
 	// Add last as it's not yet included in overlap. We operate on same series, so labels does not matter here.
-	iter = NewSeriesToChunkEncoder(c.mergeFunc(append(overlapping, newChunkToSeriesDecoder(labels.EmptyLabels(), c.curr))...)).Iterator(nil)
+	iter = NewSeriesToChunkEncoderWithFloatEncoding(c.mergeFunc(append(overlapping, newChunkToSeriesDecoder(labels.EmptyLabels(), c.curr))...), c.floatEncoding).Iterator(nil)
 	if !iter.Next() {
 		if c.err = iter.Err(); c.err != nil {
 			return false
@@ -821,12 +918,12 @@ func (c *compactChunkIterator) Next() bool {
 }
 
 func (c *compactChunkIterator) Err() error {
-	errs := tsdb_errors.NewMulti()
+	var errs []error
 	for _, iter := range c.iterators {
-		errs.Add(iter.Err())
+		errs = append(errs, iter.Err())
 	}
-	errs.Add(c.err)
-	return errs.Err()
+	errs = append(errs, c.err)
+	return errors.Join(errs...)
 }
 
 type chunkIteratorHeap []chunks.Iterator
@@ -904,9 +1001,9 @@ func (c *concatenatingChunkIterator) Next() bool {
 }
 
 func (c *concatenatingChunkIterator) Err() error {
-	errs := tsdb_errors.NewMulti()
+	var errs []error
 	for _, iter := range c.iterators {
-		errs.Add(iter.Err())
+		errs = append(errs, iter.Err())
 	}
-	return errs.Err()
+	return errors.Join(errs...)
 }

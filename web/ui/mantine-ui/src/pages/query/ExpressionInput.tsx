@@ -11,11 +11,17 @@ import {
   useComputedColorScheme,
 } from "@mantine/core";
 import {
-  CompleteStrategy,
   PromQLExtension,
   newCompleteStrategy,
 } from "@prometheus-io/codemirror-promql";
-import { FC, Suspense, useEffect, useRef, useState } from "react";
+import {
+  FC,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import CodeMirror, {
   EditorState,
   EditorView,
@@ -36,12 +42,9 @@ import {
   bracketMatching,
   indentOnInput,
   syntaxHighlighting,
-  syntaxTree,
 } from "@codemirror/language";
 import classes from "./ExpressionInput.module.css";
 import {
-  CompletionContext,
-  CompletionResult,
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
@@ -58,6 +61,7 @@ import { lintKeymap } from "@codemirror/lint";
 import {
   IconAlignJustified,
   IconBinaryTree,
+  IconCopy,
   IconDotsVertical,
   IconSearch,
   IconTerminal,
@@ -70,50 +74,9 @@ import MetricsExplorer from "./MetricsExplorer/MetricsExplorer";
 import ErrorBoundary from "../../components/ErrorBoundary";
 import { useAppSelector } from "../../state/hooks";
 import { inputIconStyle, menuIconStyle } from "../../styles";
+import { HistoryCompleteStrategy } from "./HistoryCompleteStrategy";
 
 const promqlExtension = new PromQLExtension();
-
-// Autocompletion strategy that wraps the main one and enriches
-// it with past query items.
-export class HistoryCompleteStrategy implements CompleteStrategy {
-  private complete: CompleteStrategy;
-  private queryHistory: string[];
-  constructor(complete: CompleteStrategy, queryHistory: string[]) {
-    this.complete = complete;
-    this.queryHistory = queryHistory;
-  }
-
-  promQL(
-    context: CompletionContext
-  ): Promise<CompletionResult | null> | CompletionResult | null {
-    return Promise.resolve(this.complete.promQL(context)).then((res) => {
-      const { state, pos } = context;
-      const tree = syntaxTree(state).resolve(pos, -1);
-      const start = res != null ? res.from : tree.from;
-
-      if (start !== 0) {
-        return res;
-      }
-
-      const historyItems: CompletionResult = {
-        from: start,
-        to: pos,
-        options: this.queryHistory.map((q) => ({
-          label: q.length < 80 ? q : q.slice(0, 76).concat("..."),
-          detail: "past query",
-          apply: q,
-          info: q.length < 80 ? undefined : q,
-        })),
-        validFor: /^[a-zA-Z0-9_:]+$/,
-      };
-
-      if (res !== null) {
-        historyItems.options = historyItems.options.concat(res.options);
-      }
-      return historyItems;
-    });
-  }
-}
 
 interface ExpressionInputProps {
   initialExpr: string;
@@ -121,6 +84,7 @@ interface ExpressionInputProps {
   executeQuery: (expr: string) => void;
   treeShown: boolean;
   setShowTree: (showTree: boolean) => void;
+  duplicatePanel: (expr: string) => void;
   removePanel: () => void;
 }
 
@@ -128,6 +92,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
   initialExpr,
   metricNames,
   executeQuery,
+  duplicatePanel,
   removePanel,
   treeShown,
   setShowTree,
@@ -142,13 +107,26 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
     enableQueryHistory,
   } = useSettings();
   const [expr, setExpr] = useState(initialExpr);
-  useEffect(() => {
+  const [previousInitialExpr, setPreviousInitialExpr] = useState(initialExpr);
+  if (previousInitialExpr !== initialExpr) {
+    setPreviousInitialExpr(initialExpr);
     setExpr(initialExpr);
+  }
+  const formatGeneration = useRef({ value: 0 });
+  useLayoutEffect(() => {
+    const generation = formatGeneration.current;
+    generation.value++;
+    return () => {
+      generation.value++;
+    };
   }, [initialExpr]);
+  const updateDraft = (value: string) => {
+    formatGeneration.current.value++;
+    setExpr(value);
+  };
 
   const {
     data: formatResult,
-    error: formatError,
     isFetching: isFormatting,
     refetch: formatQuery,
   } = useAPIQuery<string>({
@@ -159,24 +137,28 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
     enabled: false,
   });
 
-  useEffect(() => {
-    if (formatError) {
+  const handleFormat = async () => {
+    const generation = ++formatGeneration.current.value;
+    const result = await formatQuery();
+    // Refetch may settle after its observer has switched to another draft.
+    if (generation !== formatGeneration.current.value) return;
+    if (result.error) {
       notifications.show({
         color: "red",
         title: "Error formatting query",
-        message: formatError.message,
+        message: result.error.message,
       });
       return;
     }
 
-    if (formatResult) {
-      setExpr(formatResult.data);
+    if (result.data) {
+      setExpr(result.data.data);
       notifications.show({
         title: "Expression formatted",
         message: "Expression formatted successfully!",
       });
     }
-  }, [formatResult, formatError]);
+  };
 
   const cmRef = useRef<ReactCodeMirrorRef>(null);
 
@@ -196,7 +178,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
               cache: { initialMetricList: metricNames },
             },
           }),
-          enableQueryHistory ? queryHistory : []
+          enableQueryHistory ? queryHistory : [],
         ),
       });
   }, [
@@ -237,7 +219,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
               </Menu.Item>
               <Menu.Item
                 leftSection={<IconAlignJustified style={menuIconStyle} />}
-                onClick={() => formatQuery()}
+                onClick={handleFormat}
                 disabled={
                   isFormatting || expr === "" || expr === formatResult?.data
                 }
@@ -249,6 +231,12 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
                 onClick={() => setShowTree(!treeShown)}
               >
                 {treeShown ? "Hide" : "Show"} tree view
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconCopy style={menuIconStyle} />}
+                onClick={() => duplicatePanel(expr)}
+              >
+                Duplicate query
               </Menu.Item>
               <Menu.Item
                 color="red"
@@ -264,7 +252,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
         className={classes.input}
         basicSetup={false}
         value={expr}
-        onChange={setExpr}
+        onChange={updateDraft}
         autoFocus
         ref={cmRef}
         extensions={[
@@ -288,7 +276,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
           placeholder("Enter expression (press Shift+Enter for newlines)"),
           enableSyntaxHighlighting
             ? syntaxHighlighting(
-                theme === "light" ? promqlHighlighter : darkPromqlHighlighter
+                theme === "light" ? promqlHighlighter : darkPromqlHighlighter,
               )
             : [],
           promqlExtension.asExtension(),
@@ -315,7 +303,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
                 key: "Shift-Enter",
                 run: insertNewlineAndIndent,
               },
-            ])
+            ]),
           ),
         ]}
         multiline
@@ -358,7 +346,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
                         to: view.state.selection.ranges[0].to,
                         insert: text,
                       },
-                    })
+                    }),
                   );
                 }
               }}

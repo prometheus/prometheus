@@ -1,4 +1,4 @@
-// Copyright 2024 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -29,6 +29,8 @@ import (
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/util/teststorage"
 )
 
 func TestPrometheusConverter_addGaugeNumberDataPoints(t *testing.T) {
@@ -49,7 +51,7 @@ func TestPrometheusConverter_addGaugeNumberDataPoints(t *testing.T) {
 		metric       func() pmetric.Metric
 		scope        scope
 		promoteScope bool
-		want         func() []combinedSample
+		want         func() []sample
 	}{
 		{
 			name: "gauge without scope promotion",
@@ -62,17 +64,17 @@ func TestPrometheusConverter_addGaugeNumberDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			want: func() []combinedSample {
+			want: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test",
 				)
-				return []combinedSample{
+				return []sample{
 					{
-						metricFamilyName: "test",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                convertTimeStamp(pcommon.Timestamp(ts)),
-						v:                1,
+						MF: "test",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(pcommon.Timestamp(ts)),
+						V:  1,
 					},
 				}
 			},
@@ -88,7 +90,7 @@ func TestPrometheusConverter_addGaugeNumberDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: true,
-			want: func() []combinedSample {
+			want: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test",
 					"otel_scope_name", defaultScope.name,
@@ -97,13 +99,13 @@ func TestPrometheusConverter_addGaugeNumberDataPoints(t *testing.T) {
 					"otel_scope_attr1", "value1",
 					"otel_scope_attr2", "value2",
 				)
-				return []combinedSample{
+				return []sample{
 					{
-						metricFamilyName: "test",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                convertTimeStamp(pcommon.Timestamp(ts)),
-						v:                1,
+						MF: "test",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(pcommon.Timestamp(ts)),
+						V:  1,
 					},
 				}
 			},
@@ -112,24 +114,28 @@ func TestPrometheusConverter_addGaugeNumberDataPoints(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			metric := tt.metric()
-			mockAppender := &mockCombinedAppender{}
-			converter := NewPrometheusConverter(mockAppender)
+			appTest := teststorage.NewAppendable()
+			app := appTest.AppenderV2(t.Context())
+			converter := NewPrometheusConverter(app)
+			settings := Settings{
+				PromoteScopeMetadata: tt.promoteScope,
+			}
+			resource := pcommon.NewResource()
+
+			// Initialize resource and scope context as FromMetrics would.
+			require.NoError(t, converter.setResourceContext(resource, settings))
+			require.NoError(t, converter.setScopeContext(tt.scope, settings))
 
 			converter.addGaugeNumberDataPoints(
 				context.Background(),
 				metric.Gauge().DataPoints(),
-				pcommon.NewResource(),
-				Settings{
-					PromoteScopeMetadata: tt.promoteScope,
-				},
-				tt.scope,
-				Metadata{
+				settings,
+				storage.AOptions{
 					MetricFamilyName: metric.Name(),
 				},
 			)
-			require.NoError(t, mockAppender.Commit())
-
-			requireEqual(t, tt.want(), mockAppender.samples)
+			require.NoError(t, app.Commit())
+			teststorage.RequireEqual(t, tt.want(), appTest.ResultSamples())
 		})
 	}
 }
@@ -152,7 +158,7 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 		metric       func() pmetric.Metric
 		scope        scope
 		promoteScope bool
-		want         func() []combinedSample
+		want         func() []sample
 	}{
 		{
 			name: "sum without scope promotion",
@@ -166,17 +172,17 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			want: func() []combinedSample {
+			want: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test",
 				)
-				return []combinedSample{
+				return []sample{
 					{
-						metricFamilyName: "test",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                convertTimeStamp(ts),
-						v:                1,
+						MF: "test",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(ts),
+						V:  1,
 					},
 				}
 			},
@@ -193,7 +199,7 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: true,
-			want: func() []combinedSample {
+			want: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test",
 					"otel_scope_name", defaultScope.name,
@@ -202,13 +208,13 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 					"otel_scope_attr1", "value1",
 					"otel_scope_attr2", "value2",
 				)
-				return []combinedSample{
+				return []sample{
 					{
-						metricFamilyName: "test",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                convertTimeStamp(ts),
-						v:                1,
+						MF: "test",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(ts),
+						V:  1,
 					},
 				}
 			},
@@ -227,19 +233,58 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			want: func() []combinedSample {
+			want: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test",
 				)
-				return []combinedSample{
+				return []sample{
 					{
-						metricFamilyName: "test",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                convertTimeStamp(ts),
-						v:                1,
-						es: []exemplar.Exemplar{
+						MF: "test",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(ts),
+						V:  1,
+						ES: []exemplar.Exemplar{
 							{Value: 2},
+						},
+					},
+				}
+			},
+		},
+		{
+			name: "sum with exemplars out of timestamp order",
+			metric: func() pmetric.Metric {
+				m := getIntSumMetric(
+					"test",
+					pcommon.NewMap(),
+					1,
+					uint64(ts.AsTime().UnixNano()),
+				)
+				exemplars := m.Sum().DataPoints().At(0).Exemplars()
+				newer := exemplars.AppendEmpty()
+				newer.SetTimestamp(ts)
+				newer.SetDoubleValue(2)
+				older := exemplars.AppendEmpty()
+				older.SetTimestamp(ts - pcommon.Timestamp(time.Second))
+				older.SetDoubleValue(1)
+				return m
+			},
+			scope:        defaultScope,
+			promoteScope: false,
+			want: func() []sample {
+				lbls := labels.FromStrings(
+					model.MetricNameLabel, "test",
+				)
+				return []sample{
+					{
+						MF: "test",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(ts),
+						V:  1,
+						ES: []exemplar.Exemplar{
+							{Value: 1, Ts: convertTimeStamp(ts - pcommon.Timestamp(time.Second)), HasTs: true},
+							{Value: 2, Ts: convertTimeStamp(ts), HasTs: true},
 						},
 					},
 				}
@@ -262,18 +307,18 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			want: func() []combinedSample {
+			want: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_sum",
 				)
-				return []combinedSample{
+				return []sample{
 					{
-						metricFamilyName: "test_sum",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                convertTimeStamp(ts),
-						ct:               convertTimeStamp(ts),
-						v:                1,
+						MF: "test_sum",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(ts),
+						ST: convertTimeStamp(ts),
+						V:  1,
 					},
 				}
 			},
@@ -293,17 +338,17 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			want: func() []combinedSample {
+			want: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_sum",
 				)
-				return []combinedSample{
+				return []sample{
 					{
-						metricFamilyName: "test_sum",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                convertTimeStamp(ts),
-						v:                0,
+						MF: "test_sum",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(ts),
+						V:  0,
 					},
 				}
 			},
@@ -323,17 +368,17 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			want: func() []combinedSample {
+			want: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_sum",
 				)
-				return []combinedSample{
+				return []sample{
 					{
-						metricFamilyName: "test_sum",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                convertTimeStamp(ts),
-						v:                0,
+						MF: "test_sum",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  convertTimeStamp(ts),
+						V:  0,
 					},
 				}
 			},
@@ -342,24 +387,28 @@ func TestPrometheusConverter_addSumNumberDataPoints(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			metric := tt.metric()
-			mockAppender := &mockCombinedAppender{}
-			converter := NewPrometheusConverter(mockAppender)
+			appTest := teststorage.NewAppendable()
+			app := appTest.AppenderV2(t.Context())
+			converter := NewPrometheusConverter(app)
+			settings := Settings{
+				PromoteScopeMetadata: tt.promoteScope,
+			}
+			resource := pcommon.NewResource()
+
+			// Initialize resource and scope context as FromMetrics would.
+			require.NoError(t, converter.setResourceContext(resource, settings))
+			require.NoError(t, converter.setScopeContext(tt.scope, settings))
 
 			converter.addSumNumberDataPoints(
 				context.Background(),
 				metric.Sum().DataPoints(),
-				pcommon.NewResource(),
-				Settings{
-					PromoteScopeMetadata: tt.promoteScope,
-				},
-				tt.scope,
-				Metadata{
+				settings,
+				storage.AOptions{
 					MetricFamilyName: metric.Name(),
 				},
 			)
-			require.NoError(t, mockAppender.Commit())
-
-			requireEqual(t, tt.want(), mockAppender.samples)
+			require.NoError(t, app.Commit())
+			teststorage.RequireEqual(t, tt.want(), appTest.ResultSamples())
 		})
 	}
 }

@@ -1,4 +1,4 @@
-// Copyright 2023 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -23,14 +23,16 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 )
 
 type unknownRule struct{}
 
-func (unknownRule) Name() string          { return "" }
-func (unknownRule) Labels() labels.Labels { return labels.EmptyLabels() }
+func (unknownRule) Name() string                { return "" }
+func (unknownRule) Labels() labels.Labels       { return labels.EmptyLabels() }
+func (unknownRule) Metadata() metadata.Metadata { return metadata.Metadata{} }
 func (unknownRule) Eval(context.Context, time.Duration, time.Time, QueryFunc, *url.URL, int) (promql.Vector, error) {
 	return nil, nil
 }

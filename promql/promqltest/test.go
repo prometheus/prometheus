@@ -1,4 +1,4 @@
-// Copyright 2015 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -39,11 +39,12 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/almost"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/prometheus/prometheus/util/convertnhcb"
 	"github.com/prometheus/prometheus/util/teststorage"
-	"github.com/prometheus/prometheus/util/testutil"
 )
 
 var (
@@ -72,8 +73,13 @@ var testStartTime = time.Unix(0, 0).UTC()
 
 // LoadedStorage returns storage with generated data using the provided load statements.
 // Non-load statements will cause test errors.
-func LoadedStorage(t testutil.T, input string) *teststorage.TestStorage {
-	test, err := newTest(t, input, false, newTestStorage)
+// Optional teststorage.Option functions can be passed to configure the underlying TSDB storage.
+// Queriers of the returned storage are not safe for concurrent use from multiple goroutines.
+func LoadedStorage(t testing.TB, input string, opts ...teststorage.Option) *teststorage.TestStorage {
+	testStorage := func(t testing.TB) storage.Storage {
+		return teststorage.New(t, opts...)
+	}
+	test, err := newTest(t, input, false, testStorage)
 	require.NoError(t, err)
 
 	for _, cmd := range test.cmds {
@@ -85,6 +91,12 @@ func LoadedStorage(t testutil.T, input string) *teststorage.TestStorage {
 		}
 	}
 	return test.storage.(*teststorage.TestStorage)
+}
+
+// TestParserOpts are the parser options used for all built-in test engines.
+var TestParserOpts = parser.Options{
+	EnableExperimentalFunctions: true,
+	EnableBinopFillModifiers:    true,
 }
 
 // NewTestEngine creates a promql.Engine with enablePerStepStats, lookbackDelta and maxSamples, and returns it.
@@ -100,6 +112,8 @@ func NewTestEngine(tb testing.TB, enablePerStepStats bool, lookbackDelta time.Du
 		EnablePerStepStats:       enablePerStepStats,
 		LookbackDelta:            lookbackDelta,
 		EnableDelayedNameRemoval: true,
+		UseStartTimestamps:       true,
+		Parser:                   parser.NewParser(TestParserOpts),
 	})
 }
 
@@ -113,22 +127,63 @@ func NewTestEngineWithOpts(tb testing.TB, opts promql.EngineOpts) *promql.Engine
 	return ng
 }
 
-// RunBuiltinTests runs an acceptance test suite against the provided engine.
+// GetBuiltInExprs returns all the eval statement expressions from the built-in test files.
+func GetBuiltInExprs() ([]string, error) {
+	files, err := fs.Glob(testsFs, "*/*.test")
+	if err != nil {
+		return nil, err
+	}
+
+	var exprs []string
+	for _, fn := range files {
+		content, err := fs.ReadFile(testsFs, fn)
+		if err != nil {
+			return nil, err
+		}
+
+		// Create a minimal test struct just for parsing
+		testInstance := &test{
+			cmds: []testCommand{},
+		}
+		if err := testInstance.parse(string(content)); err != nil {
+			return nil, err
+		}
+
+		// Extract expressions from eval commands
+		for _, cmd := range testInstance.cmds {
+			if evalCmd, ok := cmd.(*evalCmd); ok {
+				exprs = append(exprs, evalCmd.expr)
+			}
+		}
+	}
+
+	return exprs, nil
+}
+
+// NewBuiltinTestStorage returns the storage that RunBuiltinTests runs the
+// acceptance test suite against. Its queriers are not safe for concurrent use
+// from multiple goroutines; engines that need that can wrap it and use
+// RunBuiltinTestsWithStorage.
+func NewBuiltinTestStorage(t testing.TB) *teststorage.TestStorage {
+	return teststorage.New(t, func(opt *tsdb.Options) {
+		opt.EnableSTStorage = true
+		opt.FloatChunkEncoding = chunkenc.EncXOR2
+		opt.EnableHistogramSTEncoding = true
+	})
+}
+
+// RunBuiltinTests runs an acceptance test suite against the provided engine,
+// on storage from NewBuiltinTestStorage. Engines that use a querier from
+// multiple goroutines should use RunBuiltinTestsWithStorage instead.
 func RunBuiltinTests(t TBRun, engine promql.QueryEngine) {
-	RunBuiltinTestsWithStorage(t, engine, newTestStorage)
+	RunBuiltinTestsWithStorage(t, engine, func(t testing.TB) storage.Storage {
+		return NewBuiltinTestStorage(t)
+	})
 }
 
 // RunBuiltinTestsWithStorage runs an acceptance test suite against the provided engine and storage.
-func RunBuiltinTestsWithStorage(t TBRun, engine promql.QueryEngine, newStorage func(testutil.T) storage.Storage) {
-	t.Cleanup(func() {
-		parser.EnableExperimentalFunctions = false
-		parser.ExperimentalDurationExpr = false
-		parser.EnableExtendedRangeSelectors = false
-	})
-	parser.EnableExperimentalFunctions = true
-	parser.ExperimentalDurationExpr = true
-	parser.EnableExtendedRangeSelectors = true
-
+// The engine must be created with ParserOptions that enable all experimental features used in the test files.
+func RunBuiltinTestsWithStorage(t TBRun, engine promql.QueryEngine, newStorage func(testing.TB) storage.Storage) {
 	files, err := fs.Glob(testsFs, "*/*.test")
 	require.NoError(t, err)
 
@@ -142,22 +197,25 @@ func RunBuiltinTestsWithStorage(t TBRun, engine promql.QueryEngine, newStorage f
 }
 
 // RunTest parses and runs the test against the provided engine.
-func RunTest(t testutil.T, input string, engine promql.QueryEngine) {
+// The queriers of the storage it runs against are not safe for concurrent use
+// from multiple goroutines; engines that need that should use
+// RunTestWithStorage.
+func RunTest(t testing.TB, input string, engine promql.QueryEngine) {
 	RunTestWithStorage(t, input, engine, newTestStorage)
 }
 
 // RunTestWithStorage parses and runs the test against the provided engine and storage.
-func RunTestWithStorage(t testutil.T, input string, engine promql.QueryEngine, newStorage func(testutil.T) storage.Storage) {
+func RunTestWithStorage(t testing.TB, input string, engine promql.QueryEngine, newStorage func(testing.TB) storage.Storage) {
 	require.NoError(t, runTest(t, input, engine, newStorage, false))
 }
 
 // testTest allows tests to be run in "test-the-test" mode (true for
 // testingMode). This is a special mode for testing test code execution itself.
-func testTest(t testutil.T, input string, engine promql.QueryEngine) error {
+func testTest(t testing.TB, input string, engine promql.QueryEngine) error {
 	return runTest(t, input, engine, newTestStorage, true)
 }
 
-func runTest(t testutil.T, input string, engine promql.QueryEngine, newStorage func(testutil.T) storage.Storage, testingMode bool) error {
+func runTest(t testing.TB, input string, engine promql.QueryEngine, newStorage func(testing.TB) storage.Storage, testingMode bool) error {
 	test, err := newTest(t, input, testingMode, newStorage)
 
 	// Why do this before checking err? newTest() can create the test storage and then return an error,
@@ -192,13 +250,14 @@ func runTest(t testutil.T, input string, engine promql.QueryEngine, newStorage f
 // test is a sequence of read and write commands that are run
 // against a test storage.
 type test struct {
-	testutil.T
+	testing.TB
+
 	// testingMode distinguishes between normal execution and test-execution mode.
 	testingMode bool
 
 	cmds []testCommand
 
-	open    func(testutil.T) storage.Storage
+	open    func(testing.TB) storage.Storage
 	storage storage.Storage
 
 	context   context.Context
@@ -206,9 +265,9 @@ type test struct {
 }
 
 // newTest returns an initialized empty Test.
-func newTest(t testutil.T, input string, testingMode bool, newStorage func(testutil.T) storage.Storage) (*test, error) {
+func newTest(t testing.TB, input string, testingMode bool, newStorage func(testing.TB) storage.Storage) (*test, error) {
 	test := &test{
-		T:           t,
+		TB:          t,
 		cmds:        []testCommand{},
 		testingMode: testingMode,
 		open:        newStorage,
@@ -219,7 +278,15 @@ func newTest(t testutil.T, input string, testingMode bool, newStorage func(testu
 	return test, err
 }
 
-func newTestStorage(t testutil.T) storage.Storage { return teststorage.New(t) }
+// testStorageOptions holds additional tsdb.Options applied by newTestStorage.
+// It is populated via init() in test files so that options only take effect
+// when the promqltest package itself is under test, not when callers such as
+// promql_test.go invoke RunBuiltinTests.
+var testStorageOptions []teststorage.Option
+
+func newTestStorage(t testing.TB) storage.Storage {
+	return teststorage.New(t, testStorageOptions...)
+}
 
 //go:embed testdata
 var testsFs embed.FS
@@ -231,7 +298,7 @@ func raise(line int, format string, v ...any) error {
 	}
 }
 
-func parseLoad(lines []string, i int) (int, *loadCmd, error) {
+func parseLoad(lines []string, i int, startTime time.Time) (int, *loadCmd, error) {
 	if !patLoad.MatchString(lines[i]) {
 		return i, nil, raise(i, "invalid load command. (load[_with_nhcb] <step:duration>)")
 	}
@@ -245,24 +312,223 @@ func parseLoad(lines []string, i int) (int, *loadCmd, error) {
 		return i, nil, raise(i, "invalid step definition %q: %s", step, err)
 	}
 	cmd := newLoadCmd(time.Duration(gap), withNHCB)
+	cmd.startTime = startTime
+	var (
+		pendingSTVals   []parser.SequenceValue
+		pendingSTMetric labels.Labels
+		pendingSTLine   int
+	)
 	for i+1 < len(lines) {
 		i++
 		defLine := lines[i]
-		if len(defLine) == 0 {
+		if defLine == "" {
 			i--
 			break
+		}
+		if isSTLine(defLine) {
+			if pendingSTVals != nil {
+				return i, nil, raise(pendingSTLine, "@st line has no following sample line")
+			}
+			stMetric, stVals, err := parseSTLine(defLine, i)
+			if err != nil {
+				return i, nil, err
+			}
+			pendingSTVals = stVals
+			pendingSTMetric = stMetric
+			pendingSTLine = i
+			continue
 		}
 		metric, vals, err := parseSeries(defLine, i)
 		if err != nil {
 			return i, nil, err
 		}
-		cmd.set(metric, vals...)
+		if pendingSTVals != nil {
+			if !labels.Equal(metric, pendingSTMetric) {
+				return i, nil, raise(pendingSTLine, "@st metric does not match the following sample line metric")
+			}
+			if len(pendingSTVals) != len(vals) {
+				return i, nil, raise(pendingSTLine, "@st line has %d values but sample line has %d", len(pendingSTVals), len(vals))
+			}
+		}
+		cmd.set(metric, vals, pendingSTVals)
+		pendingSTVals = nil
+	}
+	if pendingSTVals != nil {
+		return i, nil, raise(pendingSTLine, "@st line has no following sample line")
 	}
 	return i, cmd, nil
 }
 
+// isSTLine returns true if defLine is a start-timestamp (ST) definition line.
+// An ST line has the metric name and optional labels immediately followed by
+// "@st" (no space), then a space and the ST offset sequence.
+func isSTLine(defLine string) bool {
+	defLine = strings.TrimSpace(defLine)
+	spaceIdx := strings.IndexAny(defLine, " \t")
+	if spaceIdx < 0 {
+		return false
+	}
+	return strings.HasSuffix(defLine[:spaceIdx], "@st")
+}
+
+// parseSTLine parses a start-timestamp line of the form:
+//
+//	metric{labels}@st <st_sequence>
+//
+// It returns the metric labels and a slice of SequenceValues where each
+// non-omitted SequenceValue.Value is the ST offset in milliseconds relative
+// to the corresponding sample's timestamp.
+func parseSTLine(defLine string, line int) (labels.Labels, []parser.SequenceValue, error) {
+	defLine = strings.TrimSpace(defLine)
+	spaceIdx := strings.IndexAny(defLine, " \t")
+	if spaceIdx < 0 {
+		return labels.Labels{}, nil, raise(line, "invalid @st line: missing value sequence")
+	}
+	metricPart := strings.TrimSuffix(defLine[:spaceIdx], "@st")
+	valsPart := strings.TrimSpace(defLine[spaceIdx+1:])
+
+	// Parse metric labels by reusing the series description parser with a dummy value.
+	metric, _, err := parseSeries(metricPart+" _", line)
+	if err != nil {
+		return labels.Labels{}, nil, raise(line, "invalid @st line metric %q: %s", metricPart, err)
+	}
+	stVals, err := parseSTSequence(valsPart)
+	if err != nil {
+		return labels.Labels{}, nil, raise(line, "invalid @st sequence: %s", err)
+	}
+	return metric, stVals, nil
+}
+
+// parseSTSequence parses a space-separated sequence of start-timestamp offset
+// items. The grammar for each item is:
+//
+//	_            – one omitted position
+//	_xN          – N omitted positions
+//	<dur>        – one position with the given offset
+//	<dur>xN      – N+1 positions all with the same offset
+//	<dur>+<dur>xN – N+1 positions, offset increasing by delta each step
+//	<dur>-<dur>xN – N+1 positions, offset decreasing by delta each step
+//
+// Offsets are Prometheus durations (e.g. -1m, 30s, 0s) and stored as
+// milliseconds in SequenceValue.Value.
+func parseSTSequence(input string) ([]parser.SequenceValue, error) {
+	var result []parser.SequenceValue
+	for item := range strings.FieldsSeq(input) {
+		vals, err := parseSTItem(item)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ST item %q: %w", item, err)
+		}
+		result = append(result, vals...)
+	}
+	return result, nil
+}
+
+func parseSTItem(item string) ([]parser.SequenceValue, error) {
+	if item == "_" {
+		return []parser.SequenceValue{{Omitted: true}}, nil
+	}
+	if strings.HasPrefix(item, "_x") {
+		n, err := strconv.ParseUint(item[2:], 10, 64)
+		if err != nil || n == 0 {
+			return nil, errors.New("invalid repeat count")
+		}
+		vals := make([]parser.SequenceValue, n)
+		for i := range vals {
+			vals[i] = parser.SequenceValue{Omitted: true}
+		}
+		return vals, nil
+	}
+
+	base, rest, err := parseDurationPrefix(item)
+	if err != nil {
+		return nil, err
+	}
+	// No step: <dur> or <dur>xN.
+	if rest == "" {
+		return []parser.SequenceValue{{Value: float64(base)}}, nil
+	}
+	if rest[0] == 'x' {
+		n, err := strconv.ParseUint(rest[1:], 10, 64)
+		if err != nil {
+			return nil, errors.New("invalid repeat count")
+		}
+		vals := make([]parser.SequenceValue, n+1)
+		for i := range vals {
+			vals[i] = parser.SequenceValue{Value: float64(base)}
+		}
+		return vals, nil
+	}
+	// Step: <dur>+<dur>xN or <dur>-<dur>xN.
+	if rest[0] != '+' && rest[0] != '-' {
+		return nil, fmt.Errorf("unexpected character %q after duration", rest[0])
+	}
+	negative := rest[0] == '-'
+	delta, rest2, err := parseDurationPrefix(rest[1:])
+	if err != nil {
+		return nil, fmt.Errorf("invalid step duration: %w", err)
+	}
+	if negative {
+		delta = -delta
+	}
+	if rest2 == "" || rest2[0] != 'x' {
+		return nil, errors.New("expected 'x<count>' after step duration")
+	}
+	n, err := strconv.ParseUint(rest2[1:], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid repeat count: %w", err)
+	}
+	vals := make([]parser.SequenceValue, n+1)
+	offset := base
+	for i := range vals {
+		vals[i] = parser.SequenceValue{Value: float64(offset)}
+		offset += delta
+	}
+	return vals, nil
+}
+
+// parseDurationPrefix parses a Prometheus duration (with optional leading sign)
+// from the start of s. It returns the duration in milliseconds and the
+// remaining unparsed string.
+func parseDurationPrefix(s string) (int64, string, error) {
+	if s == "" {
+		return 0, "", errors.New("empty duration")
+	}
+	negative := false
+	i := 0
+	switch s[i] {
+	case '-':
+		negative = true
+		i++
+	case '+':
+		i++
+	}
+	// Scan digits.
+	start := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == start {
+		return 0, "", fmt.Errorf("expected digits in duration %q", s)
+	}
+	// Scan unit (one or two alpha chars; handles "ms"). Stop at 'x' which is
+	// the repeat-count separator and never part of a valid duration unit.
+	for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')) && s[i] != 'x' {
+		i++
+	}
+	dur, err := model.ParseDuration(s[start:i])
+	if err != nil {
+		return 0, "", fmt.Errorf("invalid duration %q: %w", s[start:i], err)
+	}
+	ms := int64(time.Duration(dur) / time.Millisecond)
+	if negative {
+		ms = -ms
+	}
+	return ms, s[i:], nil
+}
+
 func parseSeries(defLine string, line int) (labels.Labels, []parser.SequenceValue, error) {
-	metric, vals, err := parser.ParseSeriesDesc(defLine)
+	testParser := parser.NewParser(TestParserOpts)
+	metric, vals, err := testParser.ParseSeriesDesc(defLine)
 	if err != nil {
 		parser.EnrichParseError(err, func(parseErr *parser.ParseErr) {
 			parseErr.LineOffset = line
@@ -391,7 +657,7 @@ func (t *test) parseEval(lines []string, i int) (int, *evalCmd, error) {
 		expr = rangeParts[5]
 	}
 
-	_, err := parser.ParseExpr(expr)
+	_, err := parserForBuiltinTests.ParseExpr(expr)
 	if err != nil {
 		parser.EnrichParseError(err, func(parseErr *parser.ParseErr) {
 			parseErr.LineOffset = i
@@ -452,7 +718,7 @@ func (t *test) parseEval(lines []string, i int) (int, *evalCmd, error) {
 	for j := 1; i+1 < len(lines); j++ {
 		i++
 		defLine := lines[i]
-		if len(defLine) == 0 {
+		if defLine == "" {
 			i--
 			break
 		}
@@ -538,7 +804,7 @@ func parseAsStringLiteral(line string) (string, error) {
 	}
 
 	str := strings.TrimPrefix(line, expectStringPrefix+" ")
-	if len(str) == 0 {
+	if str == "" {
 		return "", errors.New("expected string literal not valid - a quoted string literal is required")
 	}
 
@@ -570,7 +836,7 @@ func (t *test) parse(input string) error {
 	// Scan for steps line by line.
 	for i := 0; i < len(lines); i++ {
 		l := lines[i]
-		if len(l) == 0 {
+		if l == "" {
 			continue
 		}
 		var cmd testCommand
@@ -579,7 +845,7 @@ func (t *test) parse(input string) error {
 		case c == "clear":
 			cmd = &clearCmd{}
 		case strings.HasPrefix(c, "load"):
-			i, cmd, err = parseLoad(lines, i)
+			i, cmd, err = parseLoad(lines, i, testStartTime)
 		case strings.HasPrefix(c, "eval"):
 			i, cmd, err = t.parseEval(lines, i)
 		default:
@@ -603,23 +869,32 @@ func (*clearCmd) testCmd() {}
 func (*loadCmd) testCmd()  {}
 func (*evalCmd) testCmd()  {}
 
+// sampleST extends promql.Sample with an optional start timestamp.
+// ST=0 means no start timestamp (unknown), matching the AppenderV2 convention.
+type sampleST struct {
+	promql.Sample
+	ST int64
+}
+
 // loadCmd is a command that loads sequences of sample values for specific
 // metrics into the storage.
 type loadCmd struct {
 	gap       time.Duration
 	metrics   map[uint64]labels.Labels
-	defs      map[uint64][]promql.Sample
+	defs      map[uint64][]sampleST
 	exemplars map[uint64][]exemplar.Exemplar
 	withNHCB  bool
+	startTime time.Time
 }
 
 func newLoadCmd(gap time.Duration, withNHCB bool) *loadCmd {
 	return &loadCmd{
 		gap:       gap,
 		metrics:   map[uint64]labels.Labels{},
-		defs:      map[uint64][]promql.Sample{},
+		defs:      map[uint64][]sampleST{},
 		exemplars: map[uint64][]exemplar.Exemplar{},
 		withNHCB:  withNHCB,
+		startTime: testStartTime,
 	}
 }
 
@@ -627,19 +902,27 @@ func (loadCmd) String() string {
 	return "load"
 }
 
-// set a sequence of sample values for the given metric.
-func (cmd *loadCmd) set(m labels.Labels, vals ...parser.SequenceValue) {
+// set stores a sequence of sample values for the given metric with optional start timestamps.
+// stVals must be nil (no ST for any sample) or have the same length as vals.
+func (cmd *loadCmd) set(m labels.Labels, vals, stVals []parser.SequenceValue) {
 	h := m.Hash()
 
-	samples := make([]promql.Sample, 0, len(vals))
-	ts := testStartTime
-	for _, v := range vals {
+	samples := make([]sampleST, 0, len(vals))
+	ts := cmd.startTime
+	for i, v := range vals {
+		tsMs := ts.UnixNano() / int64(time.Millisecond/time.Nanosecond)
 		if !v.Omitted {
-			samples = append(samples, promql.Sample{
-				T: ts.UnixNano() / int64(time.Millisecond/time.Nanosecond),
-				F: v.Value,
-				H: v.Histogram,
-			})
+			s := sampleST{
+				Sample: promql.Sample{
+					T: tsMs,
+					F: v.Value,
+					H: v.Histogram,
+				},
+			}
+			if len(stVals) > 0 && !stVals[i].Omitted {
+				s.ST = tsMs + int64(stVals[i].Value)
+			}
+			samples = append(samples, s)
 		}
 		ts = ts.Add(cmd.gap)
 	}
@@ -648,7 +931,7 @@ func (cmd *loadCmd) set(m labels.Labels, vals ...parser.SequenceValue) {
 }
 
 // append the defined time series to the storage.
-func (cmd *loadCmd) append(a storage.Appender) error {
+func (cmd *loadCmd) append(a storage.AppenderV2) error {
 	for h, smpls := range cmd.defs {
 		m := cmd.metrics[h]
 
@@ -675,7 +958,7 @@ func newTempHistogramWrapper() tempHistogramWrapper {
 	}
 }
 
-func processClassicHistogramSeries(m labels.Labels, name string, histogramMap map[uint64]tempHistogramWrapper, smpls []promql.Sample, updateHistogram func(*convertnhcb.TempHistogram, float64)) {
+func processClassicHistogramSeries(m labels.Labels, name string, histogramMap map[uint64]tempHistogramWrapper, smpls []sampleST, updateHistogram func(*convertnhcb.TempHistogram, float64)) {
 	m2 := convertnhcb.GetHistogramMetricBase(m, name)
 	m2hash := m2.Hash()
 	histogramWrapper, exists := histogramMap[m2hash]
@@ -699,7 +982,7 @@ func processClassicHistogramSeries(m labels.Labels, name string, histogramMap ma
 
 // If classic histograms are defined, convert them into native histograms with custom
 // bounds and append the defined time series to the storage.
-func (cmd *loadCmd) appendCustomHistogram(a storage.Appender) error {
+func (cmd *loadCmd) appendCustomHistogram(a storage.AppenderV2) error {
 	histogramMap := map[uint64]tempHistogramWrapper{}
 
 	// Go through all the time series to collate classic histogram data
@@ -754,7 +1037,7 @@ func (cmd *loadCmd) appendCustomHistogram(a storage.Appender) error {
 		}
 		sort.Slice(samples, func(i, j int) bool { return samples[i].T < samples[j].T })
 		for _, s := range samples {
-			if err := appendSample(a, s, histogramWrapper.metric); err != nil {
+			if err := appendSample(a, sampleST{Sample: s}, histogramWrapper.metric); err != nil {
 				return err
 			}
 		}
@@ -762,17 +1045,13 @@ func (cmd *loadCmd) appendCustomHistogram(a storage.Appender) error {
 	return nil
 }
 
-func appendSample(a storage.Appender, s promql.Sample, m labels.Labels) error {
+func appendSample(a storage.AppenderV2, s sampleST, m labels.Labels) error {
 	if s.H != nil {
-		if _, err := a.AppendHistogram(0, m, s.T, nil, s.H); err != nil {
-			return err
-		}
-	} else {
-		if _, err := a.Append(0, m, s.T, s.F); err != nil {
-			return err
-		}
+		_, err := a.Append(0, m, s.ST, s.T, 0, nil, s.H, storage.AppendV2Options{})
+		return err
 	}
-	return nil
+	_, err := a.Append(0, m, s.ST, s.T, s.F, nil, nil, storage.AppendV2Options{})
+	return err
 }
 
 // evalCmd is a command that evaluates an expression for the given time (range)
@@ -916,7 +1195,7 @@ func (ev *evalCmd) expectMetric(pos int, m labels.Labels, vals ...parser.Sequenc
 }
 
 // validateExpectedAnnotationsOfType validates expected messages and regex match actual annotations.
-func validateExpectedAnnotationsOfType(expr string, expectedAnnotationsOfType []expectCmd, actualAnnotationsOfType []string, line int, annotationType string, allAnnos annotations.Annotations) error {
+func validateExpectedAnnotationsOfType(expr string, expectedAnnotationsOfType []expectCmd, actualAnnotationsOfType []string, line int, annotationType string) error {
 	if len(expectedAnnotationsOfType) == 0 {
 		return nil
 	}
@@ -929,7 +1208,7 @@ func validateExpectedAnnotationsOfType(expr string, expectedAnnotationsOfType []
 	for _, e := range expectedAnnotationsOfType {
 		matchFound := slices.ContainsFunc(actualAnnotationsOfType, e.CheckMatch)
 		if !matchFound {
-			return fmt.Errorf(`expected %s annotation matching %s %q but no matching annotation was found for query %q (line %d), found: %v`, annotationType, e.Type(), e.String(), expr, line, allAnnos.AsErrors())
+			return fmt.Errorf(`expected %s annotation matching %s %q but no matching annotation was found for query %q (line %d), found: %v`, annotationType, e.Type(), e.String(), expr, line, actualAnnotationsOfType)
 		}
 	}
 
@@ -956,29 +1235,23 @@ func (ev *evalCmd) checkAnnotations(expr string, annos annotations.Annotations) 
 		return fmt.Errorf("expected info annotations evaluating query %q (line %d) but got none", expr, ev.line)
 	}
 
-	var warnings, infos []string
-
 	for _, err := range annos {
-		switch {
-		case errors.Is(err, annotations.PromQLWarning):
-			warnings = append(warnings, err.Error())
-		case errors.Is(err, annotations.PromQLInfo):
-			infos = append(infos, err.Error())
-		default:
+		if !errors.Is(err, annotations.PromQLWarning) && !errors.Is(err, annotations.PromQLInfo) {
 			return fmt.Errorf("unexpected annotation type, must be either info or warn but got: %w", err)
 		}
 	}
-	if err := validateExpectedAnnotationsOfType(expr, ev.expectedCmds[Warn], warnings, ev.line, "warn", annos); err != nil {
+	warnings, infos := annos.AsStrings(expr, 0, 0)
+	if err := validateExpectedAnnotationsOfType(expr, ev.expectedCmds[Warn], warnings, ev.line, "warn"); err != nil {
 		return err
 	}
-	if err := validateExpectedAnnotationsOfType(expr, ev.expectedCmds[Info], infos, ev.line, "info", annos); err != nil {
+	if err := validateExpectedAnnotationsOfType(expr, ev.expectedCmds[Info], infos, ev.line, "info"); err != nil {
 		return err
 	}
 	if ev.expectedCmds[NoWarn] != nil && len(warnings) > 0 {
-		return fmt.Errorf("unexpected warning annotations evaluating query %q (line %d): %v", expr, ev.line, annos.AsErrors())
+		return fmt.Errorf("unexpected warning annotations evaluating query %q (line %d): %v", expr, ev.line, warnings)
 	}
 	if ev.expectedCmds[NoInfo] != nil && len(infos) > 0 {
-		return fmt.Errorf("unexpected info annotations evaluating query %q (line %d): %v", expr, ev.line, annos.AsErrors())
+		return fmt.Errorf("unexpected info annotations evaluating query %q (line %d): %v", expr, ev.line, infos)
 	}
 	return nil
 }
@@ -1009,7 +1282,12 @@ func (ev *evalCmd) compareResult(result parser.Value) error {
 			exp := ev.expected[hash]
 
 			var expectedFloats []promql.FPoint
-			var expectedHistograms []promql.HPoint
+			// expectedHPoint wraps HPoint with CounterResetHintSet flag from SequenceValue.
+			type expectedHPoint struct {
+				promql.HPoint
+				CounterResetHintSet bool
+			}
+			var expectedHistograms []expectedHPoint
 
 			for i, e := range exp.vals {
 				ts := ev.start.Add(time.Duration(i) * ev.step)
@@ -1021,7 +1299,10 @@ func (ev *evalCmd) compareResult(result parser.Value) error {
 				t := ts.UnixNano() / int64(time.Millisecond/time.Nanosecond)
 
 				if e.Histogram != nil {
-					expectedHistograms = append(expectedHistograms, promql.HPoint{T: t, H: e.Histogram})
+					expectedHistograms = append(expectedHistograms, expectedHPoint{
+						HPoint:              promql.HPoint{T: t, H: e.Histogram},
+						CounterResetHintSet: e.CounterResetHintSet,
+					})
 				} else if !e.Omitted {
 					expectedFloats = append(expectedFloats, promql.FPoint{T: t, F: e.Value})
 				}
@@ -1050,7 +1331,7 @@ func (ev *evalCmd) compareResult(result parser.Value) error {
 					return fmt.Errorf("expected histogram value at index %v for %s to have timestamp %v, but it had timestamp %v (result has %s)", i, ev.metrics[hash], expected.T, actual.T, formatSeriesResult(s))
 				}
 
-				if !compareNativeHistogram(expected.H.Compact(0), actual.H.Compact(0)) {
+				if !compareNativeHistogram(expected.H.Compact(0), actual.H.Compact(0), expected.CounterResetHintSet) {
 					return fmt.Errorf("expected histogram value at index %v (t=%v) for %s to be %v, but got %v (result has %s)", i, actual.T, ev.metrics[hash], expected.H.TestExpression(), actual.H.TestExpression(), formatSeriesResult(s))
 				}
 			}
@@ -1089,7 +1370,7 @@ func (ev *evalCmd) compareResult(result parser.Value) error {
 			if expH != nil && v.H == nil {
 				return fmt.Errorf("expected histogram %s for %s but got float value %v", HistogramTestExpression(expH), v.Metric, v.F)
 			}
-			if expH != nil && !compareNativeHistogram(expH.Compact(0), v.H.Compact(0)) {
+			if expH != nil && !compareNativeHistogram(expH.Compact(0), v.H.Compact(0), exp0.CounterResetHintSet) {
 				return fmt.Errorf("expected %v for %s but got %s", HistogramTestExpression(expH), v.Metric, HistogramTestExpression(v.H))
 			}
 			if !almost.Equal(exp0.Value, v.F, defaultEpsilon) {
@@ -1127,7 +1408,9 @@ func (ev *evalCmd) compareResult(result parser.Value) error {
 
 // compareNativeHistogram is helper function to compare two native histograms
 // which can tolerate some differ in the field of float type, such as Count, Sum.
-func compareNativeHistogram(exp, cur *histogram.FloatHistogram) bool {
+// The counterResetHintSet parameter indicates whether the counter reset hint was
+// explicitly specified in the expected histogram (from the test file).
+func compareNativeHistogram(exp, cur *histogram.FloatHistogram, counterResetHintSet bool) bool {
 	if exp == nil || cur == nil {
 		return false
 	}
@@ -1161,6 +1444,15 @@ func compareNativeHistogram(exp, cur *histogram.FloatHistogram) bool {
 	}
 	if !floatBucketsMatch(exp.PositiveBuckets, cur.PositiveBuckets) {
 		return false
+	}
+
+	// Compare CounterResetHint only if explicitly specified in expected histogram.
+	// When counterResetHintSet is false, no hint was specified, meaning "don't care".
+	// When counterResetHintSet is true, the hint was explicitly specified and must match.
+	if counterResetHintSet {
+		if exp.CounterResetHint != cur.CounterResetHint {
+			return false
+		}
 	}
 
 	return true
@@ -1306,8 +1598,17 @@ type atModifierTestCase struct {
 	evalTime time.Time
 }
 
+var (
+	// parserForBuiltinTests is the parser used when parsing expressions in the
+	// built-in test framework (e.g. atModifierTestCases). It must match the Parser
+	// used by NewTestEngine so that expressions parse consistently.
+	parserForBuiltinTests = parser.NewParser(TestParserOpts)
+	// reQueryContextFuncs matches start(), end(), range(), and step() calls, which depend on query context.
+	reQueryContextFuncs = regexp.MustCompile(`(start|end|range|step)\(\)`)
+)
+
 func atModifierTestCases(exprStr string, evalTime time.Time) ([]atModifierTestCase, error) {
-	expr, err := parser.ParseExpr(exprStr)
+	expr, err := parserForBuiltinTests.ParseExpr(exprStr)
 	if err != nil {
 		return nil, err
 	}
@@ -1386,9 +1687,9 @@ func (t *test) exec(tc testCommand, engine promql.QueryEngine) error {
 		t.clear()
 
 	case *loadCmd:
-		app := t.storage.Appender(t.context)
+		app := t.storage.AppenderV2(t.context)
 		if err := cmd.append(app); err != nil {
-			app.Rollback()
+			_ = app.Rollback()
 			return err
 		}
 
@@ -1418,7 +1719,7 @@ func (t *test) execEval(cmd *evalCmd, engine promql.QueryEngine) error {
 		return do()
 	}
 
-	if tt, ok := t.T.(*testing.T); ok {
+	if tt, ok := t.TB.(*testing.T); ok {
 		tt.Run(fmt.Sprintf("line %d/%s", cmd.line, cmd.expr), func(t *testing.T) {
 			require.NoError(t, do())
 		})
@@ -1430,6 +1731,11 @@ func (t *test) execEval(cmd *evalCmd, engine promql.QueryEngine) error {
 func (t *test) execRangeEval(cmd *evalCmd, engine promql.QueryEngine) error {
 	q, err := engine.NewRangeQuery(t.context, t.storage, nil, cmd.expr, cmd.start, cmd.end, cmd.step)
 	if err != nil {
+		if cmd.isFail() {
+			if err := cmd.checkExpectedFailure(err); err == nil {
+				return nil
+			}
+		}
 		return fmt.Errorf("error creating range query for %q (line %d): %w", cmd.expr, cmd.line, err)
 	}
 	defer q.Close()
@@ -1473,6 +1779,11 @@ func (t *test) execInstantEval(cmd *evalCmd, engine promql.QueryEngine) error {
 func (t *test) runInstantQuery(iq atModifierTestCase, cmd *evalCmd, engine promql.QueryEngine) error {
 	q, err := engine.NewInstantQuery(t.context, t.storage, nil, iq.expr, iq.evalTime)
 	if err != nil {
+		if cmd.isFail() {
+			if err := cmd.checkExpectedFailure(err); err == nil {
+				return nil
+			}
+		}
 		return fmt.Errorf("error creating instant query for %q (line %d): %w", cmd.expr, cmd.line, err)
 	}
 	defer q.Close()
@@ -1506,6 +1817,10 @@ func (t *test) runInstantQuery(iq atModifierTestCase, cmd *evalCmd, engine promq
 
 	// Check query returns same result in range mode,
 	// by checking against the middle step.
+	// Skip this check for queries containing range(), step(), start(), or end() since they would resolve differently.
+	if reQueryContextFuncs.MatchString(iq.expr) {
+		return nil
+	}
 	q, err = engine.NewRangeQuery(t.context, t.storage, nil, iq.expr, iq.evalTime.Add(-time.Minute), iq.evalTime.Add(time.Minute), time.Minute)
 	if err != nil {
 		return fmt.Errorf("error creating range query for %q (line %d): %w", cmd.expr, cmd.line, err)
@@ -1572,12 +1887,12 @@ func assertMatrixSorted(m promql.Matrix) error {
 func (t *test) clear() {
 	if t.storage != nil {
 		err := t.storage.Close()
-		require.NoError(t.T, err, "Unexpected error while closing test storage.")
+		require.NoError(t.TB, err, "Unexpected error while closing test storage.")
 	}
 	if t.cancelCtx != nil {
 		t.cancelCtx()
 	}
-	t.storage = t.open(t.T)
+	t.storage = t.open(t.TB)
 	t.context, t.cancelCtx = context.WithCancel(context.Background())
 }
 
@@ -1617,6 +1932,14 @@ type LazyLoaderOpts struct {
 	// Currently defaults to false, matches the "promql-delayed-name-removal"
 	// feature flag.
 	EnableDelayedNameRemoval bool
+	// StartTime is the start time for the test. If zero, defaults to Unix epoch.
+	StartTime time.Time
+	// Parser is the parser the loaded queries and rules are evaluated with. If
+	// nil, promql.NewEngine's default is used, which enables no optional
+	// syntax. A caller that loads rules with a parser built from feature flags
+	// passes that same parser here, so that a rule it can load is also a rule
+	// it can evaluate.
+	Parser parser.Parser
 }
 
 // NewLazyLoader returns an initialized empty LazyLoader.
@@ -1638,11 +1961,16 @@ func (ll *LazyLoader) parse(input string) error {
 	// Accepts only 'load' command.
 	for i := range lines {
 		l := lines[i]
-		if len(l) == 0 {
+		if l == "" {
 			continue
 		}
 		if strings.HasPrefix(strings.ToLower(patSpace.Split(l, 2)[0]), "load") {
-			_, cmd, err := parseLoad(lines, i)
+			// Determine the start time to use for loading samples.
+			startTime := testStartTime
+			if !ll.opts.StartTime.IsZero() {
+				startTime = ll.opts.StartTime
+			}
+			_, cmd, err := parseLoad(lines, i, startTime)
 			if err != nil {
 				return err
 			}
@@ -1680,6 +2008,7 @@ func (ll *LazyLoader) clear() error {
 		EnableAtModifier:         ll.opts.EnableAtModifier,
 		EnableNegativeOffset:     ll.opts.EnableNegativeOffset,
 		EnableDelayedNameRemoval: ll.opts.EnableDelayedNameRemoval,
+		Parser:                   ll.opts.Parser,
 	}
 
 	ll.queryEngine = promql.NewEngine(opts)
@@ -1689,7 +2018,7 @@ func (ll *LazyLoader) clear() error {
 
 // appendTill appends the defined time series to the storage till the given timestamp (in milliseconds).
 func (ll *LazyLoader) appendTill(ts int64) error {
-	app := ll.storage.Appender(ll.Context())
+	app := ll.storage.AppenderV2(ll.Context())
 	for h, smpls := range ll.loadCmd.defs {
 		m := ll.loadCmd.metrics[h]
 		for i, s := range smpls {

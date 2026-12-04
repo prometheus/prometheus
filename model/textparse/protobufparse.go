@@ -1,4 +1,4 @@
-// Copyright 2021 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -19,9 +19,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strconv"
-	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/gogo/protobuf/types"
@@ -34,15 +31,6 @@ import (
 	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/util/convertnhcb"
 )
-
-// floatFormatBufPool is exclusively used in formatOpenMetricsFloat.
-var floatFormatBufPool = sync.Pool{
-	New: func() any {
-		// To contain at most 17 digits and additional syntax for a float64.
-		b := make([]byte, 0, 24)
-		return &b
-	},
-}
 
 // ProtobufParser parses the old Prometheus protobuf format and present it
 // as the text-style textparse.Parser interface.
@@ -77,6 +65,8 @@ type ProtobufParser struct {
 	// that we have to decode the next MetricDescriptor.
 	state Entry
 
+	// Whether to completely ignore any native parts of histograms.
+	ignoreNativeHistograms bool
 	// Whether to also parse a classic histogram that is also present as a
 	// native histogram.
 	parseClassicHistograms bool
@@ -93,7 +83,11 @@ type ProtobufParser struct {
 }
 
 // NewProtobufParser returns a parser for the payload in the byte slice.
-func NewProtobufParser(b []byte, parseClassicHistograms, convertClassicHistogramsToNHCB, enableTypeAndUnitLabels bool, st *labels.SymbolTable) Parser {
+func NewProtobufParser(
+	b []byte,
+	ignoreNativeHistograms, parseClassicHistograms, convertClassicHistogramsToNHCB, enableTypeAndUnitLabels bool,
+	st *labels.SymbolTable,
+) Parser {
 	builder := labels.NewScratchBuilderWithSymbolTable(st, 16)
 	builder.SetUnsafeAdd(true)
 	return &ProtobufParser{
@@ -102,6 +96,7 @@ func NewProtobufParser(b []byte, parseClassicHistograms, convertClassicHistogram
 		builder:    builder,
 
 		state:                          EntryInvalid,
+		ignoreNativeHistograms:         ignoreNativeHistograms,
 		parseClassicHistograms:         parseClassicHistograms,
 		enableTypeAndUnitLabels:        enableTypeAndUnitLabels,
 		convertClassicHistogramsToNHCB: convertClassicHistogramsToNHCB,
@@ -185,18 +180,16 @@ func (p *ProtobufParser) Series() ([]byte, *int64, float64) {
 //
 // The Compact method is called before returning the Histogram (or FloatHistogram).
 //
-// If the SampleCountFloat or the ZeroCountFloat in the proto message is > 0,
-// the histogram is parsed and returned as a FloatHistogram and nil is returned
-// as the (integer) Histogram return value. Otherwise, it is parsed and returned
-// as an (integer) Histogram and nil is returned as the FloatHistogram return
-// value.
+// A histogram with a positive SampleCountFloat or ZeroCountFloat, or any
+// PositiveCount or NegativeCount entries, is parsed and returned as a
+// FloatHistogram. Otherwise, it is parsed and returned as an integer Histogram.
 func (p *ProtobufParser) Histogram() ([]byte, *int64, *histogram.Histogram, *histogram.FloatHistogram) {
 	var (
 		ts = &p.dec.TimestampMs // To save memory allocations, never nil.
 		h  = p.dec.GetHistogram()
 	)
 
-	if !isNativeHistogram(h) {
+	if p.ignoreNativeHistograms || !isNativeHistogram(h) {
 		// This only happens if we have a classic histogram and
 		// we converted it to NHCB already in Next.
 		if *ts != 0 {
@@ -208,7 +201,7 @@ func (p *ProtobufParser) Histogram() ([]byte, *int64, *histogram.Histogram, *his
 	if p.parseClassicHistograms && len(h.GetBucket()) > 0 {
 		p.redoClassic = true
 	}
-	if h.GetSampleCountFloat() > 0 || h.GetZeroCountFloat() > 0 {
+	if isFloatHistogram(h) {
 		// It is a float histogram.
 		fh := histogram.FloatHistogram{
 			Count:         h.GetSampleCountFloat(),
@@ -404,24 +397,24 @@ func (p *ProtobufParser) Exemplar(ex *exemplar.Exemplar) bool {
 	return true
 }
 
-// CreatedTimestamp returns CT or 0 if CT is not present on counters, summaries or histograms.
-func (p *ProtobufParser) CreatedTimestamp() int64 {
-	var ct *types.Timestamp
+// StartTimestamp returns ST or 0 if ST is not present on counters, summaries or histograms.
+func (p *ProtobufParser) StartTimestamp() int64 {
+	var st *types.Timestamp
 	switch p.dec.GetType() {
 	case dto.MetricType_COUNTER:
-		ct = p.dec.GetCounter().GetCreatedTimestamp()
+		st = p.dec.GetCounter().GetStartTimestamp()
 	case dto.MetricType_SUMMARY:
-		ct = p.dec.GetSummary().GetCreatedTimestamp()
+		st = p.dec.GetSummary().GetStartTimestamp()
 	case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
-		ct = p.dec.GetHistogram().GetCreatedTimestamp()
+		st = p.dec.GetHistogram().GetStartTimestamp()
 	default:
 	}
-	if ct == nil {
+	if st == nil {
 		return 0
 	}
 	// Same as the gogo proto types.TimestampFromProto but straight to integer.
 	// and without validation.
-	return ct.GetSeconds()*1e3 + int64(ct.GetNanos())/1e6
+	return st.GetSeconds()*1e3 + int64(st.GetNanos())/1e6
 }
 
 // Next advances the parser to the next "sample" (emulating the behavior of a
@@ -470,16 +463,6 @@ func (p *ProtobufParser) Next() (Entry, error) {
 		default:
 			return EntryInvalid, fmt.Errorf("unknown metric type for metric %q: %s", name, p.dec.GetType())
 		}
-		unit := p.dec.GetUnit()
-		if len(unit) > 0 {
-			if p.dec.GetType() == dto.MetricType_COUNTER && strings.HasSuffix(name, "_total") {
-				if !strings.HasSuffix(name[:len(name)-6], unit) || len(name)-6 < len(unit)+1 || name[len(name)-6-len(unit)-1] != '_' {
-					return EntryInvalid, fmt.Errorf("unit %q not a suffix of counter %q", unit, name)
-				}
-			} else if !strings.HasSuffix(name, unit) || len(name) < len(unit)+1 || name[len(name)-len(unit)-1] != '_' {
-				return EntryInvalid, fmt.Errorf("unit %q not a suffix of metric %q", unit, name)
-			}
-		}
 		p.entryBytes.Reset()
 		p.entryBytes.WriteString(name)
 		p.state = EntryHelp
@@ -494,10 +477,13 @@ func (p *ProtobufParser) Next() (Entry, error) {
 	case EntryType:
 		t := p.dec.GetType()
 		if t == dto.MetricType_HISTOGRAM || t == dto.MetricType_GAUGE_HISTOGRAM {
-			if !isNativeHistogram(p.dec.GetHistogram()) {
+			if p.ignoreNativeHistograms || !isNativeHistogram(p.dec.GetHistogram()) {
 				p.state = EntrySeries
 				p.fieldPos = -3 // We have not returned anything, let p.Next() increment it to -2.
 				return p.Next()
+			}
+			if err := checkNativeHistogramConsistency(p.dec.GetHistogram()); err != nil {
+				return EntryInvalid, fmt.Errorf("histogram %q: %w", p.dec.GetName(), err)
 			}
 			p.state = EntryHistogram
 		} else {
@@ -510,12 +496,14 @@ func (p *ProtobufParser) Next() (Entry, error) {
 		// Potentially a second series in the metric family.
 		t := p.dec.GetType()
 		decodeNext := true
+		mustCheckNextSeriesKind := false
 		if t == dto.MetricType_SUMMARY ||
 			t == dto.MetricType_HISTOGRAM ||
 			t == dto.MetricType_GAUGE_HISTOGRAM {
 			// Non-trivial series (complex metrics, with magic suffixes).
 
-			isClassicHistogram := (t == dto.MetricType_HISTOGRAM || t == dto.MetricType_GAUGE_HISTOGRAM) && !isNativeHistogram(p.dec.GetHistogram())
+			isClassicHistogram := (t == dto.MetricType_HISTOGRAM || t == dto.MetricType_GAUGE_HISTOGRAM) &&
+				(p.ignoreNativeHistograms || !isNativeHistogram(p.dec.GetHistogram()))
 			skipSeries := p.convertClassicHistogramsToNHCB && isClassicHistogram && !p.parseClassicHistograms
 
 			// Did we iterate over all the classic representations fields?
@@ -534,15 +522,13 @@ func (p *ProtobufParser) Next() (Entry, error) {
 			p.fieldsDone = false
 			p.exemplarPos = 0
 
-			// If this is a metric family containing native
-			// histograms, it means we are here thanks to redoClassic state.
-			// Return to native histograms for the consistent flow.
-			// If this is a metric family containing classic histograms,
-			// it means we might need to do NHCB conversion.
+			// If this is a metric family containing classic histograms
+			// and NHCB conversion is enabled, emit the NHCB for the
+			// current series without advancing. We do not advance
+			// because the NHCB is derived from the current series and
+			// must be emitted before moving to the next one.
 			if t == dto.MetricType_HISTOGRAM || t == dto.MetricType_GAUGE_HISTOGRAM {
-				if !isClassicHistogram {
-					p.state = EntryHistogram
-				} else if p.convertClassicHistogramsToNHCB {
+				if isClassicHistogram && p.convertClassicHistogramsToNHCB {
 					// We still need to spit out the NHCB.
 					var err error
 					p.nhcbH, p.nhcbFH, err = p.convertToNHCB(t)
@@ -552,6 +538,10 @@ func (p *ProtobufParser) Next() (Entry, error) {
 					p.state = EntryHistogram
 					// We have an NHCB to emit, no need to decode the next series.
 					decodeNext = false
+				} else {
+					// The next series in this metric family may be native or
+					// classic-only, and we cannot tell which without advancing it.
+					mustCheckNextSeriesKind = true
 				}
 			}
 		}
@@ -563,6 +553,25 @@ func (p *ProtobufParser) Next() (Entry, error) {
 					return p.Next()
 				}
 				return EntryInvalid, err
+			}
+			if mustCheckNextSeriesKind {
+				// The previous series was a native histogram whose
+				// classic fields were emitted via redoClassic.
+				//
+				// If the current series is classic only then we need to
+				// iterate _count, _sum, and all buckets, emitting a
+				// series per each.
+				if p.ignoreNativeHistograms || !isNativeHistogram(p.dec.GetHistogram()) {
+					p.fieldPos = -3
+					p.fieldsDone = false
+					return p.Next()
+				}
+				// If the current series is a native histogram then we
+				// simply emit it.
+				if err := checkNativeHistogramConsistency(p.dec.GetHistogram()); err != nil {
+					return EntryInvalid, fmt.Errorf("histogram %q: %w", p.dec.GetName(), err)
+				}
+				p.state = EntryHistogram
 			}
 		}
 		if err := p.onSeriesOrHistogramUpdate(); err != nil {
@@ -591,10 +600,11 @@ func (p *ProtobufParser) Next() (Entry, error) {
 			return EntryInvalid, err
 		}
 
-		// If this is a metric family does not contain native
-		// histograms, it means we are here thanks to NHCB conversion.
-		// Return to classic histograms for the consistent flow.
-		if !isNativeHistogram(p.dec.GetHistogram()) {
+		// If this metric is not a native histograms or we are ignoring
+		// native histograms, it means we are here thanks to NHCB
+		// conversion. Return to classic histograms for the consistent
+		// flow.
+		if p.ignoreNativeHistograms || !isNativeHistogram(p.dec.GetHistogram()) {
 			return switchToClassic()
 		}
 
@@ -687,9 +697,13 @@ func (p *ProtobufParser) getMagicLabel() (bool, string, string) {
 	switch p.dec.GetType() {
 	case dto.MetricType_SUMMARY:
 		qq := p.dec.GetSummary().GetQuantile()
+		if p.fieldPos >= len(qq) {
+			p.fieldsDone = true
+			return false, "", ""
+		}
 		q := qq[p.fieldPos]
 		p.fieldsDone = p.fieldPos == len(qq)-1
-		return true, model.QuantileLabel, formatOpenMetricsFloat(q.GetQuantile())
+		return true, model.QuantileLabel, labels.FormatOpenMetricsFloat(q.GetQuantile())
 	case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
 		bb := p.dec.GetHistogram().GetBucket()
 		if p.fieldPos >= len(bb) {
@@ -698,39 +712,9 @@ func (p *ProtobufParser) getMagicLabel() (bool, string, string) {
 		}
 		b := bb[p.fieldPos]
 		p.fieldsDone = math.IsInf(b.GetUpperBound(), +1)
-		return true, model.BucketLabel, formatOpenMetricsFloat(b.GetUpperBound())
+		return true, model.BucketLabel, labels.FormatOpenMetricsFloat(b.GetUpperBound())
 	}
 	return false, "", ""
-}
-
-// formatOpenMetricsFloat works like the usual Go string formatting of a float
-// but appends ".0" if the resulting number would otherwise contain neither a
-// "." nor an "e".
-func formatOpenMetricsFloat(f float64) string {
-	// A few common cases hardcoded.
-	switch {
-	case f == 1:
-		return "1.0"
-	case f == 0:
-		return "0.0"
-	case f == -1:
-		return "-1.0"
-	case math.IsNaN(f):
-		return "NaN"
-	case math.IsInf(f, +1):
-		return "+Inf"
-	case math.IsInf(f, -1):
-		return "-Inf"
-	}
-	bp := floatFormatBufPool.Get().(*[]byte)
-	defer floatFormatBufPool.Put(bp)
-
-	*bp = strconv.AppendFloat((*bp)[:0], f, 'g', -1, 64)
-	if bytes.ContainsAny(*bp, "e.") {
-		return string(*bp)
-	}
-	*bp = append(*bp, '.', '0')
-	return string(*bp)
 }
 
 // isNativeHistogram returns false iff the provided histograms has no spans at
@@ -745,7 +729,16 @@ func isNativeHistogram(h *dto.Histogram) bool {
 	return len(h.GetPositiveSpan()) > 0 ||
 		len(h.GetNegativeSpan()) > 0 ||
 		h.GetZeroThreshold() > 0 ||
-		h.GetZeroCount() > 0
+		h.GetZeroCount() > 0 ||
+		h.GetZeroCountFloat() > 0
+}
+
+func isFloatHistogram(h *dto.Histogram) bool {
+	// Bucket count entries identify float histograms even when all counts are zero.
+	return h.GetSampleCountFloat() > 0 ||
+		h.GetZeroCountFloat() > 0 ||
+		len(h.GetPositiveCount()) > 0 ||
+		len(h.GetNegativeCount()) > 0
 }
 
 func (p *ProtobufParser) convertToNHCB(t dto.MetricType) (*histogram.Histogram, *histogram.FloatHistogram, error) {
@@ -786,4 +779,36 @@ func (p *ProtobufParser) convertToNHCB(t dto.MetricType) (*histogram.Histogram, 
 		}
 	}
 	return ch, cfh, nil
+}
+
+// checkNativeHistogramConsistency returns an error if the span bucket counts
+// do not match the number of bucket values in a native histogram protobuf
+// message. It catches malformed input before it reaches compactBuckets, where
+// a mismatch would cause a panic.
+func checkNativeHistogramConsistency(h *dto.Histogram) error {
+	var positiveBuckets, negativeBuckets int
+	if isFloatHistogram(h) {
+		positiveBuckets = len(h.GetPositiveCount())
+		negativeBuckets = len(h.GetNegativeCount())
+	} else {
+		positiveBuckets = len(h.GetPositiveDelta())
+		negativeBuckets = len(h.GetNegativeDelta())
+	}
+	if err := checkProtoSpanBucketConsistency("positive", h.GetPositiveSpan(), positiveBuckets); err != nil {
+		return err
+	}
+	return checkProtoSpanBucketConsistency("negative", h.GetNegativeSpan(), negativeBuckets)
+}
+
+// checkProtoSpanBucketConsistency returns an error when the total length
+// described by spans does not match numBuckets.
+func checkProtoSpanBucketConsistency(side string, spans []dto.BucketSpan, numBuckets int) error {
+	var total int
+	for _, s := range spans {
+		total += int(s.GetLength())
+	}
+	if total != numBuckets {
+		return fmt.Errorf("%s side: spans require %d buckets, have %d", side, total, numBuckets)
+	}
+	return nil
 }

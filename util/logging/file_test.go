@@ -1,4 +1,4 @@
-// Copyright 2020 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -16,6 +16,7 @@ package logging
 import (
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,8 +29,8 @@ func getLogLines(t *testing.T, name string) []string {
 	require.NoError(t, err)
 
 	lines := strings.Split(string(content), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if lines[i] == "" {
+	for i, v := range slices.Backward(lines) {
+		if v == "" {
 			lines = append(lines[:i], lines[i+1:]...)
 		}
 	}

@@ -1,4 +1,4 @@
-// Copyright 2020 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -23,22 +23,23 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
-func TestBlockWriter(t *testing.T) {
+func TestBlockWriter_AppenderV2(t *testing.T) {
 	ctx := context.Background()
 	outputDir := t.TempDir()
 	w, err := NewBlockWriter(promslog.NewNopLogger(), outputDir, DefaultBlockDuration)
 	require.NoError(t, err)
 
 	// Add some series.
-	app := w.Appender(ctx)
+	app := w.AppenderV2(ctx)
 	ts1, v1 := int64(44), float64(7)
-	_, err = app.Append(0, labels.FromStrings("a", "b"), ts1, v1)
+	_, err = app.Append(0, labels.FromStrings("a", "b"), 0, ts1, v1, nil, nil, storage.AOptions{})
 	require.NoError(t, err)
 	ts2, v2 := int64(55), float64(12)
-	_, err = app.Append(0, labels.FromStrings("c", "d"), ts2, v2)
+	_, err = app.Append(0, labels.FromStrings("c", "d"), 0, ts2, v2, nil, nil, storage.AOptions{})
 	require.NoError(t, err)
 	require.NoError(t, app.Commit())
 	id, err := w.Flush(ctx)

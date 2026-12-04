@@ -53,7 +53,6 @@ export const decodePanelOptionsFromURLParams = (query: string): Panel[] => {
           panel.visualizer.activeTab = "explain";
           break;
         default:
-          console.log("Unknown tab", value);
       }
     });
     decodeSetting("display_mode", (value) => {
@@ -62,6 +61,9 @@ export const decodePanelOptionsFromURLParams = (query: string): Panel[] => {
     decodeSetting("stacked", (value) => {
       panel.visualizer.displayMode =
         value === "1" ? GraphDisplayMode.Stacked : GraphDisplayMode.Lines;
+    });
+    decodeSetting("y_axis_min", (value) => {
+      panel.visualizer.yAxisMin = value === "" ? null : parseFloat(value);
     });
     decodeSetting("show_exemplars", (value) => {
       panel.visualizer.showExemplars = value === "1";
@@ -112,7 +114,6 @@ export const decodePanelOptionsFromURLParams = (query: string): Panel[] => {
           });
           break;
         default:
-          console.log("Unknown resolution type", value);
       }
     });
     decodeSetting("moment_input", (value) => {
@@ -171,6 +172,11 @@ export const encodePanelOptionsToURLParams = (
     }
 
     addParam(idx, "display_mode", p.visualizer.displayMode);
+
+    if (p.visualizer.yAxisMin !== null) {
+      addParam(idx, "y_axis_min", p.visualizer.yAxisMin.toString());
+    }
+
     addParam(idx, "show_exemplars", p.visualizer.showExemplars ? "1" : "0");
   });
 

@@ -7,17 +7,28 @@ This page describes the release process and the currently planned schedule for u
 Release cadence of first pre-releases being cut is 6 weeks.
 Please see [the v2.55 RELEASE.md](https://github.com/prometheus/prometheus/blob/release-2.55/RELEASE.md) for the v2 release series schedule.
 
-| release series | date of first pre-release (year-month-day) | release shepherd                   |
-|----------------|--------------------------------------------|------------------------------------|
-| v3.0           | 2024-11-14                                 | Jan Fajerski (GitHub: @jan--f)     |
-| v3.1           | 2024-12-17                                 | Bryan Boreham (GitHub: @bboreham)  |
-| v3.2           | 2025-01-28                                 | Jan Fajerski (GitHub: @jan--f)     |
-| v3.3           | 2025-03-11                                 | Ayoub Mrini (Github: @machine424)  |
-| v3.4           | 2025-04-29                                 | Jan-Otto Kröpke (Github: @jkroepke)|
-| v3.5 LTS       | 2025-06-03                                 | Bryan Boreham (GitHub: @bboreham)  |
-| v3.6           | 2025-08-01                                 | Ayoub Mrini (Github: @machine424)  |
-| v3.7           | 2025-09-25                                 | Arthur Sens and George Krajcsovits (Github: @ArthurSens and @krajorama)|
-| v3.8           | 2025-11-06                                 | **volunteer welcome**              |
+| release series | date of first pre-release (year-month-day) | release shepherd                                                        |
+|----------------|--------------------------------------------|-------------------------------------------------------------------------|
+| v3.0           | 2024-11-14                                 | Jan Fajerski (GitHub: @jan--f)                                          |
+| v3.1           | 2024-12-17                                 | Bryan Boreham (GitHub: @bboreham)                                       |
+| v3.2           | 2025-01-28                                 | Jan Fajerski (GitHub: @jan--f)                                          |
+| v3.3           | 2025-03-11                                 | Ayoub Mrini (Github: @machine424)                                       |
+| v3.4           | 2025-04-29                                 | Jan-Otto Kröpke (Github: @jkroepke)                                     |
+| v3.5 LTS       | 2025-06-03                                 | Bryan Boreham (GitHub: @bboreham)                                       |
+| v3.6           | 2025-08-01                                 | Ayoub Mrini (Github: @machine424)                                       |
+| v3.7           | 2025-09-25                                 | Arthur Sens and György Krajcsovits (Github: @ArthurSens and @krajorama) |
+| v3.8           | 2025-11-06                                 | Jan Fajerski (GitHub: @jan--f)                                          |
+| v3.9           | 2025-12-18                                 | Bryan Boreham (GitHub: @bboreham)                                       |
+| v3.10          | 2026-02-05                                 | Ganesh Vernekar (Github: @codesome)                                     |
+| v3.11          | 2026-03-25                                 | Julien Pivotto (GitHub: @roidelapluie)                                  |
+| v3.12          | 2026-05-06                                 | Bartek Plotka (GitHub: @bwplotka)                                       |
+| v3.13          | 2026-06-17                                 | György Krajcsovits (Github: @krajorama)                                 |
+| v3.14          | 2026-07-29                                 | Ayoub Mrini (Github: @machine424)                                       |
+| v3.15          | 2026-09-09                                 | Jan Fajerski (GitHub: @jan--f)                                          |
+| v3.16          | 2026-10-21                                 | Owen Williams (GitHub: @ywwg)                                           |
+| v3.17          | 2026-12-02                                 | Bartek Plotka (GitHub: @bwplotka)                                       |
+| v3.18          | 2027-01-13                                 | György Krajcsovits (Github: @krajorama)                                 |
+| v3.19          | 2027-02-24                                 | **volunteer welcome**                                                   |
 
 If you are interested in volunteering please create a pull request against the [prometheus/prometheus](https://github.com/prometheus/prometheus) repository and propose yourself for the release series of your choice.
 
@@ -40,7 +51,7 @@ These instructions are currently valid for the Prometheus server, i.e. the [prom
 
 We use [Semantic Versioning](https://semver.org/).
 
-We maintain a separate branch for each minor release, named `release-<major>.<minor>`, e.g. `release-1.1`, `release-2.0`.
+We maintain a separate branch for each minor release, named `release-<major>.<minor>`, e.g. `release-2.1`, `release-3.0`.
 
 Note that branch protection kicks in automatically for any branches whose name starts with `release-`. Never use names starting with `release-` for branches that are not release branches.
 
@@ -54,7 +65,7 @@ Maintaining the release branches for older minor releases happens on a best effo
 
 A few days before a major or minor release, consider updating the dependencies.
 
-Note that we use [Dependabot](.github/dependabot.yml) to continuously update most things automatically. Therefore, most dependencies should be up to date.
+Note that we use [Dependabot](scripts/dependabot.yml) to continuously update most things automatically. Therefore, most dependencies should be up to date.
 Check the [dependencies GitHub label](https://github.com/prometheus/prometheus/labels/dependencies) to see if there are any pending updates.
 
 This bot currently does not manage `+incompatible` and `v0.0.0` in the version specifier for Go modules.
@@ -73,9 +84,9 @@ flags for promotion to stable or for deprecation or ultimately removal. Do any
 of these in pull requests, one per feature.
 
 > NOTE: As a validation step check if all security alerts are closed after this step: https://github.com/prometheus/prometheus/security/dependabot. Sometimes it's ok
-> if not critical and e.g. fix is not released yet (or it does not relate to 
+> if not critical and e.g. fix is not released yet (or it does not relate to
 > upgrading) or when we are unaffected.
- 
+
 #### Manually updating Go dependencies
 
 This is usually only needed for `+incompatible` and `v0.0.0` non-semver updates.
@@ -103,32 +114,48 @@ though this may be done at convenient times (e.g. by the UI maintainers) that ar
 
 ### 1. Prepare your release
 
-At the start of a new major or minor release cycle create the corresponding release branch based on the main branch. For example if we're releasing `2.17.0` and the previous stable release is `2.16.0` we need to create a `release-2.17` branch. Note that all releases are handled in protected release branches, see the above `Branch management and versioning` section. Release candidates and patch releases for any given major or minor release happen in the same `release-<major>.<minor>` branch. Do not create `release-<version>` for patch or release candidate releases.
+At the start of a new major or minor release cycle, create the corresponding release branch based on the main branch. For example if we're releasing `3.7.0` and the previous stable release is `3.6.0` we need to create a `release-3.7` branch. Note that all releases are handled in protected release branches, see the [Branch management and versioning strategy](#branch-management-and-versioning-strategy) section. Release candidates and patch releases for any given major or minor release happen in the same `release-<major>.<minor>` branch.
 
-Changes for a patch release or release candidate should be merged into the previously mentioned release branch via pull request.
+Once the release branch is created, you can start making release-related changes
+in working branches. Those changes for a patch release or release candidate
+should be merged into the previously mentioned release branch via pull request.
 
-Bump the version in the `VERSION` file and update `CHANGELOG.md`. Do this in a proper PR pointing to the release branch as this gives others the opportunity to chime in on the release in general and on the addition to the changelog in particular. For a release candidate, append something like `-rc.0` to the version (with the corresponding changes to the tag name, the release name etc.).
+Bump the version in the `VERSION` file and update `CHANGELOG.md`. Do this in a proper PR pointing to the release branch as this gives others the opportunity to chime in on the release in general and on the addition to `CHANGELOG.md` in particular. For a release candidate, append something like `-rc.0` to the version (with the corresponding changes to the tag name, the release name etc.).
 
-When updating the `CHANGELOG.md` look at all PRs included in the release since the last release and verify if they need a changelog entry. Most PRs will have their changelog entries specified in the `release-notes` blocks within their PR descriptions.
+Use [`scripts/generate_release_notes.sh`](scripts/generate_release_notes.sh) to produce a rough starting point for the `CHANGELOG.md` entries. It requires the [`release-notes`](https://github.com/kubernetes/release/tree/master/cmd/release-notes) tool and a `GITHUB_TOKEN` with read access to the repository:
 
-Note that `CHANGELOG.md` should only document changes relevant to users of Prometheus, including external API changes, performance improvements, and new features. Do not document changes of internal interfaces, code refactorings and clean-ups, changes to the build process, etc. People interested in these are asked to refer to the git history.
-
-For release candidates still update `CHANGELOG.md`, but when you cut the final release later, merge all the changes from the pre-releases into the one final update.
-
-Entries in the `CHANGELOG.md` are meant to be in this order:
-
-* `[SECURITY]` - A bugfix that specifically fixes a security issue.
-* `[CHANGE]`
-* `[FEATURE]`
-* `[ENHANCEMENT]`
-* `[PERF]`
-* `[BUGFIX]`
-
-Then bump the UI module version:
+Run it for the target release version (RC, final, or patch; for example `3.11.0-rc.0`, `3.11.0`, or `3.11.1`):
 
 ```bash
-make ui-bump-version
+GITHUB_TOKEN=<token> scripts/generate_release_notes.sh 3.Y_SET_ME.Z_SET_ME
 ```
+
+Review the output carefully before adding it manually to `CHANGELOG.md`:
+
+- The release-notes tool may construct malformed entries, read through them to make sure each entry is indented properly with a leading `-`.
+- Ensure entries are in the correct order: `[SECURITY]`, `[CHANGE]`, `[FEATURE]`, `[ENHANCEMENT]`, `[PERF]`, `[BUGFIX]`.
+- Remove entries already present in a previous release's Changelog. Duplicates can appear for fixes merged to the previous release branch.
+- `CHANGELOG.md` should only document changes relevant to users of Prometheus, including external API changes, performance improvements, and new features. Do not document changes of internal interfaces, code refactorings and clean-ups, changes to the build process, etc. People interested in these are asked to refer to the git history.
+- The date of the changelog entry header is set to today by `make bump-versions` below, even for an RC. If the release date is a different day, edit the heading by hand afterwards.
+
+Then bump the UI module version, as well as the version in `CHANGELOG.md`:
+
+```bash
+make bump-versions
+```
+
+This rewrites the newest release heading to the version in `VERSION` with today's
+date, then bumps and stages the UI module versions. It fails if the generated
+release notes have not been added to `CHANGELOG.md` yet, rather than relabelling
+the heading of a previous release.
+
+If you only need the UI versions bumped, for example after the release is
+tagged, run `make ui-bump-version` directly.
+
+The "Check release notes" workflow runs the same script with `--check` on pull
+requests to the release branches, which fails unless the newest
+`CHANGELOG.md` heading names the version in `VERSION` and has a date. Running
+`make bump-versions` above is what makes that check pass.
 
 All of the above goes to make a PR, which you should create targeting the `release-x.y` branch, then wait for CI to complete and get an approval.
 Once the PR is ready, merge it into the release branch and pull it down to your work area. Then you are ready for the next step:
@@ -154,7 +181,7 @@ Then release with `git tag-release`.
 
 Signing a tag with a GPG key is appreciated, but in case you can't add a GPG key to your Github account using the following [procedure](https://help.github.com/articles/generating-a-gpg-key/), you can replace the `-s` flag by `-a` flag of the `git tag` command to only annotate the tag without signing.
 
-Once a tag is created, the release process through Github Actions will be triggered for this tag and Github Actions will draft the GitHub release using the `prombot` account.
+Once a tag is created, the publish_release job in the CI workflow will run for this tag and draft the GitHub release.
 
 Finally, wait for the build step for the tag to finish. The point here is to wait for tarballs to be uploaded to the Github release and the container images to be pushed to the Docker Hub and Quay.io. Once that has happened, click _Publish release_, which will make the release publicly visible and create a GitHub notification.
 **Note:** for a release candidate version ensure the _This is a pre-release_ box is checked when drafting the release in the Github UI. The CI job should take care of this but it's a good idea to double check before clicking _Publish release_.`
@@ -176,7 +203,7 @@ git push origin "${tag}"
 
 ### 4. Wrapping up
 
-For release candidate versions (`v2.16.0-rc.0`), run the benchmark for 3 days using the `/prombench vX.Y.Z` command, `vX.Y.Z` being the latest stable patch release's tag of the previous minor release series, such as `v2.15.2`.
+For release candidate versions (`v3.6.0-rc.0`), run the benchmark for 3 days using the `/prombench vX.Y.Z` command, `vX.Y.Z` being the latest stable patch release's tag of the previous minor release series, such as `v3.5.2`.
 
 If the release has happened in the latest release branch, merge the changes into main.
 

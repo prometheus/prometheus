@@ -1,4 +1,4 @@
-// Copyright 2016 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -37,15 +38,19 @@ func TestMain(m *testing.M) {
 	testutil.TolerantVerifyLeak(m)
 }
 
-func NewTestMetrics(t *testing.T, reg prometheus.Registerer) (RefreshMetricsManager, map[string]DiscovererMetrics) {
+func NewTestMetrics(t *testing.T, reg prometheus.Registerer) *SDMetrics {
 	refreshMetrics := NewRefreshMetrics(reg)
-	sdMetrics, err := RegisterSDMetrics(reg, refreshMetrics)
+	mechanismMetrics, err := RegisterSDMetrics(reg, refreshMetrics)
 	require.NoError(t, err)
-	return refreshMetrics, sdMetrics
+	return &SDMetrics{
+		MechanismMetrics: mechanismMetrics,
+		RefreshManager:   refreshMetrics,
+	}
 }
 
 // TestTargetUpdatesOrder checks that the target updates are received in the expected order.
 func TestTargetUpdatesOrder(t *testing.T) {
+	t.Parallel()
 	// The order by which the updates are send is determined by the interval passed to the mock discovery adapter
 	// Final targets array is ordered alphabetically by the name of the discoverer.
 	// For example discoverer "A" with targets "t2,t3" and discoverer "B" with targets "t1,t2" will result in "t2,t3,t1,t2" after the merge.
@@ -669,11 +674,12 @@ func TestTargetUpdatesOrder(t *testing.T) {
 
 	for i, tc := range testCases {
 		t.Run(tc.title, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
 			reg := prometheus.NewRegistry()
-			_, sdMetrics := NewTestMetrics(t, reg)
+			sdMetrics := NewTestMetrics(t, reg)
 
 			discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 			require.NotNil(t, discoveryManager)
@@ -782,12 +788,92 @@ func pk(provider, setName string, n int) poolKey {
 	}
 }
 
+func TestTargetSetTargetGroupsPresentOnStartup(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name            string
+		updatert        time.Duration
+		readTimeout     time.Duration
+		expectedTargets int
+	}{
+		{
+			name:        "startup wait with long interval times out",
+			updatert:    100 * time.Hour,
+			readTimeout: 10 * time.Millisecond,
+		},
+		{
+			name:            "startup wait with short interval succeeds",
+			updatert:        10 * time.Millisecond,
+			readTimeout:     300 * time.Millisecond,
+			expectedTargets: 1,
+		},
+		{
+			name:            "skip startup wait",
+			updatert:        100 * time.Hour,
+			readTimeout:     300 * time.Millisecond,
+			expectedTargets: 1,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+
+				reg := prometheus.NewRegistry()
+				sdMetrics := NewTestMetrics(t, reg)
+
+				opts := make([]func(*Manager), 0)
+				discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics, opts...)
+				require.NotNil(t, discoveryManager)
+
+				discoveryManager.updatert = tc.updatert
+				go discoveryManager.Run()
+
+				c := map[string]Configs{
+					"prometheus": {
+						staticConfig("foo:9090"),
+					},
+				}
+				discoveryManager.ApplyConfig(c)
+
+				synctest.Wait()
+
+				timeout := time.After(tc.readTimeout)
+				var lastSyncedTargets map[string][]*targetgroup.Group
+			testFor:
+				for {
+					select {
+					case <-timeout:
+						break testFor
+					case lastSyncedTargets = <-discoveryManager.SyncCh():
+					}
+				}
+
+				if tc.expectedTargets == 0 {
+					require.Nil(t, lastSyncedTargets)
+					return
+				}
+
+				require.Len(t, lastSyncedTargets, 1)
+				require.Len(t, lastSyncedTargets["prometheus"], tc.expectedTargets)
+				verifySyncedPresence(t, lastSyncedTargets, "prometheus", "{__address__=\"foo:9090\"}", true)
+
+				p := pk("static", "prometheus", 0)
+				verifyPresence(t, discoveryManager.targets, p, "{__address__=\"foo:9090\"}", true)
+				require.Len(t, discoveryManager.targets, 1)
+			})
+		})
+	}
+}
+
 func TestTargetSetTargetGroupsPresentOnConfigReload(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -820,11 +906,11 @@ func TestTargetSetTargetGroupsPresentOnConfigReload(t *testing.T) {
 }
 
 func TestTargetSetTargetGroupsPresentOnConfigRename(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -860,11 +946,11 @@ func TestTargetSetTargetGroupsPresentOnConfigRename(t *testing.T) {
 }
 
 func TestTargetSetTargetGroupsPresentOnConfigDuplicateAndDeleteOriginal(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -903,11 +989,11 @@ func TestTargetSetTargetGroupsPresentOnConfigDuplicateAndDeleteOriginal(t *testi
 }
 
 func TestTargetSetTargetGroupsPresentOnConfigChange(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -971,11 +1057,11 @@ func TestTargetSetTargetGroupsPresentOnConfigChange(t *testing.T) {
 }
 
 func TestTargetSetRecreatesTargetGroupsOnConfigChange(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -1015,11 +1101,11 @@ func TestTargetSetRecreatesTargetGroupsOnConfigChange(t *testing.T) {
 }
 
 func TestDiscovererConfigs(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -1052,11 +1138,11 @@ func TestDiscovererConfigs(t *testing.T) {
 // removing all targets from the static_configs cleans the corresponding targetGroups entries to avoid leaks and sends an empty update.
 // The update is required to signal the consumers that the previous targets should be dropped.
 func TestTargetSetRecreatesEmptyStaticConfigs(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -1094,11 +1180,11 @@ func TestTargetSetRecreatesEmptyStaticConfigs(t *testing.T) {
 }
 
 func TestIdenticalConfigurationsAreCoalesced(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, nil, reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -1127,17 +1213,17 @@ func TestIdenticalConfigurationsAreCoalesced(t *testing.T) {
 }
 
 func TestApplyConfigDoesNotModifyStaticTargets(t *testing.T) {
+	t.Parallel()
 	originalConfig := Configs{
 		staticConfig("foo:9090", "bar:9090", "baz:9090"),
 	}
 	processedConfig := Configs{
 		staticConfig("foo:9090", "bar:9090", "baz:9090"),
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -1177,7 +1263,7 @@ func (lockStaticConfig) NewDiscovererMetrics(prometheus.Registerer, RefreshMetri
 
 func (lockStaticConfig) Name() string { return "lockstatic" }
 func (s lockStaticConfig) NewDiscoverer(DiscovererOptions) (Discoverer, error) {
-	return (lockStaticDiscoverer)(s), nil
+	return lockStaticDiscoverer(s), nil
 }
 
 type lockStaticDiscoverer lockStaticConfig
@@ -1194,11 +1280,11 @@ func (s lockStaticDiscoverer) Run(ctx context.Context, up chan<- []*targetgroup.
 }
 
 func TestGaugeFailedConfigs(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -1229,6 +1315,7 @@ func TestGaugeFailedConfigs(t *testing.T) {
 }
 
 func TestCoordinationWithReceiver(t *testing.T) {
+	t.Parallel()
 	updateDelay := 100 * time.Millisecond
 
 	type expect struct {
@@ -1350,11 +1437,12 @@ func TestCoordinationWithReceiver(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.title, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
 			reg := prometheus.NewRegistry()
-			_, sdMetrics := NewTestMetrics(t, reg)
+			sdMetrics := NewTestMetrics(t, reg)
 
 			mgr := NewManager(ctx, nil, reg, sdMetrics)
 			require.NotNil(t, mgr)
@@ -1445,11 +1533,11 @@ func (o onceProvider) Run(_ context.Context, ch chan<- []*targetgroup.Group) {
 // TestTargetSetTargetGroupsUpdateDuringApplyConfig is used to detect races when
 // ApplyConfig happens at the same time as targets update.
 func TestTargetSetTargetGroupsUpdateDuringApplyConfig(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 	require.NotNil(t, discoveryManager)
@@ -1541,31 +1629,264 @@ func (t *testDiscoverer) update(tgs []*targetgroup.Group) {
 }
 
 func TestUnregisterMetrics(t *testing.T) {
+	t.Parallel()
 	reg := prometheus.NewRegistry()
 	// Check that all metrics can be unregistered, allowing a second manager to be created.
 	for range 2 {
 		ctx, cancel := context.WithCancel(context.Background())
 
-		refreshMetrics, sdMetrics := NewTestMetrics(t, reg)
+		sdMetrics := NewTestMetrics(t, reg)
 
 		discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
 		// discoveryManager will be nil if there was an error configuring metrics.
 		require.NotNil(t, discoveryManager)
 		// Unregister all metrics.
 		discoveryManager.UnregisterMetrics()
-		for _, sdMetric := range sdMetrics {
+		for _, sdMetric := range sdMetrics.MechanismMetrics {
 			sdMetric.Unregister()
 		}
-		refreshMetrics.Unregister()
+		sdMetrics.RefreshManager.Unregister()
 		cancel()
 	}
+}
+
+// refreshConfig is a config for a discoverer that instantiates refresh metrics
+// when created, like discoverers using the refresh package.
+type refreshConfig struct{ url string }
+
+type refreshDiscovererMetrics struct {
+	NoopDiscovererMetrics
+	RefreshMetricsInstantiator
+}
+
+// NewDiscovererMetrics implements discovery.Config.
+func (refreshConfig) NewDiscovererMetrics(_ prometheus.Registerer, rmi RefreshMetricsInstantiator) DiscovererMetrics {
+	return &refreshDiscovererMetrics{RefreshMetricsInstantiator: rmi}
+}
+
+func (refreshConfig) Name() string { return "refresh" }
+func (c refreshConfig) NewDiscoverer(opts DiscovererOptions) (Discoverer, error) {
+	return newRefreshDiscoverer(opts, c.Name()), nil
+}
+
+// refreshDiscoverer instantiates refresh metrics when created or given a new config name,
+// like discoverers using the refresh package.
+type refreshDiscoverer struct {
+	*testDiscoverer
+	rmi  RefreshMetricsInstantiator
+	mech string
+}
+
+func newRefreshDiscoverer(opts DiscovererOptions, mech string) *refreshDiscoverer {
+	d := &refreshDiscoverer{testDiscoverer: newTestDiscoverer(), rmi: opts.Metrics.(*refreshDiscovererMetrics), mech: mech}
+	d.UpdateSetName(opts.SetName)
+	return d
+}
+
+func (d *refreshDiscoverer) UpdateSetName(setName string) { d.rmi.Instantiate(d.mech, setName) }
+
+// awsConfig is like aws_sd_configs, whose refresh metrics use the role as mechanism.
+type awsConfig struct {
+	refreshConfig
+	role string
+}
+
+func (awsConfig) Name() string               { return "aws" }
+func (c awsConfig) RefreshMechanism() string { return c.role }
+func (c awsConfig) NewDiscoverer(opts DiscovererOptions) (Discoverer, error) {
+	return newRefreshDiscoverer(opts, c.role), nil
+}
+
+// Refresh and discovery metrics should be deleted for providers that are removed.
+// Refresh metrics should *also* be kept for jobs that still have a provider for the same mechanism after a reload.
+func TestMetricsCleanupAfterConfigReload(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                string
+		before              map[string]Configs
+		during              map[string]Configs
+		after               map[string]Configs
+		refreshSeriesBefore int // Defaults to len(before).
+		refreshSeries       int
+		refreshConfigLabel  string
+	}{
+		{
+			name: "job removed",
+			before: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+				"other":      {refreshConfig{"bar"}},
+			},
+			after: map[string]Configs{
+				"other": {refreshConfig{"bar"}},
+			},
+			refreshSeries: 1,
+		},
+		{
+			name: "job changes mechanism",
+			before: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+			},
+			after: map[string]Configs{
+				"prometheus": {staticConfig("foo:9090")},
+			},
+			refreshSeries: 0,
+		},
+		{
+			name: "job changes config",
+			before: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+			},
+			after: map[string]Configs{
+				"prometheus": {refreshConfig{"bar"}},
+			},
+			refreshSeries: 1,
+		},
+		{
+			name: "job removes one of its configs",
+			before: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}, refreshConfig{"bar"}},
+			},
+			after: map[string]Configs{
+				"prometheus": {refreshConfig{"bar"}},
+			},
+			refreshSeries: 1,
+		},
+		{
+			// The provider keeps running, and its metrics are labelled with the new job name.
+			name: "job renamed",
+			before: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+			},
+			after: map[string]Configs{
+				"renamed": {refreshConfig{"foo"}},
+			},
+			refreshSeries:      1,
+			refreshConfigLabel: "renamed",
+		},
+		{
+			// Jobs with identical configs share one provider.
+			name: "job changes to another job's config",
+			before: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+				"other":      {refreshConfig{"bar"}},
+			},
+			after: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+				"other":      {refreshConfig{"foo"}},
+			},
+			refreshSeries: 1,
+		},
+		{
+			// The provider keeps running for the other job, and its metrics are labelled with it.
+			name: "job removed while another job uses its config",
+			before: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+			},
+			during: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+				"other":      {refreshConfig{"foo"}},
+			},
+			after: map[string]Configs{
+				"other": {refreshConfig{"foo"}},
+			},
+			refreshSeriesBefore: 1,
+			refreshSeries:       1,
+			refreshConfigLabel:  "other",
+		},
+		{
+			name: "aws job removed",
+			before: map[string]Configs{
+				"prometheus": {awsConfig{role: "ec2"}},
+			},
+			after:         map[string]Configs{},
+			refreshSeries: 0,
+		},
+		{
+			// Like moving from ec2_sd_configs to aws_sd_configs with role ec2.
+			name: "job changes to aws config with the same mechanism",
+			before: map[string]Configs{
+				"prometheus": {refreshConfig{"foo"}},
+			},
+			after: map[string]Configs{
+				"prometheus": {awsConfig{role: "refresh"}},
+			},
+			refreshSeries: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			sdMetrics := NewTestMetrics(t, reg)
+			sdMetrics.MechanismMetrics["refresh"] = refreshConfig{}.NewDiscovererMetrics(reg, sdMetrics.RefreshManager)
+			sdMetrics.MechanismMetrics["aws"] = awsConfig{}.NewDiscovererMetrics(reg, sdMetrics.RefreshManager)
+
+			discoveryManager := NewManager(t.Context(), promslog.NewNopLogger(), reg, sdMetrics)
+			require.NotNil(t, discoveryManager)
+			discoveryManager.updatert = 100 * time.Millisecond
+			go discoveryManager.Run()
+
+			discoveryManager.ApplyConfig(tc.before)
+			<-discoveryManager.SyncCh()
+
+			// Ensure we have metrics for every job.
+			refreshSeriesBefore := len(tc.before)
+			if tc.refreshSeriesBefore != 0 {
+				refreshSeriesBefore = tc.refreshSeriesBefore
+			}
+			requireSeriesCount(t, reg, "prometheus_sd_discovered_targets", len(tc.before))
+			requireSeriesCount(t, reg, "prometheus_sd_last_update_timestamp_seconds", len(tc.before))
+			requireSeriesCount(t, reg, "prometheus_sd_refresh_failures_total", refreshSeriesBefore)
+			requireSeriesCount(t, reg, "prometheus_sd_refresh_duration_seconds", refreshSeriesBefore)
+
+			if tc.during != nil {
+				discoveryManager.ApplyConfig(tc.during)
+				<-discoveryManager.SyncCh()
+			}
+
+			// Simulate a config refresh.
+			discoveryManager.ApplyConfig(tc.after)
+			<-discoveryManager.SyncCh()
+
+			// Ensure we still have metrics for the remaining jobs.
+			requireSeriesCount(t, reg, "prometheus_sd_discovered_targets", len(tc.after))
+			requireSeriesCount(t, reg, "prometheus_sd_last_update_timestamp_seconds", len(tc.after))
+			requireSeriesCount(t, reg, "prometheus_sd_refresh_failures_total", tc.refreshSeries)
+			requireSeriesCount(t, reg, "prometheus_sd_refresh_duration_seconds", tc.refreshSeries)
+			if tc.refreshConfigLabel != "" {
+				metricFamilies, err := reg.Gather()
+				require.NoError(t, err)
+				var configLabels []string
+				for _, family := range metricFamilies {
+					if family.GetName() != "prometheus_sd_refresh_failures_total" {
+						continue
+					}
+					for _, metric := range family.GetMetric() {
+						for _, label := range metric.GetLabel() {
+							if label.GetName() == "config" {
+								configLabels = append(configLabels, label.GetValue())
+							}
+						}
+					}
+				}
+				require.Equal(t, []string{tc.refreshConfigLabel}, configLabels)
+			}
+		})
+	}
+}
+
+// requireSeriesCount checks the number of series exported for a metric.
+func requireSeriesCount(t *testing.T, reg prometheus.Gatherer, metric string, expected int) {
+	t.Helper()
+	count, err := client_testutil.GatherAndCount(reg, metric)
+	require.NoError(t, err)
+	require.Equal(t, expected, count, metric)
 }
 
 // Calling ApplyConfig() that removes providers at the same time as shutting down
 // the manager should not hang.
 func TestConfigReloadAndShutdownRace(t *testing.T) {
+	t.Parallel()
 	reg := prometheus.NewRegistry()
-	_, sdMetrics := NewTestMetrics(t, reg)
+	sdMetrics := NewTestMetrics(t, reg)
 
 	mgrCtx, mgrCancel := context.WithCancel(context.Background())
 	discoveryManager := NewManager(mgrCtx, promslog.NewNopLogger(), reg, sdMetrics)
@@ -1573,11 +1894,9 @@ func TestConfigReloadAndShutdownRace(t *testing.T) {
 	discoveryManager.updatert = 100 * time.Millisecond
 
 	var wgDiscovery sync.WaitGroup
-	wgDiscovery.Add(1)
-	go func() {
+	wgDiscovery.Go(func() {
 		discoveryManager.Run()
-		wgDiscovery.Done()
-	}()
+	})
 	time.Sleep(time.Millisecond * 200)
 
 	var wgBg sync.WaitGroup
@@ -1599,14 +1918,40 @@ func TestConfigReloadAndShutdownRace(t *testing.T) {
 	discoveryManager.ApplyConfig(c)
 
 	delete(c, "prometheus")
-	wgBg.Add(1)
-	go func() {
+	wgBg.Go(func() {
 		discoveryManager.ApplyConfig(c)
-		wgBg.Done()
-	}()
+	})
 	mgrCancel()
 	wgDiscovery.Wait()
 
 	cancel()
 	wgBg.Wait()
+}
+
+func TestGaugeLastUpdateTimestamp(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	reg := prometheus.NewRegistry()
+	sdMetrics := NewTestMetrics(t, reg)
+
+	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
+	require.NotNil(t, discoveryManager)
+	discoveryManager.updatert = 100 * time.Millisecond
+	go discoveryManager.Run()
+
+	c := map[string]Configs{
+		"prometheus": {
+			staticConfig("foo:9090"),
+		},
+	}
+	discoveryManager.ApplyConfig(c)
+
+	before := time.Now()
+	<-discoveryManager.SyncCh()
+	after := time.Now()
+
+	ts := client_testutil.ToFloat64(discoveryManager.metrics.LastUpdated.WithLabelValues("prometheus"))
+	require.GreaterOrEqual(t, ts, float64(before.UnixNano())/1e9, "last update timestamp should be >= time before sync")
+	require.LessOrEqual(t, ts, float64(after.UnixNano())/1e9, "last update timestamp should be <= time after sync")
 }

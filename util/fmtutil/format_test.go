@@ -1,4 +1,4 @@
-// Copyright 2023 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -15,8 +15,11 @@ package fmtutil
 
 import (
 	"bytes"
+	"math"
 	"testing"
+	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/prompb"
@@ -230,4 +233,79 @@ func TestMetricTextToWriteRequestErrorParsingMetricType(t *testing.T) {
 
 	_, err := MetricTextToWriteRequest(input, labels)
 	require.Equal(t, "text format parsing error in line 3: unknown metric type \"info\"", err.Error())
+}
+
+func TestMakeTimeseries_HistogramInfBucket(t *testing.T) {
+	tests := map[string]*dto.Histogram{
+		"Histogram missing +Inf bucket": {
+			Bucket: []*dto.Bucket{
+				{CumulativeCount: p[uint64](5), UpperBound: p(1.0)},
+				{CumulativeCount: p[uint64](10), UpperBound: p(5.0)},
+			},
+			SampleCount: p[uint64](15),
+		},
+		"Histogram already has +Inf bucket": {
+			Bucket: []*dto.Bucket{
+				{CumulativeCount: p[uint64](5), UpperBound: p(1.0)},
+				{CumulativeCount: p[uint64](10), UpperBound: p(5.0)},
+				{CumulativeCount: p[uint64](15), UpperBound: p(math.Inf(1))},
+			},
+			SampleCount: p[uint64](15),
+		},
+	}
+
+	for name, histogram := range tests {
+		t.Run(name, func(t *testing.T) {
+			wr := &prompb.WriteRequest{}
+			labels := map[string]string{"__name__": "test_histogram"}
+			metric := &dto.Metric{
+				Histogram:   histogram,
+				TimestampMs: p(time.Now().UnixMilli()),
+			}
+
+			require.NoError(t, makeTimeseries(wr, labels, metric))
+
+			var hasInf bool
+			for _, ts := range wr.Timeseries {
+				for _, lbl := range ts.Labels {
+					if lbl.Name == "le" && lbl.Value == "+Inf" {
+						hasInf = true
+					}
+				}
+			}
+			require.Truef(t, hasInf, "expected +Inf bucket in histogram")
+		})
+	}
+}
+
+func p[T any](v T) *T {
+	return &v
+}
+
+func TestMetricFamiliesToWriteRequestMetadataTypes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		metricType dto.MetricType
+		want       prompb.MetricMetadata_MetricType
+	}{
+		{metricType: dto.MetricType_COUNTER, want: prompb.MetricMetadata_COUNTER},
+		{metricType: dto.MetricType_GAUGE, want: prompb.MetricMetadata_GAUGE},
+		{metricType: dto.MetricType_SUMMARY, want: prompb.MetricMetadata_SUMMARY},
+		{metricType: dto.MetricType_HISTOGRAM, want: prompb.MetricMetadata_HISTOGRAM},
+		{metricType: dto.MetricType_GAUGE_HISTOGRAM, want: prompb.MetricMetadata_GAUGEHISTOGRAM},
+		{metricType: dto.MetricType_UNTYPED, want: prompb.MetricMetadata_UNKNOWN},
+	} {
+		t.Run(tc.metricType.String(), func(t *testing.T) {
+			t.Parallel()
+
+			mf := map[string]*dto.MetricFamily{
+				"test": {Name: p("test"), Type: p(tc.metricType)},
+			}
+			wr, err := MetricFamiliesToWriteRequest(mf, nil)
+			require.NoError(t, err)
+			require.Len(t, wr.Metadata, 1)
+			require.Equal(t, tc.want, wr.Metadata[0].Type)
+		})
+	}
 }

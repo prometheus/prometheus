@@ -1,4 +1,4 @@
-// Copyright 2020 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -36,6 +36,7 @@ func (s *robotSDTestSuite) SetupTest(t *testing.T) {
 }
 
 func TestRobotSDRefresh(t *testing.T) {
+	t.Parallel()
 	suite := &robotSDTestSuite{}
 	suite.SetupTest(t)
 	cfg := DefaultSDConfig
@@ -64,28 +65,32 @@ func TestRobotSDRefresh(t *testing.T) {
 			"__meta_hetzner_public_ipv4":         model.LabelValue("123.123.123.123"),
 			"__meta_hetzner_public_ipv6_network": model.LabelValue("2a01:4f8:111:4221::/64"),
 			"__meta_hetzner_datacenter":          model.LabelValue("nbg1-dc1"),
+			"__meta_hetzner_robot_datacenter":    model.LabelValue("nbg1-dc1"),
 			"__meta_hetzner_robot_product":       model.LabelValue("DS 3000"),
 			"__meta_hetzner_robot_cancelled":     model.LabelValue("false"),
 		},
 		{
-			"__address__":                    model.LabelValue("123.123.123.124:80"),
-			"__meta_hetzner_role":            model.LabelValue("robot"),
-			"__meta_hetzner_server_id":       model.LabelValue("421"),
-			"__meta_hetzner_server_name":     model.LabelValue("server2"),
-			"__meta_hetzner_server_status":   model.LabelValue("in process"),
-			"__meta_hetzner_public_ipv4":     model.LabelValue("123.123.123.124"),
-			"__meta_hetzner_datacenter":      model.LabelValue("fsn1-dc10"),
-			"__meta_hetzner_robot_product":   model.LabelValue("X5"),
-			"__meta_hetzner_robot_cancelled": model.LabelValue("true"),
+			"__address__":                     model.LabelValue("123.123.123.124:80"),
+			"__meta_hetzner_role":             model.LabelValue("robot"),
+			"__meta_hetzner_server_id":        model.LabelValue("421"),
+			"__meta_hetzner_server_name":      model.LabelValue("server2"),
+			"__meta_hetzner_server_status":    model.LabelValue("in process"),
+			"__meta_hetzner_public_ipv4":      model.LabelValue("123.123.123.124"),
+			"__meta_hetzner_datacenter":       model.LabelValue("fsn1-dc10"),
+			"__meta_hetzner_robot_datacenter": model.LabelValue("fsn1-dc10"),
+			"__meta_hetzner_robot_product":    model.LabelValue("X5"),
+			"__meta_hetzner_robot_cancelled":  model.LabelValue("true"),
 		},
 	} {
 		t.Run(fmt.Sprintf("item %d", i), func(t *testing.T) {
+			t.Parallel()
 			require.Equal(t, labelSet, targetGroup.Targets[i])
 		})
 	}
 }
 
 func TestRobotSDRefreshHandleError(t *testing.T) {
+	t.Parallel()
 	suite := &robotSDTestSuite{}
 	suite.SetupTest(t)
 	cfg := DefaultSDConfig

@@ -1,4 +1,4 @@
-// Copyright 2021 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -57,6 +57,7 @@ func getMockConfFromString(confString string) (SDConfig, error) {
 }
 
 func TestErrorInitClient(t *testing.T) {
+	t.Parallel()
 	confString := fmt.Sprintf(`
 endpoint: %s
 
@@ -70,6 +71,7 @@ endpoint: %s
 }
 
 func TestParseIPs(t *testing.T) {
+	t.Parallel()
 	testCases := []struct {
 		name  string
 		input []string
@@ -120,6 +122,7 @@ func TestParseIPs(t *testing.T) {
 }
 
 func TestDiscoverer(t *testing.T) {
+	t.Parallel()
 	conf, _ := getMockConf("vps")
 	logger := promslog.NewNopLogger()
 

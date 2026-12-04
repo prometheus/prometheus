@@ -11,6 +11,8 @@ import { useSuspenseAPIQuery } from "../../../api/api";
 import { Card, Text, Divider, List } from "@mantine/core";
 import { MetadataResult } from "../../../api/responseTypes/metadata";
 import { formatPrometheusDuration } from "../../../lib/formatTime";
+import { formatDurationNode } from "../../../promql/format";
+import { durationExprNote } from "../../../promql/durationExprNotes";
 import { useSettings } from "../../../state/settingsSlice";
 
 interface SelectorExplainViewProps {
@@ -126,7 +128,7 @@ const matchingCriteriaList = (
 };
 
 const SelectorExplainView: FC<SelectorExplainViewProps> = ({ node }) => {
-  const baseMetricName = node.name.replace(/(_count|_sum|_bucket)$/, "");
+  const baseMetricName = node.name.replace(/(_count|_sum|_bucket|_total)$/, "");
   const { lookbackDelta } = useSettings();
 
   // Try to get metadata for the full unchanged metric name first.
@@ -171,17 +173,56 @@ const SelectorExplainView: FC<SelectorExplainViewProps> = ({ node }) => {
       <Text fz="sm">
         {node.type === nodeType.vectorSelector ? (
           <>
-            This node selects the latest (non-stale) sample value within the
-            last{" "}
-            <span className="promql-code promql-duration">{lookbackDelta}</span>
+            This node {node.smoothed ? "smooths the value" : "selects the latest"}{" "}
+            {node.anchored || node.smoothed ? "" : "non-stale "}
+            {!node.smoothed && (
+              <>
+                sample value within the last{" "}
+                <span className="promql-code promql-duration">{lookbackDelta}</span>
+              </>
+            )}
+            {node.smoothed && (
+              <>
+                using <code>smoothed</code> mode (linear interpolation with nearest
+                points within{" "}
+                <span className="promql-code promql-duration">{lookbackDelta}</span>{" "}
+                before and after execution timestamp, ignoring staleness markers)
+              </>
+            )}
           </>
         ) : (
           <>
-            This node selects{" "}
-            <span className="promql-code promql-duration">
-              {formatPrometheusDuration(node.range)}
-            </span>{" "}
-            of data going backward from the evaluation timestamp
+            This node looks back{" "}
+            {node.rangeExpr ? (
+              <>
+                a duration defined by{" "}
+                <span className="promql-code">
+                  {formatDurationNode(node.rangeExpr)}
+                </span>
+              </>
+            ) : (
+              <span className="promql-code">
+                <span className="promql-duration">
+                  {formatPrometheusDuration(node.range)}
+                </span>
+              </span>
+            )}{" "}
+            from the evaluation timestamp
+            {node.anchored && (
+              <>
+                {" "}
+                using <code>anchored</code> mode (includes first sample before or at
+                start boundary, and last sample of the range at end boundary, ignoring staleness markers)
+              </>
+            )}
+            {node.smoothed && (
+              <>
+                {" "}
+                using <code>smoothed</code> mode (applies linear
+                interpolation at the boundaries using nearest samples
+                before and after boundaries, ignoring staleness markers)
+              </>
+            )}
           </>
         )}
         {node.timestamp !== null ? (
@@ -196,7 +237,20 @@ const SelectorExplainView: FC<SelectorExplainViewProps> = ({ node }) => {
         ) : (
           <></>
         )}
-        {node.offset === 0 ? (
+        {node.offsetExpr ? (
+          <>
+            , time-shifted{" "}
+            <span className="promql-code">
+              {formatDurationNode(node.offsetExpr)}
+            </span>
+            {node.offset > 0
+              ? " into the past"
+              : node.offset < 0
+                ? " into the future"
+                : ""}
+            ,
+          </>
+        ) : node.offset === 0 ? (
           <></>
         ) : node.offset > 0 ? (
           <>
@@ -219,24 +273,29 @@ const SelectorExplainView: FC<SelectorExplainViewProps> = ({ node }) => {
       </Text>
       {matchingCriteriaList(node.name, node.matchers)}
       <Text fz="sm">
-        If a series has no values in the last{" "}
-        <span className="promql-code promql-duration">
-          {node.type === nodeType.vectorSelector
-            ? lookbackDelta
-            : formatPrometheusDuration(node.range)}
-        </span>
-        {node.offset > 0 && (
+        If a series has no values in that window
+        {(node.offsetExpr || node.offset > 0) && (
           <>
             {" "}
             (relative to the time-shifted instant{" "}
-            <span className="promql-code promql-duration">
-              {formatPrometheusDuration(node.offset)}
+            <span className="promql-code">
+              {node.offsetExpr ? (
+                formatDurationNode(node.offsetExpr)
+              ) : (
+                <span className="promql-duration">
+                  {formatPrometheusDuration(node.offset)}
+                </span>
+              )}
             </span>{" "}
             in the past)
           </>
         )}
         , the series will not be returned.
       </Text>
+      {node.type === nodeType.matrixSelector &&
+        node.rangeExpr &&
+        durationExprNote(node.rangeExpr)}
+      {node.offsetExpr && durationExprNote(node.offsetExpr)}
     </Card>
   );
 };

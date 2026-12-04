@@ -1,4 +1,4 @@
-// Copyright 2024 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -21,7 +21,21 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+
+	"github.com/prometheus/prometheus/util/annotations"
 )
+
+// collisionWarnings returns the label-name collision warning messages in annots,
+// the way an embedder extracts them via the public warning-category API.
+func collisionWarnings(annots annotations.Annotations) []string {
+	var ws []string
+	for _, err := range annots {
+		if WarningCategoryOf(err) == WarningCategoryLabelNameCollision {
+			ws = append(ws, err.Error())
+		}
+	}
+	return ws
+}
 
 func getIntGaugeMetric(name string, attributes pcommon.Map, value int64, ts uint64) pmetric.Metric {
 	metric := pmetric.NewMetric()

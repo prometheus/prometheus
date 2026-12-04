@@ -1,4 +1,4 @@
-// Copyright 2024 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -34,11 +34,7 @@ func TestNHCBConvert(t *testing.T) {
 				h := NewTempHistogram()
 				return &h
 			},
-			expectedH: &histogram.Histogram{
-				Schema:          histogram.CustomBucketsSchema,
-				PositiveSpans:   []histogram.Span{},
-				PositiveBuckets: []int64{},
-			},
+			expectedErr: errMissingCount,
 		},
 		"sum only": {
 			setup: func() *TempHistogram {
@@ -46,11 +42,21 @@ func TestNHCBConvert(t *testing.T) {
 				h.SetSum(1000.25)
 				return &h
 			},
+			expectedErr: errMissingCount,
+		},
+		"count and sum without buckets": {
+			setup: func() *TempHistogram {
+				h := NewTempHistogram()
+				h.SetCount(1000)
+				h.SetSum(1000.25)
+				return &h
+			},
 			expectedH: &histogram.Histogram{
 				Schema:          histogram.CustomBucketsSchema,
+				Count:           1000,
 				Sum:             1000.25,
-				PositiveSpans:   []histogram.Span{},
-				PositiveBuckets: []int64{},
+				PositiveSpans:   []histogram.Span{{Length: 1}},
+				PositiveBuckets: []int64{1000},
 			},
 		},
 		"single integer bucket": {
@@ -146,6 +152,19 @@ func TestNHCBConvert(t *testing.T) {
 				return &h
 			},
 			expectedErr: errNegativeCount,
+		},
+		"NaN bucket upper bound": {
+			setup: func() *TempHistogram {
+				h := NewTempHistogram()
+				// Add a real bucket first so that the NaN call reaches the
+				// default branch of the switch in SetBucketCount; without an
+				// existing bucket, len(h.buckets)==0 and the NaN is silently
+				// appended without triggering the panic.
+				h.SetBucketCount(1.0, 5)
+				h.SetBucketCount(math.NaN(), 10)
+				return &h
+			},
+			expectedErr: errNaNBucket,
 		},
 		"mixed order": {
 			setup: func() *TempHistogram {

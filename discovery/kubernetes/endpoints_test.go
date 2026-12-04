@@ -1,4 +1,4 @@
-// Copyright 2016 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -550,8 +550,8 @@ func TestEndpointsDiscoveryWithNodeMetadata(t *testing.T) {
 	metadataConfig := AttachMetadataConfig{Node: true}
 	nodeLabels1 := map[string]string{"az": "us-east1"}
 	nodeLabels2 := map[string]string{"az": "us-west2"}
-	node1 := makeNode("foobar", "", "", nodeLabels1, nil)
-	node2 := makeNode("barbaz", "", "", nodeLabels2, nil)
+	node1 := makeNode("foobar", "", "", nodeLabels1, nil, nil)
+	node2 := makeNode("barbaz", "", "", nodeLabels2, nil, nil)
 	svc := &v1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "testendpoints",
@@ -623,8 +623,8 @@ func TestEndpointsDiscoveryWithUpdatedNodeMetadata(t *testing.T) {
 	t.Parallel()
 	nodeLabels1 := map[string]string{"az": "us-east1"}
 	nodeLabels2 := map[string]string{"az": "us-west2"}
-	node1 := makeNode("foobar", "", "", nodeLabels1, nil)
-	node2 := makeNode("barbaz", "", "", nodeLabels2, nil)
+	node1 := makeNode("foobar", "", "", nodeLabels1, nil, nil)
+	node2 := makeNode("barbaz", "", "", nodeLabels2, nil, nil)
 	metadataConfig := AttachMetadataConfig{Node: true}
 	svc := &v1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1421,9 +1421,8 @@ func BenchmarkResolvePodRef(b *testing.B) {
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		p := e.resolvePodRef(&v1.ObjectReference{
 			Kind:      "Pod",
 			Name:      "testpod",

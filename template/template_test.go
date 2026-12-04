@@ -1,4 +1,4 @@
-// Copyright 2014 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -583,6 +583,21 @@ func TestTemplateExpansion(t *testing.T) {
 			// Value can't be split into host and port.
 			text:   "{{ \"[2001:0DB8::1]::12345\" | stripDomain }}",
 			output: "[2001:0DB8::1]::12345",
+		},
+		{
+			// IPv6 address with a zone identifier containing dots.
+			text:   "{{ \"fe80::1%eth0.100\" | stripDomain }}",
+			output: "fe80::1%eth0.100",
+		},
+		{
+			// IPv6 address with a zone identifier containing dots and a port.
+			text:   "{{ \"[fe80::1%eth0.100]:9090\" | stripDomain }}",
+			output: "[fe80::1%eth0.100]:9090",
+		},
+		{
+			// IPv4-mapped IPv6 address with a zone identifier containing dots.
+			text:   "{{ \"::ffff:192.0.2.1%eth0.100\" | stripDomain }}",
+			output: "::ffff:192.0.2.1%eth0.100",
 		},
 	})
 }

@@ -1,4 +1,4 @@
-// Copyright 2013 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -15,6 +15,7 @@ package rules
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -27,7 +28,9 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unique"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -38,6 +41,7 @@ import (
 	"go.yaml.in/yaml/v2"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/model/value"
@@ -45,8 +49,15 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/tsdb/agent"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/record"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
+	"github.com/prometheus/prometheus/tsdb/wlog"
+	"github.com/prometheus/prometheus/util/features"
+	"github.com/prometheus/prometheus/util/stats"
 	"github.com/prometheus/prometheus/util/teststorage"
 	prom_testutil "github.com/prometheus/prometheus/util/testutil"
 )
@@ -61,9 +72,8 @@ func TestAlertingRule(t *testing.T) {
 			http_requests{job="app-server", instance="0", group="canary", severity="overwrite-me"}	75 85  95 105 105  95  85
 			http_requests{job="app-server", instance="1", group="canary", severity="overwrite-me"}	80 90 100 110 120 130 140
 	`)
-	t.Cleanup(func() { storage.Close() })
 
-	expr, err := parser.ParseExpr(`http_requests{group="canary", job="app-server"} < 100`)
+	expr, err := testParser.ParseExpr(`http_requests{group="canary", job="app-server"} < 100`)
 	require.NoError(t, err)
 
 	rule := NewAlertingRule(
@@ -204,9 +214,8 @@ func TestForStateAddSamples(t *testing.T) {
 			http_requests{job="app-server", instance="0", group="canary", severity="overwrite-me"}	75 85  95 105 105  95  85
 			http_requests{job="app-server", instance="1", group="canary", severity="overwrite-me"}	80 90 100 110 120 130 140
 	`)
-			t.Cleanup(func() { storage.Close() })
 
-			expr, err := parser.ParseExpr(`http_requests{group="canary", job="app-server"} < 100`)
+			expr, err := testParser.ParseExpr(`http_requests{group="canary", job="app-server"} < 100`)
 			require.NoError(t, err)
 
 			rule := NewAlertingRule(
@@ -358,6 +367,163 @@ func sortAlerts(items []*Alert) {
 	})
 }
 
+func TestForStateRestoreHoldDuration(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		holdDuration       time.Duration
+		initialEvaluations []time.Duration
+		restoreDuration    time.Duration
+		priorState         AlertState
+		activeAt           time.Duration
+		nextState          AlertState
+	}{
+		{
+			name:               "firing below grace period",
+			holdDuration:       5 * time.Minute,
+			initialEvaluations: []time.Duration{0, 4 * time.Minute, 6 * time.Minute, 8 * time.Minute},
+			restoreDuration:    12 * time.Minute,
+			priorState:         StateFiring,
+			nextState:          StateFiring,
+		},
+		{
+			name:               "firing at grace period",
+			holdDuration:       10 * time.Minute,
+			initialEvaluations: []time.Duration{0, 9 * time.Minute, 11 * time.Minute, 13 * time.Minute},
+			restoreDuration:    17 * time.Minute,
+			priorState:         StateFiring,
+			nextState:          StateFiring,
+		},
+		{
+			name:               "firing above grace period",
+			holdDuration:       15 * time.Minute,
+			initialEvaluations: []time.Duration{0, 14 * time.Minute, 16 * time.Minute, 18 * time.Minute},
+			restoreDuration:    22 * time.Minute,
+			priorState:         StateFiring,
+			nextState:          StateFiring,
+		},
+		{
+			name:               "pending below grace period restarts hold duration",
+			holdDuration:       5 * time.Minute,
+			initialEvaluations: []time.Duration{0, 2 * time.Minute},
+			restoreDuration:    6 * time.Minute,
+			priorState:         StatePending,
+			activeAt:           5 * time.Minute,
+			nextState:          StatePending,
+		},
+		{
+			name:               "pending above grace period excludes outage",
+			holdDuration:       25 * time.Minute,
+			initialEvaluations: []time.Duration{0, 5 * time.Minute},
+			restoreDuration:    15 * time.Minute,
+			priorState:         StatePending,
+			activeAt:           10 * time.Minute,
+			nextState:          StatePending,
+		},
+		{
+			name:               "pending near hold duration receives grace period",
+			holdDuration:       25 * time.Minute,
+			initialEvaluations: []time.Duration{0, 20 * time.Minute},
+			restoreDuration:    25 * time.Minute,
+			priorState:         StatePending,
+			activeAt:           10 * time.Minute,
+			nextState:          StatePending,
+		},
+		{
+			name:               "firing outside outage tolerance restarts hold duration",
+			holdDuration:       5 * time.Minute,
+			initialEvaluations: []time.Duration{0, 4 * time.Minute, 6 * time.Minute, 8 * time.Minute},
+			restoreDuration:    40 * time.Minute,
+			priorState:         StateFiring,
+			activeAt:           39 * time.Minute,
+			nextState:          StatePending,
+		},
+		{
+			name:               "zero hold duration keeps evaluated firing timestamp",
+			initialEvaluations: []time.Duration{0, 2 * time.Minute},
+			restoreDuration:    6 * time.Minute,
+			priorState:         StateFiring,
+			nextState:          StateFiring,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := teststorage.New(t)
+			expr, err := testParser.ParseExpr(`vector(1)`)
+			require.NoError(t, err)
+			opts := &ManagerOptions{
+				QueryFunc:       EngineQueryFunc(testEngine(t), st),
+				AppendableV2:    st,
+				Queryable:       st,
+				Context:         context.Background(),
+				Logger:          promslog.NewNopLogger(),
+				NotifyFunc:      func(context.Context, string, ...*Alert) {},
+				OutageTolerance: 30 * time.Minute,
+				ForGracePeriod:  10 * time.Minute,
+			}
+			const alertName = "AlwaysActive"
+			baseTime := time.Unix(1_700_000_000, 0).UTC()
+			rule := NewAlertingRule(
+				alertName, expr, test.holdDuration, 0,
+				labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil,
+			)
+			group := NewGroup(GroupOptions{
+				Name:     "default",
+				Interval: time.Minute,
+				Rules:    []Rule{rule},
+				Opts:     opts,
+			})
+			for _, evaluation := range test.initialEvaluations {
+				group.Eval(context.Background(), baseTime.Add(evaluation))
+			}
+			require.Equal(t, test.priorState, rule.State())
+			if test.priorState == StateFiring && test.holdDuration > 0 {
+				// The firing transition occurs at an evaluation, not at ActiveAt + for.
+				require.Equal(t, baseTime.Add(test.holdDuration+time.Minute), rule.ActiveAlerts()[0].FiredAt)
+			}
+
+			restoredRule := NewAlertingRule(
+				alertName, expr, test.holdDuration, 0,
+				labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", false, nil,
+			)
+			restoredGroup := NewGroup(GroupOptions{
+				Name:          "default",
+				Interval:      time.Minute,
+				Rules:         []Rule{restoredRule},
+				ShouldRestore: true,
+				Opts:          opts,
+			})
+			restoreTime := baseTime.Add(test.restoreDuration)
+			// Group.run evaluates twice before restoring state after a restart.
+			restoredGroup.Eval(context.Background(), restoreTime.Add(-time.Minute))
+			restoredGroup.Eval(context.Background(), restoreTime)
+			restoredGroup.RestoreForState(restoreTime)
+			require.True(t, restoredRule.Restored())
+			require.Len(t, restoredRule.ActiveAlerts(), 1)
+			require.Equal(t, baseTime.Add(test.activeAt), restoredRule.ActiveAlerts()[0].ActiveAt)
+
+			// Eval sets FiredAt when the restored ActiveAt satisfies the hold duration.
+			nextEvaluation := restoreTime.Add(time.Minute)
+			restoredGroup.Eval(context.Background(), nextEvaluation)
+			require.Equal(t, test.nextState, restoredRule.State())
+			if test.nextState == StateFiring {
+				expectedFiredAt := nextEvaluation
+				if test.holdDuration == 0 {
+					expectedFiredAt = restoreTime.Add(-time.Minute)
+				}
+				require.Equal(t, expectedFiredAt, restoredRule.ActiveAlerts()[0].FiredAt)
+			} else {
+				require.Zero(t, restoredRule.ActiveAlerts()[0].FiredAt)
+				// Pending alerts must still wait for the entire remaining hold duration.
+				firingTime := baseTime.Add(test.activeAt + test.holdDuration)
+				restoredGroup.Eval(context.Background(), firingTime.Add(-time.Second))
+				require.Equal(t, StatePending, restoredRule.State())
+				restoredGroup.Eval(context.Background(), firingTime)
+				require.Equal(t, StateFiring, restoredRule.State())
+				require.Equal(t, firingTime, restoredRule.ActiveAlerts()[0].FiredAt)
+			}
+		})
+	}
+}
+
 func TestForStateRestore(t *testing.T) {
 	for _, queryOffset := range []time.Duration{0, time.Minute} {
 		t.Run(fmt.Sprintf("queryOffset %s", queryOffset.String()), func(t *testing.T) {
@@ -366,15 +532,14 @@ func TestForStateRestore(t *testing.T) {
 		http_requests{job="app-server", instance="0", group="canary", severity="overwrite-me"}	75  85 50 0 0 25 0 0 40 0 120
 		http_requests{job="app-server", instance="1", group="canary", severity="overwrite-me"}	125 90 60 0 0 25 0 0 40 0 130
 	`)
-			t.Cleanup(func() { storage.Close() })
 
-			expr, err := parser.ParseExpr(`http_requests{group="canary", job="app-server"} < 100`)
+			expr, err := testParser.ParseExpr(`http_requests{group="canary", job="app-server"} < 100`)
 			require.NoError(t, err)
 
 			ng := testEngine(t)
 			opts := &ManagerOptions{
 				QueryFunc:       EngineQueryFunc(ng, storage),
-				Appendable:      storage,
+				AppendableV2:    storage,
 				Queryable:       storage,
 				Context:         context.Background(),
 				Logger:          promslog.NewNopLogger(),
@@ -537,7 +702,7 @@ func TestForStateRestore(t *testing.T) {
 func TestStaleness(t *testing.T) {
 	for _, queryOffset := range []time.Duration{0, time.Minute} {
 		st := teststorage.New(t)
-		defer st.Close()
+
 		engineOpts := promql.EngineOpts{
 			Logger:     nil,
 			Reg:        nil,
@@ -546,14 +711,14 @@ func TestStaleness(t *testing.T) {
 		}
 		engine := promqltest.NewTestEngineWithOpts(t, engineOpts)
 		opts := &ManagerOptions{
-			QueryFunc:  EngineQueryFunc(engine, st),
-			Appendable: st,
-			Queryable:  st,
-			Context:    context.Background(),
-			Logger:     promslog.NewNopLogger(),
+			QueryFunc:    EngineQueryFunc(engine, st),
+			AppendableV2: st,
+			Queryable:    st,
+			Context:      context.Background(),
+			Logger:       promslog.NewNopLogger(),
 		}
 
-		expr, err := parser.ParseExpr("a + 1")
+		expr, err := testParser.ParseExpr("a + 1")
 		require.NoError(t, err)
 		rule := NewRecordingRule("a_plus_one", expr, labels.Labels{})
 		group := NewGroup(GroupOptions{
@@ -566,10 +731,13 @@ func TestStaleness(t *testing.T) {
 		})
 
 		// A time series that has two samples and then goes stale.
-		app := st.Appender(context.Background())
-		app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 1)
-		app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 1000, 2)
-		app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 2000, math.Float64frombits(value.StaleNaN))
+		app := st.AppenderV2(context.Background())
+		_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 0, 1, nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+		_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 1000, 2, nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+		_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 2000, math.Float64frombits(value.StaleNaN), nil, nil, storage.AOptions{})
+		require.NoError(t, err)
 
 		err = app.Commit()
 		require.NoError(t, err)
@@ -679,14 +847,14 @@ func TestCopyState(t *testing.T) {
 			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v3")),
 			NewAlertingRule("alert2", nil, 0, 0, labels.FromStrings("l2", "v1"), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil),
 		},
-		seriesInPreviousEval: []map[string]labels.Labels{
+		seriesInPreviousEval: []map[string]trackedSeries{
 			{},
 			{},
 			{},
-			{"r3a": labels.FromStrings("l1", "v1")},
-			{"r3b": labels.FromStrings("l1", "v2")},
-			{"r3c": labels.FromStrings("l1", "v3")},
-			{"a2": labels.FromStrings("l2", "v1")},
+			{"r3a": {labels: labels.FromStrings("l1", "v1")}},
+			{"r3b": {labels: labels.FromStrings("l1", "v2")}},
+			{"r3c": {labels: labels.FromStrings("l1", "v3")}},
+			{"a2": {labels: labels.FromStrings("l2", "v1")}},
 		},
 		evaluationTime: time.Second,
 	}
@@ -702,50 +870,58 @@ func TestCopyState(t *testing.T) {
 			NewAlertingRule("alert2", nil, 0, 0, labels.FromStrings("l2", "v1"), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil),
 			NewRecordingRule("rule4", nil, labels.EmptyLabels()),
 		},
-		seriesInPreviousEval: make([]map[string]labels.Labels, 8),
+		seriesInPreviousEval: make([]map[string]trackedSeries, 8),
 	}
 	newGroup.CopyState(oldGroup)
 
-	want := []map[string]labels.Labels{
+	want := []map[string]trackedSeries{
 		nil,
-		{"r3a": labels.FromStrings("l1", "v1")},
-		{"r3b": labels.FromStrings("l1", "v2")},
+		{"r3a": {labels: labels.FromStrings("l1", "v1")}},
+		{"r3b": {labels: labels.FromStrings("l1", "v2")}},
 		{},
 		{},
 		nil,
-		{"a2": labels.FromStrings("l2", "v1")},
+		{"a2": {labels: labels.FromStrings("l2", "v1")}},
 		nil,
 	}
 	require.Equal(t, want, newGroup.seriesInPreviousEval)
 	require.Equal(t, oldGroup.rules[0], newGroup.rules[3])
 	require.Equal(t, oldGroup.evaluationTime, newGroup.evaluationTime)
 	require.Equal(t, oldGroup.lastEvaluation, newGroup.lastEvaluation)
-	require.Equal(t, []labels.Labels{labels.FromStrings("l1", "v3")}, newGroup.staleSeries)
+	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v3")}}, newGroup.staleSeries)
 }
 
 func TestDeletedRuleMarkedStale(t *testing.T) {
 	st := teststorage.New(t)
-	defer st.Close()
+	app := teststorage.NewAppendable().Then(st)
+	staleMeta := metadata.Metadata{Type: model.MetricTypeGauge, Unit: "seconds"}
+
 	oldGroup := &Group{
 		rules: []Rule{
 			NewRecordingRule("rule1", nil, labels.FromStrings("l1", "v1")),
 		},
-		seriesInPreviousEval: []map[string]labels.Labels{
-			{"r1": labels.FromStrings("l1", "v1")},
+		seriesInPreviousEval: []map[string]trackedSeries{
+			{"r1": {labels: labels.FromStrings("l1", "v1"), metadata: unique.Make(staleMeta)}},
 		},
 	}
 	newGroup := &Group{
 		rules:                []Rule{},
-		seriesInPreviousEval: []map[string]labels.Labels{},
+		seriesInPreviousEval: []map[string]trackedSeries{},
 		opts: &ManagerOptions{
-			Appendable:                st,
+			AppendableV2:              app,
 			RuleConcurrencyController: sequentialRuleEvalController{},
 		},
 		metrics: NewGroupMetrics(nil),
 	}
 	newGroup.CopyState(oldGroup)
+	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v1"), metadata: unique.Make(staleMeta)}}, newGroup.staleSeries)
 
 	newGroup.Eval(context.Background(), time.Unix(0, 0))
+	teststorage.RequireEqual(t, []teststorage.Sample{{
+		L: labels.FromStrings("l1", "v1"),
+		M: staleMeta,
+		V: math.Float64frombits(value.StaleNaN),
+	}}, app.ResultSamples())
 
 	querier, err := st.Querier(0, 2000)
 	require.NoError(t, err)
@@ -767,11 +943,11 @@ func TestDeletedRuleMarkedStale(t *testing.T) {
 
 func TestUpdate(t *testing.T) {
 	files := []string{"fixtures/rules.yaml"}
-	expected := map[string]labels.Labels{
-		"test": labels.FromStrings("name", "value"),
+	expected := map[string]trackedSeries{
+		"test": {labels: labels.FromStrings("name", "value")},
 	}
 	st := teststorage.New(t)
-	defer st.Close()
+
 	opts := promql.EngineOpts{
 		Logger:     nil,
 		Reg:        nil,
@@ -780,11 +956,11 @@ func TestUpdate(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, opts)
 	ruleManager := NewManager(&ManagerOptions{
-		Appendable: st,
-		Queryable:  st,
-		QueryFunc:  EngineQueryFunc(engine, st),
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
+		AppendableV2: st,
+		Queryable:    st,
+		QueryFunc:    EngineQueryFunc(engine, st),
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
 	})
 	ruleManager.start()
 	defer ruleManager.Stop()
@@ -794,7 +970,7 @@ func TestUpdate(t *testing.T) {
 	require.NotEmpty(t, ruleManager.groups, "expected non-empty rule groups")
 	ogs := map[string]*Group{}
 	for h, g := range ruleManager.groups {
-		g.seriesInPreviousEval = []map[string]labels.Labels{
+		g.seriesInPreviousEval = []map[string]trackedSeries{
 			expected,
 		}
 		ogs[h] = g
@@ -811,7 +987,7 @@ func TestUpdate(t *testing.T) {
 	}
 
 	// Groups will be recreated if updated.
-	rgs, errs := rulefmt.ParseFile("fixtures/rules.yaml", false, model.UTF8Validation)
+	rgs, errs := rulefmt.ParseFile("fixtures/rules.yaml", false, model.UTF8Validation, testParser, promslog.NewNopLogger())
 	require.Empty(t, errs, "file parsing failures")
 
 	tmpFile, err := os.CreateTemp("", "rules.test.*.yaml")
@@ -908,8 +1084,8 @@ func reloadAndValidate(rgs *rulefmt.RuleGroups, t *testing.T, tmpFile *os.File, 
 }
 
 func TestNotify(t *testing.T) {
-	storage := teststorage.New(t)
-	defer storage.Close()
+	st := teststorage.New(t)
+
 	engineOpts := promql.EngineOpts{
 		Logger:     nil,
 		Reg:        nil,
@@ -922,16 +1098,16 @@ func TestNotify(t *testing.T) {
 		lastNotified = alerts
 	}
 	opts := &ManagerOptions{
-		QueryFunc:   EngineQueryFunc(engine, storage),
-		Appendable:  storage,
-		Queryable:   storage,
-		Context:     context.Background(),
-		Logger:      promslog.NewNopLogger(),
-		NotifyFunc:  notifyFunc,
-		ResendDelay: 2 * time.Second,
+		QueryFunc:    EngineQueryFunc(engine, st),
+		AppendableV2: st,
+		Queryable:    st,
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
+		NotifyFunc:   notifyFunc,
+		ResendDelay:  2 * time.Second,
 	}
 
-	expr, err := parser.ParseExpr("a > 1")
+	expr, err := testParser.ParseExpr("a > 1")
 	require.NoError(t, err)
 	rule := NewAlertingRule("aTooHigh", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 	group := NewGroup(GroupOptions{
@@ -942,11 +1118,15 @@ func TestNotify(t *testing.T) {
 		Opts:          opts,
 	})
 
-	app := storage.Appender(context.Background())
-	app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 1000, 2)
-	app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 2000, 3)
-	app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 5000, 3)
-	app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 6000, 0)
+	app := st.AppenderV2(context.Background())
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 1000, 2, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 2000, 3, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 5000, 3, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 6000, 0, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
 
 	err = app.Commit()
 	require.NoError(t, err)
@@ -978,12 +1158,13 @@ func TestMetricsUpdate(t *testing.T) {
 		"prometheus_rule_evaluation_failures_total",
 		"prometheus_rule_group_interval_seconds",
 		"prometheus_rule_group_last_duration_seconds",
+		"prometheus_rule_group_last_rule_duration_sum_seconds",
 		"prometheus_rule_group_last_evaluation_timestamp_seconds",
 		"prometheus_rule_group_rules",
 	}
 
 	storage := teststorage.New(t)
-	defer storage.Close()
+
 	registry := prometheus.NewRegistry()
 	opts := promql.EngineOpts{
 		Logger:     nil,
@@ -993,12 +1174,12 @@ func TestMetricsUpdate(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, opts)
 	ruleManager := NewManager(&ManagerOptions{
-		Appendable: storage,
-		Queryable:  storage,
-		QueryFunc:  EngineQueryFunc(engine, storage),
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
-		Registerer: registry,
+		AppendableV2: storage,
+		Queryable:    storage,
+		QueryFunc:    EngineQueryFunc(engine, storage),
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
+		Registerer:   registry,
 	})
 	ruleManager.start()
 	defer ruleManager.Stop()
@@ -1022,11 +1203,11 @@ func TestMetricsUpdate(t *testing.T) {
 	}{
 		{
 			files:   files,
-			metrics: 12,
+			metrics: 14,
 		},
 		{
 			files:   files[:1],
-			metrics: 6,
+			metrics: 7,
 		},
 		{
 			files:   files[:0],
@@ -1034,7 +1215,7 @@ func TestMetricsUpdate(t *testing.T) {
 		},
 		{
 			files:   files[1:],
-			metrics: 6,
+			metrics: 7,
 		},
 	}
 
@@ -1056,7 +1237,7 @@ func TestGroupStalenessOnRemoval(t *testing.T) {
 	sameFiles := []string{"fixtures/rules2_copy.yaml"}
 
 	storage := teststorage.New(t)
-	defer storage.Close()
+
 	opts := promql.EngineOpts{
 		Logger:     nil,
 		Reg:        nil,
@@ -1065,11 +1246,11 @@ func TestGroupStalenessOnRemoval(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, opts)
 	ruleManager := NewManager(&ManagerOptions{
-		Appendable: storage,
-		Queryable:  storage,
-		QueryFunc:  EngineQueryFunc(engine, storage),
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
+		AppendableV2: storage,
+		Queryable:    storage,
+		QueryFunc:    EngineQueryFunc(engine, storage),
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
 	})
 	var stopped bool
 	ruleManager.start()
@@ -1134,7 +1315,7 @@ func TestMetricsStalenessOnManagerShutdown(t *testing.T) {
 	files := []string{"fixtures/rules2.yaml"}
 
 	storage := teststorage.New(t)
-	defer storage.Close()
+
 	opts := promql.EngineOpts{
 		Logger:     nil,
 		Reg:        nil,
@@ -1143,11 +1324,11 @@ func TestMetricsStalenessOnManagerShutdown(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, opts)
 	ruleManager := NewManager(&ManagerOptions{
-		Appendable: storage,
-		Queryable:  storage,
-		QueryFunc:  EngineQueryFunc(engine, storage),
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
+		AppendableV2: storage,
+		Queryable:    storage,
+		QueryFunc:    EngineQueryFunc(engine, storage),
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
 	})
 	var stopped bool
 	ruleManager.start()
@@ -1201,8 +1382,10 @@ func TestRuleMovedBetweenGroups(t *testing.T) {
 		t.Skip("skipping test in short mode.")
 	}
 
-	storage := teststorage.New(t, 600000)
-	defer storage.Close()
+	storage := teststorage.New(t, func(opt *tsdb.Options) {
+		opt.OutOfOrderTimeWindow = 600000
+	})
+
 	opts := promql.EngineOpts{
 		Logger:     nil,
 		Reg:        nil,
@@ -1211,11 +1394,11 @@ func TestRuleMovedBetweenGroups(t *testing.T) {
 	}
 	engine := promql.NewEngine(opts)
 	ruleManager := NewManager(&ManagerOptions{
-		Appendable: storage,
-		Queryable:  storage,
-		QueryFunc:  EngineQueryFunc(engine, storage),
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
+		AppendableV2: storage,
+		Queryable:    storage,
+		QueryFunc:    EngineQueryFunc(engine, storage),
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
 	})
 	var stopped bool
 	ruleManager.start()
@@ -1284,7 +1467,7 @@ func TestGroupHasAlertingRules(t *testing.T) {
 
 func TestRuleHealthUpdates(t *testing.T) {
 	st := teststorage.New(t)
-	defer st.Close()
+
 	engineOpts := promql.EngineOpts{
 		Logger:     nil,
 		Reg:        nil,
@@ -1293,14 +1476,14 @@ func TestRuleHealthUpdates(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, engineOpts)
 	opts := &ManagerOptions{
-		QueryFunc:  EngineQueryFunc(engine, st),
-		Appendable: st,
-		Queryable:  st,
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
+		QueryFunc:    EngineQueryFunc(engine, st),
+		AppendableV2: st,
+		Queryable:    st,
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
 	}
 
-	expr, err := parser.ParseExpr("a + 1")
+	expr, err := testParser.ParseExpr("a + 1")
 	require.NoError(t, err)
 	rule := NewRecordingRule("a_plus_one", expr, labels.Labels{})
 	group := NewGroup(GroupOptions{
@@ -1312,9 +1495,11 @@ func TestRuleHealthUpdates(t *testing.T) {
 	})
 
 	// A time series that has two samples.
-	app := st.Appender(context.Background())
-	app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 1)
-	app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 1000, 2)
+	app := st.AppenderV2(context.Background())
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 0, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 1000, 2, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
 	err = app.Commit()
 	require.NoError(t, err)
 
@@ -1345,9 +1530,8 @@ func TestRuleGroupEvalIterationFunc(t *testing.T) {
 		load 5m
 		http_requests{instance="0"}	75  85 50 0 0 25 0 0 40 0 120
 	`)
-	t.Cleanup(func() { storage.Close() })
 
-	expr, err := parser.ParseExpr(`http_requests{group="canary", job="app-server"} < 100`)
+	expr, err := testParser.ParseExpr(`http_requests{group="canary", job="app-server"} < 100`)
 	require.NoError(t, err)
 
 	testValue := 1
@@ -1393,7 +1577,7 @@ func TestRuleGroupEvalIterationFunc(t *testing.T) {
 	testFunc := func(tst testInput) {
 		opts := &ManagerOptions{
 			QueryFunc:       EngineQueryFunc(ng, storage),
-			Appendable:      storage,
+			AppendableV2:    storage,
 			Queryable:       storage,
 			Context:         context.Background(),
 			Logger:          promslog.NewNopLogger(),
@@ -1459,31 +1643,30 @@ func TestRuleGroupEvalIterationFunc(t *testing.T) {
 }
 
 func TestNativeHistogramsInRecordingRules(t *testing.T) {
-	storage := teststorage.New(t)
-	t.Cleanup(func() { storage.Close() })
+	st := teststorage.New(t)
 
 	// Add some histograms.
-	db := storage.DB
+	db := st.DB
 	hists := tsdbutil.GenerateTestHistograms(5)
 	ts := time.Now()
-	app := db.Appender(context.Background())
+	app := db.AppenderV2(context.Background())
 	for i, h := range hists {
 		l := labels.FromStrings("__name__", "histogram_metric", "idx", strconv.Itoa(i))
-		_, err := app.AppendHistogram(0, l, ts.UnixMilli(), h.Copy(), nil)
+		_, err := app.Append(0, l, 0, ts.UnixMilli(), 0, h.Copy(), nil, storage.AOptions{})
 		require.NoError(t, err)
 	}
 	require.NoError(t, app.Commit())
 
 	ng := testEngine(t)
 	opts := &ManagerOptions{
-		QueryFunc:  EngineQueryFunc(ng, storage),
-		Appendable: storage,
-		Queryable:  storage,
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
+		QueryFunc:    EngineQueryFunc(ng, st),
+		AppendableV2: st,
+		Queryable:    st,
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
 	}
 
-	expr, err := parser.ParseExpr("sum(histogram_metric)")
+	expr, err := testParser.ParseExpr("sum(histogram_metric)")
 	require.NoError(t, err)
 	rule := NewRecordingRule("sum:histogram_metric", expr, labels.Labels{})
 
@@ -1508,7 +1691,7 @@ func TestNativeHistogramsInRecordingRules(t *testing.T) {
 
 	expHist := hists[0].ToFloat(nil)
 	for _, h := range hists[1:] {
-		expHist, _, err = expHist.Add(h.ToFloat(nil))
+		expHist, _, _, err = expHist.Add(h.ToFloat(nil))
 		require.NoError(t, err)
 	}
 
@@ -1520,17 +1703,32 @@ func TestNativeHistogramsInRecordingRules(t *testing.T) {
 	require.Equal(t, chunkenc.ValNone, it.Next())
 }
 
+// TestManager_LoadGroups_WithoutLogger covers the nil pointer dereference in the
+// default GroupLoader. ManagerOptions.Logger is optional, but NewManager used to
+// build FileLoader before substituting a no-op logger for a nil one, so the loader
+// kept the nil and panicked on the first rule file it had to warn about.
+func TestManager_LoadGroups_WithoutLogger(t *testing.T) {
+	ruleManager := NewManager(&ManagerOptions{})
+
+	var (
+		groups map[string]*Group
+		errs   []error
+	)
+	require.NotPanics(t, func() {
+		groups, errs = ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, "fixtures/rules_multi_doc.yaml")
+	})
+	require.Empty(t, errs)
+	require.Len(t, groups, 1)
+}
+
 func TestManager_LoadGroups_ShouldCheckWhetherEachRuleHasDependentsAndDependencies(t *testing.T) {
 	storage := teststorage.New(t)
-	t.Cleanup(func() {
-		require.NoError(t, storage.Close())
-	})
 
 	ruleManager := NewManager(&ManagerOptions{
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
-		Appendable: storage,
-		QueryFunc:  func(context.Context, string, time.Time) (promql.Vector, error) { return nil, nil },
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
+		AppendableV2: storage,
+		QueryFunc:    func(context.Context, string, time.Time) (promql.Vector, error) { return nil, nil },
 	})
 
 	t.Run("load a mix of dependent and independent rules", func(t *testing.T) {
@@ -1587,23 +1785,23 @@ func TestDependencyMap(t *testing.T) {
 		Logger:  promslog.NewNopLogger(),
 	}
 
-	expr, err := parser.ParseExpr("sum by (user) (rate(requests[1m]))")
+	expr, err := testParser.ParseExpr("sum by (user) (rate(requests[1m]))")
 	require.NoError(t, err)
 	rule := NewRecordingRule("user:requests:rate1m", expr, labels.Labels{})
 
-	expr, err = parser.ParseExpr("user:requests:rate1m <= 0")
+	expr, err = testParser.ParseExpr("user:requests:rate1m <= 0")
 	require.NoError(t, err)
 	rule2 := NewAlertingRule("ZeroRequests", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
-	expr, err = parser.ParseExpr("sum by (user) (rate(requests[5m]))")
+	expr, err = testParser.ParseExpr("sum by (user) (rate(requests[5m]))")
 	require.NoError(t, err)
 	rule3 := NewRecordingRule("user:requests:rate5m", expr, labels.Labels{})
 
-	expr, err = parser.ParseExpr("increase(user:requests:rate1m[1h])")
+	expr, err = testParser.ParseExpr("increase(user:requests:rate1m[1h])")
 	require.NoError(t, err)
 	rule4 := NewRecordingRule("user:requests:increase1h", expr, labels.Labels{})
 
-	expr, err = parser.ParseExpr(`sum by (user) ({__name__=~"user:requests.+5m"})`)
+	expr, err = testParser.ParseExpr(`sum by (user) ({__name__=~"user:requests.+5m"})`)
 	require.NoError(t, err)
 	rule5 := NewRecordingRule("user:requests:sum5m", expr, labels.Labels{})
 
@@ -1645,7 +1843,7 @@ func TestNoDependency(t *testing.T) {
 		Logger:  promslog.NewNopLogger(),
 	}
 
-	expr, err := parser.ParseExpr("sum by (user) (rate(requests[1m]))")
+	expr, err := testParser.ParseExpr("sum by (user) (rate(requests[1m]))")
 	require.NoError(t, err)
 	rule := NewRecordingRule("user:requests:rate1m", expr, labels.Labels{})
 
@@ -1676,7 +1874,7 @@ func TestDependenciesEdgeCases(t *testing.T) {
 			Opts:     opts,
 		})
 
-		expr, err := parser.ParseExpr("sum by (user) (rate(requests[1m]))")
+		expr, err := testParser.ParseExpr("sum by (user) (rate(requests[1m]))")
 		require.NoError(t, err)
 		rule := NewRecordingRule("user:requests:rate1m", expr, labels.Labels{})
 
@@ -1687,11 +1885,11 @@ func TestDependenciesEdgeCases(t *testing.T) {
 	})
 
 	t.Run("rules which reference no series", func(t *testing.T) {
-		expr, err := parser.ParseExpr("one")
+		expr, err := testParser.ParseExpr("one")
 		require.NoError(t, err)
 		rule1 := NewRecordingRule("1", expr, labels.Labels{})
 
-		expr, err = parser.ParseExpr("two")
+		expr, err = testParser.ParseExpr("two")
 		require.NoError(t, err)
 		rule2 := NewRecordingRule("2", expr, labels.Labels{})
 
@@ -1709,11 +1907,11 @@ func TestDependenciesEdgeCases(t *testing.T) {
 	})
 
 	t.Run("rule with regexp matcher on metric name", func(t *testing.T) {
-		expr, err := parser.ParseExpr("sum(requests)")
+		expr, err := testParser.ParseExpr("sum(requests)")
 		require.NoError(t, err)
 		rule1 := NewRecordingRule("first", expr, labels.Labels{})
 
-		expr, err = parser.ParseExpr(`sum({__name__=~".+"})`)
+		expr, err = testParser.ParseExpr(`sum({__name__=~".+"})`)
 		require.NoError(t, err)
 		rule2 := NewRecordingRule("second", expr, labels.Labels{})
 
@@ -1731,11 +1929,11 @@ func TestDependenciesEdgeCases(t *testing.T) {
 	})
 
 	t.Run("rule with not equal matcher on metric name", func(t *testing.T) {
-		expr, err := parser.ParseExpr("sum(requests)")
+		expr, err := testParser.ParseExpr("sum(requests)")
 		require.NoError(t, err)
 		rule1 := NewRecordingRule("first", expr, labels.Labels{})
 
-		expr, err = parser.ParseExpr(`sum({__name__!="requests", service="app"})`)
+		expr, err = testParser.ParseExpr(`sum({__name__!="requests", service="app"})`)
 		require.NoError(t, err)
 		rule2 := NewRecordingRule("second", expr, labels.Labels{})
 
@@ -1753,11 +1951,11 @@ func TestDependenciesEdgeCases(t *testing.T) {
 	})
 
 	t.Run("rule with not regexp matcher on metric name", func(t *testing.T) {
-		expr, err := parser.ParseExpr("sum(requests)")
+		expr, err := testParser.ParseExpr("sum(requests)")
 		require.NoError(t, err)
 		rule1 := NewRecordingRule("first", expr, labels.Labels{})
 
-		expr, err = parser.ParseExpr(`sum({__name__!~"requests.+", service="app"})`)
+		expr, err = testParser.ParseExpr(`sum({__name__!~"requests.+", service="app"})`)
 		require.NoError(t, err)
 		rule2 := NewRecordingRule("second", expr, labels.Labels{})
 
@@ -1777,27 +1975,27 @@ func TestDependenciesEdgeCases(t *testing.T) {
 	for _, metaMetric := range []string{alertMetricName, alertForStateMetricName} {
 		t.Run(metaMetric, func(t *testing.T) {
 			t.Run("rule querying alerts meta-metric with alertname", func(t *testing.T) {
-				expr, err := parser.ParseExpr("sum(requests) > 0")
+				expr, err := testParser.ParseExpr("sum(requests) > 0")
 				require.NoError(t, err)
 				rule1 := NewAlertingRule("first", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
-				expr, err = parser.ParseExpr(fmt.Sprintf(`sum(%s{alertname="test"}) > 0`, metaMetric))
+				expr, err = testParser.ParseExpr(fmt.Sprintf(`sum(%s{alertname="test"}) > 0`, metaMetric))
 				require.NoError(t, err)
 				rule2 := NewAlertingRule("second", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
-				expr, err = parser.ParseExpr(fmt.Sprintf(`sum(%s{alertname=~"first.*"}) > 0`, metaMetric))
+				expr, err = testParser.ParseExpr(fmt.Sprintf(`sum(%s{alertname=~"first.*"}) > 0`, metaMetric))
 				require.NoError(t, err)
 				rule3 := NewAlertingRule("third", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
-				expr, err = parser.ParseExpr(fmt.Sprintf(`sum(%s{alertname!="first"}) > 0`, metaMetric))
+				expr, err = testParser.ParseExpr(fmt.Sprintf(`sum(%s{alertname!="first"}) > 0`, metaMetric))
 				require.NoError(t, err)
 				rule4 := NewAlertingRule("fourth", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
-				expr, err = parser.ParseExpr("sum(failures)")
+				expr, err = testParser.ParseExpr("sum(failures)")
 				require.NoError(t, err)
 				rule5 := NewRecordingRule("fifth", expr, labels.Labels{})
 
-				expr, err = parser.ParseExpr(fmt.Sprintf(`fifth > 0 and sum(%s{alertname="fourth"}) > 0`, metaMetric))
+				expr, err = testParser.ParseExpr(fmt.Sprintf(`fifth > 0 and sum(%s{alertname="fourth"}) > 0`, metaMetric))
 				require.NoError(t, err)
 				rule6 := NewAlertingRule("sixth", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
@@ -1836,23 +2034,23 @@ func TestDependenciesEdgeCases(t *testing.T) {
 			})
 
 			t.Run("rule querying alerts meta-metric without alertname", func(t *testing.T) {
-				expr, err := parser.ParseExpr("sum(requests)")
+				expr, err := testParser.ParseExpr("sum(requests)")
 				require.NoError(t, err)
 				rule1 := NewRecordingRule("first", expr, labels.Labels{})
 
-				expr, err = parser.ParseExpr(`sum(requests) > 0`)
+				expr, err = testParser.ParseExpr(`sum(requests) > 0`)
 				require.NoError(t, err)
 				rule2 := NewAlertingRule("second", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
-				expr, err = parser.ParseExpr(fmt.Sprintf(`sum(%s) > 0`, metaMetric))
+				expr, err = testParser.ParseExpr(fmt.Sprintf(`sum(%s) > 0`, metaMetric))
 				require.NoError(t, err)
 				rule3 := NewAlertingRule("third", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
-				expr, err = parser.ParseExpr("sum(failures)")
+				expr, err = testParser.ParseExpr("sum(failures)")
 				require.NoError(t, err)
 				rule4 := NewRecordingRule("fourth", expr, labels.Labels{})
 
-				expr, err = parser.ParseExpr(fmt.Sprintf(`fourth > 0 and sum(%s) > 0`, metaMetric))
+				expr, err = testParser.ParseExpr(fmt.Sprintf(`fourth > 0 and sum(%s) > 0`, metaMetric))
 				require.NoError(t, err)
 				rule5 := NewAlertingRule("fifth", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
@@ -1896,11 +2094,11 @@ func TestNoMetricSelector(t *testing.T) {
 		Logger:  promslog.NewNopLogger(),
 	}
 
-	expr, err := parser.ParseExpr("sum by (user) (rate(requests[1m]))")
+	expr, err := testParser.ParseExpr("sum by (user) (rate(requests[1m]))")
 	require.NoError(t, err)
 	rule := NewRecordingRule("user:requests:rate1m", expr, labels.Labels{})
 
-	expr, err = parser.ParseExpr(`count({user="bob"})`)
+	expr, err = testParser.ParseExpr(`count({user="bob"})`)
 	require.NoError(t, err)
 	rule2 := NewRecordingRule("user:requests:rate1m", expr, labels.Labels{})
 
@@ -1925,15 +2123,15 @@ func TestDependentRulesWithNonMetricExpression(t *testing.T) {
 		Logger:  promslog.NewNopLogger(),
 	}
 
-	expr, err := parser.ParseExpr("sum by (user) (rate(requests[1m]))")
+	expr, err := testParser.ParseExpr("sum by (user) (rate(requests[1m]))")
 	require.NoError(t, err)
 	rule := NewRecordingRule("user:requests:rate1m", expr, labels.Labels{})
 
-	expr, err = parser.ParseExpr("user:requests:rate1m <= 0")
+	expr, err = testParser.ParseExpr("user:requests:rate1m <= 0")
 	require.NoError(t, err)
 	rule2 := NewAlertingRule("ZeroRequests", expr, 0, 0, labels.Labels{}, labels.Labels{}, labels.EmptyLabels(), "", true, promslog.NewNopLogger())
 
-	expr, err = parser.ParseExpr("3")
+	expr, err = testParser.ParseExpr("3")
 	require.NoError(t, err)
 	rule3 := NewRecordingRule("three", expr, labels.Labels{})
 
@@ -1951,10 +2149,16 @@ func TestDependentRulesWithNonMetricExpression(t *testing.T) {
 }
 
 func TestDependencyMapUpdatesOnGroupUpdate(t *testing.T) {
+	storage := teststorage.New(t)
+	engine := testEngine(t)
+
 	files := []string{"fixtures/rules.yaml"}
 	ruleManager := NewManager(&ManagerOptions{
-		Context: context.Background(),
-		Logger:  promslog.NewNopLogger(),
+		AppendableV2: storage,
+		Queryable:    storage,
+		QueryFunc:    EngineQueryFunc(engine, storage),
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
 	})
 
 	ruleManager.start()
@@ -2016,313 +2220,313 @@ func TestDependencyMapUpdatesOnGroupUpdate(t *testing.T) {
 
 func TestAsyncRuleEvaluation(t *testing.T) {
 	t.Run("synchronous evaluation with independent rules", func(t *testing.T) {
-		t.Parallel()
-		storage := teststorage.New(t)
-		t.Cleanup(func() { storage.Close() })
-		inflightQueries := atomic.Int32{}
-		maxInflight := atomic.Int32{}
+		synctest.Test(t, func(t *testing.T) {
+			storage := teststorage.New(t)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
+			inflightQueries := atomic.Int32{}
+			maxInflight := atomic.Int32{}
 
-		ruleManager := NewManager(optsFactory(storage, &maxInflight, &inflightQueries, 0))
-		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple.yaml"}...)
-		require.Empty(t, errs)
-		require.Len(t, groups, 1)
+			ctx := t.Context()
 
-		expectedRuleCount := 6
-		expectedSampleCount := 4
+			ruleManager := NewManager(optsFactory(storage, &maxInflight, &inflightQueries, 0))
+			groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple.yaml"}...)
+			require.Empty(t, errs)
+			require.Len(t, groups, 1)
 
-		for _, group := range groups {
-			require.Len(t, group.rules, expectedRuleCount)
+			expectedRuleCount := 6
+			expectedSampleCount := 4
 
-			start := time.Now()
-			DefaultEvalIterationFunc(ctx, group, start)
+			for _, group := range groups {
+				require.Len(t, group.rules, expectedRuleCount)
 
-			// Expected evaluation order
-			order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
-			require.Nil(t, order)
+				start := time.Now()
+				DefaultEvalIterationFunc(ctx, group, start)
 
-			// Never expect more than 1 inflight query at a time.
-			require.EqualValues(t, 1, maxInflight.Load())
-			// Each rule should take at least 1 second to execute sequentially.
-			require.GreaterOrEqual(t, time.Since(start).Seconds(), (time.Duration(expectedRuleCount) * artificialDelay).Seconds())
-			// Each recording rule produces one vector.
-			require.EqualValues(t, expectedSampleCount, testutil.ToFloat64(group.metrics.GroupSamples))
-			// Group duration is higher than the sum of rule durations (group overhead).
-			require.GreaterOrEqual(t, group.GetEvaluationTime(), group.GetRuleEvaluationTimeSum())
-		}
+				// Expected evaluation order
+				order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
+				require.Nil(t, order)
+
+				// Never expect more than 1 inflight query at a time.
+				require.EqualValues(t, 1, maxInflight.Load())
+				// Each rule should take at least 1 second to execute sequentially.
+				require.GreaterOrEqual(t, time.Since(start).Seconds(), (time.Duration(expectedRuleCount) * artificialDelay).Seconds())
+				// Each recording rule produces one vector.
+				require.EqualValues(t, expectedSampleCount, testutil.ToFloat64(group.metrics.GroupSamples))
+				// Group duration is higher than the sum of rule durations (group overhead).
+				require.GreaterOrEqual(t, group.GetEvaluationTime(), group.GetRuleEvaluationTimeSum())
+			}
+		})
 	})
 
 	t.Run("asynchronous evaluation with independent and dependent rules", func(t *testing.T) {
-		t.Parallel()
-		storage := teststorage.New(t)
-		t.Cleanup(func() { storage.Close() })
-		inflightQueries := atomic.Int32{}
-		maxInflight := atomic.Int32{}
+		synctest.Test(t, func(t *testing.T) {
+			storage := teststorage.New(t)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
+			inflightQueries := atomic.Int32{}
+			maxInflight := atomic.Int32{}
 
-		expectedRuleCount := 6
-		expectedSampleCount := 4
-		opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
+			ctx := t.Context()
 
-		// Configure concurrency settings.
-		opts.ConcurrentEvalsEnabled = true
-		opts.MaxConcurrentEvals = 2
-		opts.RuleConcurrencyController = nil
-		ruleManager := NewManager(opts)
+			expectedRuleCount := 6
+			expectedSampleCount := 4
+			opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
 
-		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple.yaml"}...)
-		require.Empty(t, errs)
-		require.Len(t, groups, 1)
+			// Configure concurrency settings.
+			opts.ConcurrentEvalsEnabled = true
+			opts.MaxConcurrentEvals = 2
+			opts.RuleConcurrencyController = nil
+			ruleManager := NewManager(opts)
 
-		for _, group := range groups {
-			require.Len(t, group.rules, expectedRuleCount)
+			groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple.yaml"}...)
+			require.Empty(t, errs)
+			require.Len(t, groups, 1)
 
-			start := time.Now()
-			DefaultEvalIterationFunc(ctx, group, start)
+			for _, group := range groups {
+				require.Len(t, group.rules, expectedRuleCount)
 
-			// Max inflight can be 1 synchronous eval and up to MaxConcurrentEvals concurrent evals.
-			require.EqualValues(t, opts.MaxConcurrentEvals+1, maxInflight.Load())
-			// Some rules should execute concurrently so should complete quicker.
-			require.Less(t, time.Since(start).Seconds(), (time.Duration(expectedRuleCount) * artificialDelay).Seconds())
-			// Each recording rule produces one vector.
-			require.EqualValues(t, expectedSampleCount, testutil.ToFloat64(group.metrics.GroupSamples))
-		}
+				start := time.Now()
+				DefaultEvalIterationFunc(ctx, group, start)
+
+				// Max inflight can be 1 synchronous eval and up to MaxConcurrentEvals concurrent evals.
+				require.EqualValues(t, opts.MaxConcurrentEvals+1, maxInflight.Load())
+				// Some rules should execute concurrently so should complete quicker.
+				require.Less(t, time.Since(start).Seconds(), (time.Duration(expectedRuleCount) * artificialDelay).Seconds())
+				// Each recording rule produces one vector.
+				require.EqualValues(t, expectedSampleCount, testutil.ToFloat64(group.metrics.GroupSamples))
+			}
+		})
 	})
 
 	t.Run("asynchronous evaluation of all independent rules, insufficient concurrency", func(t *testing.T) {
-		t.Parallel()
-		storage := teststorage.New(t)
-		t.Cleanup(func() { storage.Close() })
-		inflightQueries := atomic.Int32{}
-		maxInflight := atomic.Int32{}
+		synctest.Test(t, func(t *testing.T) {
+			storage := teststorage.New(t)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
+			inflightQueries := atomic.Int32{}
+			maxInflight := atomic.Int32{}
 
-		expectedRuleCount := 8
-		expectedSampleCount := expectedRuleCount
-		opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
+			ctx := t.Context()
 
-		// Configure concurrency settings.
-		opts.ConcurrentEvalsEnabled = true
-		opts.MaxConcurrentEvals = 2
-		opts.RuleConcurrencyController = nil
-		ruleManager := NewManager(opts)
+			expectedRuleCount := 8
+			expectedSampleCount := expectedRuleCount
+			opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
 
-		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple_independent.yaml"}...)
-		require.Empty(t, errs)
-		require.Len(t, groups, 1)
+			// Configure concurrency settings.
+			opts.ConcurrentEvalsEnabled = true
+			opts.MaxConcurrentEvals = 2
+			opts.RuleConcurrencyController = nil
+			ruleManager := NewManager(opts)
 
-		for _, group := range groups {
-			require.Len(t, group.rules, expectedRuleCount)
+			groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple_independent.yaml"}...)
+			require.Empty(t, errs)
+			require.Len(t, groups, 1)
 
-			start := time.Now()
-			DefaultEvalIterationFunc(ctx, group, start)
+			for _, group := range groups {
+				require.Len(t, group.rules, expectedRuleCount)
 
-			// Expected evaluation order (isn't affected by concurrency settings)
-			order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
-			require.Equal(t, []ConcurrentRules{
-				{0, 1, 2, 3, 4, 5, 6, 7},
-			}, order)
+				start := time.Now()
+				DefaultEvalIterationFunc(ctx, group, start)
 
-			// Max inflight can be 1 synchronous eval and up to MaxConcurrentEvals concurrent evals.
-			require.EqualValues(t, opts.MaxConcurrentEvals+1, maxInflight.Load())
-			// Some rules should execute concurrently so should complete quicker.
-			require.Less(t, time.Since(start).Seconds(), (time.Duration(expectedRuleCount) * artificialDelay).Seconds())
-			// Each recording rule produces one vector.
-			require.EqualValues(t, expectedSampleCount, testutil.ToFloat64(group.metrics.GroupSamples))
-		}
+				// Expected evaluation order (isn't affected by concurrency settings)
+				order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
+				require.Equal(t, []ConcurrentRules{
+					{0, 1, 2, 3, 4, 5, 6, 7},
+				}, order)
+
+				// Max inflight can be 1 synchronous eval and up to MaxConcurrentEvals concurrent evals.
+				require.EqualValues(t, opts.MaxConcurrentEvals+1, maxInflight.Load())
+				// Some rules should execute concurrently so should complete quicker.
+				require.Less(t, time.Since(start).Seconds(), (time.Duration(expectedRuleCount) * artificialDelay).Seconds())
+				// Each recording rule produces one vector.
+				require.EqualValues(t, expectedSampleCount, testutil.ToFloat64(group.metrics.GroupSamples))
+			}
+		})
 	})
 
 	t.Run("asynchronous evaluation of all independent rules, sufficient concurrency", func(t *testing.T) {
-		t.Parallel()
-		storage := teststorage.New(t)
-		t.Cleanup(func() { storage.Close() })
-		inflightQueries := atomic.Int32{}
-		maxInflight := atomic.Int32{}
+		synctest.Test(t, func(t *testing.T) {
+			storage := teststorage.New(t)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
+			inflightQueries := atomic.Int32{}
+			maxInflight := atomic.Int32{}
 
-		expectedRuleCount := 8
-		expectedSampleCount := expectedRuleCount
-		opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
+			ctx := t.Context()
 
-		// Configure concurrency settings.
-		opts.ConcurrentEvalsEnabled = true
-		opts.MaxConcurrentEvals = int64(expectedRuleCount) * 2
-		opts.RuleConcurrencyController = nil
-		ruleManager := NewManager(opts)
+			expectedRuleCount := 8
+			expectedSampleCount := expectedRuleCount
+			opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
 
-		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple_independent.yaml"}...)
-		require.Empty(t, errs)
-		require.Len(t, groups, 1)
+			// Configure concurrency settings.
+			opts.ConcurrentEvalsEnabled = true
+			opts.MaxConcurrentEvals = int64(expectedRuleCount) * 2
+			opts.RuleConcurrencyController = nil
+			ruleManager := NewManager(opts)
 
-		for _, group := range groups {
-			require.Len(t, group.rules, expectedRuleCount)
+			groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple_independent.yaml"}...)
+			require.Empty(t, errs)
+			require.Len(t, groups, 1)
+
+			for _, group := range groups {
+				require.Len(t, group.rules, expectedRuleCount)
+
+				start := time.Now()
+
+				DefaultEvalIterationFunc(ctx, group, start)
+
+				// Expected evaluation order
+				order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
+				require.Equal(t, []ConcurrentRules{
+					{0, 1, 2, 3, 4, 5, 6, 7},
+				}, order)
+
+				// Max inflight can be up to MaxConcurrentEvals concurrent evals, since there is sufficient concurrency to run all rules at once.
+				require.LessOrEqual(t, int64(maxInflight.Load()), opts.MaxConcurrentEvals)
+				// Some rules should execute concurrently so should complete quicker.
+				require.Less(t, time.Since(start).Seconds(), (time.Duration(expectedRuleCount) * artificialDelay).Seconds())
+				// Each recording rule produces one vector.
+				require.EqualValues(t, expectedSampleCount, testutil.ToFloat64(group.metrics.GroupSamples))
+				// Group duration is less than the sum of rule durations
+				require.Less(t, group.GetEvaluationTime(), group.GetRuleEvaluationTimeSum())
+			}
+		})
+	})
+
+	t.Run("asynchronous evaluation of independent rules, with indeterminate. Should be synchronous", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			storage := teststorage.New(t)
+
+			inflightQueries := atomic.Int32{}
+			maxInflight := atomic.Int32{}
+
+			ctx := t.Context()
+
+			ruleCount := 7
+			opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
+
+			// Configure concurrency settings.
+			opts.ConcurrentEvalsEnabled = true
+			opts.MaxConcurrentEvals = int64(ruleCount) * 2
+			opts.RuleConcurrencyController = nil
+			ruleManager := NewManager(opts)
+
+			groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_indeterminates.yaml"}...)
+			require.Empty(t, errs)
+			require.Len(t, groups, 1)
+
+			for _, group := range groups {
+				require.Len(t, group.rules, ruleCount)
+
+				start := time.Now()
+
+				group.Eval(ctx, start)
+
+				// Never expect more than 1 inflight query at a time.
+				require.EqualValues(t, 1, maxInflight.Load())
+				// Each rule should take at least 1 second to execute sequentially.
+				require.GreaterOrEqual(t, time.Since(start).Seconds(), (time.Duration(ruleCount) * artificialDelay).Seconds())
+				// Each rule produces one vector.
+				require.EqualValues(t, ruleCount, testutil.ToFloat64(group.metrics.GroupSamples))
+			}
+		})
+	})
+
+	t.Run("asynchronous evaluation of rules that benefit from reordering", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			storage := teststorage.New(t)
+
+			inflightQueries := atomic.Int32{}
+			maxInflight := atomic.Int32{}
+
+			ctx := t.Context()
+
+			ruleCount := 8
+			opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
+
+			// Configure concurrency settings.
+			opts.ConcurrentEvalsEnabled = true
+			opts.MaxConcurrentEvals = int64(ruleCount) * 2
+			opts.RuleConcurrencyController = nil
+			ruleManager := NewManager(opts)
+
+			groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple_dependents_on_base.yaml"}...)
+			require.Empty(t, errs)
+			require.Len(t, groups, 1)
+			var group *Group
+			for _, g := range groups {
+				group = g
+			}
 
 			start := time.Now()
-
-			DefaultEvalIterationFunc(ctx, group, start)
 
 			// Expected evaluation order
 			order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
 			require.Equal(t, []ConcurrentRules{
-				{0, 1, 2, 3, 4, 5, 6, 7},
+				{0, 4},
+				{1, 2, 3, 5, 6, 7},
 			}, order)
-
-			// Max inflight can be up to MaxConcurrentEvals concurrent evals, since there is sufficient concurrency to run all rules at once.
-			require.LessOrEqual(t, int64(maxInflight.Load()), opts.MaxConcurrentEvals)
-			// Some rules should execute concurrently so should complete quicker.
-			require.Less(t, time.Since(start).Seconds(), (time.Duration(expectedRuleCount) * artificialDelay).Seconds())
-			// Each recording rule produces one vector.
-			require.EqualValues(t, expectedSampleCount, testutil.ToFloat64(group.metrics.GroupSamples))
-			// Group duration is less than the sum of rule durations
-			require.Less(t, group.GetEvaluationTime(), group.GetRuleEvaluationTimeSum())
-		}
-	})
-
-	t.Run("asynchronous evaluation of independent rules, with indeterminate. Should be synchronous", func(t *testing.T) {
-		t.Parallel()
-		storage := teststorage.New(t)
-		t.Cleanup(func() { storage.Close() })
-		inflightQueries := atomic.Int32{}
-		maxInflight := atomic.Int32{}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-
-		ruleCount := 7
-		opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
-
-		// Configure concurrency settings.
-		opts.ConcurrentEvalsEnabled = true
-		opts.MaxConcurrentEvals = int64(ruleCount) * 2
-		opts.RuleConcurrencyController = nil
-		ruleManager := NewManager(opts)
-
-		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_indeterminates.yaml"}...)
-		require.Empty(t, errs)
-		require.Len(t, groups, 1)
-
-		for _, group := range groups {
-			require.Len(t, group.rules, ruleCount)
-
-			start := time.Now()
 
 			group.Eval(ctx, start)
 
-			// Never expect more than 1 inflight query at a time.
-			require.EqualValues(t, 1, maxInflight.Load())
-			// Each rule should take at least 1 second to execute sequentially.
-			require.GreaterOrEqual(t, time.Since(start).Seconds(), (time.Duration(ruleCount) * artificialDelay).Seconds())
+			// Inflight queries should be equal to 6. This is the size of the second batch of rules that can be executed concurrently.
+			require.EqualValues(t, 6, maxInflight.Load())
+			// Some rules should execute concurrently so should complete quicker.
+			require.Less(t, time.Since(start).Seconds(), (time.Duration(ruleCount) * artificialDelay).Seconds())
 			// Each rule produces one vector.
 			require.EqualValues(t, ruleCount, testutil.ToFloat64(group.metrics.GroupSamples))
-		}
-	})
-
-	t.Run("asynchronous evaluation of rules that benefit from reordering", func(t *testing.T) {
-		t.Parallel()
-		storage := teststorage.New(t)
-		t.Cleanup(func() { storage.Close() })
-		inflightQueries := atomic.Int32{}
-		maxInflight := atomic.Int32{}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-
-		ruleCount := 8
-		opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
-
-		// Configure concurrency settings.
-		opts.ConcurrentEvalsEnabled = true
-		opts.MaxConcurrentEvals = int64(ruleCount) * 2
-		opts.RuleConcurrencyController = nil
-		ruleManager := NewManager(opts)
-
-		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_multiple_dependents_on_base.yaml"}...)
-		require.Empty(t, errs)
-		require.Len(t, groups, 1)
-		var group *Group
-		for _, g := range groups {
-			group = g
-		}
-
-		start := time.Now()
-
-		// Expected evaluation order
-		order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
-		require.Equal(t, []ConcurrentRules{
-			{0, 4},
-			{1, 2, 3, 5, 6, 7},
-		}, order)
-
-		group.Eval(ctx, start)
-
-		// Inflight queries should be equal to 6. This is the size of the second batch of rules that can be executed concurrently.
-		require.EqualValues(t, 6, maxInflight.Load())
-		// Some rules should execute concurrently so should complete quicker.
-		require.Less(t, time.Since(start).Seconds(), (time.Duration(ruleCount) * artificialDelay).Seconds())
-		// Each rule produces one vector.
-		require.EqualValues(t, ruleCount, testutil.ToFloat64(group.metrics.GroupSamples))
+		})
 	})
 
 	t.Run("attempted asynchronous evaluation of chained rules", func(t *testing.T) {
-		t.Parallel()
-		storage := teststorage.New(t)
-		t.Cleanup(func() { storage.Close() })
-		inflightQueries := atomic.Int32{}
-		maxInflight := atomic.Int32{}
+		synctest.Test(t, func(t *testing.T) {
+			storage := teststorage.New(t)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
+			inflightQueries := atomic.Int32{}
+			maxInflight := atomic.Int32{}
 
-		ruleCount := 7
-		opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
+			ctx := t.Context()
 
-		// Configure concurrency settings.
-		opts.ConcurrentEvalsEnabled = true
-		opts.MaxConcurrentEvals = int64(ruleCount) * 2
-		opts.RuleConcurrencyController = nil
-		ruleManager := NewManager(opts)
+			ruleCount := 7
+			opts := optsFactory(storage, &maxInflight, &inflightQueries, 0)
 
-		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_chain.yaml"}...)
-		require.Empty(t, errs)
-		require.Len(t, groups, 1)
-		var group *Group
-		for _, g := range groups {
-			group = g
-		}
+			// Configure concurrency settings.
+			opts.ConcurrentEvalsEnabled = true
+			opts.MaxConcurrentEvals = int64(ruleCount) * 2
+			opts.RuleConcurrencyController = nil
+			ruleManager := NewManager(opts)
 
-		start := time.Now()
+			groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, []string{"fixtures/rules_chain.yaml"}...)
+			require.Empty(t, errs)
+			require.Len(t, groups, 1)
+			var group *Group
+			for _, g := range groups {
+				group = g
+			}
 
-		// Expected evaluation order
-		order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
-		require.Equal(t, []ConcurrentRules{
-			{0, 1},
-			{2},
-			{3},
-			{4, 5, 6},
-		}, order)
+			start := time.Now()
 
-		group.Eval(ctx, start)
+			// Expected evaluation order
+			order := group.opts.RuleConcurrencyController.SplitGroupIntoBatches(ctx, group)
+			require.Equal(t, []ConcurrentRules{
+				{0, 1},
+				{2},
+				{3},
+				{4, 5, 6},
+			}, order)
 
-		require.EqualValues(t, 3, maxInflight.Load())
-		// Some rules should execute concurrently so should complete quicker.
-		require.Less(t, time.Since(start).Seconds(), (time.Duration(ruleCount) * artificialDelay).Seconds())
-		// Each rule produces one vector.
-		require.EqualValues(t, ruleCount, testutil.ToFloat64(group.metrics.GroupSamples))
+			group.Eval(ctx, start)
+
+			require.EqualValues(t, 3, maxInflight.Load())
+			// Some rules should execute concurrently so should complete quicker.
+			require.Less(t, time.Since(start).Seconds(), (time.Duration(ruleCount) * artificialDelay).Seconds())
+			// Each rule produces one vector.
+			require.EqualValues(t, ruleCount, testutil.ToFloat64(group.metrics.GroupSamples))
+		})
 	})
 }
 
 func TestNewRuleGroupRestoration(t *testing.T) {
 	t.Parallel()
 	store := teststorage.New(t)
-	t.Cleanup(func() { store.Close() })
+
 	var (
 		inflightQueries atomic.Int32
 		maxInflight     atomic.Int32
@@ -2347,7 +2551,7 @@ func TestNewRuleGroupRestoration(t *testing.T) {
 
 	option := optsFactory(store, &maxInflight, &inflightQueries, maxConcurrency)
 	option.Queryable = store
-	option.Appendable = store
+	option.AppendableV2 = store
 	option.NotifyFunc = func(context.Context, string, ...*Alert) {}
 
 	var evalCount atomic.Int32
@@ -2386,7 +2590,7 @@ func TestNewRuleGroupRestoration(t *testing.T) {
 func TestNewRuleGroupRestorationWithRestoreNewGroupOption(t *testing.T) {
 	t.Parallel()
 	store := teststorage.New(t)
-	t.Cleanup(func() { store.Close() })
+
 	var (
 		inflightQueries atomic.Int32
 		maxInflight     atomic.Int32
@@ -2411,7 +2615,7 @@ func TestNewRuleGroupRestorationWithRestoreNewGroupOption(t *testing.T) {
 
 	option := optsFactory(store, &maxInflight, &inflightQueries, maxConcurrency)
 	option.Queryable = store
-	option.Appendable = store
+	option.AppendableV2 = store
 	option.RestoreNewRuleGroups = true
 	option.NotifyFunc = func(context.Context, string, ...*Alert) {}
 
@@ -2456,7 +2660,6 @@ func TestNewRuleGroupRestorationWithRestoreNewGroupOption(t *testing.T) {
 
 func TestBoundedRuleEvalConcurrency(t *testing.T) {
 	storage := teststorage.New(t)
-	t.Cleanup(func() { storage.Close() })
 
 	var (
 		inflightQueries atomic.Int32
@@ -2479,11 +2682,9 @@ func TestBoundedRuleEvalConcurrency(t *testing.T) {
 	// Evaluate groups concurrently (like they normally do).
 	var wg sync.WaitGroup
 	for _, group := range groups {
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			group.Eval(ctx, time.Now())
-			wg.Done()
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -2494,9 +2695,13 @@ func TestBoundedRuleEvalConcurrency(t *testing.T) {
 
 func TestUpdateWhenStopped(t *testing.T) {
 	files := []string{"fixtures/rules.yaml"}
+	// The group is evaluated if its evaluation slot falls between Update and Stop,
+	// so the manager needs a working QueryFunc and AppendableV2.
 	ruleManager := NewManager(&ManagerOptions{
-		Context: context.Background(),
-		Logger:  promslog.NewNopLogger(),
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
+		AppendableV2: teststorage.New(t),
+		QueryFunc:    func(context.Context, string, time.Time) (promql.Vector, error) { return nil, nil },
 	})
 	ruleManager.start()
 	err := ruleManager.Update(10*time.Second, files, labels.EmptyLabels(), "", nil)
@@ -2511,7 +2716,6 @@ func TestUpdateWhenStopped(t *testing.T) {
 
 func TestGroup_Eval_RaceConditionOnStoppingGroupEvaluationWhileRulesAreEvaluatedConcurrently(t *testing.T) {
 	storage := teststorage.New(t)
-	t.Cleanup(func() { storage.Close() })
 
 	var (
 		inflightQueries atomic.Int32
@@ -2556,7 +2760,7 @@ func optsFactory(storage storage.Storage, maxInflight, inflightQueries *atomic.I
 		Logger:                 promslog.NewNopLogger(),
 		ConcurrentEvalsEnabled: concurrent,
 		MaxConcurrentEvals:     maxConcurrent,
-		Appendable:             storage,
+		AppendableV2:           storage,
 		QueryFunc: func(_ context.Context, _ string, ts time.Time) (promql.Vector, error) {
 			inflightMu.Lock()
 
@@ -2603,11 +2807,11 @@ func TestLabels_FromMaps(t *testing.T) {
 
 func TestParseFiles(t *testing.T) {
 	t.Run("good files", func(t *testing.T) {
-		err := ParseFiles([]string{filepath.Join("fixtures", "rules.y*ml")}, model.UTF8Validation)
+		err := ParseFiles([]string{filepath.Join("fixtures", "rules.y*ml")}, model.UTF8Validation, testParser, promslog.NewNopLogger())
 		require.NoError(t, err)
 	})
 	t.Run("bad files", func(t *testing.T) {
-		err := ParseFiles([]string{filepath.Join("fixtures", "invalid_rules.y*ml")}, model.UTF8Validation)
+		err := ParseFiles([]string{filepath.Join("fixtures", "invalid_rules.y*ml")}, model.UTF8Validation, testParser, promslog.NewNopLogger())
 		require.ErrorContains(t, err, "field unexpected_field not found in type rulefmt.Rule")
 	})
 }
@@ -2730,13 +2934,12 @@ func TestRuleDependencyController_AnalyseRules(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			storage := teststorage.New(t)
-			t.Cleanup(func() { storage.Close() })
 
 			ruleManager := NewManager(&ManagerOptions{
-				Context:    context.Background(),
-				Logger:     promslog.NewNopLogger(),
-				Appendable: storage,
-				QueryFunc:  func(context.Context, string, time.Time) (promql.Vector, error) { return nil, nil },
+				Context:      context.Background(),
+				Logger:       promslog.NewNopLogger(),
+				AppendableV2: storage,
+				QueryFunc:    func(context.Context, string, time.Time) (promql.Vector, error) { return nil, nil },
 			})
 
 			groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, tc.ruleFile)
@@ -2759,23 +2962,899 @@ func TestRuleDependencyController_AnalyseRules(t *testing.T) {
 
 func BenchmarkRuleDependencyController_AnalyseRules(b *testing.B) {
 	storage := teststorage.New(b)
-	b.Cleanup(func() { storage.Close() })
 
 	ruleManager := NewManager(&ManagerOptions{
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
-		Appendable: storage,
-		QueryFunc:  func(context.Context, string, time.Time) (promql.Vector, error) { return nil, nil },
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
+		AppendableV2: storage,
+		QueryFunc:    func(context.Context, string, time.Time) (promql.Vector, error) { return nil, nil },
 	})
 
 	groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, false, "fixtures/rules_multiple.yaml")
 	require.Empty(b, errs)
 	require.Len(b, groups, 1)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		for _, g := range groups {
 			ruleManager.opts.RuleDependencyController.AnalyseRules(g.rules)
 		}
 	}
+}
+
+// TestEngineQueryFunc_ClosesQuery verifies EngineQueryFunc Close()s the
+// promql.Query it creates after every evaluation.
+func TestEngineQueryFunc_ClosesQuery(t *testing.T) {
+	eng := &closeCountingEngine{}
+	qf := EngineQueryFunc(eng, nil)
+
+	_, err := qf(context.Background(), "vector(0)", time.Unix(0, 0))
+	require.NoError(t, err)
+	require.Equal(t, 1, eng.q.closeCalls, "Close must be called exactly once")
+}
+
+type closeCountingEngine struct{ q closeCountingQuery }
+
+func (e *closeCountingEngine) NewInstantQuery(context.Context, storage.Queryable, promql.QueryOpts, string, time.Time) (promql.Query, error) {
+	return &e.q, nil
+}
+
+func (e *closeCountingEngine) NewRangeQuery(context.Context, storage.Queryable, promql.QueryOpts, string, time.Time, time.Time, time.Duration) (promql.Query, error) {
+	return &e.q, nil
+}
+
+type closeCountingQuery struct{ closeCalls int }
+
+func (*closeCountingQuery) Exec(context.Context) *promql.Result {
+	return &promql.Result{Value: promql.Vector{}}
+}
+func (q *closeCountingQuery) Close()                    { q.closeCalls++ }
+func (*closeCountingQuery) Statement() parser.Statement { return nil }
+func (*closeCountingQuery) Stats() *stats.Statistics    { return nil }
+func (*closeCountingQuery) Cancel()                     {}
+func (*closeCountingQuery) String() string              { return "" }
+
+func readWALMetadataByMetricName(t *testing.T, walDir string) map[string]metadata.Metadata {
+	t.Helper()
+	sr, err := wlog.NewSegmentsReader(walDir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, sr.Close()) }()
+
+	r := wlog.NewReader(sr)
+	dec := record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+	refToName := make(map[chunks.HeadSeriesRef]string)
+	got := make(map[string]metadata.Metadata)
+
+	for r.Next() {
+		rec := r.Record()
+		switch dec.Type(rec) {
+		case record.Series:
+			series, err := dec.Series(rec, nil)
+			require.NoError(t, err)
+			for _, s := range series {
+				refToName[s.Ref] = s.Labels.Get(model.MetricNameLabel)
+			}
+		case record.Metadata:
+			metas, err := dec.Metadata(rec, nil)
+			require.NoError(t, err)
+			for _, m := range metas {
+				name := refToName[m.Ref]
+				got[name] = metadata.Metadata{
+					Type: record.ToMetricType(m.Type),
+					Unit: m.Unit,
+					Help: m.Help,
+				}
+			}
+		}
+	}
+	require.NoError(t, r.Err())
+	return got
+}
+
+func TestGroupEvalAppendsMetadata(t *testing.T) {
+	ruleYAML := `
+groups:
+- name: metadata_rules
+  rules:
+  - record: job:http_requests:rate5m
+    expr: sum by (job) (rate(http_requests_total[5m]))
+    metadata:
+      help: Per-job HTTP request rate.
+      type: gauge
+      unit: requests_per_second
+  - record: job:http_requests:unannotated_rate5m
+    expr: sum by (job) (rate(http_requests_total[5m]))
+  - record: cluster:http_requests_total
+    expr: label_replace(http_requests_total, "cluster", "prod", "job", ".*")
+  - record: job:latency_seconds:sum
+    expr: sum by (job) (latency_seconds)
+  - record: job:latency_seconds:rate5m
+    expr: rate(latency_seconds[5m])
+  - alert: HighRequests
+    expr: http_requests_total > 0
+`
+	ruleFile := filepath.Join(t.TempDir(), "rules.yaml")
+	require.NoError(t, os.WriteFile(ruleFile, []byte(ruleYAML), 0o600))
+
+	queryStore := teststorage.New(t)
+	baseTime := time.Unix(0, 0).UTC()
+	evalTime := baseTime.Add(5 * time.Minute)
+
+	seedApp := queryStore.AppenderV2(t.Context())
+	for step := range 6 {
+		tsMs := timestamp.FromTime(baseTime.Add(time.Duration(step) * time.Minute))
+		_, err := seedApp.Append(
+			0,
+			labels.FromStrings(model.MetricNameLabel, "http_requests_total", "job", "api"),
+			0,
+			tsMs,
+			float64(step*10),
+			nil,
+			nil,
+			storage.AOptions{},
+		)
+		require.NoError(t, err)
+		_, err = seedApp.Append(
+			0,
+			labels.FromStrings(model.MetricNameLabel, "latency_seconds", "job", "api"),
+			0,
+			tsMs,
+			0,
+			tsdbutil.GenerateTestHistogram(int64(step+1)),
+			nil,
+			storage.AOptions{},
+		)
+		require.NoError(t, err)
+	}
+	require.NoError(t, seedApp.Commit())
+
+	engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples: 10000,
+		Timeout:    100 * time.Second,
+	})
+
+	wantMetadata := map[string]metadata.Metadata{
+		"job:http_requests:rate5m": {
+			Type: model.MetricTypeGauge,
+			Unit: "requests_per_second",
+			Help: "Per-job HTTP request rate.",
+		},
+		"job:http_requests:unannotated_rate5m": {
+			Type: model.MetricTypeGauge,
+		},
+		"cluster:http_requests_total": {
+			Type: model.MetricTypeCounter,
+		},
+		"job:latency_seconds:sum": {
+			Type: model.MetricTypeHistogram,
+		},
+		"job:latency_seconds:rate5m": {
+			Type: model.MetricTypeGaugeHistogram,
+		},
+	}
+
+	t.Run("storage=tsdb", func(t *testing.T) {
+		appendStore := teststorage.New(t, func(opt *tsdb.Options) {
+			opt.EnableMetadataWALRecords = true
+		})
+		featReg := features.NewRegistry()
+
+		mgr := NewManager(&ManagerOptions{
+			Context:               t.Context(),
+			AppendableV2:          appendStore,
+			Queryable:             queryStore,
+			QueryFunc:             EngineQueryFunc(engine, queryStore),
+			NotifyFunc:            func(context.Context, string, ...*Alert) {},
+			Logger:                promslog.NewNopLogger(),
+			FeatureRegistry:       featReg,
+			AppendMetadata:        true,
+			AutoRecordingMetadata: true,
+		})
+		require.True(t, featReg.Get()[features.Rules]["auto_recording_metadata"])
+		mgr.restored = true // Skip initial restore delay so AlertingRule emits ALERTS immediately.
+
+		groups, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, ruleFile)
+		require.Empty(t, errs)
+		require.Len(t, groups, 1)
+
+		for _, g := range groups {
+			g.Eval(t.Context(), evalTime)
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
+		}
+
+		// Close TSDB to flush WAL buffers before reading segments.
+		walDir := filepath.Join(appendStore.Dir(), "wal")
+		require.NoError(t, appendStore.DB.Close())
+		got := readWALMetadataByMetricName(t, walDir)
+		require.Equal(t, wantMetadata, got)
+	})
+
+	t.Run("storage=tsdb_without_auto_recording_metadata", func(t *testing.T) {
+		appendStore := teststorage.New(t, func(opt *tsdb.Options) {
+			opt.EnableMetadataWALRecords = true
+		})
+		featReg := features.NewRegistry()
+
+		mgr := NewManager(&ManagerOptions{
+			Context:               t.Context(),
+			AppendableV2:          appendStore,
+			Queryable:             queryStore,
+			QueryFunc:             EngineQueryFunc(engine, queryStore),
+			NotifyFunc:            func(context.Context, string, ...*Alert) {},
+			Logger:                promslog.NewNopLogger(),
+			FeatureRegistry:       featReg,
+			AppendMetadata:        true,
+			AutoRecordingMetadata: false,
+		})
+		require.False(t, featReg.Get()[features.Rules]["auto_recording_metadata"])
+		mgr.restored = true
+
+		groups, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, ruleFile)
+		require.Empty(t, errs)
+		for _, g := range groups {
+			g.Eval(t.Context(), evalTime)
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
+		}
+
+		walDir := filepath.Join(appendStore.Dir(), "wal")
+		require.NoError(t, appendStore.DB.Close())
+		got := readWALMetadataByMetricName(t, walDir)
+		require.Equal(t, map[string]metadata.Metadata{
+			"job:http_requests:rate5m": {
+				Type: model.MetricTypeGauge,
+				Unit: "requests_per_second",
+				Help: "Per-job HTTP request rate.",
+			},
+		}, got)
+	})
+
+	t.Run("storage=tsdb_with_type_and_unit_labels", func(t *testing.T) {
+		schemaQueryStore := teststorage.New(t)
+		app := schemaQueryStore.AppenderV2(t.Context())
+		for step := range 6 {
+			tsMs := timestamp.FromTime(baseTime.Add(time.Duration(step) * time.Minute))
+			_, err := app.Append(
+				0,
+				labels.FromStrings(
+					model.MetricNameLabel, "http_requests_total",
+					model.MetricTypeLabel, "counter",
+					model.MetricUnitLabel, "requests",
+					"job", "api",
+				),
+				0,
+				tsMs,
+				float64(step*10),
+				nil,
+				nil,
+				storage.AOptions{},
+			)
+			require.NoError(t, err)
+			_, err = app.Append(
+				0,
+				labels.FromStrings(
+					model.MetricNameLabel, "http_request_duration_seconds_bucket",
+					model.MetricTypeLabel, "histogram",
+					model.MetricUnitLabel, "seconds",
+					"job", "api",
+					"le", "+Inf",
+				),
+				0,
+				tsMs,
+				float64(step*5),
+				nil,
+				nil,
+				storage.AOptions{},
+			)
+			require.NoError(t, err)
+			_, err = app.Append(
+				0,
+				labels.FromStrings(
+					model.MetricNameLabel, "latency_seconds",
+					model.MetricTypeLabel, "histogram",
+					model.MetricUnitLabel, "seconds",
+					"job", "api",
+				),
+				0,
+				tsMs,
+				0,
+				tsdbutil.GenerateTestHistogram(int64(step+1)),
+				nil,
+				storage.AOptions{},
+			)
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+
+		schemaRuleYAML := ruleYAML + `  - record: prod:http_request_duration_seconds_bucket
+    expr: http_request_duration_seconds_bucket{job="api"}
+`
+		schemaRuleFile := filepath.Join(t.TempDir(), "schema_rules.yaml")
+		require.NoError(t, os.WriteFile(schemaRuleFile, []byte(schemaRuleYAML), 0o600))
+
+		schemaEngine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+			MaxSamples:              10000,
+			Timeout:                 100 * time.Second,
+			EnableTypeAndUnitLabels: true,
+		})
+		appendStore := teststorage.New(t, func(opt *tsdb.Options) {
+			opt.EnableMetadataWALRecords = true
+		})
+
+		var notified []*Alert
+		mgr := NewManager(&ManagerOptions{
+			Context:                 t.Context(),
+			AppendableV2:            appendStore,
+			Queryable:               schemaQueryStore,
+			QueryFunc:               EngineQueryFunc(schemaEngine, schemaQueryStore),
+			NotifyFunc:              func(_ context.Context, _ string, alerts ...*Alert) { notified = append(notified, alerts...) },
+			Logger:                  promslog.NewNopLogger(),
+			AppendMetadata:          true,
+			EnableTypeAndUnitLabels: true,
+			AutoRecordingMetadata:   true,
+		})
+		mgr.restored = true
+
+		groups, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, schemaRuleFile)
+		require.Empty(t, errs)
+		for _, g := range groups {
+			g.Eval(t.Context(), evalTime)
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
+		}
+		require.Len(t, notified, 1)
+		require.Equal(t, StateFiring, notified[0].State)
+		prom_testutil.RequireEqual(t, labels.FromStrings(labels.AlertName, "HighRequests", "job", "api"), notified[0].Labels)
+
+		q, err := appendStore.Querier(0, timestamp.FromTime(evalTime))
+		require.NoError(t, err)
+		wantLabelsByMetric := map[string]labels.Labels{
+			"job:http_requests:rate5m": labels.FromStrings(
+				model.MetricNameLabel, "job:http_requests:rate5m",
+				model.MetricTypeLabel, "gauge",
+				model.MetricUnitLabel, "requests_per_second",
+				"job", "api",
+			),
+			"job:http_requests:unannotated_rate5m": labels.FromStrings(
+				model.MetricNameLabel, "job:http_requests:unannotated_rate5m",
+				model.MetricTypeLabel, "gauge",
+				"job", "api",
+			),
+			"cluster:http_requests_total": labels.FromStrings(
+				model.MetricNameLabel, "cluster:http_requests_total",
+				model.MetricTypeLabel, "counter",
+				model.MetricUnitLabel, "requests",
+				"cluster", "prod",
+				"job", "api",
+			),
+			"prod:http_request_duration_seconds_bucket": labels.FromStrings(
+				model.MetricNameLabel, "prod:http_request_duration_seconds_bucket",
+				model.MetricTypeLabel, "histogram",
+				model.MetricUnitLabel, "seconds",
+				"job", "api",
+				"le", "+Inf",
+			),
+			"job:latency_seconds:sum": labels.FromStrings(
+				model.MetricNameLabel, "job:latency_seconds:sum",
+				model.MetricTypeLabel, "histogram",
+				"job", "api",
+			),
+			"job:latency_seconds:rate5m": labels.FromStrings(
+				model.MetricNameLabel, "job:latency_seconds:rate5m",
+				model.MetricTypeLabel, "gaugehistogram",
+				"job", "api",
+			),
+			alertMetricName: labels.FromStrings(
+				model.MetricNameLabel, alertMetricName,
+				labels.AlertName, "HighRequests",
+				alertStateLabel, "firing",
+				"job", "api",
+			),
+			alertForStateMetricName: labels.FromStrings(
+				model.MetricNameLabel, alertForStateMetricName,
+				labels.AlertName, "HighRequests",
+				"job", "api",
+			),
+		}
+		for metricName, wantLbls := range wantLabelsByMetric {
+			ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName))
+			require.True(t, ss.Next(), "expected series for %s", metricName)
+			prom_testutil.RequireEqual(t, wantLbls, ss.At().Labels())
+			require.False(t, ss.Next())
+			require.NoError(t, ss.Err())
+		}
+		require.NoError(t, q.Close())
+
+		walDir := filepath.Join(appendStore.Dir(), "wal")
+		require.NoError(t, appendStore.DB.Close())
+		got := readWALMetadataByMetricName(t, walDir)
+		require.Equal(t, map[string]metadata.Metadata{
+			"job:http_requests:rate5m": {
+				Type: model.MetricTypeGauge,
+				Unit: "requests_per_second",
+				Help: "Per-job HTTP request rate.",
+			},
+			"job:http_requests:unannotated_rate5m": {
+				Type: model.MetricTypeGauge,
+			},
+			"cluster:http_requests_total": {
+				Type: model.MetricTypeCounter,
+				Unit: "requests",
+			},
+			"prod:http_request_duration_seconds_bucket": {
+				Type: model.MetricTypeHistogram,
+				Unit: "seconds",
+			},
+			"job:latency_seconds:sum": {
+				Type: model.MetricTypeHistogram,
+			},
+			"job:latency_seconds:rate5m": {
+				Type: model.MetricTypeGaugeHistogram,
+			},
+		}, got)
+	})
+
+	t.Run("storage=agent_and_staleness", func(t *testing.T) {
+		agentDir := t.TempDir()
+		agentOpts := agent.DefaultOptions()
+		agentOpts.EnableMetadataWALRecords = true
+		agentDB, err := agent.Open(promslog.NewNopLogger(), nil, nil, agentDir, agentOpts)
+		require.NoError(t, err)
+		recApp := teststorage.NewAppendable().Then(agentDB)
+
+		var returnEmpty atomic.Bool
+		baseQF := EngineQueryFunc(engine, queryStore)
+		mgr := NewManager(&ManagerOptions{
+			Context:      t.Context(),
+			AppendableV2: recApp,
+			Queryable:    queryStore,
+			QueryFunc: func(ctx context.Context, q string, ts time.Time) (promql.Vector, error) {
+				if returnEmpty.Load() {
+					return nil, nil
+				}
+				return baseQF(ctx, q, ts)
+			},
+			NotifyFunc:            func(context.Context, string, ...*Alert) {},
+			Logger:                promslog.NewNopLogger(),
+			AppendMetadata:        true,
+			AutoRecordingMetadata: true,
+		})
+		mgr.restored = true
+
+		groups, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, ruleFile)
+		require.Empty(t, errs)
+		for _, g := range groups {
+			g.Eval(t.Context(), evalTime)
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
+			// Trigger staleness markers on the next evaluation and verify every stale append preserves metadata.
+			recApp.ResultReset()
+			returnEmpty.Store(true)
+			g.Eval(t.Context(), evalTime.Add(time.Minute))
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
+		}
+
+		staleSamples := recApp.ResultSamples()
+		require.NotEmpty(t, staleSamples)
+		gotStaleMeta := make(map[string]metadata.Metadata, len(staleSamples))
+		for _, s := range staleSamples {
+			require.True(t, s.IsStale())
+			if !s.M.IsEmpty() {
+				gotStaleMeta[s.L.Get(model.MetricNameLabel)] = s.M
+			}
+		}
+		require.Equal(t, wantMetadata, gotStaleMeta)
+
+		require.NoError(t, agentDB.Close())
+		got := readWALMetadataByMetricName(t, filepath.Join(agentDir, "wal"))
+		require.Equal(t, wantMetadata, got)
+	})
+
+	t.Run("reload_detects_metadata_changes", func(t *testing.T) {
+		updatedYAML := `
+groups:
+- name: metadata_rules
+  rules:
+  - record: job:http_requests:rate5m
+    expr: sum by (job) (rate(http_requests_total[5m]))
+    metadata:
+      help: Updated help text.
+      unit: requests_per_second
+  - record: cluster:http_requests_total
+    expr: label_replace(http_requests_total, "cluster", "prod", "job", ".*")
+  - record: job:latency_seconds:sum
+    expr: sum by (job) (latency_seconds)
+  - record: job:latency_seconds:rate5m
+    expr: rate(latency_seconds[5m])
+  - alert: HighRequests
+    expr: http_requests_total > 0
+`
+		updatedFile := filepath.Join(t.TempDir(), "rules.yaml")
+		require.NoError(t, os.WriteFile(updatedFile, []byte(ruleYAML), 0o600))
+
+		mgr := NewManager(&ManagerOptions{
+			Context: t.Context(),
+			Logger:  promslog.NewNopLogger(),
+		})
+		g1, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, updatedFile)
+		require.Empty(t, errs)
+
+		require.NoError(t, os.WriteFile(updatedFile, []byte(updatedYAML), 0o600))
+		g2, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, updatedFile)
+		require.Empty(t, errs)
+
+		key := GroupKey(updatedFile, "metadata_rules")
+		require.False(t, g1[key].Equals(g2[key]), "Group.Equals must detect YAML metadata updates")
+	})
+}
+
+func TestAlertingRuleSchemaLabelsAndRestoreForState(t *testing.T) {
+	baseTime := time.Unix(1_700_000_000, 0).UTC()
+	engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples:              1000,
+		Timeout:                 10 * time.Second,
+		EnableTypeAndUnitLabels: true,
+	})
+	expr, err := testParser.ParseExpr("http_requests_total > 0")
+	require.NoError(t, err)
+
+	seedInputCounter := func(t *testing.T, st *teststorage.TestStorage) {
+		t.Helper()
+		app := st.AppenderV2(t.Context())
+		for step := range 5 {
+			tsMs := timestamp.FromTime(baseTime.Add(time.Duration(step) * time.Minute))
+			_, err := app.Append(
+				0,
+				labels.FromStrings(
+					model.MetricNameLabel, "http_requests_total",
+					model.MetricTypeLabel, "counter",
+					model.MetricUnitLabel, "requests",
+					"job", "api",
+				),
+				0,
+				tsMs,
+				float64((step+1)*10),
+				nil,
+				nil,
+				storage.AOptions{},
+			)
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+
+	t.Run("strips_schema_labels_from_alerts_and_restores_across_schema_labels", func(t *testing.T) {
+		st := teststorage.New(t)
+		seedInputCounter(t, st)
+
+		// Seed a pre-fix ALERTS_FOR_STATE series carrying leaked __type__ and __unit__ labels at t=0.
+		preFixApp := st.AppenderV2(t.Context())
+		_, err := preFixApp.Append(
+			0,
+			labels.FromStrings(
+				model.MetricNameLabel, alertForStateMetricName,
+				model.MetricTypeLabel, "counter",
+				model.MetricUnitLabel, "requests",
+				labels.AlertName, "HighRequests",
+				"job", "api",
+				"severity", "critical",
+			),
+			0,
+			timestamp.FromTime(baseTime),
+			float64(baseTime.Unix()),
+			nil,
+			nil,
+			storage.AOptions{},
+		)
+		require.NoError(t, err)
+		require.NoError(t, preFixApp.Commit())
+
+		opts := &ManagerOptions{
+			Context:                 t.Context(),
+			AppendableV2:            st,
+			Queryable:               st,
+			QueryFunc:               EngineQueryFunc(engine, st),
+			NotifyFunc:              func(context.Context, string, ...*Alert) {},
+			Logger:                  promslog.NewNopLogger(),
+			EnableTypeAndUnitLabels: true,
+			OutageTolerance:         30 * time.Minute,
+			ForGracePeriod:          10 * time.Minute,
+		}
+		ruleLabels := labels.FromStrings(
+			"severity", "critical",
+			model.MetricTypeLabel, "counter",
+			model.MetricUnitLabel, "bytes",
+		)
+
+		restoredRule := NewAlertingRule(
+			"HighRequests",
+			expr,
+			15*time.Minute,
+			0,
+			ruleLabels,
+			labels.FromStrings("summary", "{{ $labels.__name__ }} {{ $labels.__type__ }} {{ $labels.__unit__ }}"),
+			labels.EmptyLabels(),
+			"",
+			false,
+			promslog.NewNopLogger(),
+		)
+		restoredGroup := NewGroup(GroupOptions{
+			Name:          "alert_schema",
+			Interval:      time.Minute,
+			Rules:         []Rule{restoredRule},
+			ShouldRestore: true,
+			Opts:          opts,
+		})
+
+		restoreTime := baseTime.Add(2 * time.Minute)
+		restoredGroup.Eval(t.Context(), restoreTime.Add(-time.Minute))
+		restoredGroup.Eval(t.Context(), restoreTime)
+		restoredGroup.RestoreForState(restoreTime)
+		require.True(t, restoredRule.Restored())
+
+		alerts := restoredRule.ActiveAlerts()
+		require.Len(t, alerts, 1)
+		prom_testutil.RequireEqual(
+			t,
+			labels.FromStrings(labels.AlertName, "HighRequests", "job", "api", "severity", "critical"),
+			alerts[0].Labels,
+		)
+		// Alert templates still see the input series's schema labels before stripping.
+		prom_testutil.RequireEqual(
+			t,
+			labels.FromStrings("summary", "http_requests_total counter requests"),
+			alerts[0].Annotations,
+		)
+		// Restored ActiveAt shifts by downDuration (restoreTime - baseTime = 2m) from baseTime.
+		require.Equal(t, baseTime.Add(2*time.Minute), alerts[0].ActiveAt)
+
+		// Subsequent evaluation writes clean ALERTS and ALERTS_FOR_STATE series without __type__ or __unit__.
+		evalTime := restoreTime.Add(time.Minute)
+		restoredGroup.Eval(t.Context(), evalTime)
+
+		q, err := st.Querier(timestamp.FromTime(evalTime), timestamp.FromTime(evalTime))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, q.Close()) }()
+
+		for _, metricName := range []string{alertMetricName, alertForStateMetricName} {
+			ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName))
+			require.True(t, ss.Next())
+			require.Empty(t, ss.At().Labels().Get(model.MetricTypeLabel))
+			require.Empty(t, ss.At().Labels().Get(model.MetricUnitLabel))
+			require.False(t, ss.Next())
+			require.NoError(t, ss.Err())
+		}
+	})
+
+	t.Run("prefers_newest_for_state_sample_when_colliding_schema_series_exist", func(t *testing.T) {
+		type seededSeries struct {
+			lbls labels.Labels
+			ts   time.Time
+			val  float64
+		}
+		stale := math.Float64frombits(value.StaleNaN)
+		restoredActiveAt := baseTime.Add(-20 * time.Minute)
+		activeVal := float64(restoredActiveAt.Unix())
+		restoreTime := baseTime.Add(2 * time.Minute)
+
+		untypedLbls := labels.FromStrings(
+			model.MetricNameLabel, alertForStateMetricName,
+			labels.AlertName, "HighRequests",
+			"job", "api",
+		)
+		typedGaugeLbls := labels.FromStrings(
+			model.MetricNameLabel, alertForStateMetricName,
+			model.MetricTypeLabel, "gauge",
+			labels.AlertName, "HighRequests",
+			"job", "api",
+		)
+
+		// QueryForStateSeries uses sortSeries=false, so teststorage returns series in
+		// append order. Append the winning/older series in orders that would fail under
+		// a naive last-series-wins overwrite or missing same-timestamp tie-breaker.
+		for _, tc := range []struct {
+			name         string
+			series       []seededSeries
+			wantActiveAt time.Time
+		}{
+			{
+				name: "newer_stale_first_beats_older_active",
+				series: []seededSeries{
+					{lbls: typedGaugeLbls, ts: baseTime.Add(time.Minute), val: stale},
+					{lbls: untypedLbls, ts: baseTime, val: activeVal},
+				},
+				wantActiveAt: restoreTime,
+			},
+			{
+				name: "newer_active_first_beats_older_stale",
+				series: []seededSeries{
+					{lbls: typedGaugeLbls, ts: baseTime.Add(time.Minute), val: activeVal},
+					{lbls: untypedLbls, ts: baseTime, val: stale},
+				},
+				wantActiveAt: restoredActiveAt,
+			},
+			{
+				name: "same_timestamp_stale_first_loses_to_active",
+				series: []seededSeries{
+					{lbls: typedGaugeLbls, ts: baseTime.Add(time.Minute), val: stale},
+					{lbls: untypedLbls, ts: baseTime.Add(time.Minute), val: activeVal},
+				},
+				wantActiveAt: restoredActiveAt,
+			},
+			{
+				name: "same_timestamp_active_first_beats_stale",
+				series: []seededSeries{
+					{lbls: untypedLbls, ts: baseTime.Add(time.Minute), val: activeVal},
+					{lbls: typedGaugeLbls, ts: baseTime.Add(time.Minute), val: stale},
+				},
+				wantActiveAt: restoredActiveAt,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st := teststorage.New(t)
+				seedInputCounter(t, st)
+
+				seedApp := st.AppenderV2(t.Context())
+				for _, s := range tc.series {
+					_, err := seedApp.Append(0, s.lbls, 0, timestamp.FromTime(s.ts), s.val, nil, nil, storage.AOptions{})
+					require.NoError(t, err)
+				}
+				require.NoError(t, seedApp.Commit())
+
+				opts := &ManagerOptions{
+					Context:                 t.Context(),
+					AppendableV2:            st,
+					Queryable:               st,
+					QueryFunc:               EngineQueryFunc(engine, st),
+					NotifyFunc:              func(context.Context, string, ...*Alert) {},
+					Logger:                  promslog.NewNopLogger(),
+					EnableTypeAndUnitLabels: true,
+					OutageTolerance:         30 * time.Minute,
+					ForGracePeriod:          10 * time.Minute,
+				}
+
+				restoredRule := NewAlertingRule(
+					"HighRequests",
+					expr,
+					15*time.Minute,
+					0,
+					labels.EmptyLabels(),
+					labels.EmptyLabels(),
+					labels.EmptyLabels(),
+					"",
+					false,
+					promslog.NewNopLogger(),
+				)
+				restoredGroup := NewGroup(GroupOptions{
+					Name:          "alert_schema",
+					Interval:      time.Minute,
+					Rules:         []Rule{restoredRule},
+					ShouldRestore: true,
+					Opts:          opts,
+				})
+
+				restoredGroup.Eval(t.Context(), restoreTime)
+				restoredGroup.RestoreForState(restoreTime)
+				require.True(t, restoredRule.Restored())
+
+				alerts := restoredRule.ActiveAlerts()
+				require.Len(t, alerts, 1)
+				require.Equal(t, tc.wantActiveAt, alerts[0].ActiveAt)
+			})
+		}
+	})
+
+	t.Run("skips_restore_on_series_set_iteration_error", func(t *testing.T) {
+		st := teststorage.New(t)
+		seedInputCounter(t, st)
+
+		restoreTime := baseTime.Add(2 * time.Minute)
+		seedApp := st.AppenderV2(t.Context())
+		_, err := seedApp.Append(
+			0,
+			labels.FromStrings(
+				model.MetricNameLabel, alertForStateMetricName,
+				labels.AlertName, "HighRequests",
+				"job", "api",
+			),
+			0,
+			timestamp.FromTime(baseTime),
+			float64(baseTime.Add(-20*time.Minute).Unix()),
+			nil,
+			nil,
+			storage.AOptions{},
+		)
+		require.NoError(t, err)
+		require.NoError(t, seedApp.Commit())
+
+		// Wrap the Queryable so Select returns a SeriesSet with Err()==nil initially,
+		// yields the older active series, and then fails during iteration before a
+		// newer series could be read.
+		errQueryable := storage.QueryableFunc(func(mint, maxt int64) (storage.Querier, error) {
+			q, err := st.Querier(mint, maxt)
+			if err != nil {
+				return nil, err
+			}
+			t.Cleanup(func() { require.NoError(t, q.Close()) })
+			return &storage.MockQuerier{
+				SelectMockFunction: func(sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+					return &errAfterFirstSeriesSet{
+						SeriesSet: q.Select(t.Context(), sortSeries, hints, matchers...),
+						err:       errors.New("series set iteration failed"),
+					}
+				},
+			}, nil
+		})
+
+		restoredRule := NewAlertingRule(
+			"HighRequests",
+			expr,
+			15*time.Minute,
+			0,
+			labels.EmptyLabels(),
+			labels.EmptyLabels(),
+			labels.EmptyLabels(),
+			"",
+			false,
+			promslog.NewNopLogger(),
+		)
+		restoredGroup := NewGroup(GroupOptions{
+			Name:          "alert_schema",
+			Interval:      time.Minute,
+			Rules:         []Rule{restoredRule},
+			ShouldRestore: true,
+			Opts: &ManagerOptions{
+				Context:                 t.Context(),
+				AppendableV2:            st,
+				Queryable:               errQueryable,
+				QueryFunc:               EngineQueryFunc(engine, st),
+				NotifyFunc:              func(context.Context, string, ...*Alert) {},
+				Logger:                  promslog.NewNopLogger(),
+				EnableTypeAndUnitLabels: true,
+				OutageTolerance:         30 * time.Minute,
+				ForGracePeriod:          10 * time.Minute,
+			},
+		})
+
+		restoredGroup.Eval(t.Context(), restoreTime)
+		restoredGroup.RestoreForState(restoreTime)
+		require.True(t, restoredRule.Restored())
+
+		// Restore must be skipped on iteration error rather than applying partial state.
+		alerts := restoredRule.ActiveAlerts()
+		require.Len(t, alerts, 1)
+		require.Equal(t, restoreTime, alerts[0].ActiveAt)
+	})
+}
+
+type errAfterFirstSeriesSet struct {
+	storage.SeriesSet
+	yielded bool
+	failed  bool
+	err     error
+}
+
+func (s *errAfterFirstSeriesSet) Next() bool {
+	if s.yielded {
+		s.failed = true
+		return false
+	}
+	if s.SeriesSet.Next() {
+		s.yielded = true
+		return true
+	}
+	return false
+}
+
+func (s *errAfterFirstSeriesSet) Err() error {
+	if s.failed {
+		return s.err
+	}
+	return s.SeriesSet.Err()
 }

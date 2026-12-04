@@ -45,13 +45,18 @@ export type VectorMatchError =
   | MultipleMatchesOnBothSidesError
   | MultipleMatchesOnOneSideError;
 
+export type MaybeFilledInstantSample = InstantSample & {
+  // If the sample was filled in via a fill(...) modifier, this is true.
+  filled?: boolean;
+};
+
 // A single match group as produced by a vector-to-vector binary operation, with all of its
 // left-hand side and right-hand side series, as well as a result and error, if applicable.
 export type BinOpMatchGroup = {
   groupLabels: Metric;
-  rhs: InstantSample[];
+  rhs: MaybeFilledInstantSample[];
   rhsCount: number; // Number of samples before applying limits.
-  lhs: InstantSample[];
+  lhs: MaybeFilledInstantSample[];
   lhsCount: number; // Number of samples before applying limits.
   result: {
     sample: InstantSample;
@@ -176,6 +181,33 @@ export const vectorElemBinop = (
       return { value: lhs, keep: lhs <= rhs };
     case binaryOperatorType.atan2:
       return { value: Math.atan2(lhs, rhs), keep: true };
+    case binaryOperatorType.bitand:
+    case binaryOperatorType.bitor:
+    case binaryOperatorType.bitxor: {
+      if (
+        !Number.isSafeInteger(lhs) ||
+        !Number.isSafeInteger(rhs) ||
+        lhs < 0 ||
+        rhs < 0
+      ) {
+        return { value: NaN, keep: true };
+      }
+      // BigInt avoids the 32-bit truncation of JavaScript number bitwise operators.
+      const l = BigInt(lhs);
+      const r = BigInt(rhs);
+      let value: bigint;
+      switch (op) {
+        case binaryOperatorType.bitand:
+          value = l & r;
+          break;
+        case binaryOperatorType.bitor:
+          value = l | r;
+          break;
+        default:
+          value = l ^ r;
+      }
+      return { value: Number(value), keep: true };
+    }
     default:
       throw new Error("invalid binop");
   }
@@ -191,6 +223,9 @@ const shouldDropMetricName = (op: binaryOperatorType): boolean =>
     binaryOperatorType.pow,
     binaryOperatorType.mod,
     binaryOperatorType.atan2,
+    binaryOperatorType.bitand,
+    binaryOperatorType.bitor,
+    binaryOperatorType.bitxor,
   ].includes(op);
 
 // Compute the time series labels for the result metric.
@@ -336,6 +371,26 @@ export const computeVectorVectorBinOp = (
       groups[sig].lhs.push(ls);
     }
     groups[sig].lhsCount++;
+  });
+
+  // Check for any LHS / RHS with no series and fill in default values, if specified.
+  Object.values(groups).forEach((mg) => {
+    if (mg.lhs.length === 0 && matching.fillValues.lhs !== null) {
+      mg.lhs.push({
+        metric: mg.groupLabels,
+        value: [0, formatPrometheusFloat(matching.fillValues.lhs as number)],
+        filled: true,
+      });
+      mg.lhsCount = 1;
+    }
+    if (mg.rhs.length === 0 && matching.fillValues.rhs !== null) {
+      mg.rhs.push({
+        metric: mg.groupLabels,
+        value: [0, formatPrometheusFloat(matching.fillValues.rhs as number)],
+        filled: true,
+      });
+      mg.rhsCount = 1;
+    }
   });
 
   // Annotate the match groups with errors (if any) and populate the results.

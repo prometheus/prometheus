@@ -1,4 +1,4 @@
-// Copyright 2015 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -32,7 +32,6 @@ import (
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/promql"
-	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -64,7 +63,7 @@ func (h *Handler) federation(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	matcherSets, err := parser.ParseMetricSelectors(req.Form["match[]"])
+	matcherSets, err := h.options.Parser.ParseMetricSelectors(req.Form["match[]"])
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -73,7 +72,7 @@ func (h *Handler) federation(w http.ResponseWriter, req *http.Request) {
 	var (
 		mint   = timestamp.FromTime(h.now().Time().Add(-h.lookbackDelta))
 		maxt   = timestamp.FromTime(h.now().Time())
-		format = expfmt.Negotiate(req.Header)
+		format = expfmt.NegotiateAccept(req.Header, expfmt.NewFormat(expfmt.TypeProtoDelim), expfmt.NewFormat(expfmt.TypeProtoText), expfmt.NewFormat(expfmt.TypeProtoCompact), expfmt.NewFormat(expfmt.TypeTextPlain))
 		enc    = expfmt.NewEncoder(w, format)
 	)
 	w.Header().Set("Content-Type", string(format))
@@ -133,9 +132,11 @@ Loop:
 			case chunkenc.ValFloat:
 				f = sample.F()
 			case chunkenc.ValHistogram:
+				// ToFloat(nil) returns an independent copy of the buffered histogram.
 				fh = sample.H().ToFloat(nil)
 			case chunkenc.ValFloatHistogram:
-				fh = sample.FH()
+				// The buffer is reset and reused for every series, so retain a copy.
+				fh = sample.FH().Copy()
 			default:
 				continue Loop
 			}
@@ -368,6 +369,23 @@ func makeClassicHistogram(h *histogram.FloatHistogram) *dto.Histogram {
 			UpperBound:           proto.Float64(le),
 			CumulativeCountFloat: proto.Float64(cumulativeCount),
 		}
+	}
+	// Add the overflow bucket beyond the last custom value, if any.
+	for bucketAvailable && int(bucketIter.At().Index) < len(h.CustomValues) {
+		bucketAvailable = bucketIter.Next()
+	}
+	if bucketAvailable {
+		cumulativeCount += bucketIter.At().Count
+	}
+	// The count of a float histogram resulting from PromQL operations (e.g.
+	// sum(rate(...))) is calculated independently from its buckets, so
+	// floating point errors can make it marginally smaller than the sum of
+	// the buckets. As the +Inf bucket is implied by the count, the resulting
+	// classic histogram would not be cumulative, and converting it back into
+	// an NHCB would yield a negative +Inf bucket. Use the sum of the buckets
+	// as the count in that case.
+	if cumulativeCount > h.Count {
+		result.SampleCountFloat = proto.Float64(cumulativeCount)
 	}
 	// Note that we do not add the +Inf bucket explicitly. In the protobuf
 	// exposition format, it is optional. For other exposition formats, the

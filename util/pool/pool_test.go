@@ -1,4 +1,4 @@
-// Copyright 2020 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -47,4 +47,18 @@ func TestPool(t *testing.T) {
 		require.Equal(t, c.expectedCap, cap(ret.([]int)))
 		testPool.Put(ret)
 	}
+}
+
+func TestPoolRejectsFactorAtOrBelowOne(t *testing.T) {
+	// A factor of 1 would repeat the same size forever, and anything smaller
+	// would not grow the bucket sizes at all.
+	require.Panics(t, func() { New(1, 10, 1, makeFunc) })
+	require.Panics(t, func() { New(1, 10, 0.5, makeFunc) })
+}
+
+func TestPoolAdvancesWithFractionalFactor(t *testing.T) {
+	// A factor only slightly above 1 rounds back to the same integer, which would
+	// make the loop run forever; the sequence must advance by at least one.
+	p := New(1, 5, 1.01, makeFunc)
+	require.Equal(t, []int{1, 2, 3, 4, 5}, p.sizes)
 }

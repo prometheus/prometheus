@@ -1,4 +1,4 @@
-// Copyright 2017 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -16,16 +16,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +37,8 @@ import (
 	"time"
 
 	"github.com/alecthomas/kingpin/v2"
+	"github.com/grafana/regexp"
+	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
@@ -43,9 +48,63 @@ import (
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/notifier"
+	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/rules"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/storage/remote"
 	"github.com/prometheus/prometheus/util/testutil"
 )
+
+func TestReadyStorageCostSamplingQueryable(t *testing.T) {
+	db := promqltest.LoadedStorage(t, `
+load 10s
+  metric 0+1x100
+  nh {{schema:0 sum:10 count:5 buckets:[1 2 2]}}x100
+`)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	remoteStorage := remote.NewStorage(nil, prometheus.NewRegistry(), nil, t.TempDir(), time.Second, nil, false, false, false)
+	t.Cleanup(func() { require.NoError(t, remoteStorage.Close()) })
+
+	for _, tc := range []struct {
+		name      string
+		db        storage.Storage
+		supported bool
+	}{
+		{name: "not ready"},
+		{name: "unsupported", db: struct{ storage.Storage }{db}},
+		{name: "native", db: db, supported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := &readyStorage{}
+			local.Set(tc.db, 0)
+			fanout := storage.NewFanout(nil, local, remoteStorage)
+			source, supported := fanout.(storage.CostSamplingQueryable).CostSamplingQueryable()
+			require.Equal(t, tc.supported, supported)
+			if !tc.supported {
+				require.Nil(t, source)
+				return
+			}
+			require.NotNil(t, source)
+			for _, expr := range []string{"rate(metric[5m])", "rate(nh[5m])"} {
+				t.Run(expr, func(t *testing.T) {
+					ts := time.Unix(1000, 0)
+					p := parser.NewParser(parser.Options{})
+					// Use a different configured interval so missing density sampling changes the estimate.
+					direct, warnings, err := promql.EstimateCost(t.Context(), db, p, expr, ts, ts, 0, 5*time.Minute, time.Minute, time.Minute)
+					require.NoError(t, err)
+					require.Empty(t, warnings)
+					require.GreaterOrEqual(t, direct.SamplesRead, int64(30))
+					wrapped, warnings, err := promql.EstimateCost(t.Context(), fanout, p, expr, ts, ts, 0, 5*time.Minute, time.Minute, time.Minute)
+					require.NoError(t, err)
+					require.Empty(t, warnings)
+					require.Equal(t, direct, wrapped)
+				})
+			}
+		})
+	}
+}
 
 func init() {
 	// This can be removed when the legacy global mode is fully deprecated.
@@ -117,13 +176,103 @@ func TestComputeExternalURL(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		_, err := computeExternalURL(test.input, "0.0.0.0:9090")
+		_, err := computeExternalURL(test.input, "0.0.0.0:9090", "")
 		if test.valid {
 			require.NoError(t, err)
 		} else {
 			require.Error(t, err, "input=%q", test.input)
 		}
 	}
+}
+
+func TestComputeExternalURLWithWebConfig(t *testing.T) {
+	dir := t.TempDir()
+
+	tlsConfig := filepath.Join(dir, "web-config-tls.yml")
+	require.NoError(t, os.WriteFile(tlsConfig, []byte(`
+tls_server_config:
+  cert_file: server.crt
+  key_file: server.key
+`), 0o644))
+
+	basicAuthOnlyConfig := filepath.Join(dir, "web-config-basic-auth.yml")
+	require.NoError(t, os.WriteFile(basicAuthOnlyConfig, []byte(`
+basic_auth_users:
+  alice: $2y$10$mDwo.lAisC94iLAyP81MCesa29IzH37oigHC/42V2pdJlUprsJPze
+`), 0o644))
+
+	emptyTLSConfig := filepath.Join(dir, "web-config-empty-tls.yml")
+	require.NoError(t, os.WriteFile(emptyTLSConfig, []byte(`
+tls_server_config:
+`), 0o644))
+
+	nonEnablingTLSConfig := filepath.Join(dir, "web-config-non-enabling-tls.yml")
+	require.NoError(t, os.WriteFile(nonEnablingTLSConfig, []byte(`
+tls_server_config:
+  min_version: TLS12
+`), 0o644))
+
+	tests := []struct {
+		name           string
+		webConfigFile  string
+		expectedScheme string
+	}{
+		{
+			name:           "no web config file",
+			webConfigFile:  "",
+			expectedScheme: "http",
+		},
+		{
+			name:           "web config file with tls_server_config",
+			webConfigFile:  tlsConfig,
+			expectedScheme: "https",
+		},
+		{
+			name:           "web config file without tls_server_config",
+			webConfigFile:  basicAuthOnlyConfig,
+			expectedScheme: "http",
+		},
+		{
+			name:           "web config file with empty tls_server_config",
+			webConfigFile:  emptyTLSConfig,
+			expectedScheme: "http",
+		},
+		{
+			name:           "web config file with tls_server_config setting only non-enabling fields",
+			webConfigFile:  nonEnablingTLSConfig,
+			expectedScheme: "http",
+		},
+		{
+			name:           "nonexistent web config file",
+			webConfigFile:  filepath.Join(dir, "does-not-exist.yml"),
+			expectedScheme: "http",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			u, err := computeExternalURL("", "0.0.0.0:9090", test.webConfigFile)
+			require.NoError(t, err)
+			require.Equal(t, test.expectedScheme, u.Scheme)
+		})
+	}
+}
+
+// TestComputeExternalURLExplicitSchemeUnaffectedByWebConfig verifies that an explicitly
+// provided --web.external-url is never overridden by TLS detection: only the inferred
+// default URL (empty input) should have its scheme derived from the web config file.
+func TestComputeExternalURLExplicitSchemeUnaffectedByWebConfig(t *testing.T) {
+	dir := t.TempDir()
+	tlsConfig := filepath.Join(dir, "web-config-tls.yml")
+	require.NoError(t, os.WriteFile(tlsConfig, []byte(`
+tls_server_config:
+  cert_file: server.crt
+  key_file: server.key
+`), 0o644))
+
+	u, err := computeExternalURL("http://alertmanager.company.com", "0.0.0.0:9090", tlsConfig)
+	require.NoError(t, err)
+	require.Equal(t, "http", u.Scheme)
 }
 
 // Let's provide an invalid configuration file and verify the exit status indicates the error.
@@ -144,6 +293,40 @@ func TestFailedStartupExitCode(t *testing.T) {
 	require.ErrorAs(t, err, &exitError)
 	status := exitError.Sys().(syscall.WaitStatus)
 	require.Equal(t, expectedExitStatus, status.ExitStatus())
+}
+
+func TestRetentionPercentageStartsWithMissingStoragePath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	if storagePathFsSize(tmpDir) == 0 {
+		t.Skip("skipping test because filesystem size detection is unavailable.")
+	}
+
+	configFile := filepath.Join(tmpDir, "prometheus.yml")
+	storagePath := filepath.Join(tmpDir, "missing", "data")
+
+	require.NoError(t, os.WriteFile(configFile, []byte(`
+storage:
+  tsdb:
+    retention:
+      percentage: 1.5
+`), 0o777))
+
+	port := testutil.RandomUnprivilegedPort(t)
+	prom := prometheusCommandWithLogging(
+		t,
+		configFile,
+		port,
+		"--storage.tsdb.path="+storagePath,
+	)
+	require.NoError(t, prom.Start())
+
+	waitForPrometheusReady(t, port)
+	require.DirExists(t, storagePath)
 }
 
 type senderFunc func(alerts ...*notifier.Alert)
@@ -353,6 +536,140 @@ func TestMaxBlockChunkSegmentSizeBounds(t *testing.T) {
 	}
 }
 
+func TestChunkEncodingStartupValidation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		config   string
+		features string
+		exitCode int
+	}{
+		{
+			name: "xor2 without any feature flag",
+			config: `
+storage:
+  tsdb:
+    chunk_encoding:
+      floats: xor2`,
+			features: "",
+			exitCode: 0,
+		},
+		{
+			name: "xor2 with st-storage feature",
+			config: `
+storage:
+  tsdb:
+    chunk_encoding:
+      floats: xor2`,
+			features: "st-storage",
+			exitCode: 0,
+		},
+		{
+			name: "xor with st-storage feature",
+			config: `
+storage:
+  tsdb:
+    chunk_encoding:
+      floats: xor`,
+			features: "st-storage",
+			exitCode: 1,
+		},
+		{
+			name: "xor2-encoding flag with explicit xor in config",
+			config: `
+storage:
+  tsdb:
+    chunk_encoding:
+      floats: xor`,
+			features: "xor2-encoding",
+			exitCode: 0,
+		},
+		{
+			name:     "st-storage with the xor2-encoding flag and no config field",
+			config:   "",
+			features: "st-storage,xor2-encoding",
+			exitCode: 0,
+		},
+		{
+			name: "st-storage and xor2-encoding flags with explicit xor in config",
+			config: `
+storage:
+  tsdb:
+    chunk_encoding:
+      floats: xor`,
+			features: "st-storage,xor2-encoding",
+			exitCode: 1,
+		},
+		{
+			name:     "st-storage implies ST-capable encodings",
+			config:   "",
+			features: "st-storage",
+			exitCode: 0,
+		},
+		{
+			name: "xor without st-storage feature",
+			config: `
+storage:
+  tsdb:
+    chunk_encoding:
+      floats: xor`,
+			features: "",
+			exitCode: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			configFile := filepath.Join(tmpDir, "prometheus.yml")
+			require.NoError(t, os.WriteFile(configFile, []byte(tc.config), 0o777))
+
+			args := []string{"-test.main", "--web.listen-address=0.0.0.0:0", "--config.file=" + configFile, "--storage.tsdb.path=" + filepath.Join(tmpDir, "data")}
+			if tc.features != "" {
+				args = append(args, "--enable-feature="+tc.features)
+			}
+			prom := exec.Command(promPath, args...)
+
+			stderr, err := prom.StderrPipe()
+			require.NoError(t, err)
+
+			var wg sync.WaitGroup
+			wg.Add(1)
+			defer wg.Wait()
+			go func() {
+				defer wg.Done()
+				slurp, _ := io.ReadAll(stderr)
+				t.Log(string(slurp))
+			}()
+
+			require.NoError(t, prom.Start())
+
+			if tc.exitCode == 0 {
+				done := make(chan error, 1)
+				go func() { done <- prom.Wait() }()
+				select {
+				case err := <-done:
+					t.Fatalf("prometheus should be still running: %v", err)
+				case <-time.After(startupTime):
+					prom.Process.Kill()
+					<-done
+				}
+				return
+			}
+
+			err = prom.Wait()
+			require.Error(t, err)
+			var exitError *exec.ExitError
+			require.ErrorAs(t, err, &exitError)
+			status := exitError.Sys().(syscall.WaitStatus)
+			require.Equal(t, tc.exitCode, status.ExitStatus())
+		})
+	}
+}
+
 func TestTimeMetrics(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -374,12 +691,12 @@ func TestTimeMetrics(t *testing.T) {
 		"prometheus_tsdb_head_max_time_seconds",
 	))
 
-	app := db.Appender(context.Background())
-	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 1000, 1)
+	app := db.AppenderV2(context.Background())
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 1000, 1, nil, nil, storage.AOptions{})
 	require.NoError(t, err)
-	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 2000, 1)
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 2000, 1, nil, nil, storage.AOptions{})
 	require.NoError(t, err)
-	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 3000, 1)
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, 3000, 1, nil, nil, storage.AOptions{})
 	require.NoError(t, err)
 	require.NoError(t, app.Commit())
 
@@ -395,6 +712,7 @@ func TestTimeMetrics(t *testing.T) {
 }
 
 func getCurrentGaugeValuesFor(t *testing.T, reg prometheus.Gatherer, metricNames ...string) map[string]float64 {
+	t.Helper()
 	f, err := reg.Gather()
 	require.NoError(t, err)
 
@@ -426,7 +744,7 @@ func TestAgentSuccessfulStartup(t *testing.T) {
 	go func() { done <- prom.Wait() }()
 	select {
 	case err := <-done:
-		t.Logf("prometheus agent should be still running: %v", err)
+		t.Logf("prometheus agent exited early: %v", err)
 		actualExitStatus = prom.ProcessState.ExitCode()
 	case <-time.After(startupTime):
 		prom.Process.Kill()
@@ -546,8 +864,7 @@ func TestModeSpecificFlags(t *testing.T) {
 
 			err = prom.Wait()
 			require.Error(t, err)
-			var exitError *exec.ExitError
-			if errors.As(err, &exitError) {
+			if exitError, ok := errors.AsType[*exec.ExitError](err); ok {
 				status := exitError.Sys().(syscall.WaitStatus)
 				require.Equal(t, tc.exitStatus, status.ExitStatus())
 			} else {
@@ -558,9 +875,6 @@ func TestModeSpecificFlags(t *testing.T) {
 }
 
 func TestDocumentation(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.SkipNow()
-	}
 	t.Parallel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -571,31 +885,31 @@ func TestDocumentation(t *testing.T) {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 
-	if err := cmd.Run(); err != nil {
-		var exitError *exec.ExitError
-		if errors.As(err, &exitError) && exitError.ExitCode() != 0 {
-			fmt.Println("Command failed with non-zero exit code")
-		}
+	require.NoError(t, cmd.Run(), "failed to generate CLI documentation via --write-documentation")
+
+	appTitle := strings.TrimSuffix(filepath.Base(promPath), ".test")
+	if runtime.GOOS == "windows" {
+		appTitle = strings.TrimSuffix(appTitle, ".test.exe")
 	}
 
-	generatedContent := strings.ReplaceAll(stdout.String(), filepath.Base(promPath), strings.TrimSuffix(filepath.Base(promPath), ".test"))
+	generatedContent := strings.ReplaceAll(stdout.String(), filepath.Base(promPath), appTitle)
 
 	expectedContent, err := os.ReadFile(filepath.Join("..", "..", "docs", "command-line", "prometheus.md"))
 	require.NoError(t, err)
 
-	require.Equal(t, string(expectedContent), generatedContent, "Generated content does not match documentation. Hint: run `make cli-documentation`.")
+	require.Equal(t, strings.ReplaceAll(string(expectedContent), "\r\n", "\n"), generatedContent, "Generated content does not match documentation. Hint: run `make cli-documentation`.")
 }
 
 func TestRwProtoMsgFlagParser(t *testing.T) {
 	t.Parallel()
 
-	defaultOpts := config.RemoteWriteProtoMsgs{
-		config.RemoteWriteProtoMsgV1, config.RemoteWriteProtoMsgV2,
+	defaultOpts := remoteapi.MessageTypes{
+		remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType,
 	}
 
 	for _, tcase := range []struct {
 		args        []string
-		expected    []config.RemoteWriteProtoMsg
+		expected    remoteapi.MessageTypes
 		expectedErr error
 	}{
 		{
@@ -604,38 +918,38 @@ func TestRwProtoMsgFlagParser(t *testing.T) {
 		},
 		{
 			args:        []string{"--test-proto-msgs", "test"},
-			expectedErr: errors.New("unknown remote write protobuf message test, supported: prometheus.WriteRequest, io.prometheus.write.v2.Request"),
+			expectedErr: errors.New("unknown type for remote write protobuf message test, supported: prometheus.WriteRequest, io.prometheus.write.v2.Request"),
 		},
 		{
 			args:     []string{"--test-proto-msgs", "io.prometheus.write.v2.Request"},
-			expected: config.RemoteWriteProtoMsgs{config.RemoteWriteProtoMsgV2},
+			expected: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
 		},
 		{
 			args: []string{
 				"--test-proto-msgs", "io.prometheus.write.v2.Request",
 				"--test-proto-msgs", "io.prometheus.write.v2.Request",
 			},
-			expectedErr: errors.New("duplicated io.prometheus.write.v2.Request flag value, got [io.prometheus.write.v2.Request] already"),
-		},
-		{
-			args: []string{
-				"--test-proto-msgs", "io.prometheus.write.v2.Request",
-				"--test-proto-msgs", "prometheus.WriteRequest",
-			},
-			expected: config.RemoteWriteProtoMsgs{config.RemoteWriteProtoMsgV2, config.RemoteWriteProtoMsgV1},
+			expectedErr: errors.New("duplicated io.prometheus.write.v2.Request flag value, got io.prometheus.write.v2.Request already"),
 		},
 		{
 			args: []string{
 				"--test-proto-msgs", "io.prometheus.write.v2.Request",
 				"--test-proto-msgs", "prometheus.WriteRequest",
+			},
+			expected: remoteapi.MessageTypes{remoteapi.WriteV2MessageType, remoteapi.WriteV1MessageType},
+		},
+		{
+			args: []string{
+				"--test-proto-msgs", "io.prometheus.write.v2.Request",
+				"--test-proto-msgs", "prometheus.WriteRequest",
 				"--test-proto-msgs", "io.prometheus.write.v2.Request",
 			},
-			expectedErr: errors.New("duplicated io.prometheus.write.v2.Request flag value, got [io.prometheus.write.v2.Request prometheus.WriteRequest] already"),
+			expectedErr: errors.New("duplicated io.prometheus.write.v2.Request flag value, got io.prometheus.write.v2.Request, prometheus.WriteRequest already"),
 		},
 	} {
 		t.Run(strings.Join(tcase.args, ","), func(t *testing.T) {
 			a := kingpin.New("test", "")
-			var opt []config.RemoteWriteProtoMsg
+			var opt remoteapi.MessageTypes
 			a.Flag("test-proto-msgs", "").Default(defaultOpts.Strings()...).SetValue(rwProtoMsgFlagValue(&opt))
 
 			_, err := a.Parse(tcase.args)
@@ -660,7 +974,7 @@ func reloadPrometheusConfig(t *testing.T, reloadURL string) {
 	require.Equal(t, http.StatusOK, r.StatusCode, "Unexpected status code when reloading Prometheus")
 }
 
-func getMetricValue(t *testing.T, body io.Reader, metricType model.MetricType, metricName string) (float64, error) {
+func getMetricValue(t testing.TB, body io.Reader, metricType model.MetricType, metricName string) (float64, error) {
 	t.Helper()
 
 	p := expfmt.NewTextParser(model.UTF8Validation)
@@ -753,7 +1067,7 @@ global:
 			configFile := filepath.Join(tmpDir, "prometheus.yml")
 
 			port := testutil.RandomUnprivilegedPort(t)
-			os.WriteFile(configFile, []byte(tc.config), 0o777)
+			require.NoError(t, os.WriteFile(configFile, []byte(tc.config), 0o777))
 			prom := prometheusCommandWithLogging(
 				t,
 				configFile,
@@ -761,26 +1075,24 @@ global:
 				fmt.Sprintf("--storage.tsdb.path=%s", tmpDir),
 				"--web.enable-lifecycle",
 			)
-			// Inject GOGC when set.
-			prom.Env = os.Environ()
+			// Inject GOGC when set, and drop any inherited one otherwise, so
+			// that the environment the test runs in cannot influence the cases
+			// expecting the default or the configured value.
+			prom.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+				return strings.HasPrefix(kv, "GOGC=")
+			})
 			if tc.gogcEnvVar != "" {
 				prom.Env = append(prom.Env, fmt.Sprintf("GOGC=%s", tc.gogcEnvVar))
 			}
 			require.NoError(t, prom.Start())
 
+			// Wait for the initial configuration to be applied: /metrics is
+			// already served before that happens.
+			waitForPrometheusReady(t, port)
+
 			ensureGOGCValue := func(val float64) {
-				var (
-					r   *http.Response
-					err error
-				)
-				// Wait for the /metrics endpoint to be ready.
-				require.Eventually(t, func() bool {
-					r, err = http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", port))
-					if err != nil {
-						return false
-					}
-					return r.StatusCode == http.StatusOK
-				}, 5*time.Second, 50*time.Millisecond)
+				r, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", port))
+				require.NoError(t, err)
 				defer r.Body.Close()
 
 				// Check the final GOGC that's set, consider go_gc_gogc_percent from /metrics as source of truth.
@@ -801,17 +1113,184 @@ global:
 			newConfig := `
 runtime:
   gogc: 99`
-			os.WriteFile(configFile, []byte(newConfig), 0o777)
+			require.NoError(t, os.WriteFile(configFile, []byte(newConfig), 0o777))
 			reloadPrometheusConfig(t, reloadURL)
 			ensureGOGCValue(99.0)
 		})
 	}
 }
 
+// TestQueryCostLimitsConfig verifies that the query cost limits in the
+// configuration file apply to queries only with the query-cost feature
+// enabled, and that a reload updates them.
+func TestQueryCostLimitsConfig(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	type queryResponse struct {
+		ErrorType string `json:"errorType"`
+		Error     string `json:"error"`
+		Data      struct {
+			Result []json.RawMessage `json:"result"`
+		} `json:"data"`
+	}
+
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "feature enabled", enabled: true},
+		{name: "feature disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmpDir := t.TempDir()
+			configFile := filepath.Join(tmpDir, "prometheus.yml")
+			port := testutil.RandomUnprivilegedPort(t)
+			// Prometheus scrapes itself, so the query below soon matches two
+			// series, one more than the configured limit.
+			writeConfig := func(maxSeries int) {
+				cfg := fmt.Sprintf(`
+global:
+  scrape_interval: 100ms
+  query_max_series: %d
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ['127.0.0.1:%d']
+`, maxSeries, port)
+				require.NoError(t, os.WriteFile(configFile, []byte(cfg), 0o644))
+			}
+			writeConfig(1)
+
+			args := []string{
+				fmt.Sprintf("--storage.tsdb.path=%s", tmpDir),
+				"--web.enable-lifecycle",
+				"--scrape.discovery-reload-interval=100ms", // Reduce initial wait time from default of 5 seconds.
+			}
+			if tc.enabled {
+				args = append(args, "--enable-feature=query-cost")
+			}
+			prom := prometheusCommandWithLogging(t, configFile, port, args...)
+			require.NoError(t, prom.Start())
+			waitForPrometheusReady(t, port)
+
+			query := func(extra ...string) (int, queryResponse, error) {
+				params := url.Values{"query": {`{__name__=~"up|scrape_duration_seconds"}`}}
+				for i := 0; i+1 < len(extra); i += 2 {
+					params.Set(extra[i], extra[i+1])
+				}
+				var body queryResponse
+				resp, err := http.PostForm(fmt.Sprintf("http://127.0.0.1:%d/api/v1/query", port), params)
+				if err != nil {
+					return 0, body, err
+				}
+				defer resp.Body.Close()
+				err = json.NewDecoder(resp.Body).Decode(&body)
+				return resp.StatusCode, body, err
+			}
+			// waitForQuery waits until both series have been scraped and the
+			// query gets the expected status.
+			waitForQuery := func(wantStatus int, extra ...string) queryResponse {
+				t.Helper()
+				var last queryResponse
+				require.Eventually(t, func() bool {
+					status, body, err := query(extra...)
+					if err != nil {
+						return false
+					}
+					last = body
+					if status == http.StatusOK {
+						return wantStatus == http.StatusOK && len(body.Data.Result) == 2
+					}
+					return status == wantStatus
+				}, readyTimeout, 100*time.Millisecond)
+				return last
+			}
+
+			if !tc.enabled {
+				waitForQuery(http.StatusOK)
+				return
+			}
+
+			rejected := waitForQuery(http.StatusUnprocessableEntity)
+			require.Equal(t, "cost_limit", rejected.ErrorType)
+			// The samples-read limit also reports cost_limit, so check that the
+			// configured series limit is the one that applied.
+			require.Contains(t, rejected.Error, "too many series")
+			// A request may only lower the configured ceiling.
+			status, body, err := query("max_series", "2")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, status)
+			require.Equal(t, "bad_data", body.ErrorType)
+
+			writeConfig(0)
+			reloadPrometheusConfig(t, fmt.Sprintf("http://127.0.0.1:%d/-/reload", port))
+			waitForQuery(http.StatusOK)
+		})
+	}
+}
+
+func TestReloadConfigLogLevel(t *testing.T) {
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "prometheus.yml")
+	require.NoError(t, os.WriteFile(configFile, []byte(`runtime:
+  log_level: debug
+`), 0o600))
+
+	level := promslog.NewLevel()
+	require.NoError(t, level.Set("info"))
+	var output bytes.Buffer
+	logger := promslog.New(&promslog.Config{Level: level, Writer: &output})
+	interval := &safePromQLNoStepSubqueryInterval{}
+
+	require.NoError(t, reloadConfig(configFile, false, logger, interval, level, func(bool) {}))
+	require.Equal(t, "debug", level.String())
+	output.Reset()
+	logger.Debug("debug message")
+	require.Contains(t, output.String(), "debug message")
+
+	require.NoError(t, os.WriteFile(configFile, []byte(`runtime:
+  log_level: error
+`), 0o600))
+	err := reloadConfig(configFile, false, logger, interval, level, func(bool) {}, reloader{
+		name: "failing",
+		reloader: func(*config.Config) error {
+			return errors.New("failed to apply")
+		},
+	})
+	require.Error(t, err)
+	require.Equal(t, "debug", level.String())
+	output.Reset()
+	logger.Debug("still visible")
+	require.Contains(t, output.String(), "still visible")
+
+	require.NoError(t, reloadConfig(configFile, false, logger, interval, level, func(bool) {}))
+	require.Equal(t, "error", level.String())
+	output.Reset()
+	logger.Warn("hidden warning")
+	require.Empty(t, output.String())
+	logger.Error("visible error")
+	require.Contains(t, output.String(), "visible error")
+
+	require.NoError(t, os.WriteFile(configFile, []byte("{}\n"), 0o600))
+	require.NoError(t, reloadConfig(configFile, false, logger, interval, level, func(bool) {}))
+	require.Equal(t, "info", level.String())
+	output.Reset()
+	logger.Info("visible info")
+	require.Contains(t, output.String(), "visible info")
+}
+
 // TestHeadCompactionWhileScraping verifies that running a head compaction
 // concurrently with a scrape does not trigger the data race described in
 // https://github.com/prometheus/prometheus/issues/16490.
 func TestHeadCompactionWhileScraping(t *testing.T) {
+	if runtime.GOOS == "windows" { // No race detector on Windows.
+		t.SkipNow()
+	}
 	t.Parallel()
 
 	// To increase the chance of reproducing the data race
@@ -834,7 +1313,7 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:%d']
 `, port, port)
-			os.WriteFile(configFile, []byte(config), 0o777)
+			require.NoError(t, os.WriteFile(configFile, []byte(config), 0o777))
 
 			prom := prometheusCommandWithLogging(
 				t,
@@ -842,6 +1321,7 @@ scrape_configs:
 				port,
 				fmt.Sprintf("--storage.tsdb.path=%s", tmpDir),
 				"--storage.tsdb.min-block-duration=100ms",
+				"--scrape.discovery-reload-interval=100ms", // Reduce initial wait time from default of 5 seconds.
 			)
 			require.NoError(t, prom.Start())
 
@@ -879,6 +1359,7 @@ scrape_configs:
 				require.Zero(t, failures)
 				return true
 			}, 15*time.Second, 500*time.Millisecond)
+			prom.Process.Signal(os.Interrupt)
 		})
 	}
 }
@@ -894,8 +1375,10 @@ func TestRemoteWrite_PerQueueMetricsAfterRelabeling(t *testing.T) {
 	port := testutil.RandomUnprivilegedPort(t)
 	targetPort := testutil.RandomUnprivilegedPort(t)
 
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		panic("should never be reached")
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Fail(t, "should never be reached because the remote write relabeling shouldn't yield anything", "header: %v, body: %s", r.Header, body)
 	}))
 	t.Cleanup(server.Close)
 
@@ -925,6 +1408,7 @@ remote_write:
 		configFile,
 		port,
 		fmt.Sprintf("--storage.tsdb.path=%s", tmpDir),
+		"--scrape.discovery-reload-interval=100ms",
 	)
 	require.NoError(t, prom.Start())
 
@@ -964,4 +1448,130 @@ remote_write:
 		require.Zero(t, highestSentTimestamp)
 		return true
 	}, 10*time.Second, 100*time.Millisecond)
+}
+
+// TestRemoteWrite_ReshardingWithoutDeadlock ensures that resharding (scaling up) doesn't block when the shards are full.
+// See: https://github.com/prometheus/prometheus/issues/17384.
+//
+// The following shows key resharding metrics before and after the fix.
+// In v3.7.0, the deadlock prevented the resharding logic from observing the true incoming data rate.
+//
+// | Metric              | v3.7.0        | after the fix       |
+// |---------------------|---------------|---------------------|
+// | dataInRate          | 0.6           | 307.2               |
+// | dataPendingRate     | 0.2           | 306.8               |
+// | dataPending         | 0             | 1228.8              |
+// | desiredShards       | 0.6           | 369.2               |.
+func TestRemoteWrite_ReshardingWithoutDeadlock(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "prometheus.yml")
+
+	port := testutil.RandomUnprivilegedPort(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		time.Sleep(time.Second)
+	}))
+	t.Cleanup(server.Close)
+
+	config := fmt.Sprintf(`
+global:
+  # Using a smaller interval may cause the scrape to time out.
+  scrape_interval: 1s
+scrape_configs:
+  - job_name: 'self'
+    static_configs:
+      - targets: ['localhost:%d']
+
+remote_write:
+  - url: %s
+    queue_config:
+      # Speed up the queue being full.
+      capacity: 1
+      # Helps keep the “time to send one sample” low so it doesn’t influence the resharding logic.
+      max_samples_per_send: 1
+`, port, server.URL)
+	require.NoError(t, os.WriteFile(configFile, []byte(config), 0o777))
+
+	prom := prometheusCommandWithLogging(
+		t,
+		configFile,
+		port,
+		fmt.Sprintf("--storage.tsdb.path=%s", tmpDir),
+	)
+	require.NoError(t, prom.Start())
+
+	const desiredShardsMetric = "prometheus_remote_storage_shards_desired"
+	getMetrics := func() ([]byte, error) {
+		r, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", port))
+		if err != nil {
+			return nil, err
+		}
+		defer r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("unexpected status code: %d", r.StatusCode)
+		}
+
+		metrics, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		return metrics, nil
+	}
+
+	// Ensure the initial desired shards is 1.
+	require.Eventually(t, func() bool {
+		metrics, err := getMetrics()
+		if err != nil {
+			return false
+		}
+		initialDesiredShards, err := getMetricValue(t, bytes.NewReader(metrics), model.MetricTypeGauge, desiredShardsMetric)
+		if err != nil {
+			return false
+		}
+		return initialDesiredShards == 1.0
+	}, 10*time.Second, 100*time.Millisecond)
+
+	// Ensure scaling up is triggered after some time.
+	require.Eventually(t, func() bool {
+		metrics, err := getMetrics()
+		if err != nil {
+			return false
+		}
+		desiredShards, err := getMetricValue(t, bytes.NewReader(metrics), model.MetricTypeGauge, desiredShardsMetric)
+		if err != nil || desiredShards <= 1.0 {
+			return false
+		}
+		return true
+		// 3*shardUpdateDuration to allow for the resharding logic to run.
+	}, 30*time.Second, time.Second)
+}
+
+// TestFeatureFlagsDocumented ensures the --enable-feature help text in main.go
+// and the documented flags in docs/feature_flags.md list the same set of flags.
+func TestFeatureFlagsDocumented(t *testing.T) {
+	h, err := os.ReadFile(filepath.Join("..", "..", "cmd", "prometheus", "main.go"))
+	require.NoError(t, err)
+	m := regexp.MustCompile(`a\.Flag\("enable-feature", "Comma separated feature names to enable. Valid options: (.+?)\.`).FindSubmatch(h)
+	require.NotNil(t, m)
+	var helpFlags []string
+	for f := range strings.SplitSeq(string(m[1]), ",") {
+		helpFlags = append(helpFlags, strings.TrimSpace(f))
+	}
+	require.NotEmpty(t, helpFlags)
+
+	d, err := os.ReadFile(filepath.Join("..", "..", "docs", "feature_flags.md"))
+	if runtime.GOOS == "windows" {
+		d = bytes.ReplaceAll(d, []byte("\r\n"), []byte("\n"))
+	}
+
+	require.NoError(t, err)
+	var docFlags []string
+	for _, dm := range regexp.MustCompile("(?m)^`--enable-feature=(.+)`$").FindAllSubmatch(d, -1) {
+		docFlags = append(docFlags, string(dm[1]))
+	}
+	require.NotEmpty(t, docFlags)
+	require.True(t, slices.IsSorted(helpFlags))
+	require.ElementsMatch(t, helpFlags, docFlags)
 }

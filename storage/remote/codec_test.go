@@ -1,4 +1,4 @@
-// Copyright 2017 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -15,9 +15,13 @@ package remote
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -25,6 +29,8 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -114,15 +120,14 @@ var (
 					HelpRef: 15, // Symbolized writeV2RequestSeries1Metadata.Help.
 					UnitRef: 16, // Symbolized writeV2RequestSeries1Metadata.Unit.
 				},
-				Samples:   []writev2.Sample{{Value: 1, Timestamp: 10}},
+				Samples:   []writev2.Sample{{Value: 1, Timestamp: 10, StartTimestamp: 1}}, // ST needs to be lower than the sample's timestamp.
 				Exemplars: []writev2.Exemplar{{LabelsRefs: []uint32{11, 12}, Value: 1, Timestamp: 10}},
 				Histograms: []writev2.Histogram{
-					writev2.FromIntHistogram(10, &testHistogram),
-					writev2.FromFloatHistogram(20, testHistogram.ToFloat(nil)),
-					writev2.FromIntHistogram(30, &testHistogramCustomBuckets),
-					writev2.FromFloatHistogram(40, testHistogramCustomBuckets.ToFloat(nil)),
+					writev2.FromIntHistogram(1, 10, &testHistogram),
+					writev2.FromFloatHistogram(2, 20, testHistogram.ToFloat(nil)),
+					writev2.FromIntHistogram(11, 30, &testHistogramCustomBuckets),
+					writev2.FromFloatHistogram(21, 40, testHistogramCustomBuckets.ToFloat(nil)),
 				},
-				CreatedTimestamp: 1, // CT needs to be lower than the sample's timestamp.
 			},
 			{
 				LabelsRefs: []uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, // Same series as first.
@@ -135,10 +140,10 @@ var (
 				Samples:   []writev2.Sample{{Value: 2, Timestamp: 20}},
 				Exemplars: []writev2.Exemplar{{LabelsRefs: []uint32{13, 14}, Value: 2, Timestamp: 20}},
 				Histograms: []writev2.Histogram{
-					writev2.FromIntHistogram(50, &testHistogram),
-					writev2.FromFloatHistogram(60, testHistogram.ToFloat(nil)),
-					writev2.FromIntHistogram(70, &testHistogramCustomBuckets),
-					writev2.FromFloatHistogram(80, testHistogramCustomBuckets.ToFloat(nil)),
+					writev2.FromIntHistogram(31, 50, &testHistogram),
+					writev2.FromFloatHistogram(41, 60, testHistogram.ToFloat(nil)),
+					writev2.FromIntHistogram(51, 70, &testHistogramCustomBuckets),
+					writev2.FromFloatHistogram(61, 80, testHistogramCustomBuckets.ToFloat(nil)),
 				},
 			},
 		},
@@ -182,15 +187,14 @@ func TestWriteV2RequestFixture(t *testing.T) {
 					HelpRef: st.Symbolize(writeV2RequestSeries1Metadata.Help),
 					UnitRef: st.Symbolize(writeV2RequestSeries1Metadata.Unit),
 				},
-				Samples:   []writev2.Sample{{Value: 1, Timestamp: 10}},
+				Samples:   []writev2.Sample{{Value: 1, Timestamp: 10, StartTimestamp: 1}},
 				Exemplars: []writev2.Exemplar{{LabelsRefs: exemplar1LabelRefs, Value: 1, Timestamp: 10}},
 				Histograms: []writev2.Histogram{
-					writev2.FromIntHistogram(10, &testHistogram),
-					writev2.FromFloatHistogram(20, testHistogram.ToFloat(nil)),
-					writev2.FromIntHistogram(30, &testHistogramCustomBuckets),
-					writev2.FromFloatHistogram(40, testHistogramCustomBuckets.ToFloat(nil)),
+					writev2.FromIntHistogram(1, 10, &testHistogram),
+					writev2.FromFloatHistogram(2, 20, testHistogram.ToFloat(nil)),
+					writev2.FromIntHistogram(11, 30, &testHistogramCustomBuckets),
+					writev2.FromFloatHistogram(21, 40, testHistogramCustomBuckets.ToFloat(nil)),
 				},
-				CreatedTimestamp: 1,
 			},
 			{
 				LabelsRefs: labelRefs,
@@ -202,10 +206,10 @@ func TestWriteV2RequestFixture(t *testing.T) {
 				Samples:   []writev2.Sample{{Value: 2, Timestamp: 20}},
 				Exemplars: []writev2.Exemplar{{LabelsRefs: exemplar2LabelRefs, Value: 2, Timestamp: 20}},
 				Histograms: []writev2.Histogram{
-					writev2.FromIntHistogram(50, &testHistogram),
-					writev2.FromFloatHistogram(60, testHistogram.ToFloat(nil)),
-					writev2.FromIntHistogram(70, &testHistogramCustomBuckets),
-					writev2.FromFloatHistogram(80, testHistogramCustomBuckets.ToFloat(nil)),
+					writev2.FromIntHistogram(31, 50, &testHistogram),
+					writev2.FromFloatHistogram(41, 60, testHistogram.ToFloat(nil)),
+					writev2.FromIntHistogram(51, 70, &testHistogramCustomBuckets),
+					writev2.FromFloatHistogram(61, 80, testHistogramCustomBuckets.ToFloat(nil)),
 				},
 			},
 		},
@@ -548,7 +552,7 @@ func TestConcreteSeriesIterator_FloatAndHistogramSamples(t *testing.T) {
 	require.Equal(t, chunkenc.ValNone, it.Seek(1))
 }
 
-func TestConcreteSeriesIterator_InvalidHistogramSamples(t *testing.T) {
+func TestConcreteSeriesIterator_HistogramSamplesWithInvalidSchema(t *testing.T) {
 	for _, schema := range []int32{-100, 100} {
 		t.Run(fmt.Sprintf("schema=%d", schema), func(t *testing.T) {
 			h := prompb.FromIntHistogram(2, &testHistogram)
@@ -591,6 +595,47 @@ func TestConcreteSeriesIterator_InvalidHistogramSamples(t *testing.T) {
 			require.ErrorIs(t, it.Err(), histogram.ErrHistogramsUnknownSchema)
 		})
 	}
+}
+
+func TestConcreteSeriesIterator_HistogramSamplesWithMissingBucket(t *testing.T) {
+	mh := testHistogram.Copy()
+	mh.PositiveSpans = []histogram.Span{{Offset: 0, Length: 2}}
+	h := prompb.FromIntHistogram(2, mh)
+	fh := prompb.FromFloatHistogram(4, mh.ToFloat(nil))
+	series := &concreteSeries{
+		labels: labels.FromStrings("foo", "bar"),
+		floats: []prompb.Sample{
+			{Value: 1, Timestamp: 0},
+			{Value: 2, Timestamp: 3},
+		},
+		histograms: []prompb.Histogram{
+			h,
+			fh,
+		},
+	}
+	it := series.Iterator(nil)
+	require.Equal(t, chunkenc.ValFloat, it.Next())
+	require.Equal(t, chunkenc.ValNone, it.Next())
+	require.Error(t, it.Err())
+	require.ErrorIs(t, it.Err(), histogram.ErrHistogramSpansBucketsMismatch)
+
+	it = series.Iterator(it)
+	require.Equal(t, chunkenc.ValFloat, it.Next())
+	require.Equal(t, chunkenc.ValNone, it.Next())
+	require.ErrorIs(t, it.Err(), histogram.ErrHistogramSpansBucketsMismatch)
+
+	it = series.Iterator(it)
+	require.Equal(t, chunkenc.ValNone, it.Seek(1))
+	require.ErrorIs(t, it.Err(), histogram.ErrHistogramSpansBucketsMismatch)
+
+	it = series.Iterator(it)
+	require.Equal(t, chunkenc.ValFloat, it.Seek(3))
+	require.Equal(t, chunkenc.ValNone, it.Next())
+	require.ErrorIs(t, it.Err(), histogram.ErrHistogramSpansBucketsMismatch)
+
+	it = series.Iterator(it)
+	require.Equal(t, chunkenc.ValNone, it.Seek(4))
+	require.ErrorIs(t, it.Err(), histogram.ErrHistogramSpansBucketsMismatch)
 }
 
 func TestConcreteSeriesIterator_ReducesHighResolutionHistograms(t *testing.T) {
@@ -672,6 +717,7 @@ func TestNegotiateResponseType(t *testing.T) {
 }
 
 func TestMergeLabels(t *testing.T) {
+	var dst []prompb.Label
 	for _, tc := range []struct {
 		primary, secondary, expected []prompb.Label
 	}{
@@ -685,9 +731,89 @@ func TestMergeLabels(t *testing.T) {
 			secondary: []prompb.Label{{Name: "aaa", Value: "foo"}, {Name: "bbb", Value: "foo"}, {Name: "ddd", Value: "foo"}},
 			expected:  []prompb.Label{{Name: "aaa", Value: "foo"}, {Name: "bbb", Value: "bar"}, {Name: "ccc", Value: "bar"}, {Name: "ddd", Value: "foo"}},
 		},
+		{
+			primary:   []prompb.Label{{Name: "zzz", Value: "foo"}},
+			secondary: nil,
+			expected:  []prompb.Label{{Name: "zzz", Value: "foo"}},
+		},
+		{
+			primary:   nil,
+			secondary: nil,
+			expected:  []prompb.Label{},
+		},
+		{
+			primary:   nil,
+			secondary: []prompb.Label{{Name: "aaa", Value: "bar"}, {Name: "bbb", Value: "bar"}},
+			expected:  []prompb.Label{{Name: "aaa", Value: "bar"}, {Name: "bbb", Value: "bar"}},
+		},
+		{
+			primary:   []prompb.Label{{Name: "aaa", Value: "foo"}, {Name: "ccc", Value: "foo"}, {Name: "eee", Value: "foo"}},
+			secondary: []prompb.Label{{Name: "bbb", Value: "bar"}, {Name: "ccc", Value: "bar"}, {Name: "ddd", Value: "bar"}, {Name: "fff", Value: "bar"}},
+			expected: []prompb.Label{
+				{Name: "aaa", Value: "foo"},
+				{Name: "bbb", Value: "bar"},
+				{Name: "ccc", Value: "foo"},
+				{Name: "ddd", Value: "bar"},
+				{Name: "eee", Value: "foo"},
+				{Name: "fff", Value: "bar"},
+			},
+		},
 	} {
 		require.Equal(t, tc.expected, MergeLabels(tc.primary, tc.secondary))
+
+		prev := dst
+		dst = mergedLabelsInto(dst, tc.primary, tc.secondary)
+		require.Len(t, dst, len(tc.expected))
+		if len(tc.expected) > 0 {
+			require.Equal(t, tc.expected, dst)
+		}
+		if cap(prev) >= len(tc.primary)+len(tc.secondary) && cap(prev) > 0 {
+			require.GreaterOrEqual(t, cap(dst), cap(prev))
+			require.Same(t, &prev[:1][0], &dst[:1][0], "expected the backing array to be reused")
+		}
 	}
+}
+
+func TestDecodeOTLPWriteRequestGzipSizeLimit(t *testing.T) {
+	// Build a valid OTLP request whose serialized protobuf exceeds decodeReadLimit.
+	// A metric description filled with repeated characters compresses very
+	// efficiently, so the gzip payload is small while the decompressed form is
+	// larger than the 32 MiB limit.
+	d := pmetric.NewMetrics()
+	m := d.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("test_metric")
+	m.SetDescription(strings.Repeat("a", decodeReadLimit+1))
+	m.SetEmptyGauge()
+
+	proto, err := pmetricotlp.NewExportRequestFromMetrics(d).MarshalProto()
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	_, err = gz.Write(proto)
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+
+	req, err := http.NewRequest(http.MethodPost, "/", &buf)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", pbContentType)
+	req.Header.Set("Content-Encoding", "gzip")
+
+	// The decompressed payload exceeds decodeReadLimit and is truncated, so the
+	// protobuf cannot be parsed into a valid ExportRequest.
+	_, err = DecodeOTLPWriteRequest(req)
+	require.Error(t, err)
+}
+
+func TestDecodeReadRequestTooLarge(t *testing.T) {
+	// 5-byte snappy stream whose header claims 256 MiB decoded length,
+	// well above decodeReadLimit (32 MiB).
+	bomb := []byte{0x80, 0x80, 0x80, 0x80, 0x01}
+	req, err := http.NewRequest(http.MethodPost, "/", bytes.NewReader(bomb))
+	require.NoError(t, err)
+
+	_, err = DecodeReadRequest(req)
+	require.ErrorContains(t, err, "exceeds limit")
 }
 
 func TestDecodeWriteRequest(t *testing.T) {
@@ -700,7 +826,7 @@ func TestDecodeWriteRequest(t *testing.T) {
 }
 
 func TestDecodeWriteV2Request(t *testing.T) {
-	buf, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, nil, "snappy")
+	buf, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	actual, err := DecodeWriteV2Request(bytes.NewReader(buf))
@@ -709,47 +835,99 @@ func TestDecodeWriteV2Request(t *testing.T) {
 }
 
 func TestStreamResponse(t *testing.T) {
-	lbs1 := prompb.FromLabels(labels.FromStrings("instance", "localhost1", "job", "demo1"), nil)
-	lbs2 := prompb.FromLabels(labels.FromStrings("instance", "localhost2", "job", "demo2"), nil)
 	chunk := prompb.Chunk{
 		Type: prompb.Chunk_XOR,
 		Data: make([]byte, 100),
 	}
-	lbSize, chunkSize := 0, chunk.Size()
-	for _, lb := range lbs1 {
-		lbSize += lb.Size()
+
+	for _, tc := range []struct {
+		name           string
+		externalLabels []prompb.Label
+		series         []labels.Labels
+		// Labels expected on the streamed frames, one elem per series.
+		expected []labels.Labels
+	}{
+		{
+			name: "no external labels",
+			series: []labels.Labels{
+				labels.FromStrings("instance", "localhost1", "job", "demo1"),
+				labels.FromStrings("instance", "localhost2", "job", "demo2"),
+			},
+			expected: []labels.Labels{
+				labels.FromStrings("instance", "localhost1", "job", "demo1"),
+				labels.FromStrings("instance", "localhost2", "job", "demo2"),
+			},
+		},
+		{
+			name: "external labels with varying series label counts",
+
+			externalLabels: []prompb.Label{
+				{Name: "region", Value: "eu"},
+				{Name: "zone", Value: "a"},
+			},
+			series: []labels.Labels{
+				labels.FromStrings("__name__", "up", "instance", "a", "job", "x"),
+				labels.FromStrings("__name__", "up"),
+				// The series label wins over the external label of the same name.
+				labels.FromStrings("__name__", "up", "instance", "b", "job", "y", "zone", "override"),
+				labels.FromStrings("__name__", "up", "instance", "c", "job", "z", "pod", "p", "zone", "b"),
+				labels.FromStrings("job", "w"),
+			},
+			expected: []labels.Labels{
+				labels.FromStrings("__name__", "up", "instance", "a", "job", "x", "region", "eu", "zone", "a"),
+				labels.FromStrings("__name__", "up", "region", "eu", "zone", "a"),
+				labels.FromStrings("__name__", "up", "instance", "b", "job", "y", "region", "eu", "zone", "override"),
+				labels.FromStrings("__name__", "up", "instance", "c", "job", "z", "pod", "p", "region", "eu", "zone", "b"),
+				labels.FromStrings("job", "w", "region", "eu", "zone", "a"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				testData   []*prompb.ChunkedSeries
+				expectData []*prompb.ChunkedSeries
+				fourChunks = []prompb.Chunk{chunk, chunk, chunk, chunk}
+				twoChunks  = []prompb.Chunk{chunk, chunk}
+
+				minLabelsSize = math.MaxInt
+				maxLabelsSize = 0
+			)
+			for i, lset := range tc.series {
+				testData = append(testData, &prompb.ChunkedSeries{
+					Labels: prompb.FromLabels(lset, nil),
+					Chunks: fourChunks,
+				})
+
+				expLbls := prompb.FromLabels(tc.expected[i], nil)
+				size := 0
+				for _, lb := range expLbls {
+					size += lb.Size()
+				}
+				minLabelsSize = min(minLabelsSize, size)
+				maxLabelsSize = max(maxLabelsSize, size)
+
+				// Each series is split into two frames of two chunks.
+				expectData = append(expectData,
+					&prompb.ChunkedSeries{Labels: expLbls, Chunks: twoChunks},
+					&prompb.ChunkedSeries{Labels: expLbls, Chunks: twoChunks},
+				)
+			}
+
+			chunkSize := chunk.Size()
+			require.Less(t, maxLabelsSize-minLabelsSize, chunkSize, "label size spread must be smaller than a chunk")
+			maxBytesInFrame := maxLabelsSize + chunkSize + 1
+
+			writer := mockWriter{}
+			warning, err := StreamChunkedReadResponses(&writer, 0,
+				newMockChunkSeriesSet(testData),
+				tc.externalLabels,
+				maxBytesInFrame,
+				&sync.Pool{})
+			require.Nil(t, warning)
+			require.NoError(t, err)
+			require.Equal(t, expectData, writer.actual)
+		})
 	}
-	maxBytesInFrame := lbSize + chunkSize*2
-	testData := []*prompb.ChunkedSeries{{
-		Labels: lbs1,
-		Chunks: []prompb.Chunk{chunk, chunk, chunk, chunk},
-	}, {
-		Labels: lbs2,
-		Chunks: []prompb.Chunk{chunk, chunk, chunk, chunk},
-	}}
-	css := newMockChunkSeriesSet(testData)
-	writer := mockWriter{}
-	warning, err := StreamChunkedReadResponses(&writer, 0,
-		css,
-		nil,
-		maxBytesInFrame,
-		&sync.Pool{})
-	require.Nil(t, warning)
-	require.NoError(t, err)
-	expectData := []*prompb.ChunkedSeries{{
-		Labels: lbs1,
-		Chunks: []prompb.Chunk{chunk, chunk},
-	}, {
-		Labels: lbs1,
-		Chunks: []prompb.Chunk{chunk, chunk},
-	}, {
-		Labels: lbs2,
-		Chunks: []prompb.Chunk{chunk, chunk},
-	}, {
-		Labels: lbs2,
-		Chunks: []prompb.Chunk{chunk, chunk},
-	}}
-	require.Equal(t, expectData, writer.actual)
 }
 
 type mockWriter struct {
@@ -1054,6 +1232,39 @@ func TestChunkedSeriesSet(t *testing.T) {
 		require.False(t, res)
 		require.ErrorContains(t, ss.Err(), "proto: illegal wireType 7")
 	})
+
+	t.Run("empty chunked series", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		w := NewChunkedWriter(buf, &mockFlusher{})
+
+		b, err := proto.Marshal(&prompb.ChunkedReadResponse{QueryIndex: 1})
+		require.NoError(t, err)
+		_, err = w.Write(b)
+		require.NoError(t, err)
+
+		respBody := newOneShotCloser(buf)
+		var cancelErr error
+		cancelCalls := 0
+		ss := NewChunkedSeriesSet(
+			NewChunkedReader(respBody, config.DefaultChunkedReadLimit, nil),
+			respBody,
+			0,
+			14000,
+			func(err error) {
+				cancelErr = err
+				cancelCalls++
+			},
+		)
+
+		require.False(t, ss.Next())
+		originalErr := ss.Err()
+		require.ErrorContains(t, originalErr, "remote read response contains no chunked series")
+		require.ErrorIs(t, cancelErr, originalErr)
+		require.True(t, respBody.(*oneShotCloser).closed)
+		require.False(t, ss.Next(), "Next() should still return false after the series set is exhausted")
+		require.ErrorIs(t, ss.Err(), originalErr, "Err() should preserve the original error after the series set is exhausted")
+		require.Equal(t, 1, cancelCalls, "cancel should only be called once after the series set is exhausted")
+	})
 }
 
 // mockFlusher implements http.Flusher.
@@ -1107,7 +1318,7 @@ func buildTestChunks(t *testing.T) []prompb.Chunk {
 		minTimeMs := time
 
 		for j := range numSamplesPerTestChunk {
-			a.Append(time, float64(i+j))
+			a.Append(0, time, float64(i+j))
 			time += int64(1000)
 		}
 

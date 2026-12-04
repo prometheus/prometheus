@@ -1,4 +1,4 @@
-// Copyright 2016 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -15,10 +15,13 @@ package v1
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +34,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/grafana/regexp"
 	jsoniter "github.com/json-iterator/go"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -44,6 +50,7 @@ import (
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
+	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/prometheus/prometheus/promql"
@@ -57,7 +64,10 @@ import (
 	"github.com/prometheus/prometheus/util/stats"
 	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/prometheus/prometheus/util/testutil"
+	"github.com/prometheus/prometheus/web/api/testhelpers"
 )
+
+var testParser = parser.NewParser(parser.Options{})
 
 func testEngine(t *testing.T) *promql.Engine {
 	t.Helper()
@@ -99,8 +109,9 @@ func (*testMetaStore) LengthMetadata() int { return 0 }
 // testTargetRetriever represents a list of targets to scrape.
 // It is used to represent targets as part of test cases.
 type testTargetRetriever struct {
-	activeTargets  map[string][]*scrape.Target
-	droppedTargets map[string][]*scrape.Target
+	activeTargets       map[string][]*scrape.Target
+	droppedTargets      map[string][]*scrape.Target
+	scrapePoolConfigErr error
 }
 
 type testTargetParams struct {
@@ -162,17 +173,52 @@ func (t testTargetRetriever) TargetsDroppedCounts() map[string]int {
 	return r
 }
 
-func (t *testTargetRetriever) SetMetadataStoreForTargets(identifier string, metadata scrape.MetricMetadataStore) error {
-	targets, ok := t.activeTargets[identifier]
-
-	if !ok {
-		return errors.New("targets not found")
+func (t testTargetRetriever) ScrapePoolConfig(pool string) (*config.ScrapeConfig, error) {
+	if t.scrapePoolConfigErr != nil {
+		return nil, t.scrapePoolConfigErr
 	}
 
+	cfg := &config.ScrapeConfig{
+		JobName: pool,
+		HTTPClientConfig: config_util.HTTPClientConfig{
+			Authorization: &config_util.Authorization{
+				Credentials: config_util.Secret("credential helper secret"),
+			},
+		},
+		RelabelConfigs: []*relabel.Config{
+			{
+				Action:               relabel.Replace,
+				Replacement:          "example.com:443",
+				TargetLabel:          "__address__",
+				Regex:                relabel.MustNewRegexp(""),
+				NameValidationScheme: model.LegacyValidation,
+			},
+			{
+				Action:       relabel.Drop,
+				SourceLabels: []model.LabelName{"__address__"},
+				Regex:        relabel.MustNewRegexp(`example\.com:.*`),
+			},
+		},
+	}
+	if pool == "testpool3" {
+		cfg.RelabelConfigs = append(cfg.RelabelConfigs, &relabel.Config{
+			Action:      relabel.Replace,
+			TargetLabel: "job",
+			Regex:       relabel.MustNewRegexp(".*"),
+			Replacement: "should_not_apply",
+		})
+	}
+	return cfg, nil
+}
+
+func (t *testTargetRetriever) SetMetadataStoreForTargets(identifier string, metadata scrape.MetricMetadataStore) error {
+	targets, ok := t.activeTargets[identifier]
+	if !ok {
+		return fmt.Errorf("no active target for %v", identifier)
+	}
 	for _, at := range targets {
 		at.SetMetadataStore(metadata)
 	}
-
 	return nil
 }
 
@@ -221,11 +267,11 @@ type rulesRetrieverMock struct {
 }
 
 func (m *rulesRetrieverMock) CreateAlertingRules() {
-	expr1, err := parser.ParseExpr(`absent(test_metric3) != 1`)
+	expr1, err := testParser.ParseExpr(`absent(test_metric3) != 1`)
 	require.NoError(m.testing, err)
-	expr2, err := parser.ParseExpr(`up == 1`)
+	expr2, err := testParser.ParseExpr(`up == 1`)
 	require.NoError(m.testing, err)
-	expr3, err := parser.ParseExpr(`vector(1)`)
+	expr3, err := testParser.ParseExpr(`vector(1)`)
 	require.NoError(m.testing, err)
 
 	rule1 := rules.NewAlertingRule(
@@ -300,8 +346,8 @@ func (m *rulesRetrieverMock) CreateAlertingRules() {
 func (m *rulesRetrieverMock) CreateRuleGroups() {
 	m.CreateAlertingRules()
 	arules := m.AlertingRules()
-	storage := teststorage.New(m.testing)
-	defer storage.Close()
+	// Create separate storage for recordings to not pollute the main one.
+	s := teststorage.New(m.testing)
 
 	engineOpts := promql.EngineOpts{
 		Logger:     nil,
@@ -311,11 +357,11 @@ func (m *rulesRetrieverMock) CreateRuleGroups() {
 	}
 	engine := promqltest.NewTestEngineWithOpts(m.testing, engineOpts)
 	opts := &rules.ManagerOptions{
-		QueryFunc:  rules.EngineQueryFunc(engine, storage),
-		Appendable: storage,
-		Context:    context.Background(),
-		Logger:     promslog.NewNopLogger(),
-		NotifyFunc: func(context.Context, string, ...*rules.Alert) {},
+		QueryFunc:    rules.EngineQueryFunc(engine, s),
+		AppendableV2: s,
+		Context:      context.Background(),
+		Logger:       promslog.NewNopLogger(),
+		NotifyFunc:   func(context.Context, string, ...*rules.Alert) {},
 	}
 
 	var r []rules.Rule
@@ -324,7 +370,7 @@ func (m *rulesRetrieverMock) CreateRuleGroups() {
 		r = append(r, alertrule)
 	}
 
-	recordingExpr, err := parser.ParseExpr(`vector(1)`)
+	recordingExpr, err := testParser.ParseExpr(`vector(1)`)
 	require.NoError(m.testing, err, "unable to parse alert expression")
 	recordingRule := rules.NewRecordingRule("recording-rule-1", recordingExpr, labels.Labels{})
 	recordingRule2 := rules.NewRecordingRule("recording-rule-2", recordingExpr, labels.FromStrings("testlabel", "rule"))
@@ -377,8 +423,21 @@ var sampleFlagMap = map[string]string{
 	"flag2": "value2",
 }
 
+func appendExemplars(t testing.TB, s storage.Storage, ex []exemplar.QueryResult) {
+	t.Helper()
+
+	app := s.AppenderV2(t.Context())
+	exApp, ok := app.(storage.ExemplarAppenderV2)
+	require.True(t, ok)
+	for _, ed := range ex {
+		_, err := exApp.AppendExemplars(0, ed.SeriesLabels, ed.Exemplars)
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+}
+
 func TestEndpoints(t *testing.T) {
-	storage := promqltest.LoadedStorage(t, `
+	s := promqltest.LoadedStorage(t, `
 		load 1m
 			test_metric1{foo="bar"} 0+100x100
 			test_metric1{foo="boo"} 1+0x100
@@ -391,8 +450,8 @@ func TestEndpoints(t *testing.T) {
 			test_metric5{"host.name"="localhost"} 1+0x100
 			test_metric5{"junk\n{},=:  chars"="bar"} 1+0x100
 	`)
-	t.Cleanup(func() { storage.Close() })
 
+	// Add exemplar testdata here, given promqltest does not support exemplars.
 	start := time.Unix(0, 0)
 	exemplars := []exemplar.QueryResult{
 		{
@@ -436,15 +495,10 @@ func TestEndpoints(t *testing.T) {
 			},
 		},
 	}
-	for _, ed := range exemplars {
-		_, err := storage.AppendExemplar(0, ed.SeriesLabels, ed.Exemplars[0])
-		require.NoError(t, err, "failed to add exemplar: %+v", ed.Exemplars[0])
-	}
+	appendExemplars(t, s, exemplars)
 
 	now := time.Now()
-
 	ng := testEngine(t)
-
 	t.Run("local", func(t *testing.T) {
 		algr := rulesRetrieverMock{testing: t}
 
@@ -457,9 +511,9 @@ func TestEndpoints(t *testing.T) {
 		testTargetRetriever := setupTestTargetRetriever(t)
 
 		api := &API{
-			Queryable:             storage,
+			Queryable:             s,
 			QueryEngine:           ng,
-			ExemplarQueryable:     storage.ExemplarQueryable(),
+			ExemplarQueryable:     s,
 			targetRetriever:       testTargetRetriever.toFactory(),
 			alertmanagerRetriever: testAlertmanagerRetriever{}.toFactory(),
 			flagsMap:              sampleFlagMap,
@@ -467,15 +521,16 @@ func TestEndpoints(t *testing.T) {
 			config:                func() config.Config { return samplePrometheusCfg },
 			ready:                 func(f http.HandlerFunc) http.HandlerFunc { return f },
 			rulesRetriever:        algr.toFactory(),
+			parser:                testParser,
 		}
-		testEndpoints(t, api, testTargetRetriever, storage, true)
+		testEndpoints(t, api, testTargetRetriever, true)
 	})
 
 	// Run all the API tests against an API that is wired to forward queries via
 	// the remote read client to a test server, which in turn sends them to the
 	// data from the test storage.
 	t.Run("remote", func(t *testing.T) {
-		server := setupRemote(storage)
+		server := setupRemote(s)
 		defer server.Close()
 
 		u, err := url.Parse(server.URL)
@@ -496,7 +551,8 @@ func TestEndpoints(t *testing.T) {
 
 		remote := remote.NewStorage(promslog.New(&promslogConfig), prometheus.DefaultRegisterer, func() (int64, error) {
 			return 0, nil
-		}, dbDir, 1*time.Second, nil, false)
+		}, dbDir, 1*time.Second, nil, false, false, false)
+		t.Cleanup(func() { _ = remote.Close() })
 
 		err = remote.ApplyConfig(&config.Config{
 			RemoteReadConfigs: []*config.RemoteReadConfig{
@@ -522,7 +578,7 @@ func TestEndpoints(t *testing.T) {
 		api := &API{
 			Queryable:             remote,
 			QueryEngine:           ng,
-			ExemplarQueryable:     storage.ExemplarQueryable(),
+			ExemplarQueryable:     s,
 			targetRetriever:       testTargetRetriever.toFactory(),
 			alertmanagerRetriever: testAlertmanagerRetriever{}.toFactory(),
 			flagsMap:              sampleFlagMap,
@@ -530,8 +586,46 @@ func TestEndpoints(t *testing.T) {
 			config:                func() config.Config { return samplePrometheusCfg },
 			ready:                 func(f http.HandlerFunc) http.HandlerFunc { return f },
 			rulesRetriever:        algr.toFactory(),
+			parser:                testParser,
 		}
-		testEndpoints(t, api, testTargetRetriever, storage, false)
+		testEndpoints(t, api, testTargetRetriever, false)
+	})
+}
+
+func TestScrapePoolConfig(t *testing.T) {
+	api := &API{targetRetriever: (&testTargetRetriever{}).toFactory()}
+
+	t.Run("returns redacted effective config", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/?scrapePool=testpool", http.NoBody)
+		res := api.scrapePoolConfig(req)
+
+		require.Nil(t, res.err)
+		cfg, ok := res.data.(*prometheusConfig)
+		require.True(t, ok)
+		require.Contains(t, cfg.YAML, "job_name: testpool")
+		require.Contains(t, cfg.YAML, "credentials: <secret>")
+		require.NotContains(t, cfg.YAML, "credential helper secret")
+	})
+
+	t.Run("requires scrape pool", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+		res := api.scrapePoolConfig(req)
+
+		assertAPIError(t, res.err, errorBadData)
+		require.EqualError(t, res.err.err, "no scrapePool parameter provided")
+	})
+
+	t.Run("reports unknown scrape pool", func(t *testing.T) {
+		api := &API{
+			targetRetriever: (&testTargetRetriever{
+				scrapePoolConfigErr: errors.New("scrape pool not found"),
+			}).toFactory(),
+		}
+		req := httptest.NewRequest(http.MethodGet, "/?scrapePool=missing", http.NoBody)
+		res := api.scrapePoolConfig(req)
+
+		assertAPIError(t, res.err, errorBadData)
+		require.EqualError(t, res.err.err, "error retrieving scrape config: scrape pool not found")
 	})
 }
 
@@ -544,7 +638,7 @@ func (b byLabels) Less(i, j int) bool { return labels.Compare(b[i], b[j]) < 0 }
 func TestGetSeries(t *testing.T) {
 	// TestEndpoints doesn't have enough label names to test api.labelNames
 	// endpoint properly. Hence we test it separately.
-	storage := promqltest.LoadedStorage(t, `
+	s := promqltest.LoadedStorage(t, `
 		load 1m
 			test_metric1{foo1="bar", baz="abc"} 0+100x100
 			test_metric1{foo2="boo"} 1+0x100
@@ -552,9 +646,10 @@ func TestGetSeries(t *testing.T) {
 			test_metric2{foo="boo", xyz="qwerty"} 1+0x100
 			test_metric2{foo="baz", abc="qwerty"} 1+0x100
 	`)
-	t.Cleanup(func() { storage.Close() })
+
 	api := &API{
-		Queryable: storage,
+		Queryable: s,
+		parser:    testParser,
 	}
 	request := func(method string, matchers ...string) (*http.Request, error) {
 		u, err := url.Parse("http://example.com")
@@ -565,7 +660,7 @@ func TestGetSeries(t *testing.T) {
 		}
 		u.RawQuery = q.Encode()
 
-		r, err := http.NewRequest(method, u.String(), nil)
+		r, err := http.NewRequest(method, u.String(), http.NoBody)
 		if method == http.MethodPost {
 			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
@@ -619,6 +714,7 @@ func TestGetSeries(t *testing.T) {
 			expectedErrorType: errorExec,
 			api: &API{
 				Queryable: errorTestQueryable{err: errors.New("generic")},
+				parser:    testParser,
 			},
 		},
 		{
@@ -627,6 +723,7 @@ func TestGetSeries(t *testing.T) {
 			expectedErrorType: errorInternal,
 			api: &API{
 				Queryable: errorTestQueryable{err: promql.ErrStorage{Err: errors.New("generic")}},
+				parser:    testParser,
 			},
 		},
 	} {
@@ -648,7 +745,7 @@ func TestGetSeries(t *testing.T) {
 
 func TestQueryExemplars(t *testing.T) {
 	start := time.Unix(0, 0)
-	storage := promqltest.LoadedStorage(t, `
+	s := promqltest.LoadedStorage(t, `
 		load 1m
 			test_metric1{foo="bar"} 0+100x100
 			test_metric1{foo="boo"} 1+0x100
@@ -659,19 +756,19 @@ func TestQueryExemplars(t *testing.T) {
 			test_metric4{foo="boo", dup="1"} 1+0x100
 			test_metric4{foo="boo"} 1+0x100
 	`)
-	t.Cleanup(func() { storage.Close() })
 
 	api := &API{
-		Queryable:         storage,
+		Queryable:         s,
 		QueryEngine:       testEngine(t),
-		ExemplarQueryable: storage.ExemplarQueryable(),
+		ExemplarQueryable: s,
+		parser:            testParser,
 	}
 
 	request := func(method string, qs url.Values) (*http.Request, error) {
 		u, err := url.Parse("http://example.com")
 		require.NoError(t, err)
 		u.RawQuery = qs.Encode()
-		r, err := http.NewRequest(method, u.String(), nil)
+		r, err := http.NewRequest(method, u.String(), http.NoBody)
 		if method == http.MethodPost {
 			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
@@ -721,6 +818,7 @@ func TestQueryExemplars(t *testing.T) {
 			expectedErrorType: errorExec,
 			api: &API{
 				ExemplarQueryable: errorTestQueryable{err: errors.New("generic")},
+				parser:            testParser,
 			},
 			query: url.Values{
 				"query": []string{`test_metric3{foo="boo"} - test_metric4{foo="bar"}`},
@@ -733,6 +831,7 @@ func TestQueryExemplars(t *testing.T) {
 			expectedErrorType: errorInternal,
 			api: &API{
 				ExemplarQueryable: errorTestQueryable{err: promql.ErrStorage{Err: errors.New("generic")}},
+				parser:            testParser,
 			},
 			query: url.Values{
 				"query": []string{`test_metric3{foo="boo"} - test_metric4{foo="bar"}`},
@@ -742,15 +841,10 @@ func TestQueryExemplars(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			es := storage
+			es := s
 			ctx := context.Background()
 
-			for _, te := range tc.exemplars {
-				for _, e := range te.Exemplars {
-					_, err := es.AppendExemplar(0, te.SeriesLabels, e)
-					require.NoError(t, err)
-				}
-			}
+			appendExemplars(t, es, tc.exemplars)
 
 			req, err := request(http.MethodGet, tc.query)
 			require.NoError(t, err)
@@ -767,7 +861,7 @@ func TestQueryExemplars(t *testing.T) {
 func TestLabelNames(t *testing.T) {
 	// TestEndpoints doesn't have enough label names to test api.labelNames
 	// endpoint properly. Hence we test it separately.
-	storage := promqltest.LoadedStorage(t, `
+	s := promqltest.LoadedStorage(t, `
 		load 1m
 			test_metric1{foo1="bar", baz="abc"} 0+100x100
 			test_metric1{foo2="boo"} 1+0x100
@@ -775,9 +869,10 @@ func TestLabelNames(t *testing.T) {
 			test_metric2{foo="boo", xyz="qwerty"} 1+0x100
 			test_metric2{foo="baz", abc="qwerty"} 1+0x100
 	`)
-	t.Cleanup(func() { storage.Close() })
+
 	api := &API{
-		Queryable: storage,
+		Queryable: s,
+		parser:    testParser,
 	}
 	request := func(method, limit string, matchers ...string) (*http.Request, error) {
 		u, err := url.Parse("http://example.com")
@@ -791,7 +886,7 @@ func TestLabelNames(t *testing.T) {
 		}
 		u.RawQuery = q.Encode()
 
-		r, err := http.NewRequest(method, u.String(), nil)
+		r, err := http.NewRequest(method, u.String(), http.NoBody)
 		if method == http.MethodPost {
 			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
@@ -842,6 +937,7 @@ func TestLabelNames(t *testing.T) {
 			expectedErrorType: errorExec,
 			api: &API{
 				Queryable: errorTestQueryable{err: errors.New("generic")},
+				parser:    testParser,
 			},
 		},
 		{
@@ -850,6 +946,7 @@ func TestLabelNames(t *testing.T) {
 			expectedErrorType: errorInternal,
 			api: &API{
 				Queryable: errorTestQueryable{err: promql.ErrStorage{Err: errors.New("generic")}},
+				parser:    testParser,
 			},
 		},
 	} {
@@ -877,12 +974,12 @@ func (testStats) Builtin() (_ stats.BuiltinStats) {
 }
 
 func TestStats(t *testing.T) {
-	storage := teststorage.New(t)
-	t.Cleanup(func() { storage.Close() })
+	s := teststorage.New(t)
 
 	api := &API{
-		Queryable:   storage,
+		Queryable:   s,
 		QueryEngine: testEngine(t),
+		parser:      testParser,
 		now: func() time.Time {
 			return time.Unix(123, 0)
 		},
@@ -898,7 +995,7 @@ func TestStats(t *testing.T) {
 		q.Add("step", "10")
 		u.RawQuery = q.Encode()
 
-		r, err := http.NewRequest(method, u.String(), nil)
+		r, err := http.NewRequest(method, u.String(), http.NoBody)
 		if method == http.MethodPost {
 			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
@@ -906,10 +1003,12 @@ func TestStats(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name     string
-		renderer StatsRenderer
-		param    string
-		expected func(*testing.T, any)
+		name        string
+		renderer    StatsRenderer
+		param       string
+		wantErr     errorType
+		wantWarning bool
+		expected    func(*testing.T, any)
 	}{
 		{
 			name:  "stats is blank",
@@ -921,6 +1020,28 @@ func TestStats(t *testing.T) {
 			},
 		},
 		{
+			name:        "stats is an unsupported value",
+			param:       "foo",
+			wantWarning: true,
+			expected: func(t *testing.T, i any) {
+				// Deprecated values keep the historical behaviour for now:
+				// any non-empty value enables basic statistics.
+				require.IsType(t, &QueryData{}, i)
+				qd := i.(*QueryData)
+				require.NotNil(t, qd.Stats)
+			},
+		},
+		{
+			name:        "stats is an unsupported truthy value",
+			param:       "1",
+			wantWarning: true,
+			expected: func(t *testing.T, i any) {
+				require.IsType(t, &QueryData{}, i)
+				qd := i.(*QueryData)
+				require.NotNil(t, qd.Stats)
+			},
+		},
+		{
 			name:  "stats is true",
 			param: "true",
 			expected: func(t *testing.T, i any) {
@@ -929,10 +1050,15 @@ func TestStats(t *testing.T) {
 				require.NotNil(t, qd.Stats)
 				qs := qd.Stats.Builtin()
 				require.NotNil(t, qs.Timings)
-				require.Greater(t, qs.Timings.EvalTotalTime, float64(0))
+				// GreaterOrEqual, not Greater: on Windows the monotonic clock has
+				// millisecond-scale granularity, so evaluating this trivial query
+				// legitimately measures 0. Non-nil Timings already proves the
+				// timings were populated.
+				require.GreaterOrEqual(t, qs.Timings.EvalTotalTime, float64(0))
 				require.NotNil(t, qs.Samples)
 				require.NotNil(t, qs.Samples.TotalQueryableSamples)
 				require.Nil(t, qs.Samples.TotalQueryableSamplesPerStep)
+				require.GreaterOrEqual(t, qs.Samples.SamplesRead, int64(0))
 			},
 		},
 		{
@@ -944,10 +1070,16 @@ func TestStats(t *testing.T) {
 				require.NotNil(t, qd.Stats)
 				qs := qd.Stats.Builtin()
 				require.NotNil(t, qs.Timings)
-				require.Greater(t, qs.Timings.EvalTotalTime, float64(0))
+				// GreaterOrEqual, not Greater: on Windows the monotonic clock has
+				// millisecond-scale granularity, so evaluating this trivial query
+				// legitimately measures 0. Non-nil Timings already proves the
+				// timings were populated.
+				require.GreaterOrEqual(t, qs.Timings.EvalTotalTime, float64(0))
 				require.NotNil(t, qs.Samples)
 				require.NotNil(t, qs.Samples.TotalQueryableSamples)
 				require.NotNil(t, qs.Samples.TotalQueryableSamplesPerStep)
+				require.GreaterOrEqual(t, qs.Samples.SamplesRead, int64(0))
+				require.NotNil(t, qs.Samples.SamplesReadPerStep)
 			},
 		},
 		{
@@ -971,21 +1103,41 @@ func TestStats(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			before := api.statsRenderer
-			defer func() { api.statsRenderer = before }()
+			before, customBefore := api.statsRenderer, api.customStatsRenderer
+			defer func() { api.statsRenderer, api.customStatsRenderer = before, customBefore }()
+			// Installing a renderer through NewAPI marks it as custom, which
+			// exempts the `stats` value from validation; mirror that here.
 			api.statsRenderer = tc.renderer
+			api.customStatsRenderer = tc.renderer != nil
+
+			assertWarnings := func(res apiFuncResult) {
+				if tc.wantWarning {
+					require.Len(t, res.warnings, 1)
+					for msg := range res.warnings {
+						require.Contains(t, msg, "deprecated")
+					}
+				} else {
+					require.Empty(t, res.warnings)
+				}
+			}
 
 			for _, method := range []string{http.MethodGet, http.MethodPost} {
 				ctx := context.Background()
 				req, err := request(method, tc.param)
 				require.NoError(t, err)
 				res := api.query(req.WithContext(ctx))
-				assertAPIError(t, res.err, errorNone)
-				tc.expected(t, res.data)
+				assertAPIError(t, res.err, tc.wantErr)
+				if tc.wantErr == errorNone {
+					tc.expected(t, res.data)
+					assertWarnings(res)
+				}
 
 				res = api.queryRange(req.WithContext(ctx))
-				assertAPIError(t, res.err, errorNone)
-				tc.expected(t, res.data)
+				assertAPIError(t, res.err, tc.wantErr)
+				if tc.wantErr == errorNone {
+					tc.expected(t, res.data)
+					assertWarnings(res)
+				}
 			}
 		})
 	}
@@ -1096,7 +1248,7 @@ func setupRemote(s storage.Storage) *httptest.Server {
 	return httptest.NewServer(handler)
 }
 
-func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.ExemplarStorage, testLabelAPI bool) {
+func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI bool) {
 	start := time.Unix(0, 0)
 
 	type targetMetadata struct {
@@ -1116,7 +1268,6 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 		errType               errorType
 		sorter                func(any)
 		metadata              []targetMetadata
-		exemplars             []exemplar.QueryResult
 		zeroFunc              func(any)
 	}
 
@@ -1204,6 +1355,27 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 				"query": []string{"2"},
 				"time":  []string{"123.4"},
 				"limit": []string{"-1"},
+			},
+			errType: errorBadData,
+		},
+		// A non-positive timeout could only produce an already-expired deadline.
+		{
+			endpoint: api.query,
+			query: url.Values{
+				"query":   []string{"2"},
+				"time":    []string{"123.4"},
+				"timeout": []string{"0s"},
+			},
+			errType: errorBadData,
+		},
+		{
+			endpoint: api.queryRange,
+			query: url.Values{
+				"query":   []string{"time()"},
+				"start":   []string{"0"},
+				"end":     []string{"2"},
+				"step":    []string{"1"},
+				"timeout": []string{"-1"},
 			},
 			errType: errorBadData,
 		},
@@ -1723,15 +1895,11 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 			errType:  errorBadData,
 		},
 		{
-			endpoint: api.dropSeries,
-			errType:  errorInternal,
-		},
-		{
 			endpoint: api.targets,
 			response: &TargetDiscovery{
 				ActiveTargets: []*Target{
 					{
-						DiscoveredLabels:   labels.FromStrings("__param_target", "example.com", "__scrape_interval__", "0s", "__scrape_timeout__", "0s"),
+						DiscoveredLabels:   labels.FromStrings("__always_scrape_classic_histograms__", "false", "__convert_classic_histograms_to_nhcb__", "false", "__param_target", "example.com", "__scrape_interval__", "0s", "__scrape_native_histograms__", "false", "__scrape_timeout__", "0s"),
 						Labels:             labels.FromStrings("job", "blackbox"),
 						ScrapePool:         "blackbox",
 						ScrapeURL:          "http://localhost:9115/probe?target=example.com",
@@ -1744,7 +1912,7 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 						ScrapeTimeout:      "10s",
 					},
 					{
-						DiscoveredLabels:   labels.FromStrings("__scrape_interval__", "0s", "__scrape_timeout__", "0s"),
+						DiscoveredLabels:   labels.FromStrings("__always_scrape_classic_histograms__", "false", "__convert_classic_histograms_to_nhcb__", "false", "__scrape_interval__", "0s", "__scrape_native_histograms__", "false", "__scrape_timeout__", "0s"),
 						Labels:             labels.FromStrings("job", "test"),
 						ScrapePool:         "test",
 						ScrapeURL:          "http://example.com:8080/metrics",
@@ -1761,10 +1929,13 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 					{
 						DiscoveredLabels: labels.FromStrings(
 							"__address__", "http://dropped.example.com:9115",
+							"__always_scrape_classic_histograms__", "false",
+							"__convert_classic_histograms_to_nhcb__", "false",
 							"__metrics_path__", "/probe",
 							"__scheme__", "http",
 							"job", "blackbox",
 							"__scrape_interval__", "30s",
+							"__scrape_native_histograms__", "false",
 							"__scrape_timeout__", "15s",
 						),
 						ScrapePool: "blackbox",
@@ -1781,7 +1952,7 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 			response: &TargetDiscovery{
 				ActiveTargets: []*Target{
 					{
-						DiscoveredLabels:   labels.FromStrings("__param_target", "example.com", "__scrape_interval__", "0s", "__scrape_timeout__", "0s"),
+						DiscoveredLabels:   labels.FromStrings("__always_scrape_classic_histograms__", "false", "__convert_classic_histograms_to_nhcb__", "false", "__param_target", "example.com", "__scrape_interval__", "0s", "__scrape_native_histograms__", "false", "__scrape_timeout__", "0s"),
 						Labels:             labels.FromStrings("job", "blackbox"),
 						ScrapePool:         "blackbox",
 						ScrapeURL:          "http://localhost:9115/probe?target=example.com",
@@ -1794,7 +1965,7 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 						ScrapeTimeout:      "10s",
 					},
 					{
-						DiscoveredLabels:   labels.FromStrings("__scrape_interval__", "0s", "__scrape_timeout__", "0s"),
+						DiscoveredLabels:   labels.FromStrings("__always_scrape_classic_histograms__", "false", "__convert_classic_histograms_to_nhcb__", "false", "__scrape_interval__", "0s", "__scrape_native_histograms__", "false", "__scrape_timeout__", "0s"),
 						Labels:             labels.FromStrings("job", "test"),
 						ScrapePool:         "test",
 						ScrapeURL:          "http://example.com:8080/metrics",
@@ -1811,10 +1982,13 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 					{
 						DiscoveredLabels: labels.FromStrings(
 							"__address__", "http://dropped.example.com:9115",
+							"__always_scrape_classic_histograms__", "false",
+							"__convert_classic_histograms_to_nhcb__", "false",
 							"__metrics_path__", "/probe",
 							"__scheme__", "http",
 							"job", "blackbox",
 							"__scrape_interval__", "30s",
+							"__scrape_native_histograms__", "false",
 							"__scrape_timeout__", "15s",
 						),
 						ScrapePool: "blackbox",
@@ -1831,7 +2005,7 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 			response: &TargetDiscovery{
 				ActiveTargets: []*Target{
 					{
-						DiscoveredLabels:   labels.FromStrings("__param_target", "example.com", "__scrape_interval__", "0s", "__scrape_timeout__", "0s"),
+						DiscoveredLabels:   labels.FromStrings("__always_scrape_classic_histograms__", "false", "__convert_classic_histograms_to_nhcb__", "false", "__param_target", "example.com", "__scrape_interval__", "0s", "__scrape_native_histograms__", "false", "__scrape_timeout__", "0s"),
 						Labels:             labels.FromStrings("job", "blackbox"),
 						ScrapePool:         "blackbox",
 						ScrapeURL:          "http://localhost:9115/probe?target=example.com",
@@ -1844,7 +2018,7 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 						ScrapeTimeout:      "10s",
 					},
 					{
-						DiscoveredLabels:   labels.FromStrings("__scrape_interval__", "0s", "__scrape_timeout__", "0s"),
+						DiscoveredLabels:   labels.FromStrings("__always_scrape_classic_histograms__", "false", "__convert_classic_histograms_to_nhcb__", "false", "__scrape_interval__", "0s", "__scrape_native_histograms__", "false", "__scrape_timeout__", "0s"),
 						Labels:             labels.FromStrings("job", "test"),
 						ScrapePool:         "test",
 						ScrapeURL:          "http://example.com:8080/metrics",
@@ -1871,16 +2045,91 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 					{
 						DiscoveredLabels: labels.FromStrings(
 							"__address__", "http://dropped.example.com:9115",
+							"__always_scrape_classic_histograms__", "false",
+							"__convert_classic_histograms_to_nhcb__", "false",
 							"__metrics_path__", "/probe",
 							"__scheme__", "http",
 							"job", "blackbox",
 							"__scrape_interval__", "30s",
+							"__scrape_native_histograms__", "false",
 							"__scrape_timeout__", "15s",
 						),
 						ScrapePool: "blackbox",
 					},
 				},
 				DroppedTargetCounts: map[string]int{"blackbox": 1},
+			},
+		},
+		{
+			endpoint: api.targetRelabelSteps,
+			query:    url.Values{"scrapePool": []string{"testpool"}, "labels": []string{`{"job":"test","__address__":"localhost:9090"}`}},
+			response: &RelabelStepsResponse{
+				Steps: []RelabelStep{
+					{
+						Rule: &relabel.Config{
+							Action:               relabel.Replace,
+							Replacement:          "example.com:443",
+							TargetLabel:          "__address__",
+							Regex:                relabel.MustNewRegexp(""),
+							NameValidationScheme: model.LegacyValidation,
+						},
+						Output: labels.FromMap(map[string]string{
+							"job":         "test",
+							"__address__": "example.com:443",
+						}),
+						Keep: true,
+					},
+					{
+						Rule: &relabel.Config{
+							Action:       relabel.Drop,
+							SourceLabels: []model.LabelName{"__address__"},
+							Regex:        relabel.MustNewRegexp(`example\.com:.*`),
+						},
+						Output: labels.EmptyLabels(),
+						Keep:   false,
+					},
+				},
+			},
+		},
+		{
+			endpoint: api.targetRelabelSteps,
+			query:    url.Values{"scrapePool": []string{"testpool3"}, "labels": []string{`{"job":"test","__address__":"localhost:9090"}`}},
+			response: &RelabelStepsResponse{
+				Steps: []RelabelStep{
+					{
+						Rule: &relabel.Config{
+							Action:               relabel.Replace,
+							Replacement:          "example.com:443",
+							TargetLabel:          "__address__",
+							Regex:                relabel.MustNewRegexp(""),
+							NameValidationScheme: model.LegacyValidation,
+						},
+						Output: labels.FromMap(map[string]string{
+							"job":         "test",
+							"__address__": "example.com:443",
+						}),
+						Keep: true,
+					},
+					{
+						Rule: &relabel.Config{
+							Action:       relabel.Drop,
+							SourceLabels: []model.LabelName{"__address__"},
+							Regex:        relabel.MustNewRegexp(`example\.com:.*`),
+						},
+						Output: labels.EmptyLabels(),
+						Keep:   false,
+					},
+					{
+						Rule: &relabel.Config{
+							Action:      relabel.Replace,
+							TargetLabel: "job",
+							Regex:       relabel.MustNewRegexp(".*"),
+							Replacement: "should_not_apply",
+						},
+						Output: labels.EmptyLabels(),
+						Keep:   false,
+					},
+				},
 			},
 		},
 		// With a matching metric.
@@ -1993,8 +2242,8 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 			},
 			sorter: func(m any) {
 				sort.Slice(m.([]metricMetadata), func(i, j int) bool {
-					s := m.([]metricMetadata)
-					return s[i].MetricFamily < s[j].MetricFamily
+					mm := m.([]metricMetadata)
+					return mm[i].MetricFamily < mm[j].MetricFamily
 				})
 			},
 		},
@@ -2267,7 +2516,7 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 					},
 				},
 				{
-					identifier: "secondTarget",
+					identifier: "blackbox",
 					metadata: []scrape.MetricMetadata{
 						{
 							MetricFamily: "go_threads",
@@ -3688,7 +3937,7 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 			r.RemoteAddr = "127.0.0.1:20201"
 			return r, err
 		}
-		r, err := http.NewRequest(m, fmt.Sprintf("http://example.com?%s", q.Encode()), nil)
+		r, err := http.NewRequest(m, fmt.Sprintf("http://example.com?%s", q.Encode()), http.NoBody)
 		r.RemoteAddr = "127.0.0.1:20201"
 		return r, err
 	}
@@ -3708,17 +3957,15 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, es storage.E
 
 					tr.ResetMetadataStore()
 					for _, tm := range test.metadata {
-						tr.SetMetadataStoreForTargets(tm.identifier, &testMetaStore{Metadata: tm.metadata})
-					}
-
-					for _, te := range test.exemplars {
-						for _, e := range te.Exemplars {
-							_, err := es.AppendExemplar(0, te.SeriesLabels, e)
-							require.NoError(t, err)
-						}
+						err := tr.SetMetadataStoreForTargets(tm.identifier, &testMetaStore{Metadata: tm.metadata})
+						require.NoError(t, err)
 					}
 
 					res := test.endpoint(req.WithContext(ctx))
+					if res.finalizer != nil {
+						// Finalizers were added to ensure closed readers on API panics, ensure they are closed here too.
+						res.finalizer()
+					}
 					assertAPIError(t, res.err, test.errType)
 
 					if test.sorter != nil {
@@ -3772,7 +4019,9 @@ func assertAPIError(t *testing.T, got *apiError, exp errorType) {
 func assertAPIResponse(t *testing.T, got, exp any) {
 	t.Helper()
 
-	testutil.RequireEqual(t, exp, got)
+	testutil.RequireEqualWithOptions(t, exp, got, []cmp.Option{
+		cmpopts.IgnoreUnexported(regexp.Regexp{}),
+	})
 }
 
 func assertAPIResponseLength(t *testing.T, got any, expLen int) {
@@ -3996,10 +4245,11 @@ func TestAdminEndpoints(t *testing.T) {
 				dbDir:       dir,
 				ready:       func(f http.HandlerFunc) http.HandlerFunc { return f },
 				enableAdmin: tc.enableAdmin,
+				parser:      testParser,
 			}
 
 			endpoint := tc.endpoint(api)
-			req, err := http.NewRequest(tc.method, fmt.Sprintf("?%s", tc.values.Encode()), nil)
+			req, err := http.NewRequest(tc.method, fmt.Sprintf("?%s", tc.values.Encode()), http.NoBody)
 			require.NoError(t, err)
 
 			res := setUnavailStatusOnTSDBNotReady(endpoint(req))
@@ -4079,7 +4329,7 @@ func TestRespondSuccess(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodGet, s.URL, nil)
+			req, err := http.NewRequest(http.MethodGet, s.URL, http.NoBody)
 			require.NoError(t, err)
 
 			if tc.acceptHeader != "" {
@@ -4113,7 +4363,7 @@ func TestRespondSuccess_DefaultCodecCannotEncodeResponse(t *testing.T) {
 	}))
 	defer s.Close()
 
-	req, err := http.NewRequest(http.MethodGet, s.URL, nil)
+	req, err := http.NewRequest(http.MethodGet, s.URL, http.NoBody)
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)
@@ -4146,7 +4396,7 @@ func TestServeTSDBBlocks(t *testing.T) {
 		db: db,
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/status/tsdb/blocks", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/status/tsdb/blocks", http.NoBody)
 	w := httptest.NewRecorder()
 
 	result := api.serveTSDBBlocks(req)
@@ -4184,6 +4434,110 @@ func TestRespondError(t *testing.T) {
 	h := resp.Header.Get("Content-Type")
 	require.Equal(t, "application/json", h, "Expected Content-Type %q but got %q", "application/json", h)
 	require.JSONEq(t, `{"status": "error", "data": "test", "errorType": "timeout", "error": "message"}`, string(body))
+}
+
+func TestMetadataDefaultTimeRange(t *testing.T) {
+	now := time.Unix(10000, 0).UTC()
+	var (
+		gotMint, gotMaxt int64
+		querierCalled    bool
+	)
+	queryable := searchTestQueryable{Queryable: storage.QueryableFunc(func(mint, maxt int64) (storage.Querier, error) {
+		gotMint, gotMaxt, querierCalled = mint, maxt, true
+		return storage.NoopQuerier(), nil
+	})}
+
+	for _, tc := range []struct {
+		name        string
+		defaultTR   time.Duration
+		params      url.Values
+		wantStart   time.Time
+		wantEnd     time.Time
+		wantWarning string
+	}{
+		{
+			name:      "disabled, no start or end",
+			params:    url.Values{},
+			wantStart: MinTime,
+			wantEnd:   MaxTime,
+		},
+		{
+			name:      "disabled, start only",
+			params:    url.Values{"start": {"9000"}},
+			wantStart: time.Unix(9000, 0),
+			wantEnd:   MaxTime,
+		},
+		{
+			name:        "enabled, no start or end",
+			defaultTR:   10 * time.Minute,
+			params:      url.Values{},
+			wantStart:   time.Unix(9400, 0),
+			wantEnd:     now,
+			wantWarning: "start or end not given, applied a default: start=1970-01-01T02:36:40Z, end=1970-01-01T02:46:40Z",
+		},
+		{
+			name:        "enabled, end only",
+			defaultTR:   10 * time.Minute,
+			params:      url.Values{"end": {"5000"}},
+			wantStart:   time.Unix(4400, 0),
+			wantEnd:     time.Unix(5000, 0),
+			wantWarning: "start or end not given, applied a default: start=1970-01-01T01:13:20Z, end=1970-01-01T01:23:20Z",
+		},
+		{
+			name:        "enabled, start only",
+			defaultTR:   10 * time.Minute,
+			params:      url.Values{"start": {"9000"}},
+			wantStart:   time.Unix(9000, 0),
+			wantEnd:     now,
+			wantWarning: "start or end not given, applied a default: start=1970-01-01T02:30:00Z, end=1970-01-01T02:46:40Z",
+		},
+		{
+			name:      "enabled, start and end",
+			defaultTR: 10 * time.Minute,
+			params:    url.Values{"start": {"1000"}, "end": {"2000"}},
+			wantStart: time.Unix(1000, 0),
+			wantEnd:   time.Unix(2000, 0),
+		},
+	} {
+		for _, endpoint := range []struct {
+			name string
+			call func(*API, *http.Request) apiFuncResult
+		}{
+			{"series", (*API).series},
+			{"label names", (*API).labelNames},
+			{"label values", func(api *API, r *http.Request) apiFuncResult {
+				return api.labelValues(r.WithContext(route.WithParam(r.Context(), "name", "job")))
+			}},
+		} {
+			t.Run(tc.name+"/"+endpoint.name, func(t *testing.T) {
+				gotMint, gotMaxt, querierCalled = 0, 0, false
+				api := &API{
+					Queryable:                queryable,
+					parser:                   testParser,
+					now:                      func() time.Time { return now },
+					metadataDefaultTimeRange: tc.defaultTR,
+				}
+				params := maps.Clone(tc.params)
+				params.Set("match[]", "up")
+				req := httptest.NewRequest(http.MethodGet, "/?"+params.Encode(), http.NoBody)
+
+				res := endpoint.call(api, req)
+				if res.finalizer != nil {
+					res.finalizer()
+				}
+				require.Nil(t, res.err)
+				require.True(t, querierCalled)
+				require.Equal(t, timestamp.FromTime(tc.wantStart), gotMint)
+				require.Equal(t, timestamp.FromTime(tc.wantEnd), gotMaxt)
+				if tc.wantWarning == "" {
+					require.Empty(t, res.warnings)
+				} else {
+					require.Len(t, res.warnings, 1)
+					require.Contains(t, res.warnings, tc.wantWarning)
+				}
+			})
+		}
+	}
 }
 
 func TestParseTimeParam(t *testing.T) {
@@ -4234,7 +4588,7 @@ func TestParseTimeParam(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		req, err := http.NewRequest(http.MethodGet, "localhost:42/foo?"+test.paramName+"="+test.paramValue, nil)
+		req, err := http.NewRequest(http.MethodGet, "localhost:42/foo?"+test.paramName+"="+test.paramValue, http.NoBody)
 		require.NoError(t, err)
 
 		result := test.result
@@ -4338,6 +4692,22 @@ func TestParseDuration(t *testing.T) {
 			input: "148966367200.372",
 			fail:  true,
 		}, {
+			// Exactly 2^63 nanoseconds, the value float64(math.MaxInt64) rounds to.
+			input: "9223372036.854776",
+			fail:  true,
+		}, {
+			input: "NaN",
+			fail:  true,
+		}, {
+			// Largest duration that still fits in int64.
+			input:  "9223372036.85477",
+			result: time.Duration(9223372036854770688),
+		}, {
+			// float64(math.MinInt64) is exactly -2^63, which int64 does hold,
+			// so the lower bound stays exclusive.
+			input:  "-9223372036.854775808",
+			result: time.Duration(-9223372036854775808),
+		}, {
 			input:  "123",
 			result: 123 * time.Second,
 		}, {
@@ -4371,7 +4741,7 @@ func TestOptionsMethod(t *testing.T) {
 	s := httptest.NewServer(r)
 	defer s.Close()
 
-	req, err := http.NewRequest(http.MethodOptions, s.URL+"/any_path", nil)
+	req, err := http.NewRequest(http.MethodOptions, s.URL+"/any_path", http.NoBody)
 	require.NoError(t, err, "Error creating OPTIONS request")
 	client := &http.Client{}
 	resp, err := client.Do(req)
@@ -4409,16 +4779,96 @@ func TestTSDBStatus(t *testing.T) {
 			values:   map[string][]string{"limit": {"0"}},
 			errType:  errorBadData,
 		},
+		{
+			db:       tsdb,
+			endpoint: tsdbStatusAPI,
+			values:   map[string][]string{"limit": {"10000"}},
+			errType:  errorNone,
+		},
+		{
+			db:       tsdb,
+			endpoint: tsdbStatusAPI,
+			values:   map[string][]string{"limit": {"10001"}},
+			errType:  errorBadData,
+		},
 	} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			api := &API{db: tc.db, gatherer: prometheus.DefaultGatherer}
 			endpoint := tc.endpoint(api)
-			req, err := http.NewRequest(tc.method, fmt.Sprintf("?%s", tc.values.Encode()), nil)
+			req, err := http.NewRequest(tc.method, fmt.Sprintf("?%s", tc.values.Encode()), http.NoBody)
 			require.NoError(t, err, "Error when creating test request")
 			res := endpoint(req)
 			assertAPIError(t, res.err, tc.errType)
 		})
 	}
+}
+
+func TestSelfMetrics(t *testing.T) {
+	api := &API{gatherer: prometheus.DefaultGatherer}
+
+	t.Run("returns all metrics without filter", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "", http.NoBody)
+		require.NoError(t, err)
+		res := api.selfMetrics(req)
+		assertAPIError(t, res.err, errorNone)
+		families, ok := res.data.([]json.RawMessage)
+		require.True(t, ok, "expected []json.RawMessage")
+		require.NotEmpty(t, families, "expected at least one metric family from default gatherer")
+	})
+
+	t.Run("filters metrics by regex", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "?metric_name_pattern=go_.*", http.NoBody)
+		require.NoError(t, err)
+		req.Form = url.Values{"metric_name_pattern": {"go_.*"}}
+		res := api.selfMetrics(req)
+		assertAPIError(t, res.err, errorNone)
+		families, ok := res.data.([]json.RawMessage)
+		require.True(t, ok, "expected []json.RawMessage")
+		require.NotEmpty(t, families)
+		for _, raw := range families {
+			var f map[string]any
+			require.NoError(t, json.Unmarshal(raw, &f))
+			name, _ := f["name"].(string)
+			require.True(t, strings.HasPrefix(name, "go_"), "expected metric name to start with 'go_', got %q", name)
+		}
+	})
+
+	t.Run("non-matching pattern returns empty", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "?metric_name_pattern=nonexistent_prefix_xyz_", http.NoBody)
+		require.NoError(t, err)
+		req.Form = url.Values{"metric_name_pattern": {"nonexistent_prefix_xyz_"}}
+		res := api.selfMetrics(req)
+		assertAPIError(t, res.err, errorNone)
+		families, ok := res.data.([]json.RawMessage)
+		require.True(t, ok, "expected []json.RawMessage")
+		require.Empty(t, families)
+	})
+
+	t.Run("invalid regex returns error", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "?metric_name_pattern=[invalid", http.NoBody)
+		require.NoError(t, err)
+		req.Form = url.Values{"metric_name_pattern": {"[invalid"}}
+		res := api.selfMetrics(req)
+		assertAPIError(t, res.err, errorBadData)
+	})
+
+	t.Run("metric families have expected ProtoJSON structure", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "", http.NoBody)
+		require.NoError(t, err)
+		res := api.selfMetrics(req)
+		assertAPIError(t, res.err, errorNone)
+		families := res.data.([]json.RawMessage)
+		for _, raw := range families {
+			var f map[string]any
+			require.NoError(t, json.Unmarshal(raw, &f))
+			name, _ := f["name"].(string)
+			require.NotEmpty(t, name, "metric family name should not be empty")
+			typ, _ := f["type"].(string)
+			require.NotEmpty(t, typ, "metric family type should not be empty")
+			metrics, _ := f["metric"].([]any)
+			require.NotEmpty(t, metrics, "metric family %q should have at least one metric", name)
+		}
+	})
 }
 
 func TestReturnAPIError(t *testing.T) {
@@ -4506,12 +4956,12 @@ func BenchmarkRespond(b *testing.B) {
 	for _, c := range cases {
 		b.Run(c.name, func(b *testing.B) {
 			b.ReportAllocs()
-			request, err := http.NewRequest(http.MethodGet, "/does-not-matter", nil)
+			request, err := http.NewRequest(http.MethodGet, "/does-not-matter", http.NoBody)
 			require.NoError(b, err)
 			b.ResetTimer()
 			api := API{}
 			api.InstallCodec(JSONCodec{})
-			for n := 0; n < b.N; n++ {
+			for b.Loop() {
 				api.respond(&testResponseWriter, request, c.response, nil, "")
 			}
 		})
@@ -4644,9 +5094,13 @@ func (t *testCodec) Encode(*Response) ([]byte, error) {
 }
 
 func TestExtractQueryOpts(t *testing.T) {
+	trueVal := true
+	falseVal := false
+
 	tests := []struct {
 		name   string
 		form   url.Values
+		header http.Header
 		expect promql.QueryOpts
 		err    error
 	}{
@@ -4655,7 +5109,7 @@ func TestExtractQueryOpts(t *testing.T) {
 			form: url.Values{
 				"stats": []string{"all"},
 			},
-			expect: promql.NewPrometheusQueryOpts(true, 0),
+			expect: promql.NewPrometheusQueryOpts(true, 0, nil),
 
 			err: nil,
 		},
@@ -4664,7 +5118,7 @@ func TestExtractQueryOpts(t *testing.T) {
 			form: url.Values{
 				"stats": []string{"none"},
 			},
-			expect: promql.NewPrometheusQueryOpts(false, 0),
+			expect: promql.NewPrometheusQueryOpts(false, 0, nil),
 			err:    nil,
 		},
 		{
@@ -4673,8 +5127,32 @@ func TestExtractQueryOpts(t *testing.T) {
 				"stats":          []string{"all"},
 				"lookback_delta": []string{"30s"},
 			},
-			expect: promql.NewPrometheusQueryOpts(true, 30*time.Second),
+			expect: promql.NewPrometheusQueryOpts(true, 30*time.Second, nil),
 			err:    nil,
+		},
+		{
+			name: "with X-Prometheus-Use-Start-Timestamps header true",
+			header: http.Header{
+				"X-Prometheus-Use-Start-Timestamps": []string{"true"},
+			},
+			expect: promql.NewPrometheusQueryOpts(false, 0, &trueVal),
+			err:    nil,
+		},
+		{
+			name: "with X-Prometheus-Use-Start-Timestamps header false",
+			header: http.Header{
+				"X-Prometheus-Use-Start-Timestamps": []string{"false"},
+			},
+			expect: promql.NewPrometheusQueryOpts(false, 0, &falseVal),
+			err:    nil,
+		},
+		{
+			name: "with invalid X-Prometheus-Use-Start-Timestamps header",
+			header: http.Header{
+				"X-Prometheus-Use-Start-Timestamps": []string{"invalid"},
+			},
+			expect: nil,
+			err:    errors.New(`error parsing X-Prometheus-Use-Start-Timestamps header: strconv.ParseBool: parsing "invalid": invalid syntax`),
 		},
 		{
 			name: "with invalid lookback delta",
@@ -4686,15 +5164,23 @@ func TestExtractQueryOpts(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			req := &http.Request{Form: test.form}
-			opts, err := extractQueryOpts(req)
-			require.Equal(t, test.expect, opts)
-			if test.err == nil {
-				require.NoError(t, err)
-			} else {
-				require.EqualError(t, err, test.err.Error())
+	for _, enableQueryCost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("query-cost=%t", enableQueryCost), func(t *testing.T) {
+			for _, test := range tests {
+				t.Run(test.name, func(t *testing.T) {
+					req := &http.Request{Form: test.form, Header: test.header}
+					if req.Header == nil {
+						req.Header = make(http.Header)
+					}
+					api := &API{enableQueryCost: enableQueryCost}
+					opts, err := api.extractQueryOpts(req)
+					require.Equal(t, test.expect, opts)
+					if test.err == nil {
+						require.NoError(t, err)
+					} else {
+						require.EqualError(t, err, test.err.Error())
+					}
+				})
 			}
 		})
 	}
@@ -4702,13 +5188,10 @@ func TestExtractQueryOpts(t *testing.T) {
 
 // Test query timeout parameter.
 func TestQueryTimeout(t *testing.T) {
-	storage := promqltest.LoadedStorage(t, `
+	s := promqltest.LoadedStorage(t, `
 		load 1m
 			test_metric1{foo="bar"} 0+100x100
 	`)
-	t.Cleanup(func() {
-		_ = storage.Close()
-	})
 
 	now := time.Now()
 
@@ -4728,14 +5211,15 @@ func TestQueryTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			engine := &fakeEngine{}
 			api := &API{
-				Queryable:             storage,
+				Queryable:             s,
 				QueryEngine:           engine,
-				ExemplarQueryable:     storage.ExemplarQueryable(),
+				ExemplarQueryable:     s,
 				alertmanagerRetriever: testAlertmanagerRetriever{}.toFactory(),
 				flagsMap:              sampleFlagMap,
 				now:                   func() time.Time { return now },
 				config:                func() config.Config { return samplePrometheusCfg },
 				ready:                 func(f http.HandlerFunc) http.HandlerFunc { return f },
+				parser:                testParser,
 			}
 
 			query := url.Values{
@@ -4743,7 +5227,7 @@ func TestQueryTimeout(t *testing.T) {
 				"timeout": []string{"1s"},
 			}
 			ctx := context.Background()
-			req, err := http.NewRequest(tc.method, fmt.Sprintf("http://example.com?%s", query.Encode()), nil)
+			req, err := http.NewRequest(tc.method, fmt.Sprintf("http://example.com?%s", query.Encode()), http.NoBody)
 			require.NoError(t, err)
 			req.RemoteAddr = "127.0.0.1:20201"
 
@@ -4800,4 +5284,914 @@ func (*fakeQuery) Cancel() {}
 
 func (q *fakeQuery) String() string {
 	return q.query
+}
+
+// TestDeleteSeriesEndpointRemoved verifies that the deprecated DELETE /api/v1/series
+// endpoint is no longer registered and does not return HTTP 500 "not implemented".
+func TestDeleteSeriesEndpointRemoved(t *testing.T) {
+	api := newTestAPI(t, testhelpers.APIConfig{})
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/series", http.NoBody)
+	recorder := httptest.NewRecorder()
+	api.Handler.ServeHTTP(recorder, req)
+
+	// The endpoint previously returned HTTP 500 with "not implemented".
+	// After removal, the router should no longer match DELETE on /series,
+	// so we must not get the old 500 error.
+	require.NotEqual(t, http.StatusInternalServerError, recorder.Code,
+		"DELETE /api/v1/series should no longer return 500; the endpoint has been removed")
+}
+
+func TestGetRuleGroupNextToken(t *testing.T) {
+	// The token is a SHA-256 hex digest, so it must be deterministic and 64
+	// characters long.
+	token := getRuleGroupNextToken("/path/to/file", "group")
+	require.Len(t, token, hex.EncodedLen(sha256.Size))
+	require.Equal(t, token, getRuleGroupNextToken("/path/to/file", "group"))
+
+	// Distinct file and group inputs must produce distinct tokens.
+	require.NotEqual(t, token, getRuleGroupNextToken("/path/to/file", "other"))
+	require.NotEqual(t, token, getRuleGroupNextToken("/other/file", "group"))
+}
+
+// newQueryCostTestAPI builds an API wired to a small test storage with the
+// query-cost feature enabled (or disabled when enabled is false). As in
+// production, the flag enables the feature in both the API and the engine; the
+// engine has no query-cost limits until a test sets them.
+func newQueryCostTestAPI(t *testing.T, enabled, isAgent bool) *API {
+	t.Helper()
+	s := promqltest.LoadedStorage(t, `
+		load 1m
+			test_metric1{foo="bar"} 0+100x100
+			test_metric1{foo="boo"} 1+0x100
+			test_metric2{foo="boo"} 1+0x100
+	`)
+	t.Cleanup(func() { _ = s.Close() })
+
+	now := time.Now()
+	return &API{
+		Queryable: s,
+		QueryEngine: promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+			MaxSamples:               10000,
+			Timeout:                  100 * time.Second,
+			NoStepSubqueryIntervalFn: func(int64) int64 { return 60 * 1000 },
+			EnableAtModifier:         true,
+			EnableNegativeOffset:     true,
+			EnablePerStepStats:       true,
+			EnableQueryCost:          enabled,
+		}),
+		now:             func() time.Time { return now },
+		config:          func() config.Config { return samplePrometheusCfg },
+		ready:           func(f http.HandlerFunc) http.HandlerFunc { return f },
+		parser:          testParser,
+		statsRenderer:   DefaultStatsRenderer,
+		enableQueryCost: enabled,
+		isAgent:         isAgent,
+	}
+}
+
+// queryCostConfig returns a configuration carrying the operator-set query-cost
+// ceilings, for tests that exercise the per-query override rules.
+func queryCostConfig(maxSeries, maxSamplesRead uint64, maxDuration time.Duration) config.Config {
+	cfg := samplePrometheusCfg
+	cfg.GlobalConfig.QueryMaxSeries = maxSeries
+	cfg.GlobalConfig.QueryMaxSamplesRead = maxSamplesRead
+	cfg.GlobalConfig.QueryMaxDuration = model.Duration(maxDuration)
+	return cfg
+}
+
+// queryCostRequest builds a request carrying params either in the URL query
+// (GET) or as a form-encoded body (POST), so a case can be run over both
+// methods.
+func queryCostRequest(t *testing.T, method string, params url.Values) *http.Request {
+	t.Helper()
+	if method == http.MethodGet {
+		req, err := http.NewRequest(method, "http://example.com?"+params.Encode(), http.NoBody)
+		require.NoError(t, err)
+		return req
+	}
+	req, err := http.NewRequest(method, "http://example.com", strings.NewReader(params.Encode()))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return req
+}
+
+// withParams returns a copy of base with the given key/value pairs set, so a
+// table can extend a shared parameter set without mutating it.
+func withParams(base url.Values, kv ...string) url.Values {
+	out := url.Values{}
+	maps.Copy(out, base)
+	for i := 0; i+1 < len(kv); i += 2 {
+		out.Set(kv[i], kv[i+1])
+	}
+	return out
+}
+
+// jsonFields marshals v as JSON and returns the field names of the resulting
+// object, so tests can assert on the exact wire shape of a payload.
+func jsonFields(t *testing.T, v any) []string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	var obj map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(b, &obj))
+	fields := make([]string, 0, len(obj))
+	for k := range obj {
+		fields = append(fields, k)
+	}
+	return fields
+}
+
+// queryCostEndpoint is one of the endpoints that accept the query-cost
+// parameters, together with the parameters it requires.
+type queryCostEndpoint struct {
+	name    string
+	handler func(*http.Request) apiFuncResult
+	params  url.Values
+}
+
+// queryCostEndpoints returns the instant and range query endpoints together
+// with their cost-estimation counterparts. The proposal requires the cost
+// endpoints to take the same parameters as the query endpoints, so every case
+// built on this list runs against all four.
+func queryCostEndpoints(api *API) []queryCostEndpoint {
+	instant := url.Values{"query": {"test_metric1"}, "time": {"120"}}
+	rangeParams := url.Values{"query": {"test_metric1"}, "start": {"0"}, "end": {"120"}, "step": {"60"}}
+	return []queryCostEndpoint{
+		{name: "query", handler: api.query, params: instant},
+		{name: "query_range", handler: api.queryRange, params: rangeParams},
+		{name: "query_cost", handler: api.queryCost, params: instant},
+		{name: "query_range_cost", handler: api.queryRangeCost, params: rangeParams},
+	}
+}
+
+// TestQueryCostEstimateEndpoint verifies that both cost endpoints return, over
+// GET and POST, a payload that is exactly {"estimate": {"seriesTouched": N,
+// "samplesRead": N}}: the estimate carries no third field.
+func TestQueryCostEstimateEndpoint(t *testing.T) {
+	api := newQueryCostTestAPI(t, true, false)
+
+	for _, ep := range queryCostEndpoints(api) {
+		if ep.name != "query_cost" && ep.name != "query_range_cost" {
+			continue
+		}
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			t.Run(ep.name+" "+method, func(t *testing.T) {
+				res := ep.handler(queryCostRequest(t, method, ep.params))
+				require.Nil(t, res.err)
+
+				data, ok := res.data.(*QueryCostData)
+				require.True(t, ok, "expected *QueryCostData, got %T", res.data)
+				require.GreaterOrEqual(t, data.Estimate.SeriesTouched, int64(1))
+				require.GreaterOrEqual(t, data.Estimate.SamplesRead, int64(1))
+				// The estimate never reports peak samples, so the field is omitted.
+				require.Zero(t, data.Estimate.PeakSamples)
+
+				require.Equal(t, []string{"estimate"}, jsonFields(t, data))
+				require.ElementsMatch(t, []string{"seriesTouched", "samplesRead"}, jsonFields(t, data.Estimate))
+			})
+		}
+	}
+}
+
+// TestQueryCostEndpointParameterParity verifies that the cost endpoints accept
+// and validate parameters the same way the query endpoints do, so a request
+// accepted by one endpoint is accepted by the other. That covers the parameters
+// that only shape an executed query's response as well as the per-query cost
+// overrides.
+func TestQueryCostEndpointParameterParity(t *testing.T) {
+	api := newQueryCostTestAPI(t, true, false)
+
+	for _, tc := range []struct {
+		name    string
+		params  []string
+		errType errorType
+		warning bool
+	}{
+		{name: "valid limit", params: []string{"limit", "10"}},
+		{name: "invalid limit", params: []string{"limit", "notanumber"}, errType: errorBadData},
+		{name: "negative limit", params: []string{"limit", "-1"}, errType: errorBadData},
+		{name: "valid stats", params: []string{"stats", "all"}},
+		{name: "deprecated stats value warns", params: []string{"stats", "bogus"}, warning: true},
+		{name: "valid cost", params: []string{"cost", "true"}},
+		{name: "invalid cost", params: []string{"cost", "maybe"}, errType: errorBadData},
+		{name: "invalid max_series", params: []string{"max_series", "notanumber"}, errType: errorBadData},
+		{name: "invalid max_samples_read", params: []string{"max_samples_read", "-1"}, errType: errorBadData},
+		{name: "invalid max_query_duration", params: []string{"max_query_duration", "notaduration"}, errType: errorBadData},
+		// A malformed expression is a client error on /query, so it must be one
+		// here too rather than looking like an execution failure.
+		{name: "malformed query", params: []string{"query", "up{"}, errType: errorBadData},
+		// A non-positive timeout could only produce an already-expired deadline.
+		{name: "zero timeout", params: []string{"timeout", "0s"}, errType: errorBadData},
+		{name: "negative timeout", params: []string{"timeout", "-1"}, errType: errorBadData},
+		// Zero means no override, but a negative duration is never valid.
+		{name: "negative max_query_duration", params: []string{"max_query_duration", "-1"}, errType: errorBadData},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, ep := range queryCostEndpoints(api) {
+				t.Run(ep.name, func(t *testing.T) {
+					res := ep.handler(queryCostRequest(t, http.MethodGet, withParams(ep.params, tc.params...)))
+					assertAPIError(t, res.err, tc.errType)
+					if tc.warning {
+						require.NotEmpty(t, res.warnings.AsErrors())
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestQueryRangeCostEndpointValidation verifies that the queryRangeCost handler
+// validates step and the start/end ordering like queryRange.
+func TestQueryRangeCostEndpointValidation(t *testing.T) {
+	api := newQueryCostTestAPI(t, true, false)
+
+	for _, tc := range []struct {
+		name    string
+		query   url.Values
+		errType errorType
+	}{
+		{
+			name:    "zero step",
+			query:   url.Values{"query": {"test_metric1"}, "start": {"0"}, "end": {"120"}, "step": {"0"}},
+			errType: errorBadData,
+		},
+		{
+			name:    "negative step",
+			query:   url.Values{"query": {"test_metric1"}, "start": {"0"}, "end": {"120"}, "step": {"-1"}},
+			errType: errorBadData,
+		},
+		{
+			name:    "end before start",
+			query:   url.Values{"query": {"test_metric1"}, "start": {"120"}, "end": {"0"}, "step": {"60"}},
+			errType: errorBadData,
+		},
+		{
+			name:    "matrix expression",
+			query:   url.Values{"query": {"test_metric1[5m]"}, "start": {"0"}, "end": {"120"}, "step": {"60"}},
+			errType: errorBadData,
+		},
+		{
+			name:    "string expression",
+			query:   url.Values{"query": {`"hello"`}, "start": {"0"}, "end": {"120"}, "step": {"60"}},
+			errType: errorBadData,
+		},
+		{
+			name:  "valid range",
+			query: url.Values{"query": {"test_metric1"}, "start": {"0"}, "end": {"120"}, "step": {"60"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, "http://example.com?"+tc.query.Encode(), http.NoBody)
+			require.NoError(t, err)
+
+			res := api.queryRangeCost(req)
+			assertAPIError(t, res.err, tc.errType)
+			if tc.errType == errorNone {
+				_, ok := res.data.(*QueryCostData)
+				require.True(t, ok, "expected *QueryCostData, got %T", res.data)
+			}
+		})
+	}
+}
+
+// TestQueryCostComparisonGating verifies that the cost comparison object is
+// present on a query response only when the cost parameter is true, the feature
+// is enabled and estimation succeeds. A failing estimate must never turn a
+// successful query into an API error: the result is returned without a
+// comparison, and the estimation error becomes a warning.
+func TestQueryCostComparisonGating(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		enabled      bool
+		cost         string
+		failEstimate bool
+		errType      errorType
+		wantCost     bool
+	}{
+		{name: "present when cost=1 and feature enabled", enabled: true, cost: "1", wantCost: true},
+		{name: "absent without cost param", enabled: true},
+		{name: "absent when feature disabled even with cost=1", cost: "1"},
+		{name: "absent when cost=false", enabled: true, cost: "false"},
+		{name: "rejected when cost is not a boolean", enabled: true, cost: "maybe", errType: errorBadData},
+		{name: "absent with a warning when estimation fails", enabled: true, cost: "1", failEstimate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newQueryCostTestAPI(t, tc.enabled, false)
+			if tc.failEstimate {
+				api.Queryable = failEstimateQueryable{SampleAndChunkQueryable: api.Queryable}
+			}
+			for _, ep := range queryCostEndpoints(api) {
+				if ep.name != "query" && ep.name != "query_range" {
+					continue
+				}
+				t.Run(ep.name, func(t *testing.T) {
+					params := ep.params
+					if tc.cost != "" {
+						params = withParams(params, "cost", tc.cost)
+					}
+					res := ep.handler(queryCostRequest(t, http.MethodGet, params))
+					if res.finalizer != nil {
+						defer res.finalizer()
+					}
+					assertAPIError(t, res.err, tc.errType)
+					if tc.errType != errorNone {
+						return
+					}
+
+					data, ok := res.data.(*QueryData)
+					require.True(t, ok, "expected *QueryData, got %T", res.data)
+					require.NotNil(t, data.Result)
+					if tc.wantCost {
+						require.NotNil(t, data.Cost)
+						require.GreaterOrEqual(t, data.Cost.Estimated.SeriesTouched, int64(1))
+						require.GreaterOrEqual(t, data.Cost.Actual.SeriesTouched, int64(1))
+					} else {
+						require.Nil(t, data.Cost)
+					}
+					if tc.failEstimate {
+						require.NotEmpty(t, res.warnings.AsErrors())
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestQueryCostRoutesUnavailableInAgentMode verifies that the cost endpoints are
+// registered when the feature is enabled but respond with an error in agent
+// mode, and that they are not registered at all when the feature is disabled.
+func TestQueryCostRoutesUnavailableInAgentMode(t *testing.T) {
+	t.Run("agent mode returns error", func(t *testing.T) {
+		api := newQueryCostTestAPI(t, true, true)
+		r := route.New()
+		api.Register(r)
+		s := httptest.NewServer(r)
+		defer s.Close()
+
+		for _, path := range []string{
+			"/query_cost?query=test_metric1&time=120",
+			"/query_range_cost?query=test_metric1&start=0&end=120&step=60",
+		} {
+			resp, err := http.Get(s.URL + path)
+			require.NoError(t, err)
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			require.NoError(t, err)
+			require.Contains(t, string(body), "unavailable with Prometheus Agent")
+		}
+	})
+
+	t.Run("routes not registered when feature disabled", func(t *testing.T) {
+		api := newQueryCostTestAPI(t, false, false)
+		r := route.New()
+		api.Register(r)
+		s := httptest.NewServer(r)
+		defer s.Close()
+
+		resp, err := http.Get(s.URL + "/query_cost?query=test_metric1&time=120")
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, http.StatusNotFound, resp.StatusCode)
+	})
+}
+
+// TestQueryCostLimitExceeded verifies that a query which trips a cost limit
+// surfaces as an errorCostLimit API error mapping to HTTP 422 Unprocessable
+// Entity, for both the series and the scanned-samples limit, on the instant and
+// the range query handlers.
+func TestQueryCostLimitExceeded(t *testing.T) {
+	newAPI := func(t *testing.T, maxSeries, maxSamplesRead uint64) *API {
+		t.Helper()
+		api := newQueryCostTestAPI(t, true, false)
+		api.QueryEngine.(*promql.Engine).SetQueryLimits(maxSeries, maxSamplesRead, 0)
+		return api
+	}
+
+	// The loaded dataset has two series matching test_metric1, each with many
+	// samples, so a max_series of 1 trips ErrTooManySeries and a
+	// max_samples_read of 1 trips ErrTooManySamplesRead.
+	for _, tc := range []struct {
+		name           string
+		maxSeries      uint64
+		maxSamplesRead uint64
+	}{
+		{name: "max_series", maxSeries: 1},
+		{name: "max_samples_read", maxSamplesRead: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("instant query", func(t *testing.T) {
+				api := newAPI(t, tc.maxSeries, tc.maxSamplesRead)
+				req, err := http.NewRequest(http.MethodGet, "http://example.com?query=test_metric1&time=120", http.NoBody)
+				require.NoError(t, err)
+
+				res := api.query(req)
+				require.NotNil(t, res.err)
+				require.Equal(t, errorCostLimit, res.err.typ)
+				require.Equal(t, http.StatusUnprocessableEntity, getDefaultErrorCode(res.err.typ))
+			})
+
+			t.Run("range query", func(t *testing.T) {
+				api := newAPI(t, tc.maxSeries, tc.maxSamplesRead)
+				req, err := http.NewRequest(http.MethodGet, "http://example.com?query=test_metric1&start=0&end=120&step=60", http.NoBody)
+				require.NoError(t, err)
+
+				res := api.queryRange(req)
+				require.NotNil(t, res.err)
+				require.Equal(t, errorCostLimit, res.err.typ)
+				require.Equal(t, http.StatusUnprocessableEntity, getDefaultErrorCode(res.err.typ))
+			})
+		})
+	}
+}
+
+// failEstimateQueryable fails chunk probes used by cost estimation while leaving
+// the plain querier used by normal query execution untouched.
+type failEstimateQueryable struct {
+	storage.SampleAndChunkQueryable
+}
+
+// CostSamplingQueryable enables the injected estimation probe.
+func (q failEstimateQueryable) CostSamplingQueryable() (storage.SampleAndChunkQueryable, bool) {
+	return q, true
+}
+
+func (q failEstimateQueryable) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
+	inner, err := q.SampleAndChunkQueryable.ChunkQuerier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return failEstimateChunkQuerier{ChunkQuerier: inner}, nil
+}
+
+// failEstimateChunkQuerier delegates every method to the wrapped chunk querier
+// except Select, which it always fails to simulate an estimation-probe failure.
+type failEstimateChunkQuerier struct {
+	storage.ChunkQuerier
+}
+
+func (failEstimateChunkQuerier) Select(context.Context, bool, *storage.SelectHints, ...*labels.Matcher) storage.ChunkSeriesSet {
+	return storage.ErrChunkSeriesSet(errors.New("injected estimation failure"))
+}
+
+// TestQueryCostComparisonShape verifies the wire shape of the estimated-vs-actual
+// comparison returned on data.cost: estimated carries the two estimate fields and
+// actual additionally carries the peak samples, which only exist for the measured
+// cost.
+func TestQueryCostComparisonShape(t *testing.T) {
+	api := newQueryCostTestAPI(t, true, false)
+
+	for _, ep := range queryCostEndpoints(api) {
+		if ep.name != "query" && ep.name != "query_range" {
+			continue
+		}
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			t.Run(ep.name+" "+method, func(t *testing.T) {
+				res := ep.handler(queryCostRequest(t, method, withParams(ep.params, "cost", "true")))
+				require.Nil(t, res.err)
+
+				data, ok := res.data.(*QueryData)
+				require.True(t, ok, "expected *QueryData, got %T", res.data)
+				require.NotNil(t, data.Cost)
+				require.ElementsMatch(t, []string{"estimated", "actual"}, jsonFields(t, data.Cost))
+				require.ElementsMatch(t, []string{"seriesTouched", "samplesRead"}, jsonFields(t, data.Cost.Estimated))
+				require.ElementsMatch(t, []string{"seriesTouched", "samplesRead", "peakSamples"}, jsonFields(t, data.Cost.Actual))
+				require.Positive(t, data.Cost.Actual.PeakSamples)
+
+				// Basic stats expose actual input costs without another estimation.
+				statsResult := ep.handler(queryCostRequest(t, method, withParams(ep.params, "stats", "true")))
+				require.Nil(t, statsResult.err)
+				statsData := statsResult.data.(*QueryData)
+				require.Nil(t, statsData.Cost)
+				samples := statsData.Stats.Builtin().Samples
+				require.Equal(t, data.Cost.Actual.SeriesTouched, samples.SeriesTouched)
+				require.Equal(t, data.Cost.Actual.SamplesRead, samples.SamplesRead)
+				require.Positive(t, samples.SeriesTouched)
+				require.Contains(t, jsonFields(t, samples), "seriesTouched")
+			})
+		}
+	}
+}
+
+// TestQueryCostOverrideAboveCeilingRejected verifies that a per-query override
+// asking for more than the operator-set ceiling is rejected with a bad_data
+// error naming the limit, rather than being silently clamped down, on every
+// endpoint that accepts the override.
+func TestQueryCostOverrideAboveCeilingRejected(t *testing.T) {
+	const (
+		seriesCeiling  = 10
+		samplesCeiling = 100
+	)
+	durationCeiling := 30 * time.Second
+
+	newAPI := func(t *testing.T) *API {
+		t.Helper()
+		api := newQueryCostTestAPI(t, true, false)
+		cfg := queryCostConfig(seriesCeiling, samplesCeiling, durationCeiling)
+		api.config = func() config.Config { return cfg }
+		return api
+	}
+
+	for _, tc := range []struct {
+		limit, above, atCeiling string
+	}{
+		{limit: "max_series", above: "11", atCeiling: "10"},
+		{limit: "max_samples_read", above: "101", atCeiling: "100"},
+		{limit: "max_query_duration", above: "31s", atCeiling: "30s"},
+	} {
+		t.Run(tc.limit, func(t *testing.T) {
+			api := newAPI(t)
+			for _, ep := range queryCostEndpoints(api) {
+				t.Run(ep.name, func(t *testing.T) {
+					res := ep.handler(queryCostRequest(t, http.MethodGet, withParams(ep.params, tc.limit, tc.above)))
+					require.NotNil(t, res.err)
+					require.Equal(t, errorBadData, res.err.typ)
+					require.Equal(t, http.StatusBadRequest, getDefaultErrorCode(res.err.typ))
+					require.Contains(t, res.err.err.Error(), tc.limit)
+
+					// A request equal to the ceiling is accepted: only asking for
+					// more than the ceiling is an error.
+					res = ep.handler(queryCostRequest(t, http.MethodGet, withParams(ep.params, tc.limit, tc.atCeiling)))
+					require.Nil(t, res.err)
+				})
+			}
+		})
+	}
+
+	t.Run("below the ceiling the override applies", func(t *testing.T) {
+		api := newAPI(t)
+		req := queryCostRequest(t, http.MethodGet, url.Values{
+			"max_series":         {"5"},
+			"max_samples_read":   {"50"},
+			"max_query_duration": {"10s"},
+		})
+		opts, err := api.extractQueryOpts(req)
+		require.NoError(t, err)
+		costOpts, ok := opts.(promql.QueryCostOpts)
+		require.True(t, ok, "the returned opts must carry the per-query cost overrides")
+		require.Equal(t, uint64(5), costOpts.MaxSeries())
+		require.Equal(t, uint64(50), costOpts.MaxSamplesRead())
+		require.Equal(t, 10*time.Second, costOpts.MaxQueryDuration())
+	})
+
+	t.Run("below the ceiling the override is enforced", func(t *testing.T) {
+		// The loaded dataset has two series matching test_metric1, so a per-query
+		// max_series of 1 must reject the query even though the operator ceiling
+		// of 10 would allow it.
+		api := newAPI(t)
+		api.QueryEngine.(*promql.Engine).SetQueryLimits(seriesCeiling, samplesCeiling, 0)
+
+		for _, ep := range queryCostEndpoints(api) {
+			if ep.name != "query" && ep.name != "query_range" {
+				continue
+			}
+			t.Run(ep.name, func(t *testing.T) {
+				res := ep.handler(queryCostRequest(t, http.MethodGet, withParams(ep.params, "max_series", "1")))
+				require.NotNil(t, res.err)
+				require.Equal(t, errorCostLimit, res.err.typ)
+			})
+		}
+	})
+}
+
+// TestQueryCostDisabledIgnoresCeilings verifies that with the query-cost feature
+// disabled the endpoints behave as they did before the feature existed: the
+// configured ceilings are not enforced and the per-query overrides are ignored,
+// without even being parsed.
+func TestQueryCostDisabledIgnoresCeilings(t *testing.T) {
+	api := newQueryCostTestAPI(t, false, false)
+	cfg := queryCostConfig(10, 100, 30*time.Second)
+	api.config = func() config.Config { return cfg }
+
+	t.Run("overrides are ignored", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			params url.Values
+		}{
+			{
+				name: "above the ceiling",
+				params: url.Values{
+					"max_series":         {"1000000"},
+					"max_samples_read":   {"1000000"},
+					"max_query_duration": {"1h"},
+				},
+			},
+			{
+				name: "malformed",
+				params: url.Values{
+					"max_series":         {"notanumber"},
+					"max_samples_read":   {"notanumber"},
+					"max_query_duration": {"notaduration"},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				opts, err := api.extractQueryOpts(queryCostRequest(t, http.MethodGet, tc.params))
+				require.NoError(t, err)
+				costOpts, ok := opts.(promql.QueryCostOpts)
+				require.True(t, ok, "the returned opts must carry the per-query cost overrides")
+				require.Zero(t, costOpts.MaxSeries())
+				require.Zero(t, costOpts.MaxSamplesRead())
+				require.Zero(t, costOpts.MaxQueryDuration())
+			})
+		}
+	})
+}
+
+// TestQueryCostConstructionErrorMapped verifies how errors raised by the engine
+// while building the query are reported. None of them is an invalid "query"
+// parameter: an ErrLimitAboveCeiling is a bad_data error carrying the engine's
+// message, and running out of time or being canceled while waiting for a query
+// slot is a timeout or a cancellation.
+func TestQueryCostConstructionErrorMapped(t *testing.T) {
+	t.Run("limit above the ceiling is bad data", func(t *testing.T) {
+		// The engine is the authority for executed queries, so this path is
+		// exercised with ceilings set on the engine only.
+		api := newQueryCostTestAPI(t, true, false)
+		api.QueryEngine.(*promql.Engine).SetQueryLimits(10, 0, 0)
+
+		for _, ep := range queryCostEndpoints(api) {
+			if ep.name != "query" && ep.name != "query_range" {
+				continue
+			}
+			t.Run(ep.name, func(t *testing.T) {
+				res := ep.handler(queryCostRequest(t, http.MethodGet, withParams(ep.params, "max_series", "11")))
+				require.NotNil(t, res.err)
+				require.Equal(t, errorBadData, res.err.typ)
+				require.Contains(t, res.err.err.Error(), "max_series")
+				require.NotContains(t, res.err.err.Error(), `invalid parameter "query"`)
+			})
+		}
+	})
+
+	t.Run("waiting for a query slot", func(t *testing.T) {
+		tracker, err := promql.NewActiveQueryTracker(t.TempDir(), 1, promslog.NewNopLogger())
+		require.NoError(t, err)
+		api := newQueryCostTestAPI(t, true, false)
+		eng := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+			MaxSamples:               10000,
+			Timeout:                  100 * time.Millisecond,
+			NoStepSubqueryIntervalFn: func(int64) int64 { return 60 * 1000 },
+			ActiveQueryTracker:       tracker,
+			EnableQueryCost:          true,
+		})
+		api.QueryEngine = eng
+
+		// Hold the only slot, so building the query waits until its deadline
+		// passes or its request is canceled. The slot is released before the
+		// engine cleanup closes the tracker.
+		release, err := eng.AcquireQuerySlot(t.Context(), "held")
+		require.NoError(t, err)
+		defer release()
+
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+			want errorType
+		}{
+			{name: "deadline exceeded", ctx: t.Context(), want: errorTimeout},
+			{name: "request canceled", ctx: canceled, want: errorCanceled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, ep := range queryCostEndpoints(api) {
+					if ep.name != "query" && ep.name != "query_range" {
+						continue
+					}
+					t.Run(ep.name, func(t *testing.T) {
+						req := queryCostRequest(t, http.MethodGet, ep.params).WithContext(tc.ctx)
+						res := ep.handler(req)
+						require.NotNil(t, res.err)
+						require.Equal(t, tc.want, res.err.typ)
+						require.NotContains(t, res.err.err.Error(), `invalid parameter "query"`)
+					})
+				}
+			})
+		}
+	})
+}
+
+// estimationSlotEngine tracks the slot reserved for estimation, independently
+// of the underlying engine's normal execution slot, and whether a query had
+// already executed when that slot was requested.
+type estimationSlotEngine struct {
+	promql.QueryEngine
+	active            bool
+	acquired          int
+	released          int
+	wait              bool
+	executed          bool
+	acquiredAfterExec bool
+	// builtAt is no earlier than the start of the built query's duration limit.
+	built               bool
+	builtAt             time.Time
+	acquiredBeforeBuild bool
+}
+
+func (e *estimationSlotEngine) NewInstantQuery(ctx context.Context, q storage.Queryable, opts promql.QueryOpts, qs string, ts time.Time) (promql.Query, error) {
+	qry, err := e.QueryEngine.NewInstantQuery(ctx, q, opts, qs, ts)
+	if err != nil {
+		return nil, err
+	}
+	e.built, e.builtAt = true, time.Now()
+	return execTrackingQuery{Query: qry, engine: e}, nil
+}
+
+func (e *estimationSlotEngine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts promql.QueryOpts, qs string, start, end time.Time, interval time.Duration) (promql.Query, error) {
+	qry, err := e.QueryEngine.NewRangeQuery(ctx, q, opts, qs, start, end, interval)
+	if err != nil {
+		return nil, err
+	}
+	e.built, e.builtAt = true, time.Now()
+	return execTrackingQuery{Query: qry, engine: e}, nil
+}
+
+func (e *estimationSlotEngine) AcquireQuerySlot(ctx context.Context, _ string) (func(), error) {
+	e.acquired++
+	e.acquiredAfterExec = e.acquiredAfterExec || e.executed
+	e.acquiredBeforeBuild = e.acquiredBeforeBuild || !e.built
+	release := func() {
+		e.active = false
+		e.released++
+	}
+	if e.wait {
+		<-ctx.Done()
+		return release, ctx.Err()
+	}
+	e.active = true
+	return release, nil
+}
+
+// execTrackingQuery records on its engine that the query has executed.
+type execTrackingQuery struct {
+	promql.Query
+	engine *estimationSlotEngine
+}
+
+func (q execTrackingQuery) Exec(ctx context.Context) *promql.Result {
+	q.engine.executed = true
+	return q.Query.Exec(ctx)
+}
+
+type estimationBoundsQueryable struct {
+	storage.SampleAndChunkQueryable
+	t        *testing.T
+	engine   *estimationSlotEngine
+	duration time.Duration
+	observed bool
+}
+
+// CostSamplingQueryable enables the deadline and concurrency probe.
+func (q *estimationBoundsQueryable) CostSamplingQueryable() (storage.SampleAndChunkQueryable, bool) {
+	return q, true
+}
+
+func (q *estimationBoundsQueryable) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
+	inner, err := q.SampleAndChunkQueryable.ChunkQuerier(mint, maxt)
+	return estimationBoundsQuerier{ChunkQuerier: inner, owner: q}, err
+}
+
+type estimationBoundsQuerier struct {
+	storage.ChunkQuerier
+	owner *estimationBoundsQueryable
+}
+
+func (q estimationBoundsQuerier) Select(ctx context.Context, sorted bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.ChunkSeriesSet {
+	q.owner.observed = true
+	require.True(q.owner.t, q.owner.engine.active, "estimation must hold a concurrency slot")
+	deadline, ok := ctx.Deadline()
+	require.True(q.owner.t, ok, "estimation must have a deadline")
+	// The deadline was set before this call, so at most the expected duration
+	// remains; a remainder far below it means a shorter limit was applied.
+	remaining := time.Until(deadline)
+	require.LessOrEqual(q.owner.t, remaining, q.owner.duration, "estimation must honor the shortest duration limit")
+	require.Greater(q.owner.t, remaining, q.owner.duration/2, "estimation must not apply a shorter duration limit")
+	if e := q.owner.engine; e.built {
+		require.False(q.owner.t, deadline.After(e.builtAt.Add(q.owner.duration)), "estimation must not outlast the query's duration limit")
+	}
+	return q.ChunkQuerier.Select(ctx, sorted, hints, matchers...)
+}
+
+func TestQueryCostEstimationBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ceiling  time.Duration
+		params   []string
+		duration time.Duration
+	}{
+		{name: "flag fallback", duration: time.Minute},
+		{name: "configured ceiling", ceiling: 30 * time.Second, duration: 30 * time.Second},
+		{name: "query duration", ceiling: 30 * time.Second, params: []string{"max_query_duration", "1s"}, duration: time.Second},
+		{name: "request timeout", ceiling: 30 * time.Second, params: []string{"timeout", "1s"}, duration: time.Second},
+		{name: "request timeout above the configured ceiling", ceiling: 30 * time.Second, params: []string{"timeout", "1m"}, duration: 30 * time.Second},
+		{name: "request timeout above the flag", params: []string{"timeout", "5m"}, duration: time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newQueryCostTestAPI(t, true, false)
+			api.config = func() config.Config { return queryCostConfig(0, 0, tc.ceiling) }
+			api.queryTimeoutFlag = time.Minute
+			e := &estimationSlotEngine{QueryEngine: api.QueryEngine}
+			api.QueryEngine = e
+			q := &estimationBoundsQueryable{SampleAndChunkQueryable: api.Queryable, t: t, engine: e, duration: tc.duration}
+			api.Queryable = q
+			for _, ep := range queryCostEndpoints(api) {
+				t.Run(ep.name, func(t *testing.T) {
+					q.t = t
+					q.observed = false
+					e.executed = false
+					e.acquiredAfterExec = false
+					e.built = false
+					e.acquiredBeforeBuild = false
+					params := withParams(ep.params, "cost", "true")
+					params = withParams(params, tc.params...)
+					res := ep.handler(queryCostRequest(t, http.MethodGet, params))
+					if res.finalizer != nil {
+						defer res.finalizer()
+					}
+					require.Nil(t, res.err)
+					require.True(t, q.observed)
+					require.False(t, e.active)
+					require.Equal(t, e.acquired, e.released)
+					// Estimating before execution means no finished result is
+					// held while the estimation waits for a slot.
+					require.False(t, e.acquiredAfterExec, "estimation must run before the query executes")
+					if ep.name == "query" || ep.name == "query_range" {
+						// Building the query first starts its duration limit,
+						// which the estimation then counts against.
+						require.False(t, e.acquiredBeforeBuild, "the query must be built before it is estimated")
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("malformed query is rejected before estimating", func(t *testing.T) {
+		api := newQueryCostTestAPI(t, true, false)
+		e := &estimationSlotEngine{QueryEngine: api.QueryEngine}
+		api.QueryEngine = e
+		for _, ep := range queryCostEndpoints(api) {
+			if ep.name != "query" && ep.name != "query_range" {
+				continue
+			}
+			t.Run(ep.name, func(t *testing.T) {
+				e.acquired = 0
+				params := withParams(ep.params, "cost", "true", "query", "sum(")
+				res := ep.handler(queryCostRequest(t, http.MethodGet, params))
+				assertAPIError(t, res.err, errorBadData)
+				require.Zero(t, e.acquired, "a malformed query must not wait for an estimation slot")
+			})
+		}
+	})
+}
+
+// TestQueryCostEstimationQueueTimeout verifies what happens when the estimation
+// never gets a query slot. The cost endpoints fail. For a cost comparison, an
+// estimation that runs out of time only drops the comparison: the engine here
+// enforces no duration limit of its own, so the query still runs. Once the
+// request times out or is canceled, the query fails too.
+func TestQueryCostEstimationQueueTimeout(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name    string
+		ceiling time.Duration
+		params  []string
+		ctx     context.Context
+		// queryErr is the error of the query endpoints, where errorNone means a
+		// successful result with a warning and no cost comparison.
+		queryErr errorType
+		costErr  errorType
+	}{
+		{name: "duration limit", ceiling: 10 * time.Millisecond, ctx: t.Context(), costErr: errorTimeout},
+		{name: "request timeout", params: []string{"timeout", "50ms"}, ctx: t.Context(), queryErr: errorTimeout, costErr: errorTimeout},
+		{name: "request canceled", ctx: canceled, queryErr: errorCanceled, costErr: errorCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newQueryCostTestAPI(t, true, false)
+			api.config = func() config.Config { return queryCostConfig(0, 0, tc.ceiling) }
+			e := &estimationSlotEngine{QueryEngine: api.QueryEngine, wait: true}
+			api.QueryEngine = e
+			for _, ep := range queryCostEndpoints(api) {
+				t.Run(ep.name, func(t *testing.T) {
+					params := withParams(ep.params, "cost", "true")
+					params = withParams(params, tc.params...)
+					res := ep.handler(queryCostRequest(t, http.MethodGet, params).WithContext(tc.ctx))
+					if res.finalizer != nil {
+						defer res.finalizer()
+					}
+					want := tc.costErr
+					if ep.name == "query" || ep.name == "query_range" {
+						want = tc.queryErr
+					}
+					assertAPIError(t, res.err, want)
+					if want == errorNone {
+						require.Nil(t, res.data.(*QueryData).Cost)
+						require.NotEmpty(t, res.warnings)
+					}
+					require.Equal(t, e.acquired, e.released)
+				})
+			}
+		})
+	}
 }

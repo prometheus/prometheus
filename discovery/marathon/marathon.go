@@ -1,4 +1,4 @@
-// Copyright 2016 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"math/rand"
 	"net"
 	"net/http"
@@ -91,7 +90,7 @@ func (*SDConfig) Name() string { return "marathon" }
 
 // NewDiscoverer returns a Discoverer for the Config.
 func (c *SDConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discovery.Discoverer, error) {
-	return NewDiscovery(*c, opts.Logger, opts.Metrics)
+	return NewDiscovery(*c, opts)
 }
 
 // SetDirectory joins any relative file paths with dir.
@@ -111,15 +110,15 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if len(c.Servers) == 0 {
 		return errors.New("marathon_sd: must contain at least one Marathon server")
 	}
-	if len(c.AuthToken) > 0 && len(c.AuthTokenFile) > 0 {
+	if len(c.AuthToken) > 0 && c.AuthTokenFile != "" {
 		return errors.New("marathon_sd: at most one of auth_token & auth_token_file must be configured")
 	}
 
-	if len(c.AuthToken) > 0 || len(c.AuthTokenFile) > 0 {
+	if len(c.AuthToken) > 0 || c.AuthTokenFile != "" {
 		switch {
 		case c.HTTPClientConfig.BasicAuth != nil:
 			return errors.New("marathon_sd: at most one of basic_auth, auth_token & auth_token_file must be configured")
-		case len(c.HTTPClientConfig.BearerToken) > 0 || len(c.HTTPClientConfig.BearerTokenFile) > 0:
+		case len(c.HTTPClientConfig.BearerToken) > 0 || c.HTTPClientConfig.BearerTokenFile != "":
 			return errors.New("marathon_sd: at most one of bearer_token, bearer_token_file, auth_token & auth_token_file must be configured")
 		case c.HTTPClientConfig.Authorization != nil:
 			return errors.New("marathon_sd: at most one of auth_token, auth_token_file & authorization must be configured")
@@ -140,8 +139,8 @@ type Discovery struct {
 }
 
 // NewDiscovery returns a new Marathon Discovery.
-func NewDiscovery(conf SDConfig, logger *slog.Logger, metrics discovery.DiscovererMetrics) (*Discovery, error) {
-	m, ok := metrics.(*marathonMetrics)
+func NewDiscovery(conf SDConfig, opts discovery.DiscovererOptions) (*Discovery, error) {
+	m, ok := opts.Metrics.(*marathonMetrics)
 	if !ok {
 		return nil, errors.New("invalid discovery metrics type")
 	}
@@ -154,7 +153,7 @@ func NewDiscovery(conf SDConfig, logger *slog.Logger, metrics discovery.Discover
 	switch {
 	case len(conf.AuthToken) > 0:
 		rt, err = newAuthTokenRoundTripper(conf.AuthToken, rt)
-	case len(conf.AuthTokenFile) > 0:
+	case conf.AuthTokenFile != "":
 		rt, err = newAuthTokenFileRoundTripper(conf.AuthTokenFile, rt)
 	}
 	if err != nil {
@@ -168,8 +167,9 @@ func NewDiscovery(conf SDConfig, logger *slog.Logger, metrics discovery.Discover
 	}
 	d.Discovery = refresh.NewDiscovery(
 		refresh.Options{
-			Logger:              logger,
+			Logger:              opts.Logger,
 			Mech:                "marathon",
+			SetName:             opts.SetName,
 			Interval:            time.Duration(conf.RefreshInterval),
 			RefreshF:            d.refresh,
 			MetricsInstantiator: m.refreshMetrics,
@@ -189,7 +189,7 @@ func newAuthTokenRoundTripper(token config.Secret, rt http.RoundTripper) (http.R
 }
 
 func (rt *authTokenRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
-	// According to https://docs.mesosphere.com/1.11/security/oss/managing-authentication/
+	// According to https://web.archive.org/web/20190720050610/https://docs.mesosphere.com/1.11/security/oss/managing-authentication/
 	// DC/OS wants with "token=" a different Authorization header than implemented in httputil/client.go
 	// so we set this explicitly here.
 	request.Header.Set("Authorization", "token="+string(rt.authToken))
@@ -219,7 +219,7 @@ func (rt *authTokenFileRoundTripper) RoundTrip(request *http.Request) (*http.Res
 	}
 	authToken := strings.TrimSpace(string(b))
 
-	// According to https://docs.mesosphere.com/1.11/security/oss/managing-authentication/
+	// According to https://web.archive.org/web/20190720050610/https://docs.mesosphere.com/1.11/security/oss/managing-authentication/
 	// DC/OS wants with "token=" a different Authorization header than implemented in httputil/client.go
 	// so we set this explicitly here.
 	request.Header.Set("Authorization", "token="+authToken)
@@ -339,7 +339,7 @@ type appListClient func(ctx context.Context, client *http.Client, url string) (*
 
 // fetchApps requests a list of applications from a marathon server.
 func fetchApps(ctx context.Context, client *http.Client, url string) (*appList, error) {
-	request, err := http.NewRequest(http.MethodGet, url, nil)
+	request, err := http.NewRequest(http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return nil, err
 	}

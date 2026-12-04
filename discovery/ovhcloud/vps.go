@@ -1,4 +1,4 @@
-// Copyright 2021 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -50,7 +50,7 @@ type vpsModel struct {
 // independently.
 type virtualPrivateServer struct {
 	ips                []netip.Addr
-	Keymap             []string `json:"keymap"`
+	Keymap             string   `json:"keymap"`
 	Zone               string   `json:"zone"`
 	Model              vpsModel `json:"model"`
 	DisplayName        string   `json:"displayName"`

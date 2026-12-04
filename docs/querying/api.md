@@ -6,6 +6,22 @@ sort_rank: 7
 The current stable HTTP API is reachable under `/api/v1` on a Prometheus
 server. Any non-breaking additions will be added under that endpoint.
 
+## OpenAPI Specification
+
+An OpenAPI specification for the HTTP API is available at `/api/v1/openapi.yaml`.
+By default, it returns OpenAPI 3.1 for broader compatibility. Use `?openapi_version=3.2`
+for OpenAPI 3.2, which includes advanced features and endpoints like `/api/v1/notifications/live`.
+
+This machine-readable specification describes all available endpoints, request parameters,
+response formats, and schemas.
+
+The OpenAPI specification can be used to:
+
+- Generate client libraries in various programming languages.
+- Validate API requests and responses.
+- Generate interactive API documentation.
+- Test API endpoints.
+
 ## Format overview
 
 The API response format is JSON. Every successful API request returns a `2xx`
@@ -82,10 +98,22 @@ URL query parameters:
 
 - `query=<string>`: Prometheus expression query string.
 - `time=<rfc3339 | unix_timestamp>`: Evaluation timestamp. Optional.
-- `timeout=<duration>`: Evaluation timeout. Optional. Defaults to and
-   is capped by the value of the `-query.timeout` flag.
-- `limit=<number>`: Maximum number of returned series. Doesn’t affect scalars or strings but truncates the number of series for matrices and vectors. Optional. 0 means disabled.
-- `lookback_delta=<number>`: Override the the [lookback period](#staleness) just for this query. Optional.
+- `timeout=<duration>`: Evaluation timeout. Optional. Must be positive. Defaults
+   to and is capped by the effective server-side maximum, which is the
+   `query_max_duration` configuration option when the
+   [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled and
+   the value is set, and otherwise the value of the `-query.timeout` flag.
+- `limit=<number>`: Maximum number of returned series. Doesn't affect scalars or strings but truncates the number of series for matrices and vectors. Optional. 0 means disabled.
+- `lookback_delta=<duration | float>`: Override the [lookback period](basics.md#staleness) just for this query in `duration` format or float number of seconds. Optional.
+- `stats=<string>`: Include query statistics in the response. Supported values are `true` (basic statistics) and `all` (additionally includes detailed per-step statistics: timings and sample counts). Any other non-empty value currently behaves like `true`, but is deprecated, adds a warning to the response, and will be rejected in the next major release. Optional. See [Query statistics](#query-statistics).
+- `cost=<bool>`: Include an estimated-versus-actual cost comparison in the response `data`. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It is a plain on/off switch: any value that is not a boolean is an error. See [Query statistics](#query-statistics).
+- `max_series=<number>`: Lower the per-query maximum number of series this query may load. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the operator-set ceiling configured via `query_max_series`, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
+- `max_samples_read=<number>`: Lower the per-query maximum number of samples this query may read. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the operator-set ceiling configured via `query_max_samples_read`, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
+- `max_query_duration=<duration>`: Lower the per-query maximum execution duration. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the effective duration ceiling, which is `query_max_duration` when set and otherwise the `-query.timeout` flag, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
+
+Optional HTTP request headers:
+
+- `X-Prometheus-Use-Start-Timestamps: <bool>`: Override the engine-level start timestamp processing setting (`--enable-feature=use-start-timestamps`) for this query. When set to `true`, functions such as `rate()` will use start timestamps from ingested data. When set to `false`, start timestamp processing is disabled for this query. Optional. If omitted, the engine-level default is used.
 
 The current server time is used if the `time` parameter is omitted.
 
@@ -155,10 +183,22 @@ URL query parameters:
 - `start=<rfc3339 | unix_timestamp>`: Start timestamp, inclusive.
 - `end=<rfc3339 | unix_timestamp>`: End timestamp, inclusive.
 - `step=<duration | float>`: Query resolution step width in `duration` format or float number of seconds.
-- `timeout=<duration>`: Evaluation timeout. Optional. Defaults to and
-   is capped by the value of the `-query.timeout` flag.
+- `timeout=<duration>`: Evaluation timeout. Optional. Must be positive. Defaults
+   to and is capped by the effective server-side maximum, which is the
+   `query_max_duration` configuration option when the
+   [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled and
+   the value is set, and otherwise the value of the `-query.timeout` flag.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
-- `lookback_delta=<number>`: Override the the [lookback period](#staleness) just for this query. Optional.
+- `lookback_delta=<duration | float>`: Override the [lookback period](basics.md#staleness) just for this query in `duration` format or float number of seconds. Optional.
+- `stats=<string>`: Include query statistics in the response. Supported values are `true` (basic statistics) and `all` (additionally includes detailed per-step statistics: timings and sample counts). Any other non-empty value currently behaves like `true`, but is deprecated, adds a warning to the response, and will be rejected in the next major release. Optional. See [Query statistics](#query-statistics).
+- `cost=<bool>`: Include an estimated-versus-actual cost comparison in the response `data`. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It is a plain on/off switch: any value that is not a boolean is an error. See [Query statistics](#query-statistics).
+- `max_series=<number>`: Lower the per-query maximum number of series this query may load. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the operator-set ceiling configured via `query_max_series`, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
+- `max_samples_read=<number>`: Lower the per-query maximum number of samples this query may read. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the operator-set ceiling configured via `query_max_samples_read`, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
+- `max_query_duration=<duration>`: Lower the per-query maximum execution duration. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the effective duration ceiling, which is `query_max_duration` when set and otherwise the `-query.timeout` flag, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
+
+Optional HTTP request headers:
+
+- `X-Prometheus-Use-Start-Timestamps: <bool>`: Override the engine-level start timestamp processing setting (`--enable-feature=use-start-timestamps`) for this query. When set to `true`, functions such as `rate()` will use start timestamps from ingested data. When set to `false`, start timestamp processing is disabled for this query. Optional. If omitted, the engine-level default is used.
 
 You can URL-encode these parameters directly in the request body by using the `POST` method and
 `Content-Type: application/x-www-form-urlencoded` header. This is useful when specifying a large
@@ -218,6 +258,207 @@ curl 'http://localhost:9090/api/v1/query_range?query=up&start=2015-07-01T20:10:3
 }
 ```
 
+### Query statistics
+
+When the `stats` parameter is set (e.g. `stats=all`), the response `data` includes a `stats` object with the following structure:
+
+- **timings**: Durations (in seconds) for different phases of query execution (e.g. `evalTotalTime`, `execQueueTime`).
+- **samples**:
+  - **totalQueryableSamples**: Logical underlying sample consumption. Each range-vector window counts its underlying samples, including samples consumed inside subqueries. Materialized subquery results are not counted again, while overlapping windows can count the same underlying sample repeatedly.
+  - **totalQueryableSamplesPerStep**: (Only with `stats=all` and when per-step stats are enabled.) Per-step underlying sample consumption; same semantics as `totalQueryableSamples` for the equivalent instant query.
+  - **samplesRead**: Samples read by the evaluator, counting only new points when range-vector windows overlap. With `query-cost` enabled, this includes all subquery reads, even for child steps in gaps between the consumed parent windows. Without it, subquery reads are attributed only to consumed windows. This measures evaluator input rather than physical storage I/O.
+  - **samplesReadPerStep**: (Only with `stats=all` and when per-step stats are enabled.) Per-step count of samples read (delta semantics for range-vector).
+  - **seriesTouched**: Number of series consumed during execution, summed across selectors. Repeated selectors can count the same series more than once. This allows comparison with the query cost estimate without requesting a second estimation through `cost=true`.
+  - **peakSamples**: Peak number of samples in memory during evaluation.
+
+Floats count as one sample; native histograms are weighted by their in-memory size. Fixed `@` subqueries read their window once, charging reads to the first parent step, while each parent step counts its logical underlying consumption.
+
+The server also exposes two Prometheus metrics: `prometheus_engine_query_samples_total` (logical underlying sample consumption) and `prometheus_engine_query_samples_read_total` (samples read). See [Per-step stats](../feature_flags.md#per-step-stats) for the `promql-per-step-stats` feature flag.
+
+When the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled, the
+instant and range query endpoints accept a `cost=<bool>` parameter. It is a plain
+on/off switch, not a set of levels: `cost=true` enables the comparison, and any
+value that does not parse as a boolean is rejected with HTTP 400 (`bad_data`).
+When `cost` is `true`, the response `data` includes an additional `cost` object
+comparing estimated storage input with the actual cost measured
+during execution:
+
+```json
+"cost": {
+  "estimated": {
+    "seriesTouched": 42,
+    "samplesRead": 5040
+  },
+  "actual": {
+    "seriesTouched": 40,
+    "samplesRead": 4980,
+    "peakSamples": 320
+  }
+}
+```
+
+The estimated `seriesTouched` and `samplesRead` values are approximations that
+can be higher or lower than actual cost: see
+[Query cost](#query-cost) for how they are computed and their accuracy
+limitations. `peakSamples` is reported only for the actual cost; there is no
+estimated `peakSamples`. The comparison is informational: the estimate is never
+used to reject a query.
+
+Note that requesting `cost=true` adds some overhead: Prometheus performs an
+additional cost estimation after building the query and before executing it,
+including index enumeration and bounded sampling of chunk data. This estimation
+reserves a query concurrency slot and counts against the query's duration limit,
+which starts when the query is built, including a shorter `max_query_duration`,
+and against a request `timeout`: if either expires or the client cancels during
+estimation, the query fails with the usual timeout or cancellation error. If
+estimation fails for any other reason, the query still runs, and its result is
+returned with a warning and without a cost comparison.
+
+## Query cost
+
+*The query cost endpoints require the [`query-cost`](../feature_flags.md#query-cost) feature flag.*
+
+The following endpoints estimate the resource cost of a query *without executing
+it*, allowing clients to gauge how expensive a query would be before running it:
+
+```
+GET /api/v1/query_cost
+POST /api/v1/query_cost
+GET /api/v1/query_range_cost
+POST /api/v1/query_range_cost
+```
+
+`/api/v1/query_cost` accepts the same URL query parameters as
+[`/api/v1/query`](#instant-queries), and `/api/v1/query_range_cost` accepts the
+same parameters as [`/api/v1/query_range`](#range-queries), so a request accepted
+by one endpoint is accepted by the other. The parameters that only shape the
+response of an executed query (`limit`, `stats` and `cost`) are validated in the
+same way and then ignored, since these endpoints return no query result. As with
+the other query endpoints, parameters may be URL-encoded in the request body
+using the `POST` method with a `Content-Type: application/x-www-form-urlencoded`
+header.
+
+The `data` section of the response has the following format:
+
+```json
+{
+  "estimate": {
+    "seriesTouched": <number>,
+    "samplesRead": <number>
+  }
+}
+```
+
+- `seriesTouched`: the number of series the query reads, summed per selector.
+- `samplesRead`: an estimate of the `samplesRead`
+  [query statistic](#query-statistics), the samples the evaluator reads in the
+  engine's sample units, rather than the peak number of samples in memory.
+
+Estimation enumerates matching series in the index and, when supported by
+storage, samples chunk data to measure sample density and native histogram size.
+The number of chunk samples is bounded, but index enumeration still scales with
+selector cardinality and the number of storage blocks. Samples are expressed in
+the engine's sample units: a float counts as one unit, while native histograms
+are weighted by their in-memory size.
+
+Estimates include the extra lookback window consumed by anchored and smoothed
+selectors. Anchored range selectors extend their window by one lookback delta;
+smoothed range selectors extend it by two. Smoothed instant selectors also read
+a window spanning two lookback deltas.
+
+Density sampling examines up to 50 chunks in each selector's actual time window.
+For fully sampled series, the observed sample counts constrain range-selector
+estimates so that gaps and short-lived series do not imply continuous scraping.
+A series cut short by the sampling budget contributes only its measured sample
+interval, including gaps between chunks. Histogram sizing samples up to 50 series
+and may use a shorter window near the selector's end. These samples may not
+represent the full population, especially when series have different densities
+or histogram sizes. Density sampling follows storage iteration order and can
+favor earlier series or earlier portions of a long query window.
+
+Both values may overestimate or underestimate actual cost. Shared selectors can
+count the same series repeatedly, indexed series can lack samples in the query
+window, and sampled density and histogram sizes may not represent all matching
+series. `info()` produces an incomplete-estimate warning because its additional
+runtime-dependent selections are omitted; its second argument is a label filter,
+not an independent selector.
+
+When remote read is configured, series enumeration also queries the remote read
+endpoints, and density sampling is unavailable. Estimates then assume the global
+`scrape_interval` and float-sized samples, with a warning for each selector that
+matches series.
+
+Estimation occupies one of the `--query.max-concurrency` slots for its duration.
+The deadline also applies while waiting for a slot. It uses `query_max_duration`
+when configured and otherwise `--query.timeout`, unless the request sets a shorter `timeout` or
+`max_query_duration`. Exceeding the deadline returns a `timeout` error rather
+than a partial estimate.
+
+```bash
+curl 'http://localhost:9090/api/v1/query_cost?query=up'
+```
+
+```json
+{
+   "status" : "success",
+   "data" : {
+      "estimate" : {
+         "seriesTouched" : 42,
+         "samplesRead" : 42
+      }
+   }
+}
+```
+
+Estimates are advisory and never used to reject a query. Cost estimation is
+unavailable in agent mode.
+
+When the `query-cost` feature flag is enabled, the engine also enforces the
+reloadable cost limits configured under the `global:` section of the
+[configuration file](../configuration/configuration.md#configuration-file)
+(`query_max_series`, `query_max_samples_read`, and `query_max_duration`).
+These limits are enforced *during* query execution against the query's actual
+running cost, not against the estimate above. A query is rejected as soon as the
+number of series it loads or the number of samples it reads exceeds the
+configured limit, and `query_max_duration` surfaces as a query timeout. The
+estimate returned by these endpoints is informational only and is never used to
+reject a query.
+
+These limits apply to every query the engine evaluates, not only to API
+requests. Recording and alerting rules are subject to them too: a rule whose
+query exceeds a limit fails to evaluate like any other query error, and
+`query_max_duration` replaces `--query.timeout` as the timeout of rule queries.
+
+With query-cost enabled, sample accounting includes all storage input consumed
+by child evaluators, even when their output falls between outer query windows.
+Reusing a materialized child result does not charge its storage reads again.
+
+A client may lower any of these ceilings for a single request with the
+`max_series`, `max_samples_read` and `max_query_duration` parameters. These can
+only tighten the operator-set value, never loosen it: a request asking for a
+value above the ceiling is rejected with HTTP 400 (`bad_data`) so that the
+caller sees that the limit it asked for was not applied, instead of being
+silently clamped down. The `timeout` parameter can also shorten the deadline,
+but a larger value is capped at the effective duration ceiling rather than
+rejected.
+
+A query rejected by the series or samples-read limit during execution returns
+HTTP 422 with the `errorType` `cost_limit`, distinguishing a cost rejection from
+other execution failures. A query stopped by the duration limit usually fails
+like any other query timeout, with HTTP 503 and the `errorType` `timeout`. If the
+limit expires while the query is still loading series from storage, local or
+remote, the query can instead fail with HTTP 422 and the `errorType` `execution`
+(`expanding series: context deadline exceeded`), and is not counted under
+`max_duration` below.
+
+The engine also exposes three metrics while the feature flag is enabled:
+`prometheus_engine_query_rejected_total` (rejections by `reason`),
+`prometheus_engine_query_series_touched` and
+`prometheus_engine_query_samples_read` (per-query distributions). The `reason`
+is `max_series`, `max_samples_read` or `max_duration`. `max_duration` counts
+queries stopped by `query_max_duration` or `max_query_duration`; expiries of
+`--query.timeout` or a request `timeout` are not counted.
+
 ## Formatting query expressions
 
 The following endpoint formats a PromQL expression in a prettified way:
@@ -250,7 +491,7 @@ curl 'http://localhost:9090/api/v1/format_query?query=foo/bar'
 }
 ```
 
-## Parsing a PromQL expressions into a abstract syntax tree (AST)
+## Parsing a PromQL expression into an abstract syntax tree (AST)
 
 This endpoint is **experimental** and might change in the future. It is currently only meant to be used by Prometheus' own web UI, and the endpoint name and exact format returned may change from one Prometheus version to another. It may also be removed again in case it is no longer needed by the UI.
 
@@ -345,6 +586,10 @@ URL query parameters:
 - `end=<rfc3339 | unix_timestamp>`: End timestamp.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
 
+If `--enable-feature=metadata-default-time-range` is set and `start` or `end` is
+omitted, a default time range applies and the response contains a warning. See
+[Metadata default time range](../feature_flags.md#metadata-default-time-range).
+
 You can URL-encode these parameters directly in the request body by using the `POST` method and
 `Content-Type: application/x-www-form-urlencoded` header. This is useful when specifying a large
 or dynamic number of series selectors that may breach server-side URL character limits.
@@ -401,6 +646,10 @@ URL query parameters:
   series from which to read the label names. Optional.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
 
+If `--enable-feature=metadata-default-time-range` is set and `start` or `end` is
+omitted, a default time range applies and the response contains a warning. See
+[Metadata default time range](../feature_flags.md#metadata-default-time-range).
+
 The `data` section of the JSON response is a list of string label names. Note
 that the `start` and `end` times are approximate and the result may contain
 label names for series which have no samples in the given interval.
@@ -456,6 +705,10 @@ URL query parameters:
   series from which to read the label values. Optional.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
 
+If `--enable-feature=metadata-default-time-range` is set and `start` or `end` is
+omitted, a default time range applies and the response contains a warning. See
+[Metadata default time range](../feature_flags.md#metadata-default-time-range).
+
 The `data` section of the JSON response is a list of string label values. Note
 that the `start` and `end` times are approximate and the result may contain
 label values for series which have no samples in the given interval.
@@ -501,6 +754,213 @@ curl http://localhost:9090/api/v1/label/U__http_2e_status_code/values
       "404"
    ]
 }
+```
+
+### Searching metric names, label names, and label values
+
+These endpoints are experimental and must be enabled with
+`--enable-feature=search-api`.
+
+The following endpoints provide streamed discovery results for metric names,
+label names, and label values:
+
+```
+GET /api/v1/search/metric_names
+POST /api/v1/search/metric_names
+GET /api/v1/search/label_names
+POST /api/v1/search/label_names
+GET /api/v1/search/label_values
+POST /api/v1/search/label_values
+```
+
+These endpoints return newline-delimited JSON with content type
+`application/x-ndjson`. The stream contract is:
+
+- Zero or more **batch lines**, each with a `results` array and an optional
+  `warnings` array.
+- The stream then ends with **either** a **trailer line** (`status`, `has_more`,
+  `returned`, optional `next_cursor`, optional `warnings`) **or** an **error
+  line** (`status`, `errorType`, `error`) if iteration failed mid-stream after
+  the first batch was sent.
+
+The `returned` field in the trailer is the number of results in the response,
+across all batch lines.
+
+Searches return results from supported storage backends. Participating
+remote-read storage that does not support search contributes a warning instead
+of results. Secondary search failures also become warnings, while unsupported
+primary storage makes search unavailable. No-op backends, including remote-read
+storage excluded by the requested time range, do not contribute warnings.
+Warnings can indicate incomplete discovery independently of `has_more`, which
+only describes truncation of the available results by the requested limit.
+
+```json
+{"results":[{"name":"http_requests_total","type":"counter","help":"Total HTTP requests."}]}
+{"status":"success","has_more":false,"returned":1}
+```
+
+If an error occurs **before** streaming starts, the API returns the usual
+Prometheus JSON error object with a 4xx/5xx status code. If an error occurs
+**after** streaming starts, the stream ends with an NDJSON error line in place
+of the trailer.
+
+Clients must tolerate an abrupt EOF without a trailer (for example, on
+transport failure or server shutdown) and must ignore unknown fields in the
+trailer for forward compatibility.
+
+When `has_more` is `true`, the trailer also has a `next_cursor` string. To get
+the next page, send it back as the `cursor` parameter, with no other
+parameters:
+
+```bash
+curl -g 'http://localhost:9090/api/v1/search/label_values?cursor=<next_cursor>'
+```
+
+A cursor holds every parameter of the search that returned it, including the
+resolved `start` and `end`, so it is only valid for that search and on the same
+endpoint. The pages do not come from one snapshot of the data. The cursor keeps
+the resolved `start` and `end` of the first page. The in-memory head still
+returns every value it holds when its data overlaps that range. A value that
+appears after a page and sorts after its last result in the order of the
+search can be on a later page. A
+value that appears after a page and sorts before its last result is not on a
+later page. With `sort_by=score`, the results sort by score, highest first,
+and then by name or value, so the cursor resumes after the score and the value
+of the last result. A request that sends `cursor` with any
+other parameter fails with HTTP 400. The cursor is opaque and unsigned: the
+server parses each field again with the same validation as a fresh request, so
+a cursor fails if the operator lowered `--web.search.max-limit` below its
+`limit` after the server returned it. Cursors are limited to 16384 bytes. If a proxy limits the URL
+length, send the cursor in the body of a POST request. If the cursor for a
+search would be longer, the search holds text that is not valid UTF-8, or the
+last result of the page is an empty string, the trailer has no `next_cursor`
+and has a warning instead.
+
+Common URL query parameters:
+
+- `match[]=<series_selector>`: Repeated series selector used to scope the
+  search. Optional.
+- `search[]=<string>`: Repeated search string matched against names or values.
+  Multiple values use OR semantics. Optional.
+- `search_expr=<string>`: Boolean search expression matched against names or
+  values. Optional. You cannot use it together with a non-empty `search[]`
+  value. Prometheus treats an empty value as absent. A value with only spaces
+  is not empty, so Prometheus returns an error for it. If the request repeats
+  `search_expr`, Prometheus uses only the first value. In a POST request, the
+  values in the body come before the values in the URL. See the search
+  expression syntax below.
+- `fuzz_threshold=<number>`: Fuzzy threshold from 0 to 100. Optional. A value
+  of 0 is the lowest fuzzy threshold.
+- `fuzz_alg=<subsequence | jarowinkler | substring | substring_left>`: Matching
+  algorithm. Optional. Default is `subsequence`. `substring` and
+  `substring_left` accept only values that contain the search term, and they
+  ignore `fuzz_threshold`. With `substring`, every match scores 1. With
+  `substring_left`, a prefix match scores 1, and a match further from the start
+  scores less, down to 0.1.
+- `case_sensitive=<bool>`: Toggle case-sensitive matching. Optional.
+- `sort_by=<string>`: Sort mode. Supported values depend on the endpoint.
+- `sort_dir=<asc | dsc>`: Sort direction. Optional. Only valid with
+  `sort_by=alpha`.
+- `include_score=<bool>`: Include the relevance score in each result. Optional.
+- `start=<rfc3339 | unix_timestamp>`: Start timestamp. Optional.
+- `end=<rfc3339 | unix_timestamp>`: End timestamp. Optional.
+- `limit=<number>`: Maximum number of returned results. Optional. Default is
+  100.
+- `batch_size=<number>`: Preferred number of results per NDJSON batch.
+  Optional. Default is 100. Clamped to 1000 and the effective result limit.
+- `cursor=<string>`: The `next_cursor` of the previous page. Optional. It must
+  be the only parameter.
+
+The `start` and `end` parameters narrow results to the selected time window.
+Results may include values from series active slightly outside that window,
+because Prometheus stores data in fixed-size blocks (typically 2 hours each).
+
+If `--enable-feature=metadata-default-time-range` is set and `start` or `end` is
+omitted, a default time range applies and the response contains a warning. See
+[Metadata default time range](../feature_flags.md#metadata-default-time-range).
+A page that you get with a `cursor` uses the range of the first page and has no
+such warning.
+
+Additional parameters for `/api/v1/search/metric_names`:
+
+- `include_metadata=<bool>`: Include metric metadata in each result.
+- `sort_by=<alpha | score>`
+
+Metadata is matched by the exact metric name first, then by the metric family
+name for suffixes supported by that family's type:
+
+- `_total` for counters.
+- `_bucket`, `_sum`, and `_count` for histograms.
+- `_bucket`, `_sum`, `_count`, `_gsum`, and `_gcount` for gauge histograms.
+- `_sum` and `_count` for summaries.
+- `_info` for info metrics.
+
+A metric family name that already ends with `_total` or `_info` is not matched
+for the same suffix again: e.g. `requests_total_total` does not get the
+metadata of a `requests_total` counter.
+
+The returned `type`, `help`, and `unit` describe the metric family, not the
+individual series: e.g. `http_request_duration_seconds_bucket` is reported with
+type `histogram`. Matching is done by name against metadata from active
+targets, so it is best-effort. Metadata fields are omitted when no matching
+metadata is available.
+
+Additional parameters for `/api/v1/search/label_names`:
+
+- `sort_by=<alpha | score>`
+
+Additional parameters for `/api/v1/search/label_values`:
+
+- `label=<label_name>`: Label name whose values should be searched. Required
+  unless `cursor` is set.
+- `sort_by=<alpha | score>`
+
+A `search_expr` expression combines terms with `NOT`, `AND`, `OR`, and
+parentheses. `NOT` binds more tightly than `AND`, and `AND` binds more tightly
+than `OR`. Operators are case-insensitive. Write each operator explicitly:
+`http requests` is not valid, but `http AND requests` is. To search for a term
+that contains a space, a parenthesis, or an operator word, put it in double
+quotes. Inside quotes, `\"` and `\\` are the only escapes.
+
+A positive term has an even number of `NOT` operators above it. A negated term
+has an odd number, so in `NOT NOT http` the term `http` is positive. Every
+accepting path must contain a positive term, so `NOT http` alone is not valid.
+An expression can have at most 4096 bytes, 32 terms, and 16 nesting levels.
+Each `NOT` and each parenthesized group adds one nesting level.
+
+A positive term uses the same matching as a `search[]` term, with `fuzz_alg`,
+`fuzz_threshold`, and `case_sensitive`. A negated term excludes only the values
+that contain the term as a substring. A fuzzy match of a negated term never
+excludes a value. The score of a result is the highest mean score of the
+positive terms on any path that accepts the value.
+
+This example searches metric names for autocomplete:
+
+```bash
+curl -g 'http://localhost:9090/api/v1/search/metric_names?search[]=http_req&sort_by=score&include_metadata=true&limit=5'
+```
+
+```json
+{"results":[{"name":"http_requests_total","type":"counter","help":"Total HTTP requests."}]}
+{"status":"success","has_more":false,"returned":1}
+```
+
+This example searches label values for the `instance` label within the `up`
+metric:
+
+```bash
+curl -g 'http://localhost:9090/api/v1/search/label_values?label=instance&match[]=up&search[]=909&sort_by=score'
+```
+
+```json
+{"results":[{"value":"localhost:9090"},{"value":"localhost:9091"}]}
+{"status":"success","has_more":true,"returned":2}
+```
+
+This example searches metric names that contain `http` but not `bucket`:
+
+```bash
+curl -G 'http://localhost:9090/api/v1/search/metric_names' --data-urlencode 'search_expr=http AND NOT bucket'
 ```
 
 ## Querying exemplars
@@ -580,9 +1040,9 @@ sample values. JSON does not support special float values such as `NaN`, `Inf`,
 and `-Inf`, so sample values are transferred as quoted JSON strings rather than
 raw numbers.
 
-The keys `"histogram"` and `"histograms"` only show up if the experimental
-native histograms are present in the response. Their placeholder `<histogram>`
-is explained in detail in its own section below.
+The keys `"histogram"` and `"histograms"` only show up if native histograms
+are present in the response. Their placeholder `<histogram>` is explained
+in detail in its own section below.
 
 ### Range vectors
 
@@ -650,9 +1110,6 @@ String results are returned as result type `string`. The corresponding
 
 The `<histogram>` placeholder used above is formatted as follows.
 
-_Note that native histograms are an experimental feature, and the format below
-might still change._
-
 ```json
 {
   "count": "<count_of_observations>",
@@ -672,6 +1129,65 @@ following meaning:
 Note that with the currently implemented bucket schemas, positive buckets are
 “open left”, negative buckets are “open right”, and the zero bucket (with a
 negative left boundary and a positive right boundary) is “closed both”.
+
+## Scrape pools
+
+The following endpoint returns a list of all configured scrape pools:
+
+```
+GET /api/v1/scrape_pools
+```
+
+The `data` section of the JSON response is a list of string scrape pool names.
+
+```bash
+curl http://localhost:9090/api/v1/scrape_pools
+```
+
+```json
+{
+  "status": "success",
+  "data": {
+    "scrapePools": [
+      "prometheus",
+      "node_exporter",
+      "blackbox"
+    ]
+  }
+}
+```
+
+*New in v2.42*
+
+### Scrape pool configuration
+
+This endpoint is **experimental** and might change in the future. It is
+currently intended for use by Prometheus' own web UI.
+
+The following endpoint returns the effective configuration for a scrape pool.
+This includes scrape configurations loaded through `scrape_config_files`.
+Authentication credentials and other secrets are redacted.
+
+The `scrapePool` query parameter is required and must contain the name of a
+configured scrape pool.
+
+```
+GET /api/v1/scrape_pools/config?scrapePool=<scrape_pool_name>
+```
+
+```bash
+curl -G http://localhost:9090/api/v1/scrape_pools/config \
+  --data-urlencode 'scrapePool=prometheus'
+```
+
+```json
+{
+  "status": "success",
+  "data": {
+    "yaml": "job_name: prometheus\nscrape_interval: 15s\nscrape_timeout: 10s\nmetrics_path: /metrics\nscheme: http\n"
+  }
+}
+```
 
 ## Targets
 
@@ -722,9 +1238,12 @@ curl http://localhost:9090/api/v1/targets
       {
         "discoveredLabels": {
           "__address__": "127.0.0.1:9100",
+          "__always_scrape_classic_histograms__": "false",
+          "__convert_classic_histograms_to_nhcb__": "false",
           "__metrics_path__": "/metrics",
           "__scheme__": "http",
           "__scrape_interval__": "1m",
+          "__scrape_native_histograms__": "false",
           "__scrape_timeout__": "10s",
           "job": "node"
         },
@@ -745,7 +1264,7 @@ curl 'http://localhost:9090/api/v1/targets?state=active'
 ```
 
 ```json
-
+{
   "status": "success",
   "data": {
     "activeTargets": [
@@ -781,7 +1300,7 @@ curl 'http://localhost:9090/api/v1/targets?scrapePool=node_exporter'
 ```
 
 ```json
-
+{
   "status": "success",
   "data": {
     "activeTargets": [
@@ -807,6 +1326,64 @@ curl 'http://localhost:9090/api/v1/targets?scrapePool=node_exporter'
     ],
     "droppedTargets": []
   }
+}
+```
+
+## Relabel steps
+
+This endpoint is **experimental** and might change in the future. It is currently only meant to be used by Prometheus' own web UI, and the endpoint name and exact format returned may change from one Prometheus version to another. It may also be removed again in case it is no longer needed by the UI.
+
+The following endpoint returns a step-by-step list of relabeling rules and their effects on a given target's label set.
+
+```
+GET /api/v1/targets/relabel_steps
+```
+
+URL query parameters:
+- `scrapePool=<string>`: The scrape pool name of the target, used to determine the relabeling rules to apply. Required.
+- `labels=<string>`: A JSON object containing the label set of the target before any relabeling is applied. Required.
+
+The following example returns the relabeling steps for a discovered target in the `prometheus` scrape pool with the label set `{"__address__": "localhost:9090", "job": "prometheus"}`:
+
+```bash
+curl -g 'http://localhost:9090/api/v1/targets/relabel_steps?scrapePool=prometheus&labels={"__address__":"localhost:9090","job":"prometheus"}'
+```
+
+```json
+{
+   "data" : {
+      "steps" : [
+         {
+            "keep" : true,
+            "output" : {
+               "__address__" : "localhost:9090",
+               "env" : "development",
+               "job" : "prometheus"
+            },
+            "rule" : {
+               "action" : "replace",
+               "regex" : "(.*)",
+               "replacement" : "development",
+               "separator" : ";",
+               "target_label" : "env"
+            }
+         },
+         {
+            "keep" : false,
+            "output" : {},
+            "rule" : {
+               "action" : "drop",
+               "regex" : "localhost:.*",
+               "replacement" : "$1",
+               "separator" : ";",
+               "source_labels" : [
+                  "__address__"
+               ]
+            }
+         }
+      ]
+   },
+   "status" : "success"
 }
 ```
 
@@ -927,6 +1504,7 @@ curl http://localhost:9090/api/v1/alerts
 ## Querying target metadata
 
 The following endpoint returns metadata about metrics currently scraped from targets.
+The endpoint has the limitation that only metadata scraped from targets directly is returned, metadata sent over Remote-Write or OTLP to Prometheus is not included in this endpoint and will not show up on the UI in "Explore Metrics".
 This is **experimental** and might change in the future.
 
 ```
@@ -945,7 +1523,7 @@ contain metric metadata and the target label set.
 The following example returns all metadata entries for the `go_goroutines` metric
 from the first two targets with label `job="prometheus"`.
 
-```json
+```bash
 curl -G http://localhost:9091/api/v1/targets/metadata \
     --data-urlencode 'metric=go_goroutines' \
     --data-urlencode 'match_target={job="prometheus"}' \
@@ -1291,7 +1869,7 @@ GET /api/v1/status/tsdb
 ```
 URL query parameters:
 
-- `limit=<number>`: Limit the number of returned items to a given number for each set of statistics. By default, 10 items are returned.
+- `limit=<number>`: Limit the number of returned items to a given number for each set of statistics. By default, 10 items are returned. The maximum allowed limit is 10000.
 
 The `data` section of the query result consists of:
 
@@ -1459,6 +2037,65 @@ NOTE: This endpoint is available before the server has been marked ready and is 
 
 *New in v2.28*
 
+### Self Metrics
+
+**NOTE**: This endpoint is **experimental** and might change in the future.
+
+The following endpoint returns Prometheus' own instrumentation metrics from its internal client registry as structured JSON. These are the same metrics that are exposed on the `/metrics` endpoint in Prometheus text exposition format, but returned as JSON for programmatic access by the web UI.
+
+The response uses the standard [ProtoJSON](https://protobuf.dev/programming-guides/json/) representation of the `io.prometheus.client.MetricFamily` protocol buffer message.
+
+```
+GET /api/v1/status/self_metrics
+```
+
+URL query parameters:
+
+- `metric_name_pattern=<string>`: A regular expression filter for metric names (fully anchored, like PromQL label matchers). Only metric families whose names fully match the pattern are returned. For example, `metric_name_pattern=prometheus_tsdb_.*` returns all metric families whose names start with `prometheus_tsdb_`. Optional. When omitted, all metric families are returned.
+
+Each returned metric family is a ProtoJSON-encoded `MetricFamily` containing:
+
+- **name**: The metric name.
+- **help**: The metric help string.
+- **type**: The metric type (`COUNTER`, `GAUGE`, `SUMMARY`, `HISTOGRAM`, `UNTYPED`).
+- **unit**: The metric unit, if set (optional).
+- **metric**: A list of individual metrics, each containing:
+  - **label**: A list of `{name, value}` label pairs.
+  - **gauge**, **counter**, **summary**, **histogram**, or **untyped**: The type-specific metric data.
+
+```bash
+curl 'http://localhost:9090/api/v1/status/self_metrics?metric_name_pattern=prometheus_build_info'
+```
+
+```json
+{
+  "status": "success",
+  "data": [
+    {
+      "name": "prometheus_build_info",
+      "help": "A metric with a constant '1' value labeled by version, revision, branch, goversion from which prometheus was built, and the goos and goarch for the build.",
+      "type": "GAUGE",
+      "metric": [
+        {
+          "label": [
+            { "name": "branch", "value": "main" },
+            { "name": "goarch", "value": "amd64" },
+            { "name": "goos", "value": "linux" },
+            { "name": "goversion", "value": "go1.26.1-X:nodwarf5" },
+            { "name": "revision", "value": "7b5a4090e38d9e1ad7697c7641234f4ed135a6c7" },
+            { "name": "tags", "value": "netgo,builtinassets" },
+            { "name": "version", "value": "3.11.0-rc.0" }
+          ],
+          "gauge": {
+            "value": 1
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
 ## TSDB Admin APIs
 These are APIs that expose database functionalities for the advanced user. These APIs are not enabled unless the `--web.enable-admin-api` is set.
 
@@ -1552,6 +2189,14 @@ endpoint is `/api/v1/write`. Find more details [here](../storage.md#overview).
 
 *New in v2.33*
 
+## Remote Read
+
+`POST /api/v1/read`
+
+Prometheus exposes a remote read endpoint that allows external systems (such as Thanos) to read data from the TSDB.
+
+For more details, see the [Remote Read API documentation](https://prometheus.io/docs/prometheus/latest/querying/remote_read_api/) and the guide on [Remote Endpoints and Storage](https://prometheus.io/docs/operating/integrations/#remote-endpoints-and-storage).
+
 ## OTLP Receiver
 
 Prometheus can be configured as a receiver for the OTLP Metrics protocol. This
@@ -1567,12 +2212,13 @@ endpoint is `/api/v1/otlp/v1/metrics`.
 
 ### OTLP Delta
 
-Prometheus can convert incoming metrics from delta temporality to their cumulative equivalent.
-This is done using [deltatocumulative](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/deltatocumulativeprocessor) from the OpenTelemetry Collector.
+Prometheus can natively ingest incoming OTLP metrics with delta temporality, storing their raw sample values without conversion.
 
-To enable, pass `--enable-feature=otlp-deltatocumulative`.
+To enable native delta ingestion, pass `--enable-feature=otlp-native-delta-ingestion`. To retain OTLP start timestamps and use them in PromQL rate calculations, also enable `st-storage` and `use-start-timestamps`. See [OTLP Native Delta Support](../feature_flags.md#otlp-native-delta-support) for details.
 
-*New in v3.2*
+*New in v3.4; start-timestamp-aware querying was added in v3.12.*
+
+The previous `--enable-feature=otlp-deltatocumulative` flag, which converts delta metrics to cumulative metrics using the OpenTelemetry Collector's [deltatocumulative processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/deltatocumulativeprocessor), is deprecated and will be removed in a future major version.
 
 ## Notifications
 
@@ -1645,3 +2291,81 @@ GET /api/v1/notifications/live
 ```
 
 *New in v3.0*
+
+### Features
+
+The following endpoint returns a list of enabled features in the Prometheus server:
+
+```
+GET /api/v1/features
+```
+
+This endpoint provides information about which features are currently enabled or disabled in the Prometheus instance. Features are organized into categories such as `api`, `promql`, `promql_functions`, etc.
+
+The `data` section contains a map where each key is a feature category, and each value is a map of feature names to their enabled status (boolean).
+
+```bash
+curl http://localhost:9090/api/v1/features
+```
+
+```json
+{
+  "status": "success",
+  "data": {
+    "api": {
+      "admin": false,
+      "exclude_alerts": true
+    },
+    "otlp_receiver": {
+      "delta_conversion": false,
+      "native_delta_ingestion": false
+    },
+    "prometheus": {
+      "agent_mode": false,
+      "auto_reload_config": false
+    },
+    "promql": {
+      "anchored": false,
+      "at_modifier": true
+    },
+    "promql_functions": {
+      "abs": true,
+      "absent": true
+    },
+    "promql_operators": {
+      "!=": true,
+      "!~": true
+    },
+    "rules": {
+      "auto_recording_metadata": false,
+      "concurrent_rule_eval": false,
+      "keep_firing_for": true
+    },
+    "scrape": {
+      "start_timestamp_zero_ingestion": false,
+      "extra_metrics": false
+    },
+    "service_discovery": {
+      "azure": true,
+      "consul": true
+    },
+    "templating": {
+      "args": true,
+      "externalURL": true
+    },
+    "tsdb": {
+      "delayed_compaction": false,
+      "exemplar_storage": false
+    }
+  }
+}
+```
+
+**Notes:**
+
+- All feature names use `snake_case` naming convention
+- Features set to `false` may be omitted from the response
+- Clients should treat absent features as equivalent to `false`
+- Clients must ignore unknown feature names and categories for forward compatibility
+
+*New in v3.8*

@@ -1,4 +1,4 @@
-# Copyright 2018 The Prometheus Authors
+# Copyright The Prometheus Authors
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -12,11 +12,9 @@
 # limitations under the License.
 
 # Needs to be defined before including Makefile.common to auto-generate targets
-DOCKER_ARCHS ?= amd64 armv7 arm64 ppc64le s390x
-
 UI_PATH = web/ui
+BUILD_UI ?= all
 UI_NODE_MODULES_PATH = $(UI_PATH)/node_modules
-REACT_APP_NPM_LICENSES_TARBALL = "npm_licenses.tar.bz2"
 
 PROMTOOL = ./promtool
 TSDB_BENCHMARK_NUM_METRICS ?= 1000
@@ -27,6 +25,15 @@ GOLANGCI_LINT_OPTS ?= --timeout 4m
 GOYACC_VERSION ?= v0.6.0
 
 include Makefile.common
+
+ifeq (arm, $(GOHOSTARCH))
+	PROTOC_ARCH ?= aarch_64
+else
+	PROTOC_ARCH ?= x86_64
+endif
+
+PROTOC_VERSION ?= 3.15.8
+PROTOC_URL     ?= https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOC_VERSION)/protoc-$(PROTOC_VERSION)-linux-$(PROTOC_ARCH).zip
 
 DOCKER_IMAGE_NAME       ?= prometheus
 
@@ -52,59 +59,81 @@ upgrade-npm-deps: ## Upgrade Prometheus web UI npm dependencies to latest versio
 	@echo ">> upgrading npm dependencies"
 	./scripts/npm-deps.sh "latest"
 
+.PHONY: bump-versions
+bump-versions:
+	./scripts/bump_changelog_version.sh
+	$(MAKE) ui-bump-version
+	git add CHANGELOG.md
+
+.PHONY: test-scripts
+test-scripts:
+	@echo ">> testing release scripts"
+	./scripts/bump_changelog_version_test.sh
+
 .PHONY: ui-bump-version
 ui-bump-version: ## Bump Prometheus web UI version and update package files.
 	version=$$(./scripts/get_module_version.sh) && ./scripts/ui_release.sh --bump-version "$${version}"
-	cd web/ui && npm install
-	git add "./web/ui/package-lock.json" "./**/package.json"
+	cd web/ui && pnpm install
+	cd web/ui/react-app && pnpm install
+	git add "./web/ui/pnpm-lock.yaml" "./web/ui/react-app/pnpm-lock.yaml" "./**/package.json"
 
 .PHONY: ui-install
-ui-install: ## Install npm dependencies for Prometheus web UI.
-	cd $(UI_PATH) && npm install
+ui-install: ## Install pnpm dependencies for Prometheus web UI.
+	cd $(UI_PATH) && pnpm install
 	# The old React app has been separated from the npm workspaces setup to avoid
 	# issues with conflicting dependencies. This is a temporary solution until the
 	# new Mantine-based UI is fully integrated and the old app can be removed.
-	cd $(UI_PATH)/react-app && npm install
+	cd $(UI_PATH)/react-app && pnpm install
 
 .PHONY: ui-build
 ui-build: ## Build Prometheus web UI assets.
-	cd $(UI_PATH) && CI="" npm run build
+ifeq ($(BUILD_UI),mantine)
+	cd $(UI_PATH) && CI="" pnpm run build:mantine-ui
+else
+	cd $(UI_PATH) && CI="" pnpm run build
+endif
 
 .PHONY: ui-build-module
 ui-build-module: ## Build Prometheus web UI as a module.
-	cd $(UI_PATH) && npm run build:module
+	cd $(UI_PATH) && pnpm run build:module
 
 .PHONY: ui-test
-ui-test: ## Run Prometheus web UI tests.
-	cd $(UI_PATH) && CI=true npm run test
-
-.PHONY: ui-lint
-ui-lint: ## Lint Prometheus web UI code.
-	cd $(UI_PATH) && npm run lint
+ui-test: ui-build-module ## Run Prometheus web UI tests.
+	cd $(UI_PATH) && CI=true pnpm run test
 	# The old React app has been separated from the npm workspaces setup to avoid
 	# issues with conflicting dependencies. This is a temporary solution until the
 	# new Mantine-based UI is fully integrated and the old app can be removed.
-	cd $(UI_PATH)/react-app && npm run lint
+	cd $(UI_PATH)/react-app && CI=true pnpm run test
+
+.PHONY: ui-lint
+ui-lint: ## Lint Prometheus web UI code.
+	cd $(UI_PATH) && pnpm run lint
+	# The old React app has been separated from the npm workspaces setup to avoid
+	# issues with conflicting dependencies. This is a temporary solution until the
+	# new Mantine-based UI is fully integrated and the old app can be removed.
+	cd $(UI_PATH)/react-app && pnpm run lint
+
+.PHONY: generate-promql-functions
+generate-promql-functions: ui-install
+	@echo ">> generating PromQL function signatures"
+	@cd $(UI_PATH)/mantine-ui/src/promql/tools && $(GO) run ./gen_functions_list > ../functionSignatures.ts
+	@echo ">> generating PromQL function documentation"
+	@cd $(UI_PATH)/mantine-ui/src/promql/tools && $(GO) run ./gen_functions_docs $(CURDIR)/docs/querying/functions.md > ../functionDocs.tsx
+	@echo ">> formatting generated files"
+	@cd $(UI_PATH)/mantine-ui && pnpm exec prettier --write --print-width 120 src/promql/functionSignatures.ts src/promql/functionDocs.tsx
+
+.PHONY: check-generated-promql-functions
+check-generated-promql-functions: generate-promql-functions
+	@echo ">> checking generated PromQL functions"
+	@git diff --exit-code -- $(UI_PATH)/mantine-ui/src/promql/functionSignatures.ts $(UI_PATH)/mantine-ui/src/promql/functionDocs.tsx || (echo "Generated PromQL function files are out of date. Please run 'make generate-promql-functions' and commit the changes." && false)
 
 .PHONY: assets
 ifndef SKIP_UI_BUILD
 assets: ## Build and embed Prometheus web UI assets (Skipped if using pre-built assets).
 assets: check-node-version ui-install ui-build
-
-.PHONY: npm_licenses
-npm_licenses: ## Bundle npm license files for Prometheus web UI (Skipped if using pre-built assets).
-npm_licenses: ui-install
-	@echo ">> bundling npm licenses"
-	rm -f $(REACT_APP_NPM_LICENSES_TARBALL) npm_licenses
-	ln -s . npm_licenses
-	find npm_licenses/$(UI_NODE_MODULES_PATH) -iname "license*" | tar cfj $(REACT_APP_NPM_LICENSES_TARBALL) --files-from=-
-	rm -f npm_licenses
 else
 assets:
 	@echo '>> skipping assets build, pre-built assets provided'
-
-npm_licenses:
-	@echo '>> skipping assets npm licenses, pre-built assets provided'
 endif
 
 .PHONY: assets-compress
@@ -118,6 +147,15 @@ assets-tarball: ## Package Prometheus web UI assets into a tarball for distribut
 assets-tarball: assets
 	@echo '>> packaging assets'
 	scripts/package_assets.sh
+
+.PHONY: protoc
+protoc:
+	@echo ">> Installing protoc"
+	$(eval PROTOC_TMP := $(shell mktemp))
+	curl -s -o $(PROTOC_TMP) -L $(PROTOC_URL) 
+	unzip -u $(PROTOC_TMP) bin/protoc -d $(FIRST_GOPATH)
+	chmod +x $(FIRST_GOPATH)/bin/protoc
+	rm -v $(PROTOC_TMP)
 
 .PHONY: parser
 parser: ## Generate Prometheus PromQL parser Go code using goyacc.
@@ -136,7 +174,12 @@ promql/parser/generated_parser.y.go: promql/parser/generated_parser.y
 .PHONY: clean-parser
 clean-parser: ## Remove generated Prometheus PromQL parser files.
 	@echo ">> cleaning generated parser"
+ifeq (, $(shell command -v goyacc 2> /dev/null))
+	@echo "goyacc not installed so skipping"
+	@echo "To install: \"go install golang.org/x/tools/cmd/goyacc@$(GOYACC_VERSION)\" or run \"make install-goyacc\""
+else
 	@rm -f promql/parser/generated_parser.y.go
+endif
 
 .PHONY: check-generated-parser
 check-generated-parser: clean-parser promql/parser/generated_parser.y.go ## Verify Prometheus PromQL parser is up to date.
@@ -149,34 +192,23 @@ install-goyacc: ## Install goyacc tool for Prometheus PromQL parser generation.
 	@go install golang.org/x/tools/cmd/goyacc@$(GOYACC_VERSION)
 
 .PHONY: test
-# If we only want to only test go code we have to change the test target
+# If we only want to test go code we have to change the test target
 # which is called by all.
 ifeq ($(GO_ONLY),1)
-test: common-test check-go-mod-version
+test: common-test check-go-mod-version ## Run all Prometheus tests including Go, UI, and parser checks (To test Go only set GO_ONLY=1).
 else
-test: ## Run all Prometheus tests including Go, UI, and parser checks (To test Go only set GO_ONLY=1).
-test: check-generated-parser common-test check-node-version ui-build-module ui-test ui-lint check-go-mod-version
+test: check-generated-parser common-test check-node-version ui-test ui-lint \
+    check-go-mod-version test-scripts
 endif
 
 .PHONY: tarball
-tarball: ## Create Prometheus release tarball with licenses.
-tarball: npm_licenses common-tarball
+tarball: common-tarball ## Create Prometheus release tarball.
 
 .PHONY: docker
-docker: ## Build Prometheus Docker image with licenses.
-docker: npm_licenses common-docker
-
-plugins/plugins.go: plugins.yml plugins/generate.go
-	@echo ">> creating plugins list"
-	$(GO) generate -tags plugins ./plugins
-
-.PHONY: plugins
-plugins:  ## Generate Prometheus plugins list from plugins.yml.
-plugins: plugins/plugins.go
+docker: common-docker ## Build Prometheus Docker image.
 
 .PHONY: build
-build: ## Build complete Prometheus binary with UI, licenses, and plugins.
-build: assets npm_licenses assets-compress plugins common-build
+build: assets assets-compress common-build ## Build complete Prometheus binary with UI assets.
 
 .PHONY: bench_tsdb
 bench_tsdb: ## Run Prometheus TSDB benchmarks and generate profiling reports.
@@ -201,20 +233,38 @@ check-go-mod-version: ## Verify Prometheus go.mod version consistency.
 	@echo ">> checking go.mod version matching"
 	@./scripts/check-go-mod-version.sh
 
+.PHONY: update-features-testdata
+update-features-testdata:
+	@echo ">> updating features testdata"
+	@$(GO) test ./cmd/prometheus -run TestFeaturesAPI -update-features
+
+GO_SUBMODULE_DIRS := documentation/examples/remote_storage internal/tools web/ui/mantine-ui/src/promql/tools compliance
+
 .PHONY: update-all-go-deps
-update-all-go-deps: ## Update all Prometheus Go dependencies including examples.
-	@$(MAKE) update-go-deps
-	@echo ">> updating Go dependencies in ./documentation/examples/remote_storage/"
-	@cd ./documentation/examples/remote_storage/ && for m in $$($(GO) list -mod=readonly -m -f '{{ if and (not .Indirect) (not .Main)}}{{.Path}}{{end}}' all); do \
-		$(GO) get $$m; \
+update-all-go-deps: update-go-deps ## Update all Prometheus Go dependencies including submodules.
+	$(foreach dir,$(GO_SUBMODULE_DIRS),$(MAKE) update-go-deps-in-dir DIR=$(dir);)
+	@echo ">> syncing Go workspace"
+	@$(GO) work sync
+
+.PHONY: update-go-deps-in-dir
+update-go-deps-in-dir:
+	@echo ">> updating Go dependencies in ./$(DIR)/"
+	# GOTOOLCHAIN prevents go get from pulling deps that require a newer Go version.
+	@cd ./$(DIR) && for m in $$($(GO) list -mod=readonly -m -f '{{ if and (not .Indirect) (not .Main)}}{{.Path}}{{end}}' all); do \
+		GOTOOLCHAIN=go$$($(GO) mod edit -json | jq -r .Go) $(GO) get $$m; \
 	done
-	@cd ./documentation/examples/remote_storage/ && $(GO) mod tidy
+	@cd ./$(DIR) && $(GO) mod tidy
+
 .PHONY: check-node-version
-check-node-version: ## Check Node Version
+check-node-version: ## Check Node.js version.
 	@./scripts/check-node-version.sh
 
-.PHONY: bump-go-version ## Update Go version to minor version
-bump-go-version:
+.PHONY: bump-go-version
+bump-go-version: ## Update Go version to minor version.
 	@echo ">> bumping Go minor version"
 	@./scripts/bump_go_version.sh
 
+.PHONY: generate-fuzzing-seed-corpus
+generate-fuzzing-seed-corpus:
+	@echo ">> Generating fuzzing seed corpus"
+	@$(GO) generate -tags fuzzing ./util/fuzzing/corpus_gen

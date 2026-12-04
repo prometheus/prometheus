@@ -1,4 +1,4 @@
-// Copyright 2017 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -16,9 +16,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -27,8 +30,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/promqltest"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/util/annotations"
 )
 
 func TestGenerateBucket(t *testing.T) {
@@ -63,7 +72,7 @@ func getDumpedSamples(t *testing.T, databasePath, sandboxDirRoot string, mint, m
 	r, w, _ := os.Pipe()
 	os.Stdout = w
 
-	err := dumpSamples(
+	err := dumpTSDBData(
 		context.Background(),
 		databasePath,
 		sandboxDirRoot,
@@ -71,6 +80,7 @@ func getDumpedSamples(t *testing.T, databasePath, sandboxDirRoot string, mint, m
 		maxt,
 		match,
 		formatter,
+		parser.NewParser(parser.Options{}),
 	)
 	require.NoError(t, err)
 
@@ -97,7 +107,6 @@ func TestTSDBDump(t *testing.T) {
 			heavy_metric{foo="bar"} 5 4 3 2 1
 			heavy_metric{foo="foo"} 5 4 3 2 1
 	`)
-	t.Cleanup(func() { storage.Close() })
 
 	tests := []struct {
 		name           string
@@ -106,13 +115,15 @@ func TestTSDBDump(t *testing.T) {
 		sandboxDirRoot string
 		match          []string
 		expectedDump   string
+		expectedSeries string
 	}{
 		{
-			name:         "default match",
-			mint:         math.MinInt64,
-			maxt:         math.MaxInt64,
-			match:        []string{"{__name__=~'(?s:.*)'}"},
-			expectedDump: "testdata/dump-test-1.prom",
+			name:           "default match",
+			mint:           math.MinInt64,
+			maxt:           math.MaxInt64,
+			match:          []string{"{__name__=~'(?s:.*)'}"},
+			expectedDump:   "testdata/dump-test-1.prom",
+			expectedSeries: "testdata/dump-series-1.prom",
 		},
 		{
 			name:           "default match with sandbox dir root set",
@@ -121,41 +132,47 @@ func TestTSDBDump(t *testing.T) {
 			sandboxDirRoot: t.TempDir(),
 			match:          []string{"{__name__=~'(?s:.*)'}"},
 			expectedDump:   "testdata/dump-test-1.prom",
+			expectedSeries: "testdata/dump-series-1.prom",
 		},
 		{
-			name:         "same matcher twice",
-			mint:         math.MinInt64,
-			maxt:         math.MaxInt64,
-			match:        []string{"{foo=~'.+'}", "{foo=~'.+'}"},
-			expectedDump: "testdata/dump-test-1.prom",
+			name:           "same matcher twice",
+			mint:           math.MinInt64,
+			maxt:           math.MaxInt64,
+			match:          []string{"{foo=~'.+'}", "{foo=~'.+'}"},
+			expectedDump:   "testdata/dump-test-1.prom",
+			expectedSeries: "testdata/dump-series-1.prom",
 		},
 		{
-			name:         "no duplication",
-			mint:         math.MinInt64,
-			maxt:         math.MaxInt64,
-			match:        []string{"{__name__=~'(?s:.*)'}", "{baz='abc'}"},
-			expectedDump: "testdata/dump-test-1.prom",
+			name:           "no duplication",
+			mint:           math.MinInt64,
+			maxt:           math.MaxInt64,
+			match:          []string{"{__name__=~'(?s:.*)'}", "{baz='abc'}"},
+			expectedDump:   "testdata/dump-test-1.prom",
+			expectedSeries: "testdata/dump-series-1.prom",
 		},
 		{
-			name:         "well merged",
-			mint:         math.MinInt64,
-			maxt:         math.MaxInt64,
-			match:        []string{"{__name__='heavy_metric'}", "{baz='abc'}"},
-			expectedDump: "testdata/dump-test-1.prom",
+			name:           "well merged",
+			mint:           math.MinInt64,
+			maxt:           math.MaxInt64,
+			match:          []string{"{__name__='heavy_metric'}", "{baz='abc'}"},
+			expectedDump:   "testdata/dump-test-1.prom",
+			expectedSeries: "testdata/dump-series-1.prom",
 		},
 		{
-			name:         "multi matchers",
-			mint:         math.MinInt64,
-			maxt:         math.MaxInt64,
-			match:        []string{"{__name__='heavy_metric',foo='foo'}", "{__name__='metric'}"},
-			expectedDump: "testdata/dump-test-2.prom",
+			name:           "multi matchers",
+			mint:           math.MinInt64,
+			maxt:           math.MaxInt64,
+			match:          []string{"{__name__='heavy_metric',foo='foo'}", "{__name__='metric'}"},
+			expectedDump:   "testdata/dump-test-2.prom",
+			expectedSeries: "testdata/dump-series-2.prom",
 		},
 		{
-			name:         "with reduced mint and maxt",
-			mint:         int64(60000),
-			maxt:         int64(120000),
-			match:        []string{"{__name__='metric'}"},
-			expectedDump: "testdata/dump-test-3.prom",
+			name:           "with reduced mint and maxt",
+			mint:           int64(60000),
+			maxt:           int64(120000),
+			match:          []string{"{__name__='metric'}"},
+			expectedDump:   "testdata/dump-test-3.prom",
+			expectedSeries: "testdata/dump-series-3.prom",
 		},
 	}
 	for _, tt := range tests {
@@ -166,9 +183,127 @@ func TestTSDBDump(t *testing.T) {
 			expectedMetrics = normalizeNewLine(expectedMetrics)
 			// Sort both, because Prometheus does not guarantee the output order.
 			require.Equal(t, sortLines(string(expectedMetrics)), sortLines(dumpedMetrics))
+
+			dumpedSeries := getDumpedSamples(t, storage.Dir(), tt.sandboxDirRoot, tt.mint, tt.maxt, tt.match, formatSeriesSetLabelsToJSON)
+			expectedSeries, err := os.ReadFile(tt.expectedSeries)
+			require.NoError(t, err)
+			expectedSeries = normalizeNewLine(expectedSeries)
+			require.Equal(t, sortLines(string(expectedSeries)), sortLines(dumpedSeries))
 		})
 	}
 }
+
+func TestTSDBDumpNativeHistogram(t *testing.T) {
+	testStorage := promqltest.LoadedStorage(t, `
+		load 1m
+			mixed_hist{job="test"} 1 {{sum:2 count:2}} 3
+	`)
+
+	app := testStorage.AppenderV2(context.Background())
+	for i := range 3 {
+		_, err := app.Append(
+			0,
+			labels.FromStrings(labels.MetricName, "integer_hist", "job", "test"),
+			0,
+			int64(i)*int64(time.Minute/time.Millisecond),
+			0,
+			&histogram.Histogram{
+				Count:         uint64(i + 1),
+				Sum:           float64(i + 1),
+				ZeroCount:     uint64(i + 1),
+				ZeroThreshold: 0.001,
+			},
+			nil,
+			storage.AppendV2Options{},
+		)
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+
+	dumpedMetrics := getDumpedSamples(t, testStorage.Dir(), "", math.MinInt64, math.MaxInt64, []string{"{__name__=~'(?s:.*)'}"}, formatSeriesSet)
+	expected := `
+{__name__="integer_hist", job="test"} {count:1, sum:1, [-0.001,0.001]:1} 0
+{__name__="integer_hist", job="test"} {count:2, sum:2, [-0.001,0.001]:2} 60000
+{__name__="integer_hist", job="test"} {count:3, sum:3, [-0.001,0.001]:3} 120000
+{__name__="mixed_hist", job="test"} 1 0
+{__name__="mixed_hist", job="test"} {count:2, sum:2} 60000
+{__name__="mixed_hist", job="test"} 3 120000
+`
+	require.Equal(t, sortLines(strings.TrimSpace(expected)), sortLines(strings.TrimSpace(dumpedMetrics)))
+}
+
+func TestFormatSeriesSetRejectsUnknownSampleType(t *testing.T) {
+	ss := &singleSeriesSet{
+		series: &storage.SeriesEntry{
+			Lset: labels.FromStrings(labels.MetricName, "unknown"),
+			SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
+				return &unknownValueTypeIterator{}
+			},
+		},
+	}
+
+	require.EqualError(t, formatSeriesSet(ss), "unknown sample type unknown")
+}
+
+func TestFormatSeriesSetReturnsIteratorError(t *testing.T) {
+	for name, format := range map[string]func(storage.SeriesSet) error{
+		"prom":        formatSeriesSet,
+		"openmetrics": formatSeriesSetOpenMetrics,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ss := &singleSeriesSet{
+				series: &storage.SeriesEntry{
+					Lset: labels.FromStrings(labels.MetricName, "corrupt"),
+					SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
+						return &errIterator{err: errors.New("checksum mismatch")}
+					},
+				},
+			}
+
+			require.EqualError(t, format(ss), "checksum mismatch")
+		})
+	}
+}
+
+type singleSeriesSet struct {
+	series storage.Series
+	done   bool
+}
+
+func (s *singleSeriesSet) Next() bool {
+	if s.done {
+		return false
+	}
+	s.done = true
+	return true
+}
+
+func (s *singleSeriesSet) At() storage.Series              { return s.series }
+func (*singleSeriesSet) Err() error                        { return nil }
+func (*singleSeriesSet) Warnings() annotations.Annotations { return nil }
+
+type unknownValueTypeIterator struct {
+	chunkenc.Iterator
+	done bool
+}
+
+func (it *unknownValueTypeIterator) Next() chunkenc.ValueType {
+	if it.done {
+		return chunkenc.ValNone
+	}
+	it.done = true
+	return chunkenc.ValueType(255)
+}
+
+func (*unknownValueTypeIterator) Err() error { return nil }
+
+type errIterator struct {
+	chunkenc.Iterator
+	err error
+}
+
+func (*errIterator) Next() chunkenc.ValueType { return chunkenc.ValNone }
+func (it *errIterator) Err() error            { return it.err }
 
 func sortLines(buf string) string {
 	lines := strings.Split(buf, "\n")
@@ -182,7 +317,6 @@ func TestTSDBDumpOpenMetrics(t *testing.T) {
 			my_counter{foo="bar", baz="abc"} 1 2 3 4 5
 			my_gauge{bar="foo", abc="baz"} 9 8 0 4 7
 	`)
-	t.Cleanup(func() { storage.Close() })
 
 	tests := []struct {
 		name           string
@@ -227,4 +361,47 @@ func TestTSDBDumpOpenMetricsRoundTrip(t *testing.T) {
 
 	// Should get back the initial metrics.
 	require.Equal(t, string(initialMetrics), dumpedMetrics)
+}
+
+func TestPromtoolAnalyze(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("test_1{} 1 2 3 4 5\n")
+	for i := 1; i < 30; i++ {
+		fmt.Fprintf(&sb, "test_%d{index=\"0\"} 1 2 3 4 5\n", i)
+	}
+	storage := promqltest.LoadedStorage(t, "load 1m\n"+sb.String())
+
+	require.NoError(t, storage.CompactHead(tsdb.NewRangeHead(storage.Head(), 0, 10)))
+
+	cmd := exec.Command(promtoolPath, "-test.main", "tsdb", "analyze", "--extended", storage.Dir())
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	require.NoError(t, cmd.Run())
+	output := stdout.String()
+
+	require.Contains(t, output, strings.TrimSpace(`
+Top 20 metric names by disk usage:
+          34 bytes (  6.67%) test_1
+          17 bytes (  3.33%) test_10
+          17 bytes (  3.33%) test_11
+          17 bytes (  3.33%) test_12
+          17 bytes (  3.33%) test_13
+          17 bytes (  3.33%) test_14
+          17 bytes (  3.33%) test_15
+          17 bytes (  3.33%) test_16
+          17 bytes (  3.33%) test_17
+          17 bytes (  3.33%) test_18
+          17 bytes (  3.33%) test_19
+          17 bytes (  3.33%) test_2
+          17 bytes (  3.33%) test_20
+          17 bytes (  3.33%) test_21
+          17 bytes (  3.33%) test_22
+          17 bytes (  3.33%) test_23
+          17 bytes (  3.33%) test_24
+          17 bytes (  3.33%) test_25
+          17 bytes (  3.33%) test_26
+          17 bytes (  3.33%) test_27
+  total (top       20):          357 bytes (70.00%)
+  total (all       29):          510 bytes
+	`), "The output of `promtool tsdb analyze --extended` does not contain the metric disk usage info.")
 }

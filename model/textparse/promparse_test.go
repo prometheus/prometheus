@@ -1,4 +1,4 @@
-// Copyright 2017 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -24,7 +24,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// lbls is a helper for the readability of the expectations.
+// typeAndUnitLabels selects the expected labels based on whether type and unit labels are enabled.
 func typeAndUnitLabels(typeAndUnitEnabled bool, enabled, disabled labels.Labels) labels.Labels {
 	if typeAndUnitEnabled {
 		return enabled
@@ -383,9 +383,12 @@ type_and_unit_test2{__type__="counter"} 123`
 				},
 			}
 
-			p := NewPromParser([]byte(input), labels.NewSymbolTable(), typeAndUnitEnabled)
-			got := testParse(t, p)
-			requireEntries(t, exp, got)
+			for _, suffix := range []string{"", "\n"} {
+				t.Run(fmt.Sprintf("newline=%v", suffix != ""), func(t *testing.T) {
+					p := NewPromParser([]byte(input+suffix), labels.NewSymbolTable(), typeAndUnitEnabled)
+					requireEntries(t, exp, testParse(t, p))
+				})
+			}
 		})
 	}
 }
@@ -511,6 +514,10 @@ func TestPromParseErrors(t *testing.T) {
 			err:   "expected label name, got \"=\\\"\" (\"EQUAL\") while parsing: \"empty_label_name{=\\\"\"",
 		},
 		{
+			input: "{A}0",
+			err:   "expected equal, got \"}0\" (\"BCLOSE\") while parsing: \"{A}0\"",
+		},
+		{
 			input: "foo 1_2\n",
 			err:   "unsupported character in float while parsing: \"foo 1_2\"",
 		},
@@ -548,6 +555,22 @@ func TestPromParseErrors(t *testing.T) {
 		}
 		require.EqualError(t, err, c.err, "test %d", i)
 	}
+}
+
+func TestPromParseBareIdentifierInBraces(t *testing.T) {
+	require.NotPanics(t, func() {
+		p := NewPromParser([]byte("{A} 0\n"), labels.NewSymbolTable(), false)
+		for {
+			et, err := p.Next()
+			if err != nil {
+				break
+			}
+			if et == EntrySeries {
+				var lset labels.Labels
+				p.Labels(&lset)
+			}
+		}
+	})
 }
 
 func TestPromNullByteHandling(t *testing.T) {
@@ -606,5 +629,13 @@ func TestPromNullByteHandling(t *testing.T) {
 		}
 
 		require.EqualError(t, err, c.err, "test %d", i)
+	}
+}
+
+func TestPromParseEmpty(t *testing.T) {
+	for _, input := range [][]byte{nil, {}, {'\n'}} {
+		p := NewPromParser(input, labels.NewSymbolTable(), false)
+		_, err := p.Next()
+		require.ErrorIs(t, err, io.EOF)
 	}
 }

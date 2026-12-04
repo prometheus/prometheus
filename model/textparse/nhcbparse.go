@@ -1,4 +1,4 @@
-// Copyright 2024 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -52,6 +52,9 @@ type NHCBParser struct {
 	parser Parser
 	// Option to keep classic histograms along with converted histograms.
 	keepClassicHistograms bool
+	// parseST tells if the caller needs start timestamps. When false,
+	// StartTimestamp calls are skipped because they are expensive.
+	parseST bool
 
 	// Labels builder.
 	builder labels.ScratchBuilder
@@ -78,13 +81,12 @@ type NHCBParser struct {
 	err   error
 
 	// Caches the values and metric for the inserted converted NHCB.
-	bytesNHCB        []byte
-	hNHCB            *histogram.Histogram
-	fhNHCB           *histogram.FloatHistogram
-	lsetNHCB         labels.Labels
-	exemplars        []exemplar.Exemplar
-	ctNHCB           int64
-	metricStringNHCB string
+	bytesNHCB []byte
+	hNHCB     *histogram.Histogram
+	fhNHCB    *histogram.FloatHistogram
+	lsetNHCB  labels.Labels
+	exemplars []exemplar.Exemplar
+	stNHCB    int64
 
 	// Collates values from the classic histogram series to build
 	// the converted histogram later.
@@ -92,7 +94,7 @@ type NHCBParser struct {
 	tempNHCB          convertnhcb.TempHistogram
 	tempExemplars     []exemplar.Exemplar
 	tempExemplarCount int
-	tempCT            int64
+	tempST            int64
 
 	// Remembers the last base histogram metric name (assuming it's
 	// a classic histogram) so we can tell if the next float series
@@ -101,12 +103,16 @@ type NHCBParser struct {
 	lastHistogramLabelsHash uint64
 	// Reused buffer for hashing labels.
 	hBuffer []byte
+
+	// Reusable scratch buffer for formatting bytesNHCB.
+	bytesBuf []byte
 }
 
-func NewNHCBParser(p Parser, st *labels.SymbolTable, keepClassicHistograms bool) Parser {
+func NewNHCBParser(p Parser, st *labels.SymbolTable, keepClassicHistograms, parseST bool) Parser {
 	return &NHCBParser{
 		parser:                p,
 		keepClassicHistograms: keepClassicHistograms,
+		parseST:               parseST,
 		builder:               labels.NewScratchBuilderWithSymbolTable(st, 16),
 		tempNHCB:              convertnhcb.NewTempHistogram(),
 	}
@@ -159,16 +165,16 @@ func (p *NHCBParser) Exemplar(ex *exemplar.Exemplar) bool {
 	return p.parser.Exemplar(ex)
 }
 
-func (p *NHCBParser) CreatedTimestamp() int64 {
+func (p *NHCBParser) StartTimestamp() int64 {
 	switch p.state {
 	case stateStart, stateInhibiting:
 		if p.entry == EntrySeries || p.entry == EntryHistogram {
-			return p.parser.CreatedTimestamp()
+			return p.parser.StartTimestamp()
 		}
 	case stateCollecting:
-		return p.tempCT
+		return p.tempST
 	case stateEmitting:
-		return p.ctNHCB
+		return p.stNHCB
 	}
 	return 0
 }
@@ -258,7 +264,8 @@ func (p *NHCBParser) differentMetric() bool {
 		// Different metric name.
 		return true
 	}
-	nextHash, _ := p.lset.HashWithoutLabels(p.hBuffer, labels.BucketLabel)
+	nextHash, hBuffer := p.lset.HashWithoutLabels(p.hBuffer, labels.BucketLabel)
+	p.hBuffer = hBuffer
 	// Different label values.
 	return p.lastHistogramLabelsHash != nextHash
 }
@@ -266,12 +273,12 @@ func (p *NHCBParser) differentMetric() bool {
 // Save the label set of the classic histogram without suffix and bucket `le` label.
 func (p *NHCBParser) storeClassicLabels(name string) {
 	p.lastHistogramName = name
-	p.lastHistogramLabelsHash, _ = p.lset.HashWithoutLabels(p.hBuffer, labels.BucketLabel)
+	p.lastHistogramLabelsHash, p.hBuffer = p.lset.HashWithoutLabels(p.hBuffer, labels.BucketLabel)
 }
 
 func (p *NHCBParser) storeExponentialLabels() {
 	p.lastHistogramName = p.lset.Get(labels.MetricName)
-	p.lastHistogramLabelsHash, _ = p.lset.HashWithoutLabels(p.hBuffer)
+	p.lastHistogramLabelsHash, p.hBuffer = p.lset.HashWithoutLabels(p.hBuffer)
 }
 
 // handleClassicHistogramSeries collates the classic histogram series to be converted to NHCB
@@ -318,9 +325,13 @@ func (p *NHCBParser) handleClassicHistogramSeries(lset labels.Labels) bool {
 func (p *NHCBParser) processClassicHistogramSeries(lset labels.Labels, name string, updateHist func(*convertnhcb.TempHistogram)) {
 	if p.state != stateCollecting {
 		p.storeClassicLabels(name)
-		p.tempCT = p.parser.CreatedTimestamp()
+		if p.parseST {
+			p.tempST = p.parser.StartTimestamp()
+		} else {
+			p.tempST = 0
+		}
 		p.state = stateCollecting
-		p.tempLsetNHCB = convertnhcb.GetHistogramMetricBase(lset, name)
+		p.tempLsetNHCB = lset
 	}
 	p.storeExemplars()
 	updateHist(&p.tempNHCB)
@@ -352,46 +363,66 @@ func (p *NHCBParser) swapExemplars() {
 }
 
 // processNHCB converts the collated classic histogram series to NHCB and caches the info
-// to be returned to callers. Retruns true if the conversion was successful.
+// to be returned to callers. Returns true if the conversion was successful.
 func (p *NHCBParser) processNHCB() bool {
 	if p.state != stateCollecting {
 		return false
 	}
 	h, fh, err := p.tempNHCB.Convert()
 	if err == nil {
-		if h != nil {
-			if err := h.Validate(); err != nil {
-				return false
-			}
-			p.hNHCB = h
-			p.fhNHCB = nil
-		} else if fh != nil {
-			if err := fh.Validate(); err != nil {
-				return false
-			}
-			p.hNHCB = nil
-			p.fhNHCB = fh
-		}
+		p.hNHCB = h
+		p.fhNHCB = fh
 
-		lblsWithMetricName := p.tempLsetNHCB.DropMetricName()
-		// Ensure we return `metric` instead of `metric{}` for name only
-		// series, for consistency with wrapped parsers.
-		if lblsWithMetricName.IsEmpty() {
-			p.metricStringNHCB = p.tempLsetNHCB.Get(labels.MetricName)
-		} else {
-			p.metricStringNHCB = p.tempLsetNHCB.Get(labels.MetricName) + lblsWithMetricName.StringNoSpace()
-		}
+		p.builder.Reset()
+		p.bytesBuf = formatAndBuildNHCB(p.bytesBuf[:0], &p.builder, p.tempLsetNHCB, p.lastHistogramName)
+		p.bytesNHCB = p.bytesBuf
+		p.lsetNHCB = p.builder.Labels()
 
-		p.bytesNHCB = []byte(p.metricStringNHCB)
-		p.lsetNHCB = p.tempLsetNHCB
 		p.swapExemplars()
-		p.ctNHCB = p.tempCT
+		p.stNHCB = p.tempST
 		p.state = stateEmitting
 	} else {
 		p.state = stateStart
 	}
 	p.tempNHCB.Reset()
 	p.tempExemplarCount = 0
-	p.tempCT = 0
+	p.tempST = 0
 	return err == nil
+}
+
+// formatAndBuildNHCB populates builder with the base histogram labels (stripping
+// le and empty-valued labels, matching convertnhcb.GetHistogramMetricBase) and
+// appends the canonical metric name and non-name labels without spaces to dst.
+func formatAndBuildNHCB(dst []byte, builder *labels.ScratchBuilder, lset labels.Labels, metricName string) []byte {
+	dst = append(dst, metricName...)
+	first := true
+	lset.Range(func(l labels.Label) {
+		if l.Name == labels.MetricName {
+			if metricName != "" {
+				builder.Add(labels.MetricName, metricName)
+			}
+			return
+		}
+		if l.Name == labels.BucketLabel || l.Value == "" {
+			return
+		}
+		builder.Add(l.Name, l.Value)
+		if first {
+			dst = append(dst, '{')
+			first = false
+		} else {
+			dst = append(dst, ',')
+		}
+		if !model.LegacyValidation.IsValidLabelName(l.Name) {
+			dst = strconv.AppendQuote(dst, l.Name)
+		} else {
+			dst = append(dst, l.Name...)
+		}
+		dst = append(dst, '=')
+		dst = strconv.AppendQuote(dst, l.Value)
+	})
+	if !first {
+		dst = append(dst, '}')
+	}
+	return dst
 }

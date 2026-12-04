@@ -1,4 +1,4 @@
-// Copyright 2022 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/grafana/regexp"
+	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/common/route"
@@ -33,6 +34,7 @@ import (
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/rules"
 	"github.com/prometheus/prometheus/scrape"
@@ -98,6 +100,30 @@ func TestApiStatusCodes(t *testing.T) {
 			expectedString: "context canceled",
 			expectedCode:   statusClientClosedConnection,
 		},
+
+		"promql.ErrTooManySeries": {
+			err:            promql.ErrTooManySeries("some error"),
+			expectedString: `"errorType":"cost_limit"`,
+			expectedCode:   http.StatusUnprocessableEntity,
+		},
+
+		"promql.ErrTooManySamplesRead": {
+			err:            promql.ErrTooManySamplesRead("some error"),
+			expectedString: `"errorType":"cost_limit"`,
+			expectedCode:   http.StatusUnprocessableEntity,
+		},
+
+		"overridden error code for cost limit": {
+			err:            promql.ErrTooManySeries("some error"),
+			expectedString: "too many series",
+			overrideErrorCode: func(errNum errorNum, _ error) (code int, override bool) {
+				if errNum == ErrorCostLimit {
+					return 999, true
+				}
+				return 0, false
+			},
+			expectedCode: 999,
+		},
 	} {
 		for k, q := range map[string]storage.SampleAndChunkQueryable{
 			"error from queryable": errorTestQueryable{err: tc.err},
@@ -108,7 +134,7 @@ func TestApiStatusCodes(t *testing.T) {
 				r := createPrometheusAPI(t, q, tc.overrideErrorCode)
 				rec := httptest.NewRecorder()
 
-				req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=up", nil)
+				req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=up", http.NoBody)
 
 				r.ServeHTTP(rec, req)
 
@@ -145,6 +171,8 @@ func createPrometheusAPI(t *testing.T, q storage.SampleAndChunkQueryable, overri
 		nil,   // Only needed for admin APIs.
 		"",    // This is for snapshots, which is disabled when admin APIs are disabled. Hence empty.
 		false, // Disable admin APIs.
+		false, // Disable search API.
+		0,     // Default search max-limit.
 		promslog.NewNopLogger(),
 		func(context.Context) RulesRetriever { return &DummyRulesRetriever{} },
 		0, 0, 0, // Remote read samples and concurrency limit.
@@ -158,14 +186,20 @@ func createPrometheusAPI(t *testing.T, q storage.SampleAndChunkQueryable, overri
 		nil,
 		nil,
 		false,
-		config.RemoteWriteProtoMsgs{config.RemoteWriteProtoMsgV1, config.RemoteWriteProtoMsgV2},
-		false,
+		remoteapi.MessageTypes{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType},
 		false,
 		false,
 		false,
 		5*time.Minute,
 		false,
+		false,
 		overrideErrorCode,
+		nil,
+		OpenAPIOptions{},
+		parser.NewParser(parser.Options{}),
+		false, // Disable query cost.
+		0,     // No --query.timeout ceiling.
+		0,     // No metadata default time range.
 	)
 
 	promRouter := route.New().WithPrefix("/api/v1")
@@ -262,6 +296,10 @@ func (DummyTargetRetriever) TargetsDropped() map[string][]*scrape.Target {
 // TargetsDroppedCounts implements targetRetriever.
 func (DummyTargetRetriever) TargetsDroppedCounts() map[string]int {
 	return nil
+}
+
+func (DummyTargetRetriever) ScrapePoolConfig(_ string) (*config.ScrapeConfig, error) {
+	return nil, errors.New("not implemented")
 }
 
 // DummyAlertmanagerRetriever implements AlertmanagerRetriever.

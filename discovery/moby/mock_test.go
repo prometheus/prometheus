@@ -1,4 +1,4 @@
-// Copyright 2020 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -60,7 +60,7 @@ func (m *SDMock) Setup() {
 	m.SetupHandlers()
 }
 
-// HandleNodesList mocks nodes list.
+// SetupHandlers registers mock handlers for Docker API endpoints.
 func (m *SDMock) SetupHandlers() {
 	headers := make(map[string]string)
 	rawHeaders, err := os.ReadFile(filepath.Join("testdata", m.directory, "headers.yml"))

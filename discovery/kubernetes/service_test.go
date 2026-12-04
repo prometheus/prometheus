@@ -1,4 +1,4 @@
-// Copyright 2016 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -113,6 +113,36 @@ func makeLoadBalancerService() *v1.Service {
 	}
 }
 
+func makeLoadBalancerServiceFromIngress() *v1.Service {
+	return &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "testservice-lb-ingress",
+			Namespace: "default",
+		},
+		Spec: v1.ServiceSpec{
+			Ports: []v1.ServicePort{
+				{
+					Name:     "testport",
+					Protocol: v1.ProtocolTCP,
+					Port:     int32(31900),
+				},
+			},
+			Type:           v1.ServiceTypeLoadBalancer,
+			LoadBalancerIP: "192.0.2.10",
+			ClusterIP:      "10.0.0.1",
+		},
+		Status: v1.ServiceStatus{
+			LoadBalancer: v1.LoadBalancerStatus{
+				Ingress: []v1.LoadBalancerIngress{
+					{IP: "192.168.1.15"},
+					{Hostname: "lb.example.com"},
+					{IP: "2001:db8::1"},
+				},
+			},
+		},
+	}
+}
+
 func TestServiceDiscoveryAdd(t *testing.T) {
 	t.Parallel()
 	n, c := makeDiscovery(RoleService, NamespaceDiscovery{})
@@ -126,8 +156,10 @@ func TestServiceDiscoveryAdd(t *testing.T) {
 			c.CoreV1().Services(obj.Namespace).Create(context.Background(), obj, metav1.CreateOptions{})
 			obj = makeLoadBalancerService()
 			c.CoreV1().Services(obj.Namespace).Create(context.Background(), obj, metav1.CreateOptions{})
+			obj = makeLoadBalancerServiceFromIngress()
+			c.CoreV1().Services(obj.Namespace).Create(context.Background(), obj, metav1.CreateOptions{})
 		},
-		expectedMaxItems: 3,
+		expectedMaxItems: 4,
 		expectedRes: map[string]*targetgroup.Group{
 			"svc/default/testservice": {
 				Targets: []model.LabelSet{
@@ -167,12 +199,13 @@ func TestServiceDiscoveryAdd(t *testing.T) {
 				Targets: []model.LabelSet{
 					{
 						"__meta_kubernetes_service_port_protocol": "TCP",
-						"__address__":                               "testservice-loadbalancer.default.svc:31900",
-						"__meta_kubernetes_service_type":            "LoadBalancer",
-						"__meta_kubernetes_service_port_name":       "testport",
-						"__meta_kubernetes_service_port_number":     "31900",
-						"__meta_kubernetes_service_cluster_ip":      "10.0.0.1",
-						"__meta_kubernetes_service_loadbalancer_ip": "127.0.0.1",
+						"__address__":                                "testservice-loadbalancer.default.svc:31900",
+						"__meta_kubernetes_service_type":             "LoadBalancer",
+						"__meta_kubernetes_service_port_name":        "testport",
+						"__meta_kubernetes_service_port_number":      "31900",
+						"__meta_kubernetes_service_cluster_ip":       "10.0.0.1",
+						"__meta_kubernetes_service_loadbalancer_ip":  "127.0.0.1",
+						"__meta_kubernetes_service_loadbalancer_ips": "",
 					},
 				},
 				Labels: model.LabelSet{
@@ -180,6 +213,25 @@ func TestServiceDiscoveryAdd(t *testing.T) {
 					"__meta_kubernetes_namespace":    "default",
 				},
 				Source: "svc/default/testservice-loadbalancer",
+			},
+			"svc/default/testservice-lb-ingress": {
+				Targets: []model.LabelSet{
+					{
+						"__meta_kubernetes_service_port_protocol": "TCP",
+						"__address__":                                "testservice-lb-ingress.default.svc:31900",
+						"__meta_kubernetes_service_type":             "LoadBalancer",
+						"__meta_kubernetes_service_port_name":        "testport",
+						"__meta_kubernetes_service_port_number":      "31900",
+						"__meta_kubernetes_service_cluster_ip":       "10.0.0.1",
+						"__meta_kubernetes_service_loadbalancer_ip":  "192.0.2.10",
+						"__meta_kubernetes_service_loadbalancer_ips": ",192.168.1.15,2001:db8::1,",
+					},
+				},
+				Labels: model.LabelSet{
+					"__meta_kubernetes_service_name": "testservice-lb-ingress",
+					"__meta_kubernetes_namespace":    "default",
+				},
+				Source: "svc/default/testservice-lb-ingress",
 			},
 		},
 	}.Run(t)

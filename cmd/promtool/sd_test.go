@@ -1,4 +1,4 @@
-// Copyright 2021 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -55,13 +55,19 @@ func TestSDCheckResult(t *testing.T) {
 		{
 			DiscoveredLabels: labels.FromStrings(
 				"__address__", "localhost:8080",
+				"__always_scrape_classic_histograms__", "false",
+				"__convert_classic_histograms_to_nhcb__", "false",
 				"__scrape_interval__", "1m",
+				"__scrape_native_histograms__", "false",
 				"__scrape_timeout__", "10s",
 				"foo", "bar",
 			),
 			Labels: labels.FromStrings(
 				"__address__", "localhost:8080",
+				"__always_scrape_classic_histograms__", "false",
+				"__convert_classic_histograms_to_nhcb__", "false",
 				"__scrape_interval__", "1m",
+				"__scrape_native_histograms__", "false",
 				"__scrape_timeout__", "10s",
 				"foo", "bar",
 				"instance", "localhost:8080",

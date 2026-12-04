@@ -1,4 +1,4 @@
-// Copyright 2024 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -19,11 +19,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/grafana/regexp"
+	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/annotations"
 )
@@ -32,10 +35,14 @@ const targetInfo = "target_info"
 
 // identifyingLabels are the labels we consider as identifying for info metrics.
 // Currently hard coded, so we don't need knowledge of individual info metrics.
-var identifyingLabels = []string{"instance", "job"}
+var identifyingLabels = [...]string{"instance", "job"}
 
 // evalInfo implements the info PromQL function.
 func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
+	// Extract modifiers before evaluating the first argument: evaluating a subquery replaces it
+	// with a materialized matrix selector that no longer carries the modifiers inside it.
+	nodeTimestamp, offset := infoSeriesSelectTimestampAndOffset(args[0])
+
 	val, annots := ev.eval(ctx, args[0])
 	mat := val.(Matrix)
 	// Map from data label name to matchers.
@@ -46,29 +53,33 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 		labelSelector := args[1].(*parser.VectorSelector)
 		for _, m := range labelSelector.LabelMatchers {
 			dataLabelMatchers[m.Name] = append(dataLabelMatchers[m.Name], m)
-			if m.Name == labels.MetricName {
+			if m.Name == model.MetricNameLabel {
 				infoNameMatchers = append(infoNameMatchers, m)
 			}
 		}
 	} else {
-		infoNameMatchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, targetInfo)}
+		infoNameMatchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, targetInfo)}
 	}
 
 	// Don't try to enrich info series.
-	ignoreSeries := map[int]struct{}{}
-loop:
-	for i, s := range mat {
-		name := s.Metric.Get(labels.MetricName)
-		for _, m := range infoNameMatchers {
-			if m.Matches(name) {
-				ignoreSeries[i] = struct{}{}
-				continue loop
+	effectiveNameMatchers := effectiveInfoNameMatchers(infoNameMatchers)
+	ignoreSeries := map[uint64]struct{}{}
+	for _, s := range mat {
+		name := s.Metric.Get(model.MetricNameLabel)
+		matchesAllMatchers := true
+		for _, m := range effectiveNameMatchers {
+			if !m.Matches(name) {
+				matchesAllMatchers = false
+				break
 			}
+		}
+		if matchesAllMatchers {
+			ignoreSeries[s.Metric.Hash()] = struct{}{}
 		}
 	}
 
-	selectHints := ev.infoSelectHints(args[0])
-	infoSeries, ws, err := ev.fetchInfoSeries(ctx, mat, ignoreSeries, dataLabelMatchers, selectHints)
+	selectHints := ev.infoSelectHints(nodeTimestamp, offset)
+	infoSeries, ws, err := ev.fetchInfoSeries(ctx, mat, ignoreSeries, dataLabelMatchers, selectHints, nodeTimestamp, offset)
 	if err != nil {
 		ev.error(err)
 	}
@@ -79,22 +90,122 @@ loop:
 	return res, annots
 }
 
-// infoSelectHints calculates the storage.SelectHints for selecting info series, given expr (first argument to info call).
-func (ev *evaluator) infoSelectHints(expr parser.Expr) storage.SelectHints {
-	var nodeTimestamp *int64
-	var offset int64
-	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
-		switch n := node.(type) {
-		case *parser.VectorSelector:
-			if n.Timestamp != nil {
-				nodeTimestamp = n.Timestamp
-			}
-			offset = durationMilliseconds(n.OriginalOffset)
-			return errors.New("end traversal")
-		default:
-			return nil
+// effectiveInfoNameMatchers returns the set of __name__ matchers that will
+// actually be used to select info series.
+// When positive matchers exist, all matchers (positive + negative) are returned.
+// When only negative matchers exist, a synthetic .+_info matcher is prepended.
+// When no matchers exist, a target_info equality matcher is returned.
+func effectiveInfoNameMatchers(matchers []*labels.Matcher) []*labels.Matcher {
+	for _, m := range matchers {
+		if m.Type == labels.MatchEqual || m.Type == labels.MatchRegexp {
+			// There's at least one positive matcher - return as-is.
+			return matchers
 		}
-	})
+	}
+	if len(matchers) > 0 {
+		// Only negative matchers: prepend a synthetic .+_info matcher.
+		return append([]*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, model.MetricNameLabel, ".+_info")}, matchers...)
+	}
+
+	return []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, targetInfo)}
+}
+
+type infoSeriesReference struct {
+	timestamp *int64
+	offset    time.Duration
+}
+
+func (r infoSeriesReference) equal(other infoSeriesReference) bool {
+	if r.timestamp == nil || other.timestamp == nil {
+		return r.timestamp == nil && other.timestamp == nil &&
+			durationMilliseconds(r.offset) == durationMilliseconds(other.offset)
+	}
+	return *r.timestamp-durationMilliseconds(r.offset) == *other.timestamp-durationMilliseconds(other.offset)
+}
+
+// infoSelectTimestampAndOffset returns the first vector-producing selector's reference and
+// whether every vector-producing path has a selector with the same effective reference time.
+func infoSelectTimestampAndOffset(expr parser.Expr) (nodeTimestamp *int64, offset time.Duration, uniform bool) {
+	var (
+		first         infoSeriesReference
+		found         bool
+		referenceFree bool
+	)
+	uniform = true
+
+	var inspect func(parser.Expr, []parser.Node) bool
+	inspect = func(expr parser.Expr, path []parser.Node) bool {
+		if expr.Type() != parser.ValueTypeVector && expr.Type() != parser.ValueTypeMatrix {
+			return false
+		}
+
+		if n, ok := expr.(*parser.VectorSelector); ok {
+			ref := infoSeriesReference{
+				timestamp: n.Timestamp,
+				offset:    n.OriginalOffset,
+			}
+			// Enclosing subqueries shift the selector's reference time: their offsets add up until
+			// an @ timestamp anchors it, making any modifiers further out irrelevant.
+			for i := len(path) - 1; ref.timestamp == nil && i >= 0; i-- {
+				if sq, ok := path[i].(*parser.SubqueryExpr); ok {
+					ref.offset += sq.OriginalOffset
+					ref.timestamp = sq.Timestamp
+				}
+			}
+
+			if !found {
+				first = ref
+				found = true
+			} else if !first.equal(ref) {
+				uniform = false
+			}
+			return true
+		}
+
+		path = append(path, expr)
+		if call, ok := expr.(*parser.Call); ok && call.Func.Name == "info" {
+			// The second argument is selector syntax, but it is not evaluated as a vector.
+			return inspect(call.Args[0], path)
+		}
+
+		hasSelector := false
+		for child := range parser.ChildrenIter(expr) {
+			childExpr, ok := child.(parser.Expr)
+			if ok && inspect(childExpr, path) {
+				hasSelector = true
+			}
+		}
+		if !hasSelector {
+			// Selector-free vectors use the evaluator time, which cannot be replaced by a
+			// selector reference from another vector-producing path.
+			referenceFree = true
+		}
+		return hasSelector
+	}
+
+	inspect(expr, nil)
+	if !found {
+		return nil, 0, false
+	}
+	return first.timestamp, first.offset, uniform && !referenceFree
+}
+
+// infoSeriesSelectTimestampAndOffset returns the reference used to select and
+// evaluate info series. Inputs without a shared reference use the evaluation time.
+func infoSeriesSelectTimestampAndOffset(expr parser.Expr) (*int64, time.Duration) {
+	nodeTimestamp, offset, uniformReference := infoSelectTimestampAndOffset(expr)
+	if !uniformReference {
+		return nil, 0
+	}
+	return nodeTimestamp, offset
+}
+
+// infoSelectHints calculates the storage.SelectHints for selecting info series, given the
+// shared @ timestamp and offset of the info call's first argument. nodeTimestamp is nil both
+// when the first argument has no @ timestamp and when it has no single shared reference, in
+// which case info series are selected across the whole query range.
+func (ev *evaluator) infoSelectHints(nodeTimestamp *int64, offset time.Duration) storage.SelectHints {
+	offsetMs := durationMilliseconds(offset)
 
 	start := ev.startTimestamp
 	end := ev.endTimestamp
@@ -107,8 +218,8 @@ func (ev *evaluator) infoSelectHints(expr parser.Expr) storage.SelectHints {
 	// because wo want to exclude samples that are precisely the
 	// lookback delta before the eval time.
 	start -= durationMilliseconds(ev.lookbackDelta) - 1
-	start -= offset
-	end -= offset
+	start -= offsetMs
+	end -= offsetMs
 
 	return storage.SelectHints{
 		Start: start,
@@ -121,90 +232,171 @@ func (ev *evaluator) infoSelectHints(expr parser.Expr) storage.SelectHints {
 // fetchInfoSeries fetches info series given matching identifying labels in mat.
 // Series in ignoreSeries are not fetched.
 // dataLabelMatchers may be mutated.
-func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeries map[int]struct{}, dataLabelMatchers map[string][]*labels.Matcher, selectHints storage.SelectHints) (Matrix, annotations.Annotations, error) {
-	// A map of values for all identifying labels we are interested in.
-	idLblValues := map[string]map[string]struct{}{}
-	for i, s := range mat {
-		if _, exists := ignoreSeries[i]; exists {
-			continue
-		}
-
-		// Register relevant values per identifying label for this series.
-		for _, l := range identifyingLabels {
-			val := s.Metric.Get(l)
-			if val == "" {
-				continue
+func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeries map[uint64]struct{}, dataLabelMatchers map[string][]*labels.Matcher, selectHints storage.SelectHints, atTimestamp *int64, offset time.Duration) (Matrix, annotations.Annotations, error) {
+	removeNameFromDataLabelMatchers := func() {
+		for name, ms := range dataLabelMatchers {
+			ms = slices.DeleteFunc(ms, func(m *labels.Matcher) bool {
+				return m.Name == model.MetricNameLabel
+			})
+			if len(ms) > 0 {
+				dataLabelMatchers[name] = ms
+			} else {
+				delete(dataLabelMatchers, name)
 			}
-
-			if idLblValues[l] == nil {
-				idLblValues[l] = map[string]struct{}{}
-			}
-			idLblValues[l][val] = struct{}{}
 		}
 	}
-	if len(idLblValues) == 0 {
+
+	identifyingMatcherSets := infoIdentifyingMatcherSets(mat, ignoreSeries)
+	if len(identifyingMatcherSets) == 0 {
+		// Even when returning early, we need to remove __name__ from dataLabelMatchers
+		// since it's not a data label selector (it's used to select which info metrics
+		// to consider). Without this, combineWithInfoVector would incorrectly exclude
+		// series when only __name__ is specified in the selector.
+		removeNameFromDataLabelMatchers()
 		return nil, nil, nil
 	}
 
-	// Generate regexps for every interesting value per identifying label.
-	var sb strings.Builder
-	idLblRegexps := make(map[string]string, len(idLblValues))
-	for name, vals := range idLblValues {
-		sb.Reset()
-		i := 0
-		for v := range vals {
-			if i > 0 {
-				sb.WriteRune('|')
+	var nameMatchers []*labels.Matcher
+	var dataMatchers []*labels.Matcher
+	for _, ms := range dataLabelMatchers {
+		for _, m := range ms {
+			if m.Name == model.MetricNameLabel {
+				nameMatchers = append(nameMatchers, m)
+				continue
 			}
-			sb.WriteString(regexp.QuoteMeta(v))
-			i++
+			dataMatchers = append(dataMatchers, m)
 		}
-		idLblRegexps[name] = sb.String()
+	}
+	removeNameFromDataLabelMatchers()
+	effectiveNameMatchers := effectiveInfoNameMatchers(nameMatchers)
+
+	var infoSeries []storage.Series
+	var warnings annotations.Annotations
+	for _, identifyingMatchers := range identifyingMatcherSets {
+		matchers := make([]*labels.Matcher, 0, len(identifyingMatchers)+len(dataMatchers)+len(effectiveNameMatchers))
+		matchers = append(matchers, identifyingMatchers...)
+		matchers = append(matchers, dataMatchers...)
+		matchers = append(matchers, effectiveNameMatchers...)
+
+		infoIt := ev.querier.Select(ctx, false, &selectHints, matchers...)
+		// Account for each info series in the shared query cost budget.
+		series, ws, err := ev.expandSeriesSet(ctx, infoIt)
+		warnings.Merge(ws)
+		if err != nil {
+			return nil, warnings, err
+		}
+		infoSeries = append(infoSeries, series...)
 	}
 
-	var infoLabelMatchers []*labels.Matcher
-	for name, re := range idLblRegexps {
-		infoLabelMatchers = append(infoLabelMatchers, labels.MustNewMatcher(labels.MatchRegexp, name, re))
+	// Evaluate the info series at the @-pinned timestamp (when set) and shifted by the offset,
+	// so enrichment reflects the info series as of the time selected by the first argument's
+	// modifiers, consistently at every step, rather than the raw evaluation timestamp.
+	infoMat := ev.evalSeries(ctx, infoSeries, offset, true, atTimestamp)
+	return infoMat, warnings, nil
+}
+
+// infoIdentifyingMatcherSets returns one disjoint storage matcher set per
+// non-empty identifying-label presence pattern among non-ignored series in mat.
+// Present labels match observed values; absent labels match the empty string.
+func infoIdentifyingMatcherSets(mat Matrix, ignoreSeries map[uint64]struct{}) [][]*labels.Matcher {
+	const (
+		instanceLabelIndex = iota
+		jobLabelIndex
+	)
+	type identifyingLabelPresence uint64
+	const (
+		jobPresent identifyingLabelPresence = 1 << iota
+		instancePresent
+	)
+	presenceBits := [len(identifyingLabels)]identifyingLabelPresence{
+		instanceLabelIndex: instancePresent,
+		jobLabelIndex:      jobPresent,
 	}
-	var nameMatcher *labels.Matcher
-	for name, ms := range dataLabelMatchers {
-		for i, m := range ms {
-			if m.Name == labels.MetricName {
-				nameMatcher = m
-				ms = slices.Delete(ms, i, i+1)
+
+	type group [len(identifyingLabels)]map[string]struct{}
+	groups := map[identifyingLabelPresence]*group{}
+
+	for _, s := range mat {
+		if _, exists := ignoreSeries[s.Metric.Hash()]; exists {
+			continue
+		}
+
+		values := [len(identifyingLabels)]string{
+			instanceLabelIndex: s.Metric.Get(identifyingLabels[instanceLabelIndex]),
+			jobLabelIndex:      s.Metric.Get(identifyingLabels[jobLabelIndex]),
+		}
+		var presence identifyingLabelPresence
+		if values[instanceLabelIndex] != "" {
+			presence |= instancePresent
+		}
+		if values[jobLabelIndex] != "" {
+			presence |= jobPresent
+		}
+		if presence == 0 {
+			continue
+		}
+
+		g := groups[presence]
+		if g == nil {
+			g = &group{}
+			groups[presence] = g
+		}
+		for i, value := range values {
+			if value == "" {
+				continue
 			}
-			infoLabelMatchers = append(infoLabelMatchers, m)
-		}
-		if len(ms) > 0 {
-			dataLabelMatchers[name] = ms
-		} else {
-			delete(dataLabelMatchers, name)
+			if g[i] == nil {
+				g[i] = map[string]struct{}{}
+			}
+			g[i][value] = struct{}{}
 		}
 	}
-	if nameMatcher == nil {
-		// Default to using the target_info metric.
-		infoLabelMatchers = append([]*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, targetInfo)}, infoLabelMatchers...)
-	}
 
-	infoIt := ev.querier.Select(ctx, false, &selectHints, infoLabelMatchers...)
-	infoSeries, ws, err := expandSeriesSet(ctx, infoIt)
-	if err != nil {
-		return nil, ws, err
+	presences := make([]identifyingLabelPresence, 0, len(groups))
+	for presence := range groups {
+		presences = append(presences, presence)
 	}
+	slices.Sort(presences)
 
-	infoMat := ev.evalSeries(ctx, infoSeries, 0, true)
-	return infoMat, ws, nil
+	matcherSets := make([][]*labels.Matcher, 0, len(groups))
+	for _, presence := range presences {
+		g := groups[presence]
+		matchers := make([]*labels.Matcher, 0, len(identifyingLabels))
+		for i, name := range identifyingLabels {
+			if presence&presenceBits[i] == 0 {
+				matchers = append(matchers, labels.MustNewMatcher(labels.MatchEqual, name, ""))
+				continue
+			}
+
+			values := make([]string, 0, len(g[i]))
+			for value := range g[i] {
+				values = append(values, value)
+			}
+			slices.Sort(values)
+
+			var sb strings.Builder
+			for i, value := range values {
+				if i > 0 {
+					sb.WriteRune('|')
+				}
+				sb.WriteString(regexp.QuoteMeta(value))
+			}
+			matchers = append(matchers, labels.MustNewMatcher(labels.MatchRegexp, name, sb.String()))
+		}
+		matcherSets = append(matcherSets, matchers)
+	}
+	return matcherSets
 }
 
 // combineWithInfoSeries combines mat with select data labels from infoMat.
-func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Matrix, ignoreSeries map[int]struct{}, dataLabelMatchers map[string][]*labels.Matcher) (Matrix, annotations.Annotations) {
+func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Matrix, ignoreSeries map[uint64]struct{}, dataLabelMatchers map[string][]*labels.Matcher) (Matrix, annotations.Annotations) {
 	buf := make([]byte, 0, 1024)
 	lb := labels.NewScratchBuilder(0)
 	sigFunction := func(name string) func(labels.Labels) string {
 		return func(lset labels.Labels) string {
 			lb.Reset()
-			lb.Add(labels.MetricName, name)
-			lset.MatchLabels(true, identifyingLabels...).Range(func(l labels.Label) {
+			lb.Add(model.MetricNameLabel, name)
+			lset.MatchLabels(true, identifyingLabels[:]...).Range(func(l labels.Label) {
 				lb.Add(l.Name, l.Value)
 			})
 			lb.Sort()
@@ -215,7 +407,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 	infoMetrics := map[string]struct{}{}
 	for _, is := range infoMat {
 		lblMap := is.Metric.Map()
-		infoMetrics[lblMap[labels.MetricName]] = struct{}{}
+		infoMetrics[lblMap[model.MetricNameLabel]] = struct{}{}
 	}
 	sigfs := make(map[string]func(labels.Labels) string, len(infoMetrics))
 	for name := range infoMetrics {
@@ -249,18 +441,18 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 	tempNumSamples := ev.currentSamples
 
 	// For every base series, compute signature per info metric.
-	baseSigs := make([]map[string]string, 0, len(mat))
+	baseSigs := make(map[uint64]map[string]string, len(mat))
 	for _, s := range mat {
 		sigs := make(map[string]string, len(infoMetrics))
 		for infoName := range infoMetrics {
 			sigs[infoName] = sigfs[infoName](s.Metric)
 		}
-		baseSigs = append(baseSigs, sigs)
+		baseSigs[s.Metric.Hash()] = sigs
 	}
 
 	infoSigs := make(map[uint64]string, len(infoMat))
 	for _, s := range infoMat {
-		name := s.Metric.Map()[labels.MetricName]
+		name := s.Metric.Map()[model.MetricNameLabel]
 		infoSigs[s.Metric.Hash()] = sigfs[name](s.Metric)
 	}
 
@@ -303,7 +495,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 				}
 				ss.ts = ts
 			} else {
-				ss = seriesAndTimestamp{Series{Metric: sample.Metric}, ts}
+				ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
 			}
 			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
 			seriess[h] = ss
@@ -331,16 +523,16 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 
 // combineWithInfoVector combines base and info Vectors.
 // Base series in ignoreSeries are not combined.
-func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[int]struct{}, baseSigs []map[string]string, infoSigs map[uint64]string, enh *EvalNodeHelper, dataLabelMatchers map[string][]*labels.Matcher) (Vector, error) {
+func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[uint64]struct{}, baseSigs map[uint64]map[string]string, infoSigs map[uint64]string, enh *EvalNodeHelper, dataLabelMatchers map[string][]*labels.Matcher) (Vector, error) {
 	if len(base) == 0 {
 		return nil, nil // Short-circuit: nothing is going to match.
 	}
 
 	// All samples from the info Vector hashed by the matching label/values.
-	if enh.rightSigs == nil {
-		enh.rightSigs = make(map[string]Sample, len(enh.Out))
+	if enh.rightStrSigs == nil {
+		enh.rightStrSigs = make(map[string]Sample, len(enh.Out))
 	} else {
-		clear(enh.rightSigs)
+		clear(enh.rightStrSigs)
 	}
 
 	for _, s := range info {
@@ -351,7 +543,7 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[i
 		origT := int64(s.F)
 
 		sig := infoSigs[s.Metric.Hash()]
-		if existing, exists := enh.rightSigs[sig]; exists {
+		if existing, exists := enh.rightStrSigs[sig]; exists {
 			// We encode original info sample timestamps via the float value.
 			existingOrigT := int64(existing.F)
 			switch {
@@ -359,24 +551,27 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[i
 				// Keep the other info sample, since it's newer.
 			case existingOrigT < origT:
 				// Keep this info sample, since it's newer.
-				enh.rightSigs[sig] = s
+				enh.rightStrSigs[sig] = s
 			default:
 				// The two info samples have the same timestamp - conflict.
 				ev.errorf("found duplicate series for info metric: existing %s @ %d, new %s @ %d",
 					existing.Metric.String(), existingOrigT, s.Metric.String(), origT)
 			}
 		} else {
-			enh.rightSigs[sig] = s
+			enh.rightStrSigs[sig] = s
 		}
 	}
 
-	for i, bs := range base {
-		if _, exists := ignoreSeries[i]; exists {
+	for _, bs := range base {
+		hash := bs.Metric.Hash()
+
+		if _, exists := ignoreSeries[hash]; exists {
 			// This series should not be enriched with info metric data labels.
 			enh.Out = append(enh.Out, Sample{
-				Metric: bs.Metric,
-				F:      bs.F,
-				H:      bs.H,
+				Metric:   bs.Metric,
+				F:        bs.F,
+				H:        bs.H,
+				DropName: bs.DropName,
 			})
 			continue
 		}
@@ -386,8 +581,8 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[i
 
 		// For every info metric name, try to find an info series with the same signature.
 		seenInfoMetrics := map[string]struct{}{}
-		for infoName, sig := range baseSigs[i] {
-			is, exists := enh.rightSigs[sig]
+		for infoName, sig := range baseSigs[hash] {
+			is, exists := enh.rightStrSigs[sig]
 			if !exists {
 				continue
 			}
@@ -396,7 +591,7 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[i
 			}
 
 			err := is.Metric.Validate(func(l labels.Label) error {
-				if l.Name == labels.MetricName {
+				if schema.IsMetadataLabel(l.Name) {
 					return nil
 				}
 				if _, exists := dataLabelMatchers[l.Name]; len(dataLabelMatchers) > 0 && !exists {
@@ -422,9 +617,10 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[i
 		}
 
 		infoLbls := enh.lb.Labels()
-		if infoLbls.Len() == 0 {
-			// If there's at least one data label matcher not matching the empty string,
-			// we have to ignore this series as there are no matching info series.
+		if len(seenInfoMetrics) == 0 {
+			// No info series matched this base series. If there's at least one data
+			// label matcher not matching the empty string, we have to ignore this
+			// series as there are no matching info series.
 			allMatchersMatchEmpty := true
 			for _, ms := range dataLabelMatchers {
 				for _, m := range ms {
@@ -445,9 +641,10 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[i
 		})
 
 		enh.Out = append(enh.Out, Sample{
-			Metric: enh.lb.Labels(),
-			F:      bs.F,
-			H:      bs.H,
+			Metric:   enh.lb.Labels(),
+			F:        bs.F,
+			H:        bs.H,
+			DropName: bs.DropName,
 		})
 	}
 	return enh.Out, nil

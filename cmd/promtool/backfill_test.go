@@ -1,4 +1,4 @@
-// Copyright 2020 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -735,7 +735,8 @@ after_eof 1 2
 
 			outputDir := t.TempDir()
 
-			err := backfill(test.MaxSamplesInAppender, []byte(test.ToParse), outputDir, false, false, test.MaxBlockDuration, test.Labels)
+			blockDuration := time.Duration(getCompatibleBlockDuration(test.MaxBlockDuration.Milliseconds())) * time.Millisecond
+			err := backfill(test.MaxSamplesInAppender, []byte(test.ToParse), outputDir, false, false, blockDuration, test.Labels)
 
 			if !test.IsOk {
 				require.Error(t, err, test.Description)

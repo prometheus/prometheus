@@ -1,4 +1,4 @@
-// Copyright 2019 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -41,25 +41,74 @@ var testCaseLabels = []Labels{
 }
 
 func TestLabels_String(t *testing.T) {
-	expected := []string{ // Values must line up with testCaseLabels.
-		"{t1=\"t1\", t2=\"t2\"}",
-		"{}",
-		`{"service.name"="t1", "whatever\\whatever"="t2"}`,
-		`{aaa="111", xx="` + s254 + `"}`,
-		`{aaa="111", xx="` + s255 + `"}`,
-		`{" container"="prometheus", " namespace"="observability-prometheus", __name__="kube_pod_container_status_last_terminated_exitcode", cluster="prod-af-north-0", instance="kube-state-metrics-0:kube-state-metrics:ksm", job="kube-state-metrics/kube-state-metrics", pod="observability-prometheus-0", uid="d3ec90b2-4975-4607-b45d-b9ad64bb417e"}`,
-	}
-	require.Len(t, expected, len(testCaseLabels))
-	for i, c := range expected {
-		str := testCaseLabels[i].String()
-		require.Equal(t, c, str)
+	for _, tc := range []struct {
+		name            string
+		lbls            Labels
+		expectedString  string
+		expectedNoSpace string
+	}{
+		{
+			name:            "two labels",
+			lbls:            FromStrings("t1", "t1", "t2", "t2"),
+			expectedString:  `{t1="t1", t2="t2"}`,
+			expectedNoSpace: `{t1="t1",t2="t2"}`,
+		},
+		{
+			name:            "empty",
+			lbls:            EmptyLabels(),
+			expectedString:  `{}`,
+			expectedNoSpace: `{}`,
+		},
+		{
+			name:            "dots and slashes",
+			lbls:            FromStrings("service.name", "t1", "whatever\\whatever", "t2"),
+			expectedString:  `{"service.name"="t1", "whatever\\whatever"="t2"}`,
+			expectedNoSpace: `{"service.name"="t1","whatever\\whatever"="t2"}`,
+		},
+		{
+			name:            "stringlabels 254 bytes edge case",
+			lbls:            FromStrings("aaa", "111", "xx", s254),
+			expectedString:  `{aaa="111", xx="` + s254 + `"}`,
+			expectedNoSpace: `{aaa="111",xx="` + s254 + `"}`,
+		},
+		{
+			name:            "stringlabels 255 bytes edge case",
+			lbls:            FromStrings("aaa", "111", "xx", s255),
+			expectedString:  `{aaa="111", xx="` + s255 + `"}`,
+			expectedNoSpace: `{aaa="111",xx="` + s255 + `"}`,
+		},
+		{
+			name:            "many labels with leading space names and special chars",
+			lbls:            FromStrings("__name__", "kube_pod_container_status_last_terminated_exitcode", "cluster", "prod-af-north-0", " container", "prometheus", "instance", "kube-state-metrics-0:kube-state-metrics:ksm", "job", "kube-state-metrics/kube-state-metrics", " namespace", "observability-prometheus", "pod", "observability-prometheus-0", "uid", "d3ec90b2-4975-4607-b45d-b9ad64bb417e"),
+			expectedString:  `{" container"="prometheus", " namespace"="observability-prometheus", __name__="kube_pod_container_status_last_terminated_exitcode", cluster="prod-af-north-0", instance="kube-state-metrics-0:kube-state-metrics:ksm", job="kube-state-metrics/kube-state-metrics", pod="observability-prometheus-0", uid="d3ec90b2-4975-4607-b45d-b9ad64bb417e"}`,
+			expectedNoSpace: `{" container"="prometheus"," namespace"="observability-prometheus",__name__="kube_pod_container_status_last_terminated_exitcode",cluster="prod-af-north-0",instance="kube-state-metrics-0:kube-state-metrics:ksm",job="kube-state-metrics/kube-state-metrics",pod="observability-prometheus-0",uid="d3ec90b2-4975-4607-b45d-b9ad64bb417e"}`,
+		},
+		{
+			name:            "spaces inside quoted values are preserved",
+			lbls:            FromStrings("a", "1, 2", "b", "3"),
+			expectedString:  `{a="1, 2", b="3"}`,
+			expectedNoSpace: `{a="1, 2",b="3"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expectedString, tc.lbls.String())
+			require.Equal(t, tc.expectedNoSpace, tc.lbls.StringNoSpace())
+		})
 	}
 }
 
 func BenchmarkString(b *testing.B) {
 	ls := New(benchmarkLabels...)
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = ls.String()
+	}
+}
+
+func BenchmarkStringNoSpace(b *testing.B) {
+	ls := New(benchmarkLabels...)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = ls.StringNoSpace()
 	}
 }
 
@@ -67,17 +116,19 @@ func TestSizeOfLabels(t *testing.T) {
 	require.Len(t, expectedSizeOfLabels, len(testCaseLabels))
 	for i, c := range expectedSizeOfLabels { // Declared in build-tag-specific files, e.g. labels_slicelabels_test.go.
 		var total uint64
-		testCaseLabels[i].Range(func(l Label) {
+		labels := testCaseLabels[i]
+		labels.Range(func(l Label) {
 			total += SizeOfLabels(l.Name, l.Value, 1)
 		})
-		require.Equal(t, c, total)
+		require.Equalf(t, c, total, "unexpected size for test case %d: %v", i, labels)
 	}
 }
 
 func TestByteSize(t *testing.T) {
 	require.Len(t, expectedByteSize, len(testCaseLabels))
 	for i, c := range expectedByteSize { // Declared in build-tag-specific files, e.g. labels_slicelabels_test.go.
-		require.Equal(t, c, testCaseLabels[i].ByteSize())
+		labels := testCaseLabels[i]
+		require.Equalf(t, c, labels.ByteSize(), "unexpected size for test case %d: %v", i, labels)
 	}
 }
 
@@ -86,7 +137,7 @@ var GlobalTotal uint64 // Encourage the compiler not to elide the benchmark comp
 func BenchmarkSize(b *testing.B) {
 	lb := New(benchmarkLabels...)
 	b.Run("SizeOfLabels", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			var total uint64
 			lb.Range(func(l Label) {
 				total += SizeOfLabels(l.Name, l.Value, 1)
@@ -95,7 +146,7 @@ func BenchmarkSize(b *testing.B) {
 		}
 	})
 	b.Run("ByteSize", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			GlobalTotal = lb.ByteSize()
 		}
 	})
@@ -108,7 +159,8 @@ func TestLabels_MatchLabels(t *testing.T) {
 		"alertstate", "pending",
 		"instance", "0",
 		"job", "app-server",
-		"severity", "critical")
+		"severity", "critical",
+	)
 
 	tests := []struct {
 		providedNames []string
@@ -128,7 +180,8 @@ func TestLabels_MatchLabels(t *testing.T) {
 				"__name__", "ALERTS",
 				"alertname", "HTTPRequestRateLow",
 				"alertstate", "pending",
-				"instance", "0"),
+				"instance", "0",
+			),
 		},
 		// on = false, explicitly excluding metric name from matching.
 		{
@@ -141,7 +194,8 @@ func TestLabels_MatchLabels(t *testing.T) {
 			on: false,
 			expected: FromStrings(
 				"job", "app-server",
-				"severity", "critical"),
+				"severity", "critical",
+			),
 		},
 		// on = true, explicitly excluding metric name from matching.
 		{
@@ -154,7 +208,8 @@ func TestLabels_MatchLabels(t *testing.T) {
 			expected: FromStrings(
 				"alertname", "HTTPRequestRateLow",
 				"alertstate", "pending",
-				"instance", "0"),
+				"instance", "0",
+			),
 		},
 		// on = false, implicitly excluding metric name from matching.
 		{
@@ -166,7 +221,8 @@ func TestLabels_MatchLabels(t *testing.T) {
 			on: false,
 			expected: FromStrings(
 				"job", "app-server",
-				"severity", "critical"),
+				"severity", "critical",
+			),
 		},
 	}
 
@@ -207,36 +263,42 @@ func TestLabels_WithoutEmpty(t *testing.T) {
 		{
 			input: FromStrings(
 				"foo", "",
-				"bar", ""),
+				"bar", "",
+			),
 			expected: EmptyLabels(),
 		},
 		{
 			input: FromStrings(
 				"foo", "",
 				"bar", "",
-				"baz", ""),
+				"baz", "",
+			),
 			expected: EmptyLabels(),
 		},
 		{
 			input: FromStrings(
 				"__name__", "test",
 				"hostname", "localhost",
-				"job", "check"),
+				"job", "check",
+			),
 			expected: FromStrings(
 				"__name__", "test",
 				"hostname", "localhost",
-				"job", "check"),
+				"job", "check",
+			),
 		},
 		{
 			input: FromStrings(
 				"__name__", "test",
 				"hostname", "localhost",
 				"bar", "",
-				"job", "check"),
+				"job", "check",
+			),
 			expected: FromStrings(
 				"__name__", "test",
 				"hostname", "localhost",
-				"job", "check"),
+				"job", "check",
+			),
 		},
 		{
 			input: FromStrings(
@@ -244,11 +306,13 @@ func TestLabels_WithoutEmpty(t *testing.T) {
 				"foo", "",
 				"hostname", "localhost",
 				"bar", "",
-				"job", "check"),
+				"job", "check",
+			),
 			expected: FromStrings(
 				"__name__", "test",
 				"hostname", "localhost",
-				"job", "check"),
+				"job", "check",
+			),
 		},
 		{
 			input: FromStrings(
@@ -257,11 +321,13 @@ func TestLabels_WithoutEmpty(t *testing.T) {
 				"baz", "",
 				"hostname", "localhost",
 				"bar", "",
-				"job", "check"),
+				"job", "check",
+			),
 			expected: FromStrings(
 				"__name__", "test",
 				"hostname", "localhost",
-				"job", "check"),
+				"job", "check",
+			),
 		},
 	} {
 		t.Run("", func(t *testing.T) {
@@ -344,6 +410,15 @@ func TestLabels_ValidationModes(t *testing.T) {
 		{
 			input: FromStrings(
 				"__name__", "test",
+				"host.name", "localhost",
+				"team/name", "platform",
+			),
+			callMode: model.UTF8Validation,
+			expected: true,
+		},
+		{
+			input: FromStrings(
+				"__name__", "test",
 				"\xc5 bad utf8", "localhost",
 				"job", "check",
 			),
@@ -376,7 +451,8 @@ func TestLabels_ValidationModes(t *testing.T) {
 func TestLabels_Equal(t *testing.T) {
 	labels := FromStrings(
 		"aaa", "111",
-		"bbb", "222")
+		"bbb", "222",
+	)
 
 	tests := []struct {
 		compared Labels
@@ -386,25 +462,29 @@ func TestLabels_Equal(t *testing.T) {
 			compared: FromStrings(
 				"aaa", "111",
 				"bbb", "222",
-				"ccc", "333"),
+				"ccc", "333",
+			),
 			expected: false,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bar", "222"),
+				"bar", "222",
+			),
 			expected: false,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bbb", "233"),
+				"bbb", "233",
+			),
 			expected: false,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bbb", "222"),
+				"bbb", "222",
+			),
 			expected: true,
 		},
 	}
@@ -436,7 +516,8 @@ func TestLabels_FromStrings(t *testing.T) {
 func TestLabels_Compare(t *testing.T) {
 	labels := FromStrings(
 		"aaa", "111",
-		"bbb", "222")
+		"bbb", "222",
+	)
 
 	tests := []struct {
 		compared Labels
@@ -445,42 +526,49 @@ func TestLabels_Compare(t *testing.T) {
 		{
 			compared: FromStrings(
 				"aaa", "110",
-				"bbb", "222"),
+				"bbb", "222",
+			),
 			expected: 1,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bbb", "233"),
+				"bbb", "233",
+			),
 			expected: -1,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bar", "222"),
+				"bar", "222",
+			),
 			expected: 1,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bbc", "222"),
+				"bbc", "222",
+			),
 			expected: -1,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bb", "222"),
+				"bb", "222",
+			),
 			expected: 1,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bbbb", "222"),
+				"bbbb", "222",
+			),
 			expected: -1,
 		},
 		{
 			compared: FromStrings(
-				"aaa", "111"),
+				"aaa", "111",
+			),
 			expected: 1,
 		},
 		{
@@ -488,13 +576,15 @@ func TestLabels_Compare(t *testing.T) {
 				"aaa", "111",
 				"bbb", "222",
 				"ccc", "333",
-				"ddd", "444"),
+				"ddd", "444",
+			),
 			expected: -2,
 		},
 		{
 			compared: FromStrings(
 				"aaa", "111",
-				"bbb", "222"),
+				"bbb", "222",
+			),
 			expected: 0,
 		},
 		{
@@ -538,7 +628,8 @@ func TestLabels_Has(t *testing.T) {
 
 	labelsSet := FromStrings(
 		"aaa", "111",
-		"bbb", "222")
+		"bbb", "222",
+	)
 
 	for i, test := range tests {
 		got := labelsSet.Has(test.input)
@@ -641,12 +732,12 @@ func BenchmarkLabels_Get(b *testing.B) {
 			} {
 				b.Run(scenario.desc, func(b *testing.B) {
 					b.Run("get", func(b *testing.B) {
-						for i := 0; i < b.N; i++ {
+						for b.Loop() {
 							_ = labels.Get(scenario.label)
 						}
 					})
 					b.Run("has", func(b *testing.B) {
-						for i := 0; i < b.N; i++ {
+						for b.Loop() {
 							_ = labels.Has(scenario.label)
 						}
 					})
@@ -696,7 +787,7 @@ func BenchmarkLabels_Equals(b *testing.B) {
 	for _, scenario := range comparisonBenchmarkScenarios {
 		b.Run(scenario.desc, func(b *testing.B) {
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_ = Equal(scenario.base, scenario.other)
 			}
 		})
@@ -707,7 +798,7 @@ func BenchmarkLabels_Compare(b *testing.B) {
 	for _, scenario := range comparisonBenchmarkScenarios {
 		b.Run(scenario.desc, func(b *testing.B) {
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_ = Compare(scenario.base, scenario.other)
 			}
 		})
@@ -897,6 +988,98 @@ func TestLabels_Hash(t *testing.T) {
 
 var benchmarkLabelsResult uint64
 
+func TestLabels_HashForLabels(t *testing.T) {
+	lbls1 := FromStrings("__name__", "http_requests_total", "a", "1", "b", "2", "c", "3")
+	lbls2 := FromStrings("__name__", "different_metric", "a", "1", "b", "999", "c", "3")
+
+	h1, b1 := lbls1.HashForLabels(nil, "a", "c")
+	h2, b2 := lbls1.HashForLabels(nil, "a", "c")
+	require.Equal(t, h1, h2)
+	require.Equal(t, b1, b2)
+
+	// The Hash only depends on requested labels ("a" and "c").
+	// lbls2 has a different __name__ and a different "b", but identical "a" and "c".
+	h3, b3 := lbls2.HashForLabels(nil, "a", "c")
+	require.Equal(t, h1, h3)
+	require.Equal(t, b1, b3)
+
+	// Changing a selected label must change the hash
+	lbls3 := FromStrings("__name__", "http_requests_total", "a", "999", "b", "2", "c", "3")
+	h4, _ := lbls3.HashForLabels(nil, "a", "c")
+	require.NotEqual(t, h1, h4)
+
+	// Interleaving missing names before ("0"), between ("bb"), and after ("z") matches
+	// tests skipping missing names and covers the names[j] < ls[i].Name branch.
+	hInterleaved, _ := lbls1.HashForLabels(nil, "0", "a", "bb", "c", "z")
+	require.Equal(t, h1, hInterleaved)
+
+	// Requesting non-existent label names should not panic, return empty buffer,
+	// and match empty labels hash.
+	h5, b5 := lbls1.HashForLabels(nil, "nonexistent", "z")
+	require.Empty(t, b5)
+
+	h6, _ := lbls2.HashForLabels(nil, "nonexistent", "z")
+	require.Equal(t, h5, h6)
+
+	hEmpty, _ := EmptyLabels().HashForLabels(nil)
+	require.Equal(t, hEmpty, h5)
+
+	// Buffer reuse test: pre-fill buf with stale/dirty bytes to ensure
+	// b = b[:0] truncates without reallocation, hash matches h1, and underlying memory is reused.
+	buf := make([]byte, 10, 64)
+	copy(buf, "stalebytes")
+	hBuf, returnedBuf := lbls1.HashForLabels(buf, "a", "c")
+	require.Equal(t, h1, hBuf)
+	require.Same(t, &buf[0], &returnedBuf[0])
+}
+
+func TestLabels_HashWithoutLabels(t *testing.T) {
+	lbls1 := FromStrings("__name__", "http_requests_total", "a", "1", "b", "2", "c", "3")
+	lbls2 := FromStrings("__name__", "other_metric_name", "a", "1", "b", "999", "c", "3")
+
+	h1, b1 := lbls1.HashWithoutLabels(nil, "b")
+	h2, b2 := lbls1.HashWithoutLabels(nil, "b")
+	require.Equal(t, h1, h2)
+	require.Equal(t, b1, b2)
+
+	// HashWithoutLabels excluding "b" leaves "a" and "c", so it must match HashForLabels with "a" and "c".
+	hForAC, _ := lbls1.HashForLabels(nil, "a", "c")
+	require.Equal(t, h1, hForAC)
+
+	// Explicitly including MetricName in names should have no effect since __name__ is excluded by default.
+	hMetricName, _ := lbls1.HashWithoutLabels(nil, MetricName, "b")
+	require.Equal(t, h1, hMetricName)
+
+	// Non-existent excluded names before ("0") and after ("z") retained names.
+	hNonExistent, _ := lbls1.HashWithoutLabels(nil, "0", "b", "z")
+	require.Equal(t, h1, hNonExistent)
+
+	// HashWithoutLabels excludes "b" AND always excludes "__name__".
+	// lbls2 has different __name__ and different "b", but identical "a" and "c".
+	h3, b3 := lbls2.HashWithoutLabels(nil, "b")
+	require.Equal(t, h1, h3)
+	require.Equal(t, b1, b3)
+
+	// Changing a retained label must change the hash
+	lbls3 := FromStrings("__name__", "http_requests_total", "a", "999", "b", "2", "c", "3")
+	h4, _ := lbls3.HashWithoutLabels(nil, "b")
+	require.NotEqual(t, h1, h4)
+
+	// Excluding everything leaves empty labels (excluding __name__ by default)
+	h5, b5 := lbls1.HashWithoutLabels(nil, "a", "b", "c")
+	require.Empty(t, b5)
+	hEmpty, _ := EmptyLabels().HashWithoutLabels(nil)
+	require.Equal(t, hEmpty, h5)
+
+	// Buffer reuse test: pre-fill buf with stale/dirty bytes to ensure
+	// b = b[:0] truncates without reallocation, hash matches h1, and underlying memory is reused.
+	buf := make([]byte, 10, 64)
+	copy(buf, "stalebytes")
+	hBuf, returnedBuf := lbls1.HashWithoutLabels(buf, "b")
+	require.Equal(t, h1, hBuf)
+	require.Same(t, &buf[0], &returnedBuf[0])
+}
+
 func BenchmarkLabels_Hash(b *testing.B) {
 	for _, tcase := range []struct {
 		name string
@@ -942,7 +1125,7 @@ func BenchmarkLabels_Hash(b *testing.B) {
 
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				h = tcase.lbls.Hash()
 			}
 			benchmarkLabelsResult = h
@@ -965,7 +1148,7 @@ var benchmarkLabels = []Label{
 func BenchmarkBuilder(b *testing.B) {
 	var l Labels
 	builder := NewBuilder(EmptyLabels())
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		builder.Reset(EmptyLabels())
 		for _, l := range benchmarkLabels {
 			builder.Set(l.Name, l.Value)
@@ -978,7 +1161,7 @@ func BenchmarkBuilder(b *testing.B) {
 func BenchmarkLabels_Copy(b *testing.B) {
 	l := NewForBenchmark(benchmarkLabels...)
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		l = l.Copy()
 	}
 }

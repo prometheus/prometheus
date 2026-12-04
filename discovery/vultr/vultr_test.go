@@ -1,4 +1,4 @@
-// Copyright 2022 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -43,6 +43,7 @@ func (s *VultrSDTestSuite) SetupTest(t *testing.T) {
 }
 
 func TestVultrSDRefresh(t *testing.T) {
+	t.Parallel()
 	sdMock := &VultrSDTestSuite{}
 	sdMock.SetupTest(t)
 	t.Cleanup(sdMock.TearDownSuite)
@@ -57,7 +58,11 @@ func TestVultrSDRefresh(t *testing.T) {
 	defer metrics.Unregister()
 	defer refreshMetrics.Unregister()
 
-	d, err := NewDiscovery(&cfg, promslog.NewNopLogger(), metrics)
+	d, err := NewDiscovery(&cfg, discovery.DiscovererOptions{
+		Logger:  promslog.NewNopLogger(),
+		Metrics: metrics,
+		SetName: "vultr",
+	})
 	require.NoError(t, err)
 	endpoint, err := url.Parse(sdMock.Mock.Endpoint())
 	require.NoError(t, err)

@@ -6,6 +6,7 @@ import ASTNode, {
   nodeType,
   StartOrEnd,
   MatrixSelector,
+  DurationNode,
 } from "./ast";
 import { formatPrometheusDuration } from "../lib/formatTime";
 import {
@@ -14,6 +15,71 @@ import {
   maybeQuoteLabelName,
   metricContainsExtendedCharset,
 } from "./utils";
+
+export const formatDurationNode = (node: DurationNode): ReactNode => {
+  if (node.type === "numberLiteral") {
+    if (node.duration) {
+      return (
+        <span className="promql-duration">
+          {formatPrometheusDuration(parseFloat(node.val) * 1000)}
+        </span>
+      );
+    }
+    return <span className="promql-number">{node.val}</span>;
+  }
+
+  const { op, lhs, rhs, wrapped } = node;
+  let content: ReactNode;
+
+  if (op === "step" || op === "range") {
+    content = (
+      <>
+        <span className="promql-keyword">{op}</span>
+        <span className="promql-paren">(</span>
+        <span className="promql-paren">)</span>
+      </>
+    );
+  } else if (op === "min_of" || op === "max_of") {
+    content = (
+      <>
+        <span className="promql-keyword">{op}</span>
+        <span className="promql-paren">(</span>
+        {lhs && formatDurationNode(lhs)}
+        {lhs && rhs && <>, </>}
+        {rhs && formatDurationNode(rhs)}
+        <span className="promql-paren">)</span>
+      </>
+    );
+  } else if (lhs !== null && rhs !== null) {
+    content = (
+      <>
+        {formatDurationNode(lhs)}{" "}
+        <span className="promql-operator">{op}</span>{" "}
+        {formatDurationNode(rhs)}
+      </>
+    );
+  } else {
+    // Unary op: only rhs is set.
+    content = (
+      <>
+        <span className="promql-operator">{op}</span>
+        {rhs && formatDurationNode(rhs)}
+      </>
+    );
+  }
+
+  if (wrapped) {
+    return (
+      <>
+        <span className="promql-paren">(</span>
+        {content}
+        <span className="promql-paren">)</span>
+      </>
+    );
+  }
+
+  return content;
+};
 
 export const labelNameList = (labels: string[]): React.ReactNode[] => {
   return labels.map((l, i) => {
@@ -31,7 +97,8 @@ export const labelNameList = (labels: string[]): React.ReactNode[] => {
 const formatAtAndOffset = (
   timestamp: number | null,
   startOrEnd: StartOrEnd,
-  offset: number
+  offset: number,
+  offsetExpr: DurationNode | null
 ): ReactNode => (
   <>
     {timestamp !== null ? (
@@ -51,7 +118,13 @@ const formatAtAndOffset = (
     ) : (
       <></>
     )}
-    {offset === 0 ? (
+    {offsetExpr ? (
+      <>
+        {" "}
+        <span className="promql-keyword">offset</span>{" "}
+        {formatDurationNode(offsetExpr)}
+      </>
+    ) : offset === 0 ? (
       <></>
     ) : offset > 0 ? (
       <>
@@ -125,13 +198,34 @@ const formatSelector = (
       {node.type === nodeType.matrixSelector && (
         <>
           [
-          <span className="promql-duration">
-            {formatPrometheusDuration(node.range)}
-          </span>
+          {node.rangeExpr ? (
+            formatDurationNode(node.rangeExpr)
+          ) : (
+            <span className="promql-duration">
+              {formatPrometheusDuration(node.range)}
+            </span>
+          )}
           ]
         </>
       )}
-      {formatAtAndOffset(node.timestamp, node.startOrEnd, node.offset)}
+      {node.anchored && (
+        <>
+          {" "}
+          <span className="promql-keyword">anchored</span>
+        </>
+      )}
+      {node.smoothed && (
+        <>
+          {" "}
+          <span className="promql-keyword">smoothed</span>
+        </>
+      )}
+      {formatAtAndOffset(
+        node.timestamp,
+        node.startOrEnd,
+        node.offset,
+        node.offsetExpr
+      )}
     </>
   );
 };
@@ -189,16 +283,30 @@ const formatNodeInternal = (
       return (
         <>
           {showChildren && formatNode(node.expr, showChildren, childMaxDepth)}[
-          <span className="promql-duration">
-            {formatPrometheusDuration(node.range)}
-          </span>
-          :
-          {node.step !== 0 && (
+          {node.rangeExpr ? (
+            formatDurationNode(node.rangeExpr)
+          ) : (
             <span className="promql-duration">
-              {formatPrometheusDuration(node.step)}
+              {formatPrometheusDuration(node.range)}
             </span>
           )}
-          ]{formatAtAndOffset(node.timestamp, node.startOrEnd, node.offset)}
+          :
+          {node.stepExpr ? (
+            formatDurationNode(node.stepExpr)
+          ) : (
+            node.step !== 0 && (
+              <span className="promql-duration">
+                {formatPrometheusDuration(node.step)}
+              </span>
+            )
+          )}
+          ]
+          {formatAtAndOffset(
+            node.timestamp,
+            node.startOrEnd,
+            node.offset,
+            node.offsetExpr
+          )}
         </>
       );
     case nodeType.parenExpr:
@@ -253,23 +361,21 @@ const formatNodeInternal = (
     case nodeType.binaryExpr: {
       let matching = <></>;
       let grouping = <></>;
+      let fill = <></>;
       const vm = node.matching;
-      if (vm !== null && (vm.labels.length > 0 || vm.on)) {
-        if (vm.on) {
+      if (vm !== null) {
+        if (
+          vm.labels.length > 0 ||
+          vm.on ||
+          vm.card === vectorMatchCardinality.manyToOne ||
+          vm.card === vectorMatchCardinality.oneToMany
+        ) {
           matching = (
             <>
               {" "}
-              <span className="promql-keyword">on</span>
-              <span className="promql-paren">(</span>
-              {labelNameList(vm.labels)}
-              <span className="promql-paren">)</span>
-            </>
-          );
-        } else {
-          matching = (
-            <>
-              {" "}
-              <span className="promql-keyword">ignoring</span>
+              <span className="promql-keyword">
+                {vm.on ? "on" : "ignoring"}
+              </span>
               <span className="promql-paren">(</span>
               {labelNameList(vm.labels)}
               <span className="promql-paren">)</span>
@@ -296,6 +402,45 @@ const formatNodeInternal = (
             </>
           );
         }
+
+        const lfill = vm.fillValues.lhs;
+        const rfill = vm.fillValues.rhs;
+        if (lfill !== null || rfill !== null) {
+          if (lfill === rfill) {
+            fill = (
+              <>
+                {" "}
+                <span className="promql-keyword">fill</span>
+                <span className="promql-paren">(</span>
+                <span className="promql-number">{lfill}</span>
+                <span className="promql-paren">)</span>
+              </>
+            );
+          } else {
+            fill = (
+              <>
+                {lfill !== null && (
+                  <>
+                    {" "}
+                    <span className="promql-keyword">fill_left</span>
+                    <span className="promql-paren">(</span>
+                    <span className="promql-number">{lfill}</span>
+                    <span className="promql-paren">)</span>
+                  </>
+                )}
+                {rfill !== null && (
+                  <>
+                    {" "}
+                    <span className="promql-keyword">fill_right</span>
+                    <span className="promql-paren">(</span>
+                    <span className="promql-number">{rfill}</span>
+                    <span className="promql-paren">)</span>
+                  </>
+                )}
+              </>
+            );
+          }
+        }
       }
 
       return (
@@ -306,7 +451,15 @@ const formatNodeInternal = (
               showChildren,
               childMaxDepth
             )}{" "}
-          {["atan2", "and", "or", "unless"].includes(node.op) ? (
+          {[
+            "atan2",
+            "bitand",
+            "bitor",
+            "bitxor",
+            "and",
+            "or",
+            "unless",
+          ].includes(node.op) ? (
             <span className="promql-keyword">{node.op}</span>
           ) : (
             <span className="promql-operator">{node.op}</span>
@@ -318,7 +471,8 @@ const formatNodeInternal = (
             </>
           )}
           {matching}
-          {grouping}{" "}
+          {grouping}
+          {fill}{" "}
           {showChildren &&
             formatNode(
               maybeParenthesizeBinopChild(node.op, node.rhs),

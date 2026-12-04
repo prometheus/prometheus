@@ -11,13 +11,13 @@ Prometheus's local time series database stores data in a custom, highly efficien
 
 ### On-disk layout
 
-Ingested samples are grouped into blocks of two hours. Each two-hour block consists
-of a directory containing a chunks subdirectory containing all the time series samples
-for that window of time, a metadata file, and an index file (which indexes metric names
-and labels to time series in the chunks directory). The samples in the chunks directory
-are grouped together into one or more segment files of up to 512MB each by default. When
-series are deleted via the API, deletion records are stored in separate tombstone files
-(instead of deleting the data immediately from the chunk segments).
+Ingested samples are grouped into two-hour blocks. Each block consists of a directory that 
+contains a chunks subdirectory with all the time series samples for that time window, 
+a metadata file,  and an index file (which maps metric names and labels to the time series 
+in the chunks directory). The samples in the chunks directory are organized into one 
+or more segment files, each up to 512 MB by default. When series are deleted via the API, 
+the deletion records are stored in separate tombstone files rather than being immediately 
+removed from the chunk segments.
 
 The current block for incoming samples is kept in memory and is not fully
 persisted. It is secured against crashes by a write-ahead log (WAL) that can be
@@ -59,12 +59,16 @@ A Prometheus server's data directory looks something like this:
 Note that a limitation of local storage is that it is not clustered or
 replicated. Thus, it is not arbitrarily scalable or durable in the face of
 drive or node outages and should be managed like any other single node
-database.
+database. With proper architecture, it is possible to retain years of
+data in local storage.
 
 [Snapshots](querying/api.md#snapshot) are recommended for backups. Backups
 made without snapshots run the risk of losing data that was recorded since
-the last WAL sync, which typically happens every two hours. With proper
-architecture, it is possible to retain years of data in local storage.
+the last TSDB block was created, which typically happens every two hours,
+covering the last three hours of samples. Excluding the WAL files (the
+`chunks_head/`, `wal/`, and `wbl/` directories in `storage.tsdb.path`)
+on backup or restore will ensure a coherent backup, in any case, at the
+cost of losing the time range covered by the WAL files.
 
 Alternatively, external storage may be used via the
 [remote read/write APIs](https://prometheus.io/docs/operating/integrations/#remote-endpoints-and-storage).
@@ -78,7 +82,9 @@ For further details on file format, see [TSDB format](/tsdb/docs/format/README.m
 The initial two-hour blocks are eventually compacted into longer blocks in the background.
 
 Compaction will create larger blocks containing data spanning up to 10% of the retention time,
-or 31 days, whichever is smaller.
+or 31 days, whichever is smaller. Because both the source blocks and the new compacted block
+must coexist on disk, on-disk size can briefly exceed `storage.tsdb.retention.size`; the
+excess is released when the next retention cleanup removes the source blocks.
 
 ### Operational aspects
 
@@ -141,8 +147,10 @@ a buffer, ensuring that older entries will be removed before the allocated stora
 for Prometheus becomes full.
 
 At present, we recommend setting the retention size to, at most, 80-85% of your
-allocated Prometheus disk space. This increases the likelihood that older entries
-will be removed prior to hitting any disk limitations.
+allocated Prometheus disk space. The remaining 15-20% buffer covers the temporary
+extra space required by in-progress compactions (see [Compaction](#compaction)),
+which keep both the source blocks and the newly compacted block on disk at the
+same time before the old blocks are removed.
 
 ## Remote storage integrations
 
@@ -236,6 +244,11 @@ the block duration to backfill faster and prevent additional compactions by TSDB
 
 The `--max-block-duration` flag allows the user to configure a maximum duration of blocks.
 The backfilling tool will pick a suitable block duration no larger than this.
+
+To use `--max-block-duration` as is, rather than rounding it down to a duration Prometheus typically
+compacts to, also set `--allow-incompatible-block-duration`. For example,
+`--max-block-duration=24h --allow-incompatible-block-duration` creates the daily blocks
+that other TSDB systems, such as Cortex, Mimir and Thanos, expect.
 
 While larger blocks may improve the performance of backfilling large datasets,
 drawbacks exist as well. Time-based retention policies must keep the entire block

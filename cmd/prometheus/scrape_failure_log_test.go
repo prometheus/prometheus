@@ -1,4 +1,4 @@
-// Copyright 2024 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -77,6 +77,7 @@ scrape_configs:
 		"--storage.tsdb.path=" + filepath.Join(tempDir, "data"),
 		fmt.Sprintf("--web.listen-address=127.0.0.1:%d", port),
 		"--web.enable-lifecycle",
+		"--scrape.discovery-reload-interval=100ms",
 	}
 	prometheusProcess := exec.Command(promPath, params...)
 	prometheusProcess.Stdout = os.Stdout

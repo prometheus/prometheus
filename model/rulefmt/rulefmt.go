@@ -1,4 +1,4 @@
-// Copyright 2017 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -19,13 +19,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/prometheus/common/model"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -97,10 +99,10 @@ type ruleGroups struct {
 }
 
 // Validate validates all rules in the rule groups.
-func (g *RuleGroups) Validate(node ruleGroups, nameValidationScheme model.ValidationScheme) (errs []error) {
+func (g *RuleGroups) Validate(node ruleGroups, nameValidationScheme model.ValidationScheme, p parser.Parser) (errs []error) {
 	if err := namevalidationutil.CheckNameValidationScheme(nameValidationScheme); err != nil {
 		errs = append(errs, err)
-		return
+		return errs
 	}
 
 	set := map[string]struct{}{}
@@ -134,7 +136,7 @@ func (g *RuleGroups) Validate(node ruleGroups, nameValidationScheme model.Valida
 		set[g.Name] = struct{}{}
 
 		for i, r := range g.Rules {
-			for _, node := range r.Validate(node.Groups[j].Rules[i], nameValidationScheme) {
+			for _, node := range r.Validate(node.Groups[j].Rules[i], nameValidationScheme, p) {
 				var ruleName string
 				if r.Alert != "" {
 					ruleName = r.Alert
@@ -177,13 +179,21 @@ type RuleGroupNode struct {
 
 // Rule describes an alerting or recording rule.
 type Rule struct {
-	Record        string            `yaml:"record,omitempty"`
-	Alert         string            `yaml:"alert,omitempty"`
-	Expr          string            `yaml:"expr"`
-	For           model.Duration    `yaml:"for,omitempty"`
-	KeepFiringFor model.Duration    `yaml:"keep_firing_for,omitempty"`
-	Labels        map[string]string `yaml:"labels,omitempty"`
-	Annotations   map[string]string `yaml:"annotations,omitempty"`
+	Record        string             `yaml:"record,omitempty"`
+	Alert         string             `yaml:"alert,omitempty"`
+	Expr          string             `yaml:"expr"`
+	For           model.Duration     `yaml:"for,omitempty"`
+	KeepFiringFor model.Duration     `yaml:"keep_firing_for,omitempty"`
+	Labels        map[string]string  `yaml:"labels,omitempty"`
+	Annotations   map[string]string  `yaml:"annotations,omitempty"`
+	Metadata      *metadata.Metadata `yaml:"metadata,omitempty"`
+}
+
+// RuleMetadataNode adds yaml.v3 layer to support line and column outputs for invalid rule metadata.
+type RuleMetadataNode struct {
+	Help yaml.Node `yaml:"help,omitempty"`
+	Type yaml.Node `yaml:"type,omitempty"`
+	Unit yaml.Node `yaml:"unit,omitempty"`
 }
 
 // RuleNode adds yaml.v3 layer to support line and column outputs for invalid rules.
@@ -195,10 +205,34 @@ type RuleNode struct {
 	KeepFiringFor model.Duration    `yaml:"keep_firing_for,omitempty"`
 	Labels        map[string]string `yaml:"labels,omitempty"`
 	Annotations   map[string]string `yaml:"annotations,omitempty"`
+	Metadata      yaml.Node         `yaml:"metadata,omitempty"`
+}
+
+func isValidMetricType(t model.MetricType) bool {
+	switch t {
+	case model.MetricTypeCounter,
+		model.MetricTypeGauge,
+		model.MetricTypeHistogram,
+		model.MetricTypeGaugeHistogram,
+		model.MetricTypeSummary,
+		model.MetricTypeInfo,
+		model.MetricTypeStateset,
+		model.MetricTypeUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+func errorNode(primary, fallback *yaml.Node) *yaml.Node {
+	if primary.Line != 0 {
+		return primary
+	}
+	return fallback
 }
 
 // Validate the rule and return a list of encountered errors.
-func (r *Rule) Validate(node RuleNode, nameValidationScheme model.ValidationScheme) (nodes []WrappedError) {
+func (r *Rule) Validate(node RuleNode, nameValidationScheme model.ValidationScheme, p parser.Parser) (nodes []WrappedError) {
 	if r.Record != "" && r.Alert != "" {
 		nodes = append(nodes, WrappedError{
 			err:     errors.New("only one of 'record' and 'alert' must be set"),
@@ -219,7 +253,7 @@ func (r *Rule) Validate(node RuleNode, nameValidationScheme model.ValidationSche
 			err:  errors.New("field 'expr' must be set in rule"),
 			node: &node.Expr,
 		})
-	} else if _, err := parser.ParseExpr(r.Expr); err != nil {
+	} else if _, err := p.ParseExpr(r.Expr); err != nil {
 		nodes = append(nodes, WrappedError{
 			err:  fmt.Errorf("could not parse expression: %w", err),
 			node: &node.Expr,
@@ -258,6 +292,34 @@ func (r *Rule) Validate(node RuleNode, nameValidationScheme model.ValidationSche
 				node: &node.Record,
 			})
 		}
+		if r.Metadata != nil {
+			var metaNode RuleMetadataNode
+			_ = node.Metadata.Decode(&metaNode)
+			if r.Metadata.Type != "" && !isValidMetricType(r.Metadata.Type) {
+				nodes = append(nodes, WrappedError{
+					err:  fmt.Errorf("invalid metric type %q in recording rule", r.Metadata.Type),
+					node: errorNode(&metaNode.Type, &node.Record),
+				})
+			}
+			if r.Metadata.Help != "" && !model.LabelValue(r.Metadata.Help).IsValid() {
+				nodes = append(nodes, WrappedError{
+					err:  fmt.Errorf("invalid help value: %s", r.Metadata.Help),
+					node: errorNode(&metaNode.Help, &node.Record),
+				})
+			}
+			if r.Metadata.Unit != "" && !model.LabelValue(r.Metadata.Unit).IsValid() {
+				nodes = append(nodes, WrappedError{
+					err:  fmt.Errorf("invalid unit value: %s", r.Metadata.Unit),
+					node: errorNode(&metaNode.Unit, &node.Record),
+				})
+			}
+		}
+	}
+	if r.Alert != "" && r.Metadata != nil {
+		nodes = append(nodes, WrappedError{
+			err:  errors.New("invalid field 'metadata' in alerting rule"),
+			node: errorNode(&node.Metadata, &node.Alert),
+		})
 	}
 
 	for k, v := range r.Labels {
@@ -286,7 +348,7 @@ func (r *Rule) Validate(node RuleNode, nameValidationScheme model.ValidationSche
 		nodes = append(nodes, WrappedError{err: err})
 	}
 
-	return
+	return nodes
 }
 
 // testTemplateParsing checks if the templates used in labels and annotations
@@ -339,7 +401,13 @@ func testTemplateParsing(rl *Rule) (errs []error) {
 }
 
 // Parse parses and validates a set of rules.
-func Parse(content []byte, ignoreUnknownFields bool, nameValidationScheme model.ValidationScheme) (*RuleGroups, []error) {
+func Parse(
+	content []byte,
+	ignoreUnknownFields bool,
+	nameValidationScheme model.ValidationScheme,
+	p parser.Parser,
+	logger *slog.Logger,
+) (*RuleGroups, []error) {
 	var (
 		groups RuleGroups
 		node   ruleGroups
@@ -355,6 +423,16 @@ func Parse(content []byte, ignoreUnknownFields bool, nameValidationScheme model.
 	if err != nil && !errors.Is(err, io.EOF) {
 		errs = append(errs, err)
 	}
+	// Check for a second document. Only do this if the first document was decoded,
+	// as after a syntax error the decoder returns that error again instead of io.EOF.
+	if err == nil {
+		var secondDoc any
+		err = decoder.Decode(&secondDoc)
+		if !errors.Is(err, io.EOF) {
+			logger.Warn("Multiple document yaml rules files are not supported, only the first document is processed")
+		}
+	}
+
 	err = yaml.Unmarshal(content, &node)
 	if err != nil {
 		errs = append(errs, err)
@@ -364,16 +442,22 @@ func Parse(content []byte, ignoreUnknownFields bool, nameValidationScheme model.
 		return nil, errs
 	}
 
-	return &groups, groups.Validate(node, nameValidationScheme)
+	return &groups, groups.Validate(node, nameValidationScheme, p)
 }
 
 // ParseFile reads and parses rules from a file.
-func ParseFile(file string, ignoreUnknownFields bool, nameValidationScheme model.ValidationScheme) (*RuleGroups, []error) {
+func ParseFile(
+	file string,
+	ignoreUnknownFields bool,
+	nameValidationScheme model.ValidationScheme,
+	p parser.Parser,
+	logger *slog.Logger,
+) (*RuleGroups, []error) {
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return nil, []error{fmt.Errorf("%s: %w", file, err)}
 	}
-	rgs, errs := Parse(b, ignoreUnknownFields, nameValidationScheme)
+	rgs, errs := Parse(b, ignoreUnknownFields, nameValidationScheme, p, logger)
 	for i := range errs {
 		errs[i] = fmt.Errorf("%s: %w", file, errs[i])
 	}

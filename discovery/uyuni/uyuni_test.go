@@ -1,4 +1,4 @@
-// Copyright 2020 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -47,7 +47,11 @@ func testUpdateServices(respHandler http.HandlerFunc) ([]*targetgroup.Group, err
 	defer metrics.Unregister()
 	defer refreshMetrics.Unregister()
 
-	md, err := NewDiscovery(&conf, nil, metrics)
+	md, err := NewDiscovery(&conf, discovery.DiscovererOptions{
+		Logger:  nil,
+		Metrics: metrics,
+		SetName: "uyuni",
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +60,7 @@ func testUpdateServices(respHandler http.HandlerFunc) ([]*targetgroup.Group, err
 }
 
 func TestUyuniSDHandleError(t *testing.T) {
+	t.Parallel()
 	var (
 		errTesting  = "unable to login to Uyuni API: request error: bad status code - 500"
 		respHandler = func(w http.ResponseWriter, _ *http.Request) {
@@ -71,6 +76,7 @@ func TestUyuniSDHandleError(t *testing.T) {
 }
 
 func TestUyuniSDLogin(t *testing.T) {
+	t.Parallel()
 	var (
 		errTesting  = "unable to get the managed system groups information of monitored clients: request error: bad status code - 500"
 		call        = 0
@@ -103,6 +109,7 @@ func TestUyuniSDLogin(t *testing.T) {
 }
 
 func TestUyuniSDSkipLogin(t *testing.T) {
+	t.Parallel()
 	var (
 		errTesting  = "unable to get the managed system groups information of monitored clients: request error: bad status code - 500"
 		respHandler = func(w http.ResponseWriter, _ *http.Request) {
@@ -127,7 +134,11 @@ func TestUyuniSDSkipLogin(t *testing.T) {
 	defer metrics.Unregister()
 	defer refreshMetrics.Unregister()
 
-	md, err := NewDiscovery(&conf, nil, metrics)
+	md, err := NewDiscovery(&conf, discovery.DiscovererOptions{
+		Logger:  nil,
+		Metrics: metrics,
+		SetName: "uyuni",
+	})
 	if err != nil {
 		t.Error(err)
 	}

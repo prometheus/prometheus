@@ -1,4 +1,4 @@
-// Copyright 2017 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -65,6 +65,14 @@ func DecodeReadRequest(r *http.Request) (*prompb.ReadRequest, error) {
 	compressed, err := io.ReadAll(io.LimitReader(r.Body, decodeReadLimit))
 	if err != nil {
 		return nil, err
+	}
+
+	decodedLen, err := snappy.DecodedLen(compressed)
+	if err != nil {
+		return nil, err
+	}
+	if decodedLen > decodeReadLimit {
+		return nil, fmt.Errorf("snappy: decoded length %d exceeds limit %d", decodedLen, decodeReadLimit)
 	}
 
 	reqBuf, err := snappy.Decode(nil, compressed)
@@ -226,15 +234,24 @@ func StreamChunkedReadResponses(
 	marshalPool *sync.Pool,
 ) (annotations.Annotations, error) {
 	var (
-		chks []prompb.Chunk
+		chks       []prompb.Chunk
+		seriesLbls []prompb.Label
+		iter       chunks.Iterator
+
+		// lbls is reused across series, so every frame referencing it
+		// must be marshalled before the next iteration.
 		lbls []prompb.Label
-		iter chunks.Iterator
 	)
 
 	for ss.Next() {
 		series := ss.At()
 		iter = series.Iterator(iter)
-		lbls = MergeLabels(prompb.FromLabels(series.Labels(), lbls), sortedExternalLabels)
+		if len(sortedExternalLabels) > 0 {
+			seriesLbls = prompb.FromLabels(series.Labels(), seriesLbls)
+			lbls = mergedLabelsInto(lbls, seriesLbls, sortedExternalLabels)
+		} else {
+			lbls = prompb.FromLabels(series.Labels(), lbls)
+		}
 
 		maxDataLength := maxBytesInFrame
 		for _, lbl := range lbls {
@@ -283,7 +300,7 @@ func StreamChunkedReadResponses(
 				return ss.Warnings(), fmt.Errorf("write to stream: %w", err)
 			}
 
-			// We immediately flush the Write() so it is safe to return to the pool.
+			// The Write() has consumed b, so it is safe to return to the pool.
 			marshalPool.Put(&b)
 			chks = chks[:0]
 			frameBytesLeft = maxDataLength
@@ -298,7 +315,13 @@ func StreamChunkedReadResponses(
 // MergeLabels merges two sets of sorted proto labels, preferring those in
 // primary to those in secondary when there is an overlap.
 func MergeLabels(primary, secondary []prompb.Label) []prompb.Label {
-	result := make([]prompb.Label, 0, len(primary)+len(secondary))
+	return mergedLabelsInto(make([]prompb.Label, 0, len(primary)+len(secondary)), primary, secondary)
+}
+
+// mergedLabelsInto is like MergeLabels but appends the result to dst[:0],
+// reusing its array. dst must not alias primary or secondary.
+func mergedLabelsInto(dst, primary, secondary []prompb.Label) []prompb.Label {
+	result := slices.Grow(dst[:0], len(primary)+len(secondary))
 	i, j := 0, 0
 	for i < len(primary) && j < len(secondary) {
 		switch {
@@ -389,6 +412,11 @@ type concreteSeriesIterator struct {
 	curValType    chunkenc.ValueType
 	series        *concreteSeries
 	err           error
+
+	// These are pre-filled with the current model histogram if curValType
+	// is ValHistogram or ValFloatHistogram, respectively.
+	curH  *histogram.Histogram
+	curFH *histogram.FloatHistogram
 }
 
 func newConcreteSeriesIterator(series *concreteSeries) chunkenc.Iterator {
@@ -461,9 +489,7 @@ func (c *concreteSeriesIterator) Seek(t int64) chunkenc.ValueType {
 		c.curValType = chunkenc.ValHistogram
 	}
 	if c.curValType == chunkenc.ValHistogram {
-		h := &c.series.histograms[c.histogramsCur]
-		c.curValType = getHistogramValType(h)
-		c.err = validateHistogramSchema(h)
+		c.setCurrentHistogram()
 	}
 	if c.err != nil {
 		c.curValType = chunkenc.ValNone
@@ -471,18 +497,57 @@ func (c *concreteSeriesIterator) Seek(t int64) chunkenc.ValueType {
 	return c.curValType
 }
 
-func validateHistogramSchema(h *prompb.Histogram) error {
-	if histogram.IsKnownSchema(h.Schema) {
-		return nil
-	}
-	return histogram.UnknownSchemaError(h.Schema)
-}
+// setCurrentHistogram pre-fills either the curH or the curFH field with a
+// converted model histogram and sets c.curValType accordingly. It validates the
+// histogram and sets c.err accordingly. This all has to be done in Seek() and
+// Next() already so that we know if the histogram we got from the remote-read
+// source is valid or not before we allow the AtHistogram()/AtFloatHistogram()
+// call.
+func (c *concreteSeriesIterator) setCurrentHistogram() {
+	pbH := c.series.histograms[c.histogramsCur]
 
-func getHistogramValType(h *prompb.Histogram) chunkenc.ValueType {
-	if h.IsFloatHistogram() {
-		return chunkenc.ValFloatHistogram
+	// Basic schema check first.
+	schema := pbH.Schema
+	if !histogram.IsKnownSchema(schema) {
+		c.err = histogram.UnknownSchemaError(schema)
+		return
 	}
-	return chunkenc.ValHistogram
+
+	if pbH.IsFloatHistogram() {
+		c.curValType = chunkenc.ValFloatHistogram
+		mFH := pbH.ToFloatHistogram()
+		if mFH.Schema > histogram.ExponentialSchemaMax && mFH.Schema <= histogram.ExponentialSchemaMaxReserved {
+			// This is a very slow path, but it should only happen if the
+			// sample is from a newer Prometheus version that supports higher
+			// resolution.
+			if err := mFH.ReduceResolution(histogram.ExponentialSchemaMax); err != nil {
+				c.err = err
+				return
+			}
+		}
+		if err := mFH.Validate(); err != nil {
+			c.err = err
+			return
+		}
+		c.curFH = mFH
+		return
+	}
+	c.curValType = chunkenc.ValHistogram
+	mH := pbH.ToIntHistogram()
+	if mH.Schema > histogram.ExponentialSchemaMax && mH.Schema <= histogram.ExponentialSchemaMaxReserved {
+		// This is a very slow path, but it should only happen if the
+		// sample is from a newer Prometheus version that supports higher
+		// resolution.
+		if err := mH.ReduceResolution(histogram.ExponentialSchemaMax); err != nil {
+			c.err = err
+			return
+		}
+	}
+	if err := mH.Validate(); err != nil {
+		c.err = err
+		return
+	}
+	c.curH = mH
 }
 
 // At implements chunkenc.Iterator.
@@ -499,31 +564,19 @@ func (c *concreteSeriesIterator) AtHistogram(*histogram.Histogram) (int64, *hist
 	if c.curValType != chunkenc.ValHistogram {
 		panic("iterator is not on an integer histogram sample")
 	}
-	h := c.series.histograms[c.histogramsCur]
-	mh := h.ToIntHistogram()
-	if mh.Schema > histogram.ExponentialSchemaMax && mh.Schema <= histogram.ExponentialSchemaMaxReserved {
-		// This is a very slow path, but it should only happen if the
-		// sample is from a newer Prometheus version that supports higher
-		// resolution.
-		mh.ReduceResolution(histogram.ExponentialSchemaMax)
-	}
-	return h.Timestamp, mh
+	return c.series.histograms[c.histogramsCur].Timestamp, c.curH
 }
 
 // AtFloatHistogram implements chunkenc.Iterator.
 func (c *concreteSeriesIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
-	if c.curValType == chunkenc.ValHistogram || c.curValType == chunkenc.ValFloatHistogram {
-		fh := c.series.histograms[c.histogramsCur]
-		mfh := fh.ToFloatHistogram() // integer will be auto-converted.
-		if mfh.Schema > histogram.ExponentialSchemaMax && mfh.Schema <= histogram.ExponentialSchemaMaxReserved {
-			// This is a very slow path, but it should only happen if the
-			// sample is from a newer Prometheus version that supports higher
-			// resolution.
-			mfh.ReduceResolution(histogram.ExponentialSchemaMax)
-		}
-		return fh.Timestamp, mfh
+	switch c.curValType {
+	case chunkenc.ValFloatHistogram:
+		return c.series.histograms[c.histogramsCur].Timestamp, c.curFH
+	case chunkenc.ValHistogram:
+		return c.series.histograms[c.histogramsCur].Timestamp, c.curH.ToFloat(nil)
+	default:
+		panic("iterator is not on a histogram sample")
 	}
-	panic("iterator is not on a histogram sample")
 }
 
 // AtT implements chunkenc.Iterator.
@@ -532,6 +585,12 @@ func (c *concreteSeriesIterator) AtT() int64 {
 		return c.series.histograms[c.histogramsCur].Timestamp
 	}
 	return c.series.floats[c.floatsCur].Timestamp
+}
+
+// TODO(krajorama,ywwg): implement AtST. Maybe. concreteSeriesIterator is used
+// for turning query results into an iterable, but query results do not have ST.
+func (*concreteSeriesIterator) AtST() int64 {
+	return 0
 }
 
 const noTS = int64(math.MaxInt64)
@@ -571,9 +630,7 @@ func (c *concreteSeriesIterator) Next() chunkenc.ValueType {
 	}
 
 	if c.curValType == chunkenc.ValHistogram {
-		h := &c.series.histograms[c.histogramsCur]
-		c.curValType = getHistogramValType(h)
-		c.err = validateHistogramSchema(h)
+		c.setCurrentHistogram()
 	}
 	if c.err != nil {
 		c.curValType = chunkenc.ValNone
@@ -620,6 +677,9 @@ func (s *chunkedSeriesSet) Next() bool {
 	res := &prompb.ChunkedReadResponse{}
 
 	err := s.chunkedReader.NextProto(res)
+	if err == nil && len(res.ChunkedSeries) == 0 {
+		err = errors.New("remote read response contains no chunked series")
+	}
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			s.err = err
@@ -804,6 +864,11 @@ func (it *chunkedSeriesIterator) AtT() int64 {
 	return it.cur.AtT()
 }
 
+// TODO(krajorama,ywwg): test AtST once we have a chunk format that provides ST.
+func (it *chunkedSeriesIterator) AtST() int64 {
+	return it.cur.AtST()
+}
+
 func (it *chunkedSeriesIterator) Err() error {
 	return it.err
 }
@@ -961,7 +1026,7 @@ func DecodeOTLPWriteRequest(r *http.Request) (pmetricotlp.ExportRequest, error) 
 		return pmetricotlp.NewExportRequest(), fmt.Errorf("unsupported compression: %s. Only \"gzip\" or no compression supported", r.Header.Get("Content-Encoding"))
 	}
 
-	body, err := io.ReadAll(reader)
+	body, err := io.ReadAll(io.LimitReader(reader, decodeReadLimit))
 	if err != nil {
 		r.Body.Close()
 		return pmetricotlp.NewExportRequest(), err

@@ -1,4 +1,4 @@
-// Copyright 2013 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -51,8 +52,13 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/util/runutil"
+	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/prometheus/prometheus/util/testutil"
 )
+
+func boolPtr(b bool) *bool {
+	return &b
+}
 
 func TestPopulateLabels(t *testing.T) {
 	cases := []struct {
@@ -76,23 +82,29 @@ func TestPopulateLabels(t *testing.T) {
 				ScrapeTimeout:  model.Duration(time.Second),
 			},
 			res: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4:1000",
-				model.InstanceLabel:       "1.2.3.4:1000",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
-				"custom":                  "value",
+				model.AddressLabel:                  "1.2.3.4:1000",
+				model.InstanceLabel:                 "1.2.3.4:1000",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+				"custom":                            "value",
 			}),
 			resOrig: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4:1000",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				"custom":                  "value",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "1.2.3.4:1000",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				"custom":                            "value",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 		},
 		// Pre-define/overwrite scrape config labels.
@@ -114,21 +126,27 @@ func TestPopulateLabels(t *testing.T) {
 				ScrapeTimeout:  model.Duration(time.Second),
 			},
 			res: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4",
-				model.InstanceLabel:       "1.2.3.4",
-				model.SchemeLabel:         "http",
-				model.MetricsPathLabel:    "/custom",
-				model.JobLabel:            "custom-job",
-				model.ScrapeIntervalLabel: "2s",
-				model.ScrapeTimeoutLabel:  "2s",
+				model.AddressLabel:                  "1.2.3.4",
+				model.InstanceLabel:                 "1.2.3.4",
+				model.SchemeLabel:                   "http",
+				model.MetricsPathLabel:              "/custom",
+				model.JobLabel:                      "custom-job",
+				model.ScrapeIntervalLabel:           "2s",
+				model.ScrapeTimeoutLabel:            "2s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 			resOrig: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4",
-				model.SchemeLabel:         "http",
-				model.MetricsPathLabel:    "/custom",
-				model.JobLabel:            "custom-job",
-				model.ScrapeIntervalLabel: "2s",
-				model.ScrapeTimeoutLabel:  "2s",
+				model.AddressLabel:                  "1.2.3.4",
+				model.SchemeLabel:                   "http",
+				model.MetricsPathLabel:              "/custom",
+				model.JobLabel:                      "custom-job",
+				model.ScrapeIntervalLabel:           "2s",
+				model.ScrapeTimeoutLabel:            "2s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 		},
 		// Provide instance label. HTTPS port default for IPv6.
@@ -145,22 +163,28 @@ func TestPopulateLabels(t *testing.T) {
 				ScrapeTimeout:  model.Duration(time.Second),
 			},
 			res: labels.FromMap(map[string]string{
-				model.AddressLabel:        "[::1]",
-				model.InstanceLabel:       "custom-instance",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "[::1]",
+				model.InstanceLabel:                 "custom-instance",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 			resOrig: labels.FromMap(map[string]string{
-				model.AddressLabel:        "[::1]",
-				model.InstanceLabel:       "custom-instance",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "[::1]",
+				model.InstanceLabel:                 "custom-instance",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 		},
 		// Address label missing.
@@ -198,22 +222,28 @@ func TestPopulateLabels(t *testing.T) {
 				},
 			},
 			res: labels.FromMap(map[string]string{
-				model.AddressLabel:        "host:1234",
-				model.InstanceLabel:       "host:1234",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
-				"custom":                  "host:1234",
+				model.AddressLabel:                  "host:1234",
+				model.InstanceLabel:                 "host:1234",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+				"custom":                            "host:1234",
 			}),
 			resOrig: labels.FromMap(map[string]string{
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
-				"custom":                  "host:1234",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+				"custom":                            "host:1234",
 			}),
 		},
 		// Address label missing, but added in relabelling.
@@ -237,22 +267,28 @@ func TestPopulateLabels(t *testing.T) {
 				},
 			},
 			res: labels.FromMap(map[string]string{
-				model.AddressLabel:        "host:1234",
-				model.InstanceLabel:       "host:1234",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
-				"custom":                  "host:1234",
+				model.AddressLabel:                  "host:1234",
+				model.InstanceLabel:                 "host:1234",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+				"custom":                            "host:1234",
 			}),
 			resOrig: labels.FromMap(map[string]string{
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
-				"custom":                  "host:1234",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+				"custom":                            "host:1234",
 			}),
 		},
 		// Invalid UTF-8 in label.
@@ -371,21 +407,27 @@ func TestPopulateLabels(t *testing.T) {
 				ScrapeTimeout:  model.Duration(time.Second),
 			},
 			res: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4",
-				model.InstanceLabel:       "1.2.3.4",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "1.2.3.4",
+				model.InstanceLabel:                 "1.2.3.4",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 			resOrig: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "1.2.3.4",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 		},
 		// verify that the default port is not removed (http).
@@ -401,21 +443,27 @@ func TestPopulateLabels(t *testing.T) {
 				ScrapeTimeout:  model.Duration(time.Second),
 			},
 			res: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4:80",
-				model.InstanceLabel:       "1.2.3.4:80",
-				model.SchemeLabel:         "http",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "1.2.3.4:80",
+				model.InstanceLabel:                 "1.2.3.4:80",
+				model.SchemeLabel:                   "http",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 			resOrig: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4:80",
-				model.SchemeLabel:         "http",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "1.2.3.4:80",
+				model.SchemeLabel:                   "http",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 		},
 		// verify that the default port is not removed (https).
@@ -431,22 +479,128 @@ func TestPopulateLabels(t *testing.T) {
 				ScrapeTimeout:  model.Duration(time.Second),
 			},
 			res: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4:443",
-				model.InstanceLabel:       "1.2.3.4:443",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "1.2.3.4:443",
+				model.InstanceLabel:                 "1.2.3.4:443",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
 			resOrig: labels.FromMap(map[string]string{
-				model.AddressLabel:        "1.2.3.4:443",
-				model.SchemeLabel:         "https",
-				model.MetricsPathLabel:    "/metrics",
-				model.JobLabel:            "job",
-				model.ScrapeIntervalLabel: "1s",
-				model.ScrapeTimeoutLabel:  "1s",
+				model.AddressLabel:                  "1.2.3.4:443",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
 			}),
+		},
+		// convert_classic_histograms_to_nhcb seeded from the config default.
+		{
+			in: model.LabelSet{
+				model.AddressLabel: "1.2.3.4:1000",
+			},
+			cfg: &config.ScrapeConfig{
+				Scheme:                         "https",
+				MetricsPath:                    "/metrics",
+				JobName:                        "job",
+				ScrapeInterval:                 model.Duration(time.Second),
+				ScrapeTimeout:                  model.Duration(time.Second),
+				ConvertClassicHistogramsToNHCB: boolPtr(true),
+			},
+			res: labels.FromMap(map[string]string{
+				model.AddressLabel:                  "1.2.3.4:1000",
+				model.InstanceLabel:                 "1.2.3.4:1000",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "true",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+			}),
+			resOrig: labels.FromMap(map[string]string{
+				model.AddressLabel:                  "1.2.3.4:1000",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "true",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+			}),
+		},
+		// convert_classic_histograms_to_nhcb overridden via relabeling.
+		{
+			in: model.LabelSet{
+				model.AddressLabel: "1.2.3.4:1000",
+			},
+			cfg: &config.ScrapeConfig{
+				Scheme:         "https",
+				MetricsPath:    "/metrics",
+				JobName:        "job",
+				ScrapeInterval: model.Duration(time.Second),
+				ScrapeTimeout:  model.Duration(time.Second),
+				RelabelConfigs: []*relabel.Config{
+					{
+						Action:               relabel.Replace,
+						Regex:                relabel.MustNewRegexp("false"),
+						SourceLabels:         model.LabelNames{convertClassicHistogramsToNHCBLabel},
+						Replacement:          "true",
+						TargetLabel:          convertClassicHistogramsToNHCBLabel,
+						NameValidationScheme: model.UTF8Validation,
+					},
+				},
+			},
+			res: labels.FromMap(map[string]string{
+				model.AddressLabel:                  "1.2.3.4:1000",
+				model.InstanceLabel:                 "1.2.3.4:1000",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "true",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+			}),
+			resOrig: labels.FromMap(map[string]string{
+				model.AddressLabel:                  "1.2.3.4:1000",
+				model.SchemeLabel:                   "https",
+				model.MetricsPathLabel:              "/metrics",
+				model.JobLabel:                      "job",
+				model.ScrapeIntervalLabel:           "1s",
+				model.ScrapeTimeoutLabel:            "1s",
+				convertClassicHistogramsToNHCBLabel: "false",
+				alwaysScrapeClassicHistogramsLabel:  "false",
+				scrapeNativeHistogramsLabel:         "false",
+			}),
+		},
+		// Invalid boolean in convert_classic_histograms_to_nhcb label.
+		{
+			in: model.LabelSet{
+				model.AddressLabel:                  "1.2.3.4:1000",
+				convertClassicHistogramsToNHCBLabel: "maybe",
+			},
+			cfg: &config.ScrapeConfig{
+				Scheme:         "https",
+				MetricsPath:    "/metrics",
+				JobName:        "job",
+				ScrapeInterval: model.Duration(time.Second),
+				ScrapeTimeout:  model.Duration(time.Second),
+			},
+			res:     labels.EmptyLabels(),
+			resOrig: labels.EmptyLabels(),
+			err:     "error parsing convert classic histograms to nhcb: strconv.ParseBool: parsing \"maybe\": invalid syntax",
 		},
 	}
 	for _, c := range cases {
@@ -521,27 +675,18 @@ scrape_configs:
 	)
 
 	opts := Options{}
-	scrapeManager, err := NewManager(&opts, nil, nil, nil, testRegistry)
+	scrapeManager, err := NewManager(&opts, nil, nil, nil, teststorage.NewAppendable(), testRegistry)
 	require.NoError(t, err)
 	newLoop := func(scrapeLoopOptions) loop {
 		ch <- struct{}{}
 		return noopLoop()
 	}
-	sp := &scrapePool{
-		appendable: &nopAppendable{},
-		activeTargets: map[uint64]*Target{
-			1: {},
-		},
-		loops: map[uint64]loop{
-			1: noopLoop(),
-		},
-		newLoop:     newLoop,
-		logger:      nil,
-		config:      cfg1.ScrapeConfigs[0],
-		client:      http.DefaultClient,
-		metrics:     scrapeManager.metrics,
-		symbolTable: labels.NewSymbolTable(),
-	}
+	sp := newTestScrapePool(t, nil, false, newLoop)
+	sp.activeTargets[1] = &Target{}
+	sp.loops[1] = noopLoop()
+	sp.config = cfg1.ScrapeConfigs[0]
+	sp.metrics = scrapeManager.metrics
+
 	scrapeManager.scrapePools = map[string]*scrapePool{
 		"job1": sp,
 	}
@@ -586,11 +731,11 @@ scrape_configs:
 func TestManagerTargetsUpdates(t *testing.T) {
 	opts := Options{}
 	testRegistry := prometheus.NewRegistry()
-	m, err := NewManager(&opts, nil, nil, nil, testRegistry)
+	m, err := NewManager(&opts, nil, nil, nil, teststorage.NewAppendable(), testRegistry)
 	require.NoError(t, err)
 
-	ts := make(chan map[string][]*targetgroup.Group)
-	go m.Run(ts)
+	targetSetsCh := make(chan map[string][]*targetgroup.Group)
+	go m.Run(targetSetsCh)
 	defer m.Stop()
 
 	tgSent := make(map[string][]*targetgroup.Group)
@@ -602,7 +747,7 @@ func TestManagerTargetsUpdates(t *testing.T) {
 		}
 
 		select {
-		case ts <- tgSent:
+		case targetSetsCh <- tgSent:
 		case <-time.After(10 * time.Millisecond):
 			require.Fail(t, "Scrape manager's channel remained blocked after the set threshold.")
 		}
@@ -619,6 +764,26 @@ func TestManagerTargetsUpdates(t *testing.T) {
 	case <-m.triggerReload:
 	default:
 		require.Fail(t, "No scrape loops reload was triggered after targets update.")
+	}
+}
+
+func TestManagerRunReturnsWhenTargetSetsClosed(t *testing.T) {
+	m, err := NewManager(&Options{}, nil, nil, nil, teststorage.NewAppendable(), prometheus.NewRegistry())
+	require.NoError(t, err)
+	defer m.Stop()
+
+	targetSetsCh := make(chan map[string][]*targetgroup.Group)
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- m.Run(targetSetsCh)
+	}()
+	close(targetSetsCh)
+
+	select {
+	case err := <-runErr:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("scrape manager did not stop after target sets channel was closed")
 	}
 }
 
@@ -639,7 +804,7 @@ global:
 
 	opts := Options{}
 	testRegistry := prometheus.NewRegistry()
-	scrapeManager, err := NewManager(&opts, nil, nil, nil, testRegistry)
+	scrapeManager, err := NewManager(&opts, nil, nil, nil, teststorage.NewAppendable(), testRegistry)
 	require.NoError(t, err)
 
 	// Load the first config.
@@ -656,6 +821,25 @@ global:
 	offsetSeed2 := scrapeManager.offsetSeed
 
 	require.NotEqual(t, offsetSeed1, offsetSeed2, "Offset seed should not be the same on different set of external labels.")
+
+	// The fqdn option replaces the name lookup, so the seed follows it.
+	seedFor := func(fqdn string) uint64 {
+		m, err := NewManager(&Options{fqdn: fqdn}, nil, nil, nil, teststorage.NewAppendable(), prometheus.NewRegistry())
+		require.NoError(t, err)
+		require.NoError(t, m.setOffsetSeed(cfg1.GlobalConfig.ExternalLabels))
+		return m.offsetSeed
+	}
+	seedA, seedB := seedFor("a.example.com"), seedFor("b.example.com")
+	require.NotEqual(t, seedA, seedB, "Offset seed should follow the fqdn option.")
+	require.Equal(t, seedA, seedFor("a.example.com"), "Offset seed should be stable for a fixed fqdn.")
+}
+
+func TestSetupSynctestManagerReplacesFQDNLookup(t *testing.T) {
+	scrapeManager, _, cleanup := setupSynctestManager(t, nil)
+	t.Cleanup(cleanup)
+
+	require.Equal(t, synctestFQDN, scrapeManager.opts.fqdn,
+		"synctest tests must not reach the resolver from inside a bubble")
 }
 
 func TestManagerScrapePools(t *testing.T) {
@@ -691,18 +875,11 @@ scrape_configs:
 		for _, sc := range cfg.ScrapeConfigs {
 			_, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			sp := &scrapePool{
-				appendable:    &nopAppendable{},
-				activeTargets: map[uint64]*Target{},
-				loops: map[uint64]loop{
-					1: noopLoop(),
-				},
-				newLoop: newLoop,
-				logger:  nil,
-				config:  sc,
-				client:  http.DefaultClient,
-				cancel:  cancel,
-			}
+
+			sp := newTestScrapePool(t, nil, false, newLoop)
+			sp.loops[1] = noopLoop()
+			sp.config = cfg1.ScrapeConfigs[0]
+			sp.metrics = scrapeManager.metrics
 			for _, c := range sc.ServiceDiscoveryConfigs {
 				staticConfig := c.(discovery.StaticConfig)
 				for _, group := range staticConfig {
@@ -716,7 +893,7 @@ scrape_configs:
 	}
 
 	opts := Options{}
-	scrapeManager, err := NewManager(&opts, nil, nil, nil, testRegistry)
+	scrapeManager, err := NewManager(&opts, nil, nil, nil, teststorage.NewAppendable(), testRegistry)
 	require.NoError(t, err)
 
 	reload(scrapeManager, cfg1)
@@ -749,8 +926,10 @@ func setupTestServer(t *testing.T, typ string, toWrite []byte) *httptest.Server 
 	return server
 }
 
-// TestManagerCTZeroIngestion tests scrape manager for various CT cases.
-func TestManagerCTZeroIngestion(t *testing.T) {
+// TestManagerSTZeroIngestion tests scrape manager for various ST cases.
+// NOTE(bwplotka): There is no AppenderV2 test for this STZeroIngestion feature as in V2 flow it's
+// moved to AppenderV2 implementation (e.g. storage) and it's tested there, e.g. tsdb.TestHeadAppenderV2_Append_EnableSTAsZeroSample.
+func TestManagerSTZeroIngestion(t *testing.T) {
 	t.Parallel()
 	const (
 		// _total suffix is required, otherwise expfmt with OMText will mark metric as "unknown"
@@ -761,27 +940,28 @@ func TestManagerCTZeroIngestion(t *testing.T) {
 
 	for _, testFormat := range []config.ScrapeProtocol{config.PrometheusProto, config.OpenMetricsText1_0_0} {
 		t.Run(fmt.Sprintf("format=%s", testFormat), func(t *testing.T) {
-			for _, testWithCT := range []bool{false, true} {
-				t.Run(fmt.Sprintf("withCT=%v", testWithCT), func(t *testing.T) {
-					for _, testCTZeroIngest := range []bool{false, true} {
-						t.Run(fmt.Sprintf("ctZeroIngest=%v", testCTZeroIngest), func(t *testing.T) {
+			for _, testWithST := range []bool{false, true} {
+				t.Run(fmt.Sprintf("withST=%v", testWithST), func(t *testing.T) {
+					for _, testSTZeroIngest := range []bool{false, true} {
+						t.Run(fmt.Sprintf("stZeroIngest=%v", testSTZeroIngest), func(t *testing.T) {
 							ctx, cancel := context.WithCancel(context.Background())
 							defer cancel()
 
 							sampleTs := time.Now()
-							ctTs := time.Time{}
-							if testWithCT {
-								ctTs = sampleTs.Add(-2 * time.Minute)
+							stTs := time.Time{}
+							if testWithST {
+								stTs = sampleTs.Add(-2 * time.Minute)
 							}
 
 							// TODO(bwplotka): Add more types than just counter?
-							encoded := prepareTestEncodedCounter(t, testFormat, expectedMetricName, expectedSampleValue, sampleTs, ctTs)
+							encoded := prepareTestEncodedCounter(t, testFormat, expectedMetricName, expectedSampleValue, sampleTs, stTs)
 
-							app := &collectResultAppender{}
+							app := teststorage.NewAppendable()
 							discoveryManager, scrapeManager := runManagers(t, ctx, &Options{
-								EnableCreatedTimestampZeroIngestion: testCTZeroIngest,
-								skipOffsetting:                      true,
-							}, &collectResultAppendable{app})
+								EnableStartTimestampZeroIngestion: testSTZeroIngest,
+								ParseST:                           testSTZeroIngest,
+								skipJitterOffsetting:              true,
+							}, app, nil)
 							defer scrapeManager.Stop()
 
 							server := setupTestServer(t, config.ScrapeProtocolsHeaders[testFormat], encoded)
@@ -806,44 +986,41 @@ scrape_configs:
 							ctx, cancel = context.WithTimeout(ctx, 1*time.Minute)
 							defer cancel()
 							require.NoError(t, runutil.Retry(100*time.Millisecond, ctx.Done(), func() error {
-								app.mtx.Lock()
-								defer app.mtx.Unlock()
-
 								// Check if scrape happened and grab the relevant samples.
-								if len(app.resultFloats) > 0 {
+								if len(app.ResultSamples()) > 0 {
 									return nil
 								}
 								return errors.New("expected some float samples, got none")
 							}), "after 1 minute")
 
 							// Verify results.
-							// Verify what we got vs expectations around CT injection.
-							samples := findSamplesForMetric(app.resultFloats, expectedMetricName)
-							if testWithCT && testCTZeroIngest {
-								require.Len(t, samples, 2)
-								require.Equal(t, 0.0, samples[0].f)
-								require.Equal(t, timestamp.FromTime(ctTs), samples[0].t)
-								require.Equal(t, expectedSampleValue, samples[1].f)
-								require.Equal(t, timestamp.FromTime(sampleTs), samples[1].t)
+							// Verify what we got vs expectations around ST injection.
+							got := findSamplesForMetric(app.ResultSamples(), expectedMetricName)
+							if testWithST && testSTZeroIngest {
+								require.Len(t, got, 2)
+								require.Equal(t, 0.0, got[0].V)
+								require.Equal(t, timestamp.FromTime(stTs), got[0].T)
+								require.Equal(t, expectedSampleValue, got[1].V)
+								require.Equal(t, timestamp.FromTime(sampleTs), got[1].T)
 							} else {
-								require.Len(t, samples, 1)
-								require.Equal(t, expectedSampleValue, samples[0].f)
-								require.Equal(t, timestamp.FromTime(sampleTs), samples[0].t)
+								require.Len(t, got, 1)
+								require.Equal(t, expectedSampleValue, got[0].V)
+								require.Equal(t, timestamp.FromTime(sampleTs), got[0].T)
 							}
 
 							// Verify what we got vs expectations around additional _created series for OM text.
-							// enableCTZeroInjection also kills that _created line.
-							createdSeriesSamples := findSamplesForMetric(app.resultFloats, expectedCreatedMetricName)
-							if testFormat == config.OpenMetricsText1_0_0 && testWithCT && !testCTZeroIngest {
-								// For OM Text, when counter has CT, and feature flag disabled we should see _created lines.
-								require.Len(t, createdSeriesSamples, 1)
+							// enableSTZeroInjection also kills that _created line.
+							gotSTSeries := findSamplesForMetric(app.ResultSamples(), expectedCreatedMetricName)
+							if testFormat == config.OpenMetricsText1_0_0 && testWithST && !testSTZeroIngest {
+								// For OM Text, when counter has ST, and feature flag disabled we should see _created lines.
+								require.Len(t, gotSTSeries, 1)
 								// Conversion taken from common/expfmt.writeOpenMetricsFloat.
-								// We don't check the ct timestamp as explicit ts was not implemented in expfmt.Encoder,
+								// We don't check the st timestamp as explicit ts was not implemented in expfmt.Encoder,
 								// but exists in OM https://github.com/prometheus/OpenMetrics/blob/v1.0.0/specification/OpenMetrics.md#:~:text=An%20example%20with%20a%20Metric%20with%20no%20labels%2C%20and%20a%20MetricPoint%20with%20a%20timestamp%20and%20a%20created
-								// We can implement this, but we want to potentially get rid of OM 1.0 CT lines
-								require.Equal(t, float64(timestamppb.New(ctTs).AsTime().UnixNano())/1e9, createdSeriesSamples[0].f)
+								// We can implement this, but we want to potentially get rid of OM 1.0 ST lines
+								require.Equal(t, float64(timestamppb.New(stTs).AsTime().UnixNano())/1e9, gotSTSeries[0].V)
 							} else {
-								require.Empty(t, createdSeriesSamples)
+								require.Empty(t, gotSTSeries)
 							}
 						})
 					}
@@ -853,12 +1030,12 @@ scrape_configs:
 	}
 }
 
-func prepareTestEncodedCounter(t *testing.T, format config.ScrapeProtocol, mName string, v float64, ts, ct time.Time) (encoded []byte) {
+func prepareTestEncodedCounter(t *testing.T, format config.ScrapeProtocol, mName string, v float64, ts, st time.Time) (encoded []byte) {
 	t.Helper()
 
 	counter := &dto.Counter{Value: proto.Float64(v)}
-	if !ct.IsZero() {
-		counter.CreatedTimestamp = timestamppb.New(ct)
+	if !st.IsZero() {
+		counter.CreatedTimestamp = timestamppb.New(st)
 	}
 	ctrType := dto.MetricType_COUNTER
 	inputMetric := &dto.MetricFamily{
@@ -874,7 +1051,7 @@ func prepareTestEncodedCounter(t *testing.T, format config.ScrapeProtocol, mName
 		return protoMarshalDelimited(t, inputMetric)
 	case config.OpenMetricsText1_0_0:
 		buf := &bytes.Buffer{}
-		require.NoError(t, expfmt.NewEncoder(buf, expfmt.NewFormat(expfmt.TypeOpenMetrics), expfmt.WithCreatedLines(), expfmt.WithUnit()).Encode(inputMetric))
+		require.NoError(t, expfmt.NewEncoder(buf, expfmt.NewFormat(expfmt.TypeOpenMetrics), expfmt.WithCreatedLines()).Encode(inputMetric))
 		_, _ = buf.WriteString("# EOF")
 
 		t.Log("produced OM text to expose:", buf.String())
@@ -885,9 +1062,9 @@ func prepareTestEncodedCounter(t *testing.T, format config.ScrapeProtocol, mName
 	}
 }
 
-func findSamplesForMetric(floats []floatSample, metricName string) (ret []floatSample) {
+func findSamplesForMetric(floats []sample, metricName string) (ret []sample) {
 	for _, f := range floats {
-		if f.metric.Get(model.MetricNameLabel) == metricName {
+		if f.L.Get(model.MetricNameLabel) == metricName {
 			ret = append(ret, f)
 		}
 	}
@@ -923,40 +1100,42 @@ func generateTestHistogram(i int) *dto.Histogram {
 	return h
 }
 
-func TestManagerCTZeroIngestionHistogram(t *testing.T) {
+// NOTE(bwplotka): There is no AppenderV2 test for this STZeroIngestion feature as in V2 flow it's
+// moved to AppenderV2 implementation (e.g. storage) and it's tested there, e.g. tsdb.TestHeadAppenderV2_Append_EnableSTAsZeroSample.
+func TestManagerSTZeroIngestionHistogram(t *testing.T) {
 	t.Parallel()
 	const mName = "expected_histogram"
 
 	for _, tc := range []struct {
 		name                  string
 		inputHistSample       *dto.Histogram
-		enableCTZeroIngestion bool
+		enableSTZeroIngestion bool
 	}{
 		{
-			name: "disabled with CT on histogram",
+			name: "disabled with ST on histogram",
 			inputHistSample: func() *dto.Histogram {
 				h := generateTestHistogram(0)
 				h.CreatedTimestamp = timestamppb.Now()
 				return h
 			}(),
-			enableCTZeroIngestion: false,
+			enableSTZeroIngestion: false,
 		},
 		{
-			name: "enabled with CT on histogram",
+			name: "enabled with ST on histogram",
 			inputHistSample: func() *dto.Histogram {
 				h := generateTestHistogram(0)
 				h.CreatedTimestamp = timestamppb.Now()
 				return h
 			}(),
-			enableCTZeroIngestion: true,
+			enableSTZeroIngestion: true,
 		},
 		{
-			name: "enabled without CT on histogram",
+			name: "enabled without ST on histogram",
 			inputHistSample: func() *dto.Histogram {
 				h := generateTestHistogram(0)
 				return h
 			}(),
-			enableCTZeroIngestion: true,
+			enableSTZeroIngestion: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -964,12 +1143,12 @@ func TestManagerCTZeroIngestionHistogram(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			app := &collectResultAppender{}
+			app := teststorage.NewAppendable()
 			discoveryManager, scrapeManager := runManagers(t, ctx, &Options{
-				EnableCreatedTimestampZeroIngestion: tc.enableCTZeroIngestion,
-				EnableNativeHistogramsIngestion:     true,
-				skipOffsetting:                      true,
-			}, &collectResultAppendable{app})
+				EnableStartTimestampZeroIngestion: tc.enableSTZeroIngestion,
+				ParseST:                           tc.enableSTZeroIngestion,
+				skipJitterOffsetting:              true,
+			}, app, nil)
 			defer scrapeManager.Stop()
 
 			once := sync.Once{}
@@ -1007,48 +1186,39 @@ global:
 
 scrape_configs:
 - job_name: test
+  scrape_native_histograms: true
   static_configs:
   - targets: ['%s']
 `, serverURL.Host)
 			applyConfig(t, testConfig, scrapeManager, discoveryManager)
 
-			var got []histogramSample
-
 			// Wait for one scrape.
 			ctx, cancel = context.WithTimeout(ctx, 1*time.Minute)
 			defer cancel()
 			require.NoError(t, runutil.Retry(100*time.Millisecond, ctx.Done(), func() error {
-				app.mtx.Lock()
-				defer app.mtx.Unlock()
-
-				// Check if scrape happened and grab the relevant histograms, they have to be there - or it's a bug
-				// and it's not worth waiting.
-				for _, h := range app.resultHistograms {
-					if h.metric.Get(model.MetricNameLabel) == mName {
-						got = append(got, h)
-					}
-				}
-				if len(app.resultHistograms) > 0 {
+				if len(app.ResultSamples()) > 0 {
 					return nil
 				}
 				return errors.New("expected some histogram samples, got none")
 			}), "after 1 minute")
 
+			got := findSamplesForMetric(app.ResultSamples(), mName)
+
 			// Check for zero samples, assuming we only injected always one histogram sample.
-			// Did it contain CT to inject? If yes, was CT zero enabled?
-			if tc.inputHistSample.CreatedTimestamp.IsValid() && tc.enableCTZeroIngestion {
+			// Did it contain ST to inject? If yes, was ST zero enabled?
+			if tc.inputHistSample.CreatedTimestamp.IsValid() && tc.enableSTZeroIngestion {
 				require.Len(t, got, 2)
 				// Zero sample.
-				require.Equal(t, histogram.Histogram{}, *got[0].h)
+				require.Equal(t, histogram.Histogram{}, *got[0].H)
 				// Quick soft check to make sure it's the same sample or at least not zero.
-				require.Equal(t, tc.inputHistSample.GetSampleSum(), got[1].h.Sum)
+				require.Equal(t, tc.inputHistSample.GetSampleSum(), got[1].H.Sum)
 				return
 			}
 
 			// Expect only one, valid sample.
 			require.Len(t, got, 1)
 			// Quick soft check to make sure it's the same sample or at least not zero.
-			require.Equal(t, tc.inputHistSample.GetSampleSum(), got[0].h.Sum)
+			require.Equal(t, tc.inputHistSample.GetSampleSum(), got[0].H.Sum)
 		})
 	}
 }
@@ -1058,7 +1228,7 @@ func TestUnregisterMetrics(t *testing.T) {
 	// Check that all metrics can be unregistered, allowing a second manager to be created.
 	for range 2 {
 		opts := Options{}
-		manager, err := NewManager(&opts, nil, nil, nil, reg)
+		manager, err := NewManager(&opts, nil, nil, nil, teststorage.NewAppendable(), reg)
 		require.NotNil(t, manager)
 		require.NoError(t, err)
 		// Unregister all metrics.
@@ -1066,12 +1236,15 @@ func TestUnregisterMetrics(t *testing.T) {
 	}
 }
 
-// TestNHCBAndCTZeroIngestion verifies that both ConvertClassicHistogramsToNHCBEnabled
-// and EnableCreatedTimestampZeroIngestion can be used simultaneously without errors.
+// TestNHCBAndSTZeroIngestion verifies that both ConvertClassicHistogramsToNHCBEnabled
+// and EnableStartTimestampZeroIngestion can be used simultaneously without errors.
 // This test addresses issue #17216 by ensuring the previously blocking check has been removed.
 // The test verifies that the presence of exemplars in the input does not cause errors,
 // although exemplars are not preserved during NHCB conversion (as documented below).
-func TestNHCBAndCTZeroIngestion(t *testing.T) {
+//
+// NOTE(bwplotka): There is no AppenderV2 test for this STZeroIngestion feature as in V2 flow it's
+// moved to AppenderV2 implementation (e.g. storage) and it's tested there, e.g. tsdb.TestHeadAppenderV2_Append_EnableSTAsZeroSample.
+func TestNHCBAndSTZeroIngestion(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -1081,15 +1254,14 @@ func TestNHCBAndCTZeroIngestion(t *testing.T) {
 		expectedHistogramSum = 45.5
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
-	app := &collectResultAppender{}
+	app := teststorage.NewAppendable()
 	discoveryManager, scrapeManager := runManagers(t, ctx, &Options{
-		EnableCreatedTimestampZeroIngestion: true,
-		EnableNativeHistogramsIngestion:     true,
-		skipOffsetting:                      true,
-	}, &collectResultAppendable{app})
+		EnableStartTimestampZeroIngestion: true,
+		ParseST:                           true,
+		skipJitterOffsetting:              true,
+	}, app, nil)
 	defer scrapeManager.Stop()
 
 	once := sync.Once{}
@@ -1124,7 +1296,7 @@ test_histogram_created 1520430001
 	serverURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
 
-	// Configuration with both convert_classic_histograms_to_nhcb enabled and CT zero ingestion enabled.
+	// Configuration with both convert_classic_histograms_to_nhcb enabled and ST zero ingestion enabled.
 	testConfig := fmt.Sprintf(`
 global:
   # Use a very long scrape_interval to prevent automatic scraping during the test.
@@ -1148,33 +1320,19 @@ scrape_configs:
 		return exists
 	}, 5*time.Second, 100*time.Millisecond, "scrape pool should be created for job 'test'")
 
-	// Helper function to get matching histograms to avoid race conditions.
-	getMatchingHistograms := func() []histogramSample {
-		app.mtx.Lock()
-		defer app.mtx.Unlock()
-
-		var got []histogramSample
-		for _, h := range app.resultHistograms {
-			if h.metric.Get(model.MetricNameLabel) == mName {
-				got = append(got, h)
-			}
-		}
-		return got
-	}
-
 	require.Eventually(t, func() bool {
-		return len(getMatchingHistograms()) > 0
+		return len(app.ResultSamples()) > 0
 	}, 1*time.Minute, 100*time.Millisecond, "expected histogram samples, got none")
 
 	// Verify that samples were ingested (proving both features work together).
-	got := getMatchingHistograms()
+	got := findSamplesForMetric(app.ResultSamples(), mName)
 
-	// With CT zero ingestion enabled and a created timestamp present, we expect 2 samples:
+	// With ST zero ingestion enabled and a created timestamp present, we expect 2 samples:
 	// one zero sample and one actual sample.
 	require.Len(t, got, 2, "expected 2 histogram samples (zero sample + actual sample)")
-	require.Equal(t, histogram.Histogram{}, *got[0].h, "first sample should be zero sample")
-	require.InDelta(t, expectedHistogramSum, got[1].h.Sum, 1e-9, "second sample should retain the expected sum")
-	require.Len(t, app.resultExemplars, 2, "expected 2 exemplars from histogram buckets")
+	require.Equal(t, histogram.Histogram{}, *got[0].H, "first sample should be zero sample")
+	require.InDelta(t, expectedHistogramSum, got[1].H.Sum, 1e-9, "second sample should retain the expected sum")
+	require.Len(t, got[1].ES, 2, "expected 2 exemplars on second histogram")
 }
 
 func applyConfig(
@@ -1197,20 +1355,22 @@ func applyConfig(
 	require.NoError(t, discoveryManager.ApplyConfig(c))
 }
 
-func runManagers(t *testing.T, ctx context.Context, opts *Options, app storage.Appendable) (*discovery.Manager, *Manager) {
+func runManagers(t *testing.T, ctx context.Context, opts *Options, app storage.Appendable, appV2 storage.AppendableV2) (*discovery.Manager, *Manager) {
 	t.Helper()
 
 	if opts == nil {
 		opts = &Options{}
 	}
 	opts.DiscoveryReloadInterval = model.Duration(100 * time.Millisecond)
-	if app == nil {
-		app = nopAppendable{}
-	}
 
 	reg := prometheus.NewRegistry()
-	sdMetrics, err := discovery.RegisterSDMetrics(reg, discovery.NewRefreshMetrics(reg))
+	refreshMetrics := discovery.NewRefreshMetrics(reg)
+	mechanismMetrics, err := discovery.RegisterSDMetrics(reg, refreshMetrics)
 	require.NoError(t, err)
+	sdMetrics := &discovery.SDMetrics{
+		MechanismMetrics: mechanismMetrics,
+		RefreshManager:   refreshMetrics,
+	}
 	discoveryManager := discovery.NewManager(
 		ctx,
 		promslog.NewNopLogger(),
@@ -1222,7 +1382,7 @@ func runManagers(t *testing.T, ctx context.Context, opts *Options, app storage.A
 		opts,
 		nil,
 		nil,
-		app,
+		app, appV2,
 		prometheus.NewRegistry(),
 	)
 	require.NoError(t, err)
@@ -1234,10 +1394,11 @@ func runManagers(t *testing.T, ctx context.Context, opts *Options, app storage.A
 func writeIntoFile(t *testing.T, content, filePattern string) *os.File {
 	t.Helper()
 
-	file, err := os.CreateTemp("", filePattern)
+	file, err := os.CreateTemp(t.TempDir(), filePattern)
 	require.NoError(t, err)
 	_, err = file.WriteString(content)
 	require.NoError(t, err)
+	require.NoError(t, file.Close())
 	return file
 }
 
@@ -1277,8 +1438,7 @@ func requireTargets(
 // TestTargetDisappearsAfterProviderRemoved makes sure that when a provider is dropped, (only) its targets are dropped.
 func TestTargetDisappearsAfterProviderRemoved(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	myJob := "my-job"
 	myJobSDTargetURL := "my:9876"
@@ -1296,7 +1456,7 @@ scrape_configs:
   - files: ['%s']
 `
 
-	discoveryManager, scrapeManager := runManagers(t, ctx, nil, nil)
+	discoveryManager, scrapeManager := runManagers(t, ctx, nil, nil, teststorage.NewAppendable())
 	defer scrapeManager.Stop()
 
 	applyConfig(
@@ -1378,8 +1538,7 @@ scrape_configs:
 // and when the provider can no longer discover some of those targets, only those stale targets are dropped.
 func TestOnlyProviderStaleTargetsAreDropped(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	jobName := "my-job"
 	jobTarget1URL := "foo:9876"
@@ -1396,7 +1555,7 @@ scrape_configs:
   file_sd_configs:
   - files: ['%s', '%s']
 `
-	discoveryManager, scrapeManager := runManagers(t, ctx, nil, nil)
+	discoveryManager, scrapeManager := runManagers(t, ctx, nil, nil, teststorage.NewAppendable())
 	defer scrapeManager.Stop()
 
 	applyConfig(
@@ -1441,8 +1600,7 @@ scrape_configs:
 // should no longer discover targets, the targets of that provider are dropped.
 // See: https://github.com/prometheus/prometheus/issues/12858
 func TestProviderStaleTargetsAreDropped(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	jobName := "my-job"
 	jobTargetURL := "foo:9876"
@@ -1456,7 +1614,7 @@ scrape_configs:
   file_sd_configs:
   - files: ['%s']
 `
-	discoveryManager, scrapeManager := runManagers(t, ctx, nil, nil)
+	discoveryManager, scrapeManager := runManagers(t, ctx, nil, nil, teststorage.NewAppendable())
 	defer scrapeManager.Stop()
 
 	applyConfig(
@@ -1499,8 +1657,7 @@ scrape_configs:
 // TestOnlyStaleTargetsAreDropped makes sure that when a job has multiple providers, when one of them should no
 // longer discover targets, only the stale targets of that provider are dropped.
 func TestOnlyStaleTargetsAreDropped(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	myJob := "my-job"
 	myJobSDTargetURL := "my:9876"
@@ -1523,7 +1680,7 @@ scrape_configs:
   - targets: ['%s']
 `
 
-	discoveryManager, scrapeManager := runManagers(t, ctx, nil, nil)
+	discoveryManager, scrapeManager := runManagers(t, ctx, nil, nil, teststorage.NewAppendable())
 	defer scrapeManager.Stop()
 
 	// Apply the initial config with an existing file
@@ -1592,4 +1749,314 @@ scrape_configs:
 		false,
 		[]string{fmt.Sprintf("http://%s/metrics", otherJobTargetURL)},
 	)
+}
+
+func TestManagerDisableEndOfRunStalenessMarkers(t *testing.T) {
+	cfgText := `
+scrape_configs:
+ - job_name: one
+   scrape_interval: 1m
+   scrape_timeout: 1m
+ - job_name: two
+   scrape_interval: 1m
+   scrape_timeout: 1m
+`
+
+	cfg := loadConfiguration(t, cfgText)
+
+	m, err := NewManager(&Options{}, nil, nil, nil, teststorage.NewAppendable(), prometheus.NewRegistry())
+	require.NoError(t, err)
+	defer m.Stop()
+	require.NoError(t, m.ApplyConfig(cfg))
+
+	// Pass targets to the manager.
+	tgs := map[string][]*targetgroup.Group{
+		"one": {{Targets: []model.LabelSet{{"__address__": "h1"}, {"__address__": "h2"}, {"__address__": "h3"}}}},
+		"two": {{Targets: []model.LabelSet{{"__address__": "h4"}}}},
+	}
+	m.updateTsets(tgs)
+	m.reload()
+
+	activeTargets := m.TargetsActive()
+	targetsToDisable := []*Target{
+		activeTargets["one"][0],
+		activeTargets["one"][2],
+	}
+
+	// Disable end of run staleness markers for some targets.
+	m.DisableEndOfRunStalenessMarkers("one", targetsToDisable)
+	// This should be a no-op.
+	m.DisableEndOfRunStalenessMarkers("non-existent-job", targetsToDisable)
+
+	// Check that the end of run staleness markers are disabled for the correct targets.
+	for _, group := range []string{"one", "two"} {
+		for _, tg := range activeTargets[group] {
+			loop := m.scrapePools[group].loops[tg.hash()].(*scrapeLoop)
+			expectedDisabled := slices.Contains(targetsToDisable, tg)
+			require.Equal(t, expectedDisabled, loop.disabledEndOfRunStalenessMarkers.Load())
+		}
+	}
+}
+
+func TestManager_InitialScrapeOffset(t *testing.T) {
+	interval := 10 * time.Second
+
+	for _, tcase := range []struct {
+		name                string
+		initialScrapeOffset time.Duration
+		runDuration         time.Duration
+		expectedSamples     int
+	}{
+		{
+			name:            "zero offset scrapes immediately",
+			expectedSamples: 1,
+		},
+		{
+			name:            "zero offset scrapes twice after one interval",
+			runDuration:     interval,
+			expectedSamples: 2,
+		},
+		{
+			name:                "large offset prevents immediate scrape",
+			initialScrapeOffset: 1 * time.Hour,
+			runDuration:         59 * time.Minute,
+		},
+	} {
+		t.Run(tcase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				opts := &Options{InitialScrapeOffset: tcase.initialScrapeOffset}
+				scrapeManager, app, cleanupConns := setupSynctestManager(t, opts)
+				defer cleanupConns()
+
+				applyDefaultSynctestConfig(t, scrapeManager, interval)
+
+				// Wait for the scrape manager to block on its timers.
+				synctest.Wait()
+
+				// Fast-forward the fake clock by the test case's run duration.
+				time.Sleep(tcase.runDuration)
+				synctest.Wait()
+
+				// Stop the manager to clean up background goroutines.
+				scrapeManager.Stop()
+
+				require.Len(t, findSamplesForMetric(app.ResultSamples(), "expected_metric"), tcase.expectedSamples)
+			})
+		})
+	}
+}
+
+func TestManager_ScrapeOnShutdown(t *testing.T) {
+	interval := 10 * time.Second
+
+	for _, tcase := range []struct {
+		name                 string
+		scrapeOnShutdown     bool
+		initialScrapeOffset  time.Duration
+		runDuration          time.Duration
+		expectedSamplesTotal int
+	}{
+		{
+			name:                 "no scrape on shutdown",
+			scrapeOnShutdown:     false,
+			expectedSamplesTotal: 1,
+		},
+		{
+			name:                 "scrape on shutdown",
+			scrapeOnShutdown:     true,
+			expectedSamplesTotal: 2,
+		},
+		{
+			name:                 "scrape on shutdown after some scrapes",
+			scrapeOnShutdown:     true,
+			runDuration:          interval,
+			expectedSamplesTotal: 3,
+		},
+		{
+			name:                 "scrape on shutdown with initial offset",
+			scrapeOnShutdown:     true,
+			initialScrapeOffset:  10 * time.Second,
+			runDuration:          5 * time.Second,
+			expectedSamplesTotal: 1,
+		},
+		{
+			name:                 "scrape on shutdown with short running instance (offset 5s)",
+			scrapeOnShutdown:     true,
+			initialScrapeOffset:  5 * time.Second,
+			runDuration:          8 * time.Second,
+			expectedSamplesTotal: 2,
+		},
+	} {
+		t.Run(tcase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				opts := &Options{
+					ScrapeOnShutdown:    tcase.scrapeOnShutdown,
+					InitialScrapeOffset: tcase.initialScrapeOffset,
+				}
+				scrapeManager, app, cleanupConns := setupSynctestManager(t, opts)
+				defer cleanupConns()
+
+				applyDefaultSynctestConfig(t, scrapeManager, interval)
+
+				// Wait for the initial scrape to happen exactly at t=0.
+				synctest.Wait()
+
+				// Fast-forward fake time to simulate scheduled scrapes before shutdown.
+				if tcase.runDuration > 0 {
+					time.Sleep(tcase.runDuration)
+					synctest.Wait()
+				}
+
+				// Stop the manager. This triggers the ScrapeOnShutdown logic synchronously.
+				scrapeManager.Stop()
+
+				require.Len(t, findSamplesForMetric(app.ResultSamples(), "expected_metric"), tcase.expectedSamplesTotal)
+			})
+		})
+	}
+}
+
+func TestManagerReloader(t *testing.T) {
+	for _, tcase := range []struct {
+		name                     string
+		discoveryReloadOnStartup bool
+		scrapeOnShutdown         bool
+		discoveryReloadInterval  time.Duration
+		updateTarget             bool
+		runDuration              time.Duration
+		expectedSamplesTotal     int
+	}{
+		{
+			name:                 "no startup reload default interval",
+			runDuration:          6 * time.Second,
+			expectedSamplesTotal: 1,
+		},
+		{
+			name:                    "no startup reload short interval",
+			discoveryReloadInterval: 1 * time.Second,
+			runDuration:             1 * time.Second,
+			expectedSamplesTotal:    1,
+		},
+		{
+			name:                 "no startup reload default interval with target update",
+			updateTarget:         true,
+			runDuration:          12 * time.Second,
+			expectedSamplesTotal: 1,
+		},
+		{
+			name:                    "no startup reload short interval after ticker",
+			discoveryReloadInterval: 1 * time.Second,
+			updateTarget:            true,
+			runDuration:             2 * time.Second,
+			expectedSamplesTotal:    1,
+		},
+		{
+			name:                 "no startup reload default interval after ticker with update",
+			updateTarget:         true,
+			runDuration:          6 * time.Second,
+			expectedSamplesTotal: 1,
+		},
+		{
+			name:                     "startup reload",
+			discoveryReloadOnStartup: true,
+			runDuration:              2 * time.Second,
+			expectedSamplesTotal:     1,
+		},
+		{
+			name:                     "startup reload with target update",
+			discoveryReloadOnStartup: true,
+			updateTarget:             true,
+			runDuration:              2 * time.Second,
+			expectedSamplesTotal:     1,
+		},
+		{
+			name:                     "startup reload with update after ticker",
+			discoveryReloadOnStartup: true,
+			runDuration:              6 * time.Second,
+			expectedSamplesTotal:     1,
+		},
+		{
+			name:                 "no startup reload with scrape on shutdown after reload",
+			scrapeOnShutdown:     true,
+			runDuration:          6 * time.Second,
+			expectedSamplesTotal: 2,
+		},
+		{
+			name:                 "stop before no startup reload",
+			scrapeOnShutdown:     true,
+			runDuration:          2 * time.Second,
+			expectedSamplesTotal: 0,
+		},
+		{
+			name:                     "startup reload and scrape on shutdown",
+			discoveryReloadOnStartup: true,
+			scrapeOnShutdown:         true,
+			runDuration:              2 * time.Second,
+			expectedSamplesTotal:     2,
+		},
+	} {
+		t.Run(tcase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				opts := &Options{
+					DiscoveryReloadOnStartup: tcase.discoveryReloadOnStartup,
+					ScrapeOnShutdown:         tcase.scrapeOnShutdown,
+					DiscoveryReloadInterval:  model.Duration(tcase.discoveryReloadInterval),
+				}
+				scrapeManager, app, cleanupConns := setupSynctestManager(t, opts)
+				defer cleanupConns()
+
+				cfg := &config.Config{
+					GlobalConfig: config.GlobalConfig{
+						ScrapeInterval:  model.Duration(10 * time.Second),
+						ScrapeTimeout:   model.Duration(10 * time.Second),
+						ScrapeProtocols: []config.ScrapeProtocol{config.PrometheusProto, config.OpenMetricsText1_0_0},
+					},
+					ScrapeConfigs: []*config.ScrapeConfig{{JobName: "test"}},
+				}
+				cfgText, err := yaml.Marshal(*cfg)
+				require.NoError(t, err)
+				cfg = loadConfiguration(t, string(cfgText))
+				require.NoError(t, scrapeManager.ApplyConfig(cfg))
+
+				tsetsCh := make(chan map[string][]*targetgroup.Group)
+				go scrapeManager.Run(tsetsCh)
+
+				// Send initial target to trigger the first reload via the normal flow.
+				initialTargetLabels := model.LabelSet{
+					model.SchemeLabel:  "http",
+					model.AddressLabel: "test.local",
+				}
+				tsetsCh <- map[string][]*targetgroup.Group{
+					"test": {{
+						Targets: []model.LabelSet{initialTargetLabels},
+					}},
+				}
+				synctest.Wait() // Wait for Run to process tsetsCh and for reloader to trigger reload.
+
+				if tcase.updateTarget {
+					newTargetLabels := model.LabelSet{
+						model.SchemeLabel:  "http",
+						model.AddressLabel: "test-updated.local",
+					}
+					tsetsCh <- map[string][]*targetgroup.Group{
+						"test": {{
+							Source:  "test",
+							Targets: []model.LabelSet{newTargetLabels},
+						}},
+					}
+					synctest.Wait() // Wait for Run to process tsetsCh.
+				}
+
+				if tcase.runDuration > 0 {
+					time.Sleep(tcase.runDuration)
+					synctest.Wait()
+				}
+
+				scrapeManager.Stop()
+				synctest.Wait()
+
+				require.Len(t, findSamplesForMetric(app.ResultSamples(), "expected_metric"), tcase.expectedSamplesTotal)
+			})
+		})
+	}
 }

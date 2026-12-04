@@ -6,6 +6,7 @@ import ASTNode, {
   nodeType,
   StartOrEnd,
   MatrixSelector,
+  DurationNode,
 } from "./ast";
 import {
   aggregatorsWithParam,
@@ -15,6 +16,28 @@ import {
   maybeQuoteLabelName,
 } from "./utils";
 
+export const serializeDurationNode = (node: DurationNode): string => {
+  if (node.type === "numberLiteral") {
+    if (node.duration) {
+      return formatPrometheusDuration(parseFloat(node.val) * 1000);
+    }
+    return node.val;
+  }
+  const { op, lhs, rhs, wrapped } = node;
+  let inner: string;
+  if (op === "step" || op === "range") {
+    inner = `${op}()`;
+  } else if (op === "min_of" || op === "max_of") {
+    inner = `${op}(${lhs ? serializeDurationNode(lhs) : ""},${rhs ? serializeDurationNode(rhs) : ""})`;
+  } else if (lhs !== null && rhs !== null) {
+    inner = `${serializeDurationNode(lhs)} ${op} ${serializeDurationNode(rhs)}`;
+  } else {
+    // Unary.
+    inner = `${op}${rhs ? serializeDurationNode(rhs) : ""}`;
+  }
+  return wrapped ? `(${inner})` : inner;
+};
+
 const labelNameList = (labels: string[]): string => {
   return labels.map((ln) => maybeQuoteLabelName(ln)).join(", ");
 };
@@ -22,14 +45,17 @@ const labelNameList = (labels: string[]): string => {
 const serializeAtAndOffset = (
   timestamp: number | null,
   startOrEnd: StartOrEnd,
-  offset: number
+  offset: number,
+  offsetExpr: DurationNode | null
 ): string =>
   `${timestamp !== null ? ` @ ${(timestamp / 1000).toFixed(3)}` : startOrEnd !== null ? ` @ ${startOrEnd}()` : ""}${
-    offset === 0
-      ? ""
-      : offset > 0
-        ? ` offset ${formatPrometheusDuration(offset)}`
-        : ` offset -${formatPrometheusDuration(-offset)}`
+    offsetExpr
+      ? ` offset ${serializeDurationNode(offsetExpr)}`
+      : offset === 0
+        ? ""
+        : offset > 0
+          ? ` offset ${formatPrometheusDuration(offset)}`
+          : ` offset -${formatPrometheusDuration(-offset)}`
   }`;
 
 const serializeSelector = (node: VectorSelector | MatrixSelector): string => {
@@ -52,17 +78,27 @@ const serializeSelector = (node: VectorSelector | MatrixSelector): string => {
     matchers.unshift(`"${escapeString(metricName)}"`);
   }
 
-  const range =
-    node.type === nodeType.matrixSelector
-      ? `[${formatPrometheusDuration(node.range)}]`
+  let range = "";
+  if (node.type === nodeType.matrixSelector) {
+    if (node.rangeExpr) {
+      range = `[${serializeDurationNode(node.rangeExpr)}]`;
+    } else {
+      range = `[${formatPrometheusDuration(node.range)}]`;
+    }
+  }
+  const extendedAttribute = node.anchored
+    ? " anchored"
+    : node.smoothed
+      ? " smoothed"
       : "";
   const atAndOffset = serializeAtAndOffset(
     node.timestamp,
     node.startOrEnd,
-    node.offset
+    node.offset,
+    node.offsetExpr
   );
 
-  return `${!metricExtendedCharset ? metricName : ""}${matchers.length > 0 ? `{${matchers.join(",")}}` : ""}${range}${atAndOffset}`;
+  return `${!metricExtendedCharset ? metricName : ""}${matchers.length > 0 ? `{${matchers.join(",")}}` : ""}${range}${extendedAttribute}${atAndOffset}`;
 };
 
 const serializeNode = (
@@ -93,9 +129,17 @@ const serializeNode = (
       }${serializeNode(node.expr, childIndent, pretty)}${childListSeparator}${ind})`;
 
     case nodeType.subquery:
-      return `${initialInd}${serializeNode(node.expr, indent, pretty)}[${formatPrometheusDuration(node.range)}:${
-        node.step !== 0 ? formatPrometheusDuration(node.step) : ""
-      }]${serializeAtAndOffset(node.timestamp, node.startOrEnd, node.offset)}`;
+      return `${initialInd}${serializeNode(node.expr, indent, pretty)}[${
+        node.rangeExpr
+          ? serializeDurationNode(node.rangeExpr)
+          : formatPrometheusDuration(node.range)
+      }:${
+        node.stepExpr
+          ? serializeDurationNode(node.stepExpr)
+          : node.step !== 0
+            ? formatPrometheusDuration(node.step)
+            : ""
+      }]${serializeAtAndOffset(node.timestamp, node.startOrEnd, node.offset, node.offsetExpr)}`;
 
     case nodeType.parenExpr:
       return `${initialInd}(${childListSeparator}${serializeNode(
@@ -130,12 +174,16 @@ const serializeNode = (
     case nodeType.binaryExpr: {
       let matching = "";
       let grouping = "";
+      let fill = "";
       const vm = node.matching;
-      if (vm !== null && (vm.labels.length > 0 || vm.on)) {
-        if (vm.on) {
-          matching = ` on(${labelNameList(vm.labels)})`;
-        } else {
-          matching = ` ignoring(${labelNameList(vm.labels)})`;
+      if (vm !== null) {
+        if (
+          vm.labels.length > 0 ||
+          vm.on ||
+          vm.card === vectorMatchCardinality.manyToOne ||
+          vm.card === vectorMatchCardinality.oneToMany
+        ) {
+          matching = ` ${vm.on ? "on" : "ignoring"}(${labelNameList(vm.labels)})`;
         }
 
         if (
@@ -144,11 +192,26 @@ const serializeNode = (
         ) {
           grouping = ` group_${vm.card === vectorMatchCardinality.manyToOne ? "left" : "right"}(${labelNameList(vm.include)})`;
         }
+
+        const lfill = vm.fillValues.lhs;
+        const rfill = vm.fillValues.rhs;
+        if (lfill !== null || rfill !== null) {
+          if (lfill === rfill) {
+            fill = ` fill(${lfill})`;
+          } else {
+            if (lfill !== null) {
+              fill += ` fill_left(${lfill})`;
+            }
+            if (rfill !== null) {
+              fill += ` fill_right(${rfill})`;
+            }
+          }
+        }
       }
 
       return `${serializeNode(maybeParenthesizeBinopChild(node.op, node.lhs), childIndent, pretty)}${childSeparator}${ind}${
         node.op
-      }${node.bool ? " bool" : ""}${matching}${grouping}${childSeparator}${serializeNode(
+      }${node.bool ? " bool" : ""}${matching}${grouping}${fill}${childSeparator}${serializeNode(
         maybeParenthesizeBinopChild(node.op, node.rhs),
         childIndent,
         pretty

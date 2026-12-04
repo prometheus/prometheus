@@ -1,4 +1,4 @@
-// Copyright 2015 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -26,7 +26,12 @@ import (
 	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
+	"github.com/prometheus/prometheus/schema"
 )
+
+// metricHelpLabel is the synthetic label name used to read and mutate metric help metadata during relabeling.
+const metricHelpLabel = "__help__"
 
 var (
 	// relabelTargetLegacy allows targeting labels with legacy Prometheus character set, plus ${<var>} variables for dynamic characters from source the metrics.
@@ -86,18 +91,18 @@ func (a *Action) UnmarshalYAML(unmarshal func(any) error) error {
 type Config struct {
 	// A list of labels from which values are taken and concatenated
 	// with the configured separator in order.
-	SourceLabels model.LabelNames `yaml:"source_labels,flow,omitempty" json:"sourceLabels,omitempty"`
+	SourceLabels model.LabelNames `yaml:"source_labels,flow,omitempty" json:"source_labels,omitempty"`
 	// Separator is the string between concatenated values from the source labels.
-	Separator string `yaml:"separator,omitempty" json:"separator,omitempty"`
+	Separator string `yaml:"separator" json:"separator"`
 	// Regex against which the concatenation is matched.
 	Regex Regexp `yaml:"regex,omitempty" json:"regex,omitempty"`
 	// Modulus to take of the hash of concatenated values from the source labels.
 	Modulus uint64 `yaml:"modulus,omitempty" json:"modulus,omitempty"`
 	// TargetLabel is the label to which the resulting string is written in a replacement.
 	// Regexp interpolation is allowed for the replace action.
-	TargetLabel string `yaml:"target_label,omitempty" json:"targetLabel,omitempty"`
+	TargetLabel string `yaml:"target_label,omitempty" json:"target_label,omitempty"`
 	// Replacement is the regex replacement pattern to be used.
-	Replacement string `yaml:"replacement,omitempty" json:"replacement,omitempty"`
+	Replacement string `yaml:"replacement" json:"replacement"`
 	// Action is the action to be performed for the relabeling.
 	Action Action `yaml:"action,omitempty" json:"action,omitempty"`
 	// NameValidationScheme to use when validating labels.
@@ -145,7 +150,13 @@ func (c *Config) Validate(nameValidationScheme model.ValidationScheme) error {
 		// UTF-8 allows ${} characters, so standard validation allow $variables by default.
 		// TODO(bwplotka): Relabelling users cannot put $ and ${<...>} characters in metric names or values.
 		// Design escaping mechanism to allow that, once valid use case appears.
-		return c.NameValidationScheme.IsValidLabelName(value)
+		switch c.NameValidationScheme {
+		case model.UTF8Validation:
+			return c.NameValidationScheme.IsValidLabelName(value)
+		default:
+			// For legacy validation, use the legacy regex that allows $variables.
+			return relabelTargetLegacy.MatchString(value)
+		}
 	}
 	if c.Action == Replace && varInRegexTemplate(c.TargetLabel) && !isValidLabelNameWithRegexVarFn(c.TargetLabel) {
 		return fmt.Errorf("%q is invalid 'target_label' for %s action", c.TargetLabel, c.Action)
@@ -179,6 +190,12 @@ func (c *Config) Validate(nameValidationScheme model.ValidationScheme) error {
 			c.Separator != DefaultRelabelConfig.Separator ||
 			c.Replacement != DefaultRelabelConfig.Replacement {
 			return fmt.Errorf("%s action requires only 'regex', and no other fields", c.Action)
+		}
+	}
+
+	if c.Action == Replace && c.TargetLabel == model.MetricTypeLabel && !varInRegexTemplate(c.Replacement) {
+		if !schema.IsValidMetricType(model.MetricType(c.Replacement)) && c.Replacement != "" && c.Replacement != string(model.MetricTypeUnknown) {
+			return fmt.Errorf("%q is invalid 'replacement' for %s action on %s", c.Replacement, c.Action, model.MetricTypeLabel)
 		}
 	}
 
@@ -222,10 +239,10 @@ func (re *Regexp) UnmarshalYAML(unmarshal func(any) error) error {
 
 // MarshalYAML implements the yaml.Marshaler interface.
 func (re Regexp) MarshalYAML() (any, error) {
-	if re.String() != "" {
-		return re.String(), nil
+	if re.Regexp == nil {
+		return nil, nil
 	}
-	return nil, nil
+	return re.String(), nil
 }
 
 // UnmarshalJSON implements the json.Unmarshaler interface.
@@ -263,25 +280,11 @@ func (re Regexp) String() string {
 	return str[5 : len(str)-2]
 }
 
-// Process returns a relabeled version of the given label set. The relabel configurations
-// are applied in order of input.
-// There are circumstances where Process will modify the input label.
-// If you want to avoid issues with the input label set being modified, at the cost of
-// higher memory usage, you can use lbls.Copy().
-// If a label set is dropped, EmptyLabels and false is returned.
-func Process(lbls labels.Labels, cfgs ...*Config) (ret labels.Labels, keep bool) {
-	lb := labels.NewBuilder(lbls)
-	if !ProcessBuilder(lb, cfgs...) {
-		return labels.EmptyLabels(), false
-	}
-	return lb.Labels(), true
-}
-
-// ProcessBuilder is like Process, but the caller passes a labels.Builder
-// containing the initial set of labels, which is mutated by the rules.
+// ProcessBuilder applies relabeling configurations (rules) to the labels in lb.
+// The rules are applied in order of input. Returns false if the rule says to drop.
 func ProcessBuilder(lb *labels.Builder, cfgs ...*Config) (keep bool) {
 	for _, cfg := range cfgs {
-		keep = relabel(cfg, lb)
+		keep = relabel(cfg, lb, false)
 		if !keep {
 			return false
 		}
@@ -289,7 +292,77 @@ func ProcessBuilder(lb *labels.Builder, cfgs ...*Config) (keep bool) {
 	return true
 }
 
-func relabel(cfg *Config, lb *labels.Builder) (keep bool) {
+// usesMetadata returns true if any relabel configuration reads or writes
+// metric metadata (__type__, __unit__, or __help__).
+func usesMetadata(cfgs ...*Config) bool {
+	for _, cfg := range cfgs {
+		for _, sl := range cfg.SourceLabels {
+			if isMetadataRelabelName(string(sl)) {
+				return true
+			}
+		}
+		if isMetadataRelabelName(cfg.TargetLabel) || varInRegexTemplate(cfg.TargetLabel) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMetadataRelabelName(ln string) bool {
+	return ln == model.MetricTypeLabel || ln == model.MetricUnitLabel || ln == metricHelpLabel
+}
+
+// setLabel sets name to val on lb, deleting __type__ when set to "unknown" during
+// metadata relabeling so subsequent rules consistently read empty __type__ for unknown types.
+func setLabel(lb *labels.Builder, name, val string, withMetadata bool) {
+	if withMetadata && name == model.MetricTypeLabel && val == string(model.MetricTypeUnknown) {
+		lb.Del(name)
+		return
+	}
+	lb.Set(name, val)
+}
+
+// ProcessBuilderWithMetadata applies relabeling configurations (rules) to the labels in lb
+// and metadata in meta. Any pre-existing __type__, __unit__, or __help__ labels in lb on entry
+// are replaced by meta (or stripped when empty in meta), and removed from lb before returning.
+// Bulk label actions (labeldrop, labelkeep, labelmap) only operate on regular series labels
+// and leave metadata untouched.
+func ProcessBuilderWithMetadata(lb *labels.Builder, meta metadata.Metadata, cfgs ...*Config) (keep bool, _ metadata.Metadata) {
+	if !usesMetadata(cfgs...) {
+		lb.Del(model.MetricTypeLabel, model.MetricUnitLabel, metricHelpLabel)
+		for _, cfg := range cfgs {
+			if !relabel(cfg, lb, true) {
+				return false, metadata.Metadata{}
+			}
+		}
+		return true, meta
+	}
+
+	setLabel(lb, model.MetricTypeLabel, string(meta.Type), true)
+	lb.Set(model.MetricUnitLabel, meta.Unit)
+	lb.Set(metricHelpLabel, meta.Help)
+
+	for _, cfg := range cfgs {
+		if !relabel(cfg, lb, true) {
+			return false, metadata.Metadata{}
+		}
+	}
+
+	t := model.MetricType(lb.Get(model.MetricTypeLabel))
+	switch {
+	case schema.IsValidMetricType(t):
+		meta.Type = t
+	case t != "" || meta.Type != "":
+		meta.Type = model.MetricTypeUnknown
+	}
+	meta.Unit = lb.Get(model.MetricUnitLabel)
+	meta.Help = lb.Get(metricHelpLabel)
+
+	lb.Del(model.MetricTypeLabel, model.MetricUnitLabel, metricHelpLabel)
+	return true, meta
+}
+
+func relabel(cfg *Config, lb *labels.Builder, withMetadata bool) (keep bool) {
 	var va [16]string
 	values := va[:0]
 	if len(cfg.SourceLabels) > cap(values) {
@@ -321,7 +394,7 @@ func relabel(cfg *Config, lb *labels.Builder) (keep bool) {
 		// Fast path to add or delete label pair.
 		if val == "" && cfg.Regex == DefaultRelabelConfig.Regex &&
 			!varInRegexTemplate(cfg.TargetLabel) && !varInRegexTemplate(cfg.Replacement) {
-			lb.Set(cfg.TargetLabel, cfg.Replacement)
+			setLabel(lb, cfg.TargetLabel, cfg.Replacement, withMetadata)
 			break
 		}
 
@@ -335,13 +408,9 @@ func relabel(cfg *Config, lb *labels.Builder) (keep bool) {
 			break
 		}
 		res := cfg.Regex.ExpandString([]byte{}, cfg.Replacement, val, indexes)
-		if len(res) == 0 {
-			lb.Del(target)
-			break
-		}
-		lb.Set(target, string(res))
+		setLabel(lb, target, string(res), withMetadata)
 	case Lowercase:
-		lb.Set(cfg.TargetLabel, strings.ToLower(val))
+		setLabel(lb, cfg.TargetLabel, strings.ToLower(val), withMetadata)
 	case Uppercase:
 		lb.Set(cfg.TargetLabel, strings.ToUpper(val))
 	case HashMod:
@@ -351,19 +420,31 @@ func relabel(cfg *Config, lb *labels.Builder) (keep bool) {
 		lb.Set(cfg.TargetLabel, strconv.FormatUint(mod, 10))
 	case LabelMap:
 		lb.Range(func(l labels.Label) {
+			if withMetadata && isMetadataRelabelName(l.Name) {
+				return
+			}
 			if cfg.Regex.MatchString(l.Name) {
 				res := cfg.Regex.ReplaceAllString(l.Name, cfg.Replacement)
+				if withMetadata && isMetadataRelabelName(res) {
+					return
+				}
 				lb.Set(res, l.Value)
 			}
 		})
 	case LabelDrop:
 		lb.Range(func(l labels.Label) {
+			if withMetadata && isMetadataRelabelName(l.Name) {
+				return
+			}
 			if cfg.Regex.MatchString(l.Name) {
 				lb.Del(l.Name)
 			}
 		})
 	case LabelKeep:
 		lb.Range(func(l labels.Label) {
+			if withMetadata && isMetadataRelabelName(l.Name) {
+				return
+			}
 			if !cfg.Regex.MatchString(l.Name) {
 				lb.Del(l.Name)
 			}

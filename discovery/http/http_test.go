@@ -1,4 +1,4 @@
-// Copyright 2021 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -33,6 +33,7 @@ import (
 )
 
 func TestHTTPValidRefresh(t *testing.T) {
+	t.Parallel()
 	ts := httptest.NewServer(http.FileServer(http.Dir("./fixtures")))
 	t.Cleanup(ts.Close)
 
@@ -49,7 +50,12 @@ func TestHTTPValidRefresh(t *testing.T) {
 	require.NoError(t, metrics.Register())
 	defer metrics.Unregister()
 
-	d, err := NewDiscovery(&cfg, promslog.NewNopLogger(), nil, metrics)
+	d, err := NewDiscovery(&cfg, discovery.DiscovererOptions{
+		Logger:            promslog.NewNopLogger(),
+		HTTPClientOptions: nil,
+		Metrics:           metrics,
+		SetName:           "http",
+	})
 	require.NoError(t, err)
 
 	ctx := context.Background()
@@ -75,6 +81,7 @@ func TestHTTPValidRefresh(t *testing.T) {
 }
 
 func TestHTTPInvalidCode(t *testing.T) {
+	t.Parallel()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 	}))
@@ -94,7 +101,12 @@ func TestHTTPInvalidCode(t *testing.T) {
 	require.NoError(t, metrics.Register())
 	defer metrics.Unregister()
 
-	d, err := NewDiscovery(&cfg, promslog.NewNopLogger(), nil, metrics)
+	d, err := NewDiscovery(&cfg, discovery.DiscovererOptions{
+		Logger:            promslog.NewNopLogger(),
+		HTTPClientOptions: nil,
+		Metrics:           metrics,
+		SetName:           "http",
+	})
 	require.NoError(t, err)
 
 	ctx := context.Background()
@@ -104,6 +116,7 @@ func TestHTTPInvalidCode(t *testing.T) {
 }
 
 func TestHTTPInvalidFormat(t *testing.T) {
+	t.Parallel()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "{}")
 	}))
@@ -123,7 +136,12 @@ func TestHTTPInvalidFormat(t *testing.T) {
 	require.NoError(t, metrics.Register())
 	defer metrics.Unregister()
 
-	d, err := NewDiscovery(&cfg, promslog.NewNopLogger(), nil, metrics)
+	d, err := NewDiscovery(&cfg, discovery.DiscovererOptions{
+		Logger:            promslog.NewNopLogger(),
+		HTTPClientOptions: nil,
+		Metrics:           metrics,
+		SetName:           "http",
+	})
 	require.NoError(t, err)
 
 	ctx := context.Background()
@@ -153,6 +171,7 @@ func getFailureCount(failuresCount prometheus.Counter) float64 {
 }
 
 func TestContentTypeRegex(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		header string
 		match  bool
@@ -211,6 +230,7 @@ func TestContentTypeRegex(t *testing.T) {
 }
 
 func TestSourceDisappeared(t *testing.T) {
+	t.Parallel()
 	var stubResponse string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -442,7 +462,12 @@ func TestSourceDisappeared(t *testing.T) {
 	require.NoError(t, metrics.Register())
 	defer metrics.Unregister()
 
-	d, err := NewDiscovery(&cfg, promslog.NewNopLogger(), nil, metrics)
+	d, err := NewDiscovery(&cfg, discovery.DiscovererOptions{
+		Logger:            promslog.NewNopLogger(),
+		HTTPClientOptions: nil,
+		Metrics:           metrics,
+		SetName:           "http",
+	})
 	require.NoError(t, err)
 	for _, test := range cases {
 		ctx := context.Background()

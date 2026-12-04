@@ -1,4 +1,4 @@
-// Copyright 2015 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -14,7 +14,9 @@
 package parser
 
 import (
+	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -22,9 +24,8 @@ import (
 )
 
 func TestExprString(t *testing.T) {
-	ExperimentalDurationExpr = true
-	t.Cleanup(func() {
-		ExperimentalDurationExpr = false
+	optsParser := NewParser(Options{
+		EnableBinopFillModifiers: true,
 	})
 	// A list of valid expressions that are expected to be
 	// returned as out when calling String(). If out is empty the output
@@ -95,6 +96,92 @@ func TestExprString(t *testing.T) {
 			out: `a - c`,
 		},
 		{
+			// This is a bit of an odd case, but valid. If the user specifies ignoring() with
+			// no labels, it means that both label sets have to be exactly the same on both
+			// sides (except for the metric name). This is the same behavior as specifying
+			// no matching modifier at all, but if the user wants to include the metric name
+			// from either side in the output via group_x(__name__), they have to specify
+			// ignoring() explicitly to be able to do so, since the grammar does not allow
+			// grouping modifiers without either ignoring(...) or on(...). So we need to
+			// preserve the empty ignoring() clause in this case.
+			//
+			//   a - group_left(__name__) c             <--- Parse error
+			//   a - ignoring() group_left(__name__) c  <--- Valid
+			in:  `a - ignoring() group_left(__metric__) c`,
+			out: `a - ignoring () group_left (__metric__) c`,
+		},
+		{
+			in:  `a - ignoring() group_left c`,
+			out: `a - ignoring () group_left () c`,
+		},
+		{
+			in:  `Inf ^ 2`,
+			out: `(+Inf) ^ 2`,
+		},
+		{
+			in:  `-Inf ^ 2`,
+			out: `-(+Inf) ^ 2`,
+		},
+		{
+			in:  `Inf ^ 2 ^ 3`,
+			out: `(+Inf) ^ 2 ^ 3`,
+		},
+		{
+			in:  `(Inf) ^ 2`,
+			out: `(+Inf) ^ 2`,
+		},
+		{
+			in: `(+Inf) ^ 2`,
+		},
+		{
+			in:  `(+inf) ^ 2`,
+			out: `(+Inf) ^ 2`,
+		},
+		{
+			in: `(-Inf) ^ 2`,
+		},
+		{
+			in:  `((Inf)) ^ 2`,
+			out: `((+Inf)) ^ 2`,
+		},
+		{
+			in:  `-(Inf) ^ 2`,
+			out: `-(+Inf) ^ 2`,
+		},
+		{
+			in: `2 ^ -Inf`,
+		},
+		{
+			in: `+Inf * 2`,
+		},
+		{
+			in: `(-2) ^ 2`,
+		},
+		{
+			in:  `a + fill(-23) b`,
+			out: `a + fill (-23) b`,
+		},
+		{
+			in:  `a + fill_left(-23) b`,
+			out: `a + fill_left (-23) b`,
+		},
+		{
+			in:  `a + fill_right(42) b`,
+			out: `a + fill_right (42) b`,
+		},
+		{
+			in:  `a + fill_left(-23) fill_right(42) b`,
+			out: `a + fill_left (-23) fill_right (42) b`,
+		},
+		{
+			in:  `a + fill_left(5) fill_right(5) b`,
+			out: `a + fill (5) b`,
+		},
+		{
+			in:  `a + on(b) group_left fill(-23) c`,
+			out: `a + on (b) group_left () fill (-23) c`,
+		},
+		{
 			in: `up > bool 0`,
 		},
 		{
@@ -114,6 +201,36 @@ func TestExprString(t *testing.T) {
 		},
 		{
 			in: `a[1h:5m] offset 1m`,
+		},
+		{
+			in: `a anchored`,
+		},
+		{
+			in: `a[5m] anchored`,
+		},
+		{
+			in: `a{b="c"}[5m] anchored`,
+		},
+		{
+			in: `a{b="c"}[5m] anchored offset 1m`,
+		},
+		{
+			in: `a{b="c"}[5m] anchored @ start() offset 1m`,
+		},
+		{
+			in: `a smoothed`,
+		},
+		{
+			in: `a[5m] smoothed`,
+		},
+		{
+			in: `a{b="c"}[5m] smoothed`,
+		},
+		{
+			in: `a{b="c"}[5m] smoothed offset 1m`,
+		},
+		{
+			in: `a{b="c"}[5m] smoothed @ start() offset 1m`,
 		},
 		{
 			in: `{__name__="a"}`,
@@ -151,7 +268,8 @@ func TestExprString(t *testing.T) {
 			in: `{__name__="",a="x"}`,
 		},
 		{
-			in: `{"a.b"="c"}`,
+			in:  `{"a.b"="c"}`,
+			out: `{"a.b"="c"}`,
 		},
 		{
 			in: `{"0"="1"}`,
@@ -196,35 +314,89 @@ func TestExprString(t *testing.T) {
 			in: "foo offset -(step())",
 		},
 		{
-			in:  "foo offset +(5*2)",
-			out: "foo offset (5 * 2)",
+			in:  "foo offset +(5)",
+			out: "foo offset (5)",
 		},
 		{
-			in:  "foo offset +min(10s, 20s)",
-			out: "foo offset min(10s, 20s)",
+			in: "foo offset -(5)",
 		},
 		{
-			in: "foo offset -min(10s, 20s)",
+			in: "foo offset (5)",
 		},
 		{
-			in:  "foo offset -min(10s, +max(step() ^ 2, 2))",
-			out: "foo offset -min(10s, max(step() ^ 2, 2))",
+			in: "foo offset (5m)",
 		},
 		{
-			in:  "foo[200-min(-step()^+step(),1)]",
-			out: "foo[200 - min(-step() ^ step(), 1)]",
+			in: "foo[(5s)]",
 		},
 		{
-			in: "foo[200 - min(step() + 10s, -max(step() ^ 2, 3))]",
+			in: "foo[(5m):(1m)]",
+		},
+		{
+			in: "foo offset (1s1ms)",
+		},
+		{
+			in: "foo offset (-1s1ms)",
+		},
+		{
+			in: "foo[(1s3ms)]",
+		},
+		{
+			in: "foo offset (11574d1h46m40s5ms)",
+		},
+		{
+			in:  "foo offset +min_of(10s, 20s)",
+			out: "foo offset min_of(10s, 20s)",
+		},
+		{
+			in: "foo offset -min_of(10s, 20s)",
+		},
+		{
+			in:  "foo offset -min_of(10s, +max_of(step() ^ 2, 2))",
+			out: "foo offset -min_of(10s, max_of(step() ^ 2, 2))",
+		},
+		{
+			in:  "foo[200-min_of(-step()^+step(),1)]",
+			out: "foo[200 - min_of(-step() ^ step(), 1)]",
+		},
+		{
+			in: "foo[200 - min_of(step() + 10s, -max_of(step() ^ 2, 3))]",
+		},
+		{
+			in: "foo[range()]",
+		},
+		{
+			in: "foo[-range()]",
+		},
+		{
+			in: "foo offset range()",
+		},
+		{
+			in: "foo offset -range()",
+		},
+		{
+			in: "foo[max_of(range(), 5s)]",
 		},
 		{
 			in: `predict_linear(foo[1h], 3000)`,
+		},
+		{
+			in:  `sum by("üüü") (foo)`,
+			out: `sum by ("üüü") (foo)`,
+		},
+		{
+			in:  `sum without("äää") (foo)`,
+			out: `sum without ("äää") (foo)`,
+		},
+		{
+			in:  `count by("ööö", job) (foo)`,
+			out: `count by ("ööö", job) (foo)`,
 		},
 	}
 
 	for _, test := range inputs {
 		t.Run(test.in, func(t *testing.T) {
-			expr, err := ParseExpr(test.in)
+			expr, err := optsParser.ParseExpr(test.in)
 			require.NoError(t, err)
 
 			exp := test.in
@@ -249,9 +421,9 @@ func BenchmarkExprString(b *testing.B) {
 
 	for _, test := range inputs {
 		b.Run(readable(test), func(b *testing.B) {
-			expr, err := ParseExpr(test)
+			expr, err := testParser.ParseExpr(test)
 			require.NoError(b, err)
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_ = expr.String()
 			}
 		})
@@ -337,6 +509,151 @@ func TestVectorSelector_String(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.expected, tc.vs.String())
+		})
+	}
+}
+
+func TestMatrixSelector_String(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		ms            MatrixSelector
+		expected      string
+		expectedShort string
+	}{
+		{
+			name: "vector selector",
+			ms: MatrixSelector{
+				VectorSelector: &VectorSelector{Name: "foobar"},
+				Range:          5 * time.Minute,
+			},
+			expected:      `foobar[5m]`,
+			expectedShort: `[5m]`,
+		},
+		{
+			// A failed parse can leave a non-vector expression as the operand.
+			name: "non-vector operand",
+			ms: MatrixSelector{
+				VectorSelector: &NumberLiteral{Val: 1},
+				Range:          5 * time.Minute,
+			},
+			expected:      `1[5m]`,
+			expectedShort: `[5m]`,
+		},
+		{
+			// A hand-built node may have no operand at all.
+			name:          "no operand",
+			ms:            MatrixSelector{Range: 5 * time.Minute},
+			expected:      `[5m]`,
+			expectedShort: `[5m]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expected, tc.ms.String())
+			require.Equal(t, tc.expectedShort, tc.ms.ShortString())
+		})
+	}
+}
+
+func TestBinaryExpr_String(t *testing.T) {
+	// The parser only puts +Inf on the left of ^ with a sign, but ASTs rewritten
+	// by the engine or built in code can also hold a negative number or a unary
+	// expression there.
+	nested, nestedStr := Expr(&NumberLiteral{Val: 2}), "2"
+	for range 40 {
+		nested = &BinaryExpr{Op: POW, LHS: &ParenExpr{Expr: nested}, RHS: &NumberLiteral{Val: 2}}
+		nestedStr = "(" + nestedStr + ") ^ 2"
+	}
+	for _, tc := range []struct {
+		name     string
+		expr     Expr
+		expected string
+	}{
+		{
+			name:     "positive infinity on the left of ^",
+			expr:     &BinaryExpr{Op: POW, LHS: &NumberLiteral{Val: math.Inf(1)}, RHS: &NumberLiteral{Val: 2}},
+			expected: `(+Inf) ^ 2`,
+		},
+		{
+			name:     "negative number on the left of ^",
+			expr:     &BinaryExpr{Op: POW, LHS: &NumberLiteral{Val: -2}, RHS: &NumberLiteral{Val: 2}},
+			expected: `(-2) ^ 2`,
+		},
+		{
+			name:     "unary expression on the left of ^",
+			expr:     &BinaryExpr{Op: POW, LHS: &UnaryExpr{Op: SUB, Expr: &VectorSelector{Name: "foo"}}, RHS: &NumberLiteral{Val: 2}},
+			expected: `(-foo) ^ 2`,
+		},
+		{
+			name:     "step invariant negative number on the left of ^",
+			expr:     &BinaryExpr{Op: POW, LHS: &StepInvariantExpr{Expr: &NumberLiteral{Val: -2}}, RHS: &NumberLiteral{Val: 2}},
+			expected: `(-2) ^ 2`,
+		},
+		{
+			name:     "negative number on the left of another operator",
+			expr:     &BinaryExpr{Op: MUL, LHS: &NumberLiteral{Val: -2}, RHS: &NumberLiteral{Val: 2}},
+			expected: `-2 * 2`,
+		},
+		{
+			// Printing must stay linear in the depth of the expression.
+			name:     "deeply nested powers",
+			expr:     nested,
+			expected: nestedStr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expected, tc.expr.String())
+		})
+	}
+}
+
+func TestBinaryExprUTF8Labels(t *testing.T) {
+	testCases := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name:     "UTF-8 labels in on clause",
+			input:    `foo / on("äää") bar`,
+			expected: `foo / on ("äää") bar`,
+		},
+		{
+			name:     "UTF-8 labels in ignoring clause",
+			input:    `foo / ignoring("üüü") bar`,
+			expected: `foo / ignoring ("üüü") bar`,
+		},
+		{
+			name:     "UTF-8 labels in group_left clause",
+			input:    `foo / on("äää") group_left("ööö") bar`,
+			expected: `foo / on ("äää") group_left ("ööö") bar`,
+		},
+		{
+			name:     "UTF-8 labels in group_right clause",
+			input:    `foo / on("äää") group_right("ööö") bar`,
+			expected: `foo / on ("äää") group_right ("ööö") bar`,
+		},
+		{
+			name:     "Mixed legacy and UTF-8 labels",
+			input:    `foo / on(legacy, "üüü") bar`,
+			expected: `foo / on (legacy, "üüü") bar`,
+		},
+		{
+			name:     "Legacy labels only (should not quote)",
+			input:    `foo / on(job, instance) bar`,
+			expected: `foo / on (job, instance) bar`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			expr, err := testParser.ParseExpr(tc.input)
+			if err != nil {
+				t.Fatalf("Failed to parse: %v", err)
+			}
+			result := expr.String()
+			if result != tc.expected {
+				t.Errorf("Expected: %s\nGot: %s", tc.expected, result)
+			}
 		})
 	}
 }

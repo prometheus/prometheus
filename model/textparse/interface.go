@@ -1,4 +1,4 @@
-// Copyright 2018 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -29,7 +29,7 @@ import (
 type Parser interface {
 	// Series returns the bytes of a series with a simple float64 as a
 	// value, the timestamp if set, and the value of the current sample.
-	// TODO(bwplotka): Similar to CreatedTimestamp, have ts == 0 meaning no timestamp provided.
+	// TODO(bwplotka): Similar to StartTimestamp, have ts == 0 meaning no timestamp provided.
 	// We already accepted in many places (PRW, proto parsing histograms) that 0 timestamp is not a
 	// a valid timestamp. If needed it can be represented as 0+1ms.
 	Series() ([]byte, *int64, float64)
@@ -38,7 +38,7 @@ type Parser interface {
 	// value, the timestamp if set, and the histogram in the current sample.
 	// Depending on the parsed input, the function returns an (integer) Histogram
 	// or a FloatHistogram, with the respective other return value being nil.
-	// TODO(bwplotka): Similar to CreatedTimestamp, have ts == 0 meaning no timestamp provided.
+	// TODO(bwplotka): Similar to StartTimestamp, have ts == 0 meaning no timestamp provided.
 	// We already accepted in many places (PRW, proto parsing histograms) that 0 timestamp is not a
 	// a valid timestamp. If needed it can be represented as 0+1ms.
 	Histogram() ([]byte, *int64, *histogram.Histogram, *histogram.FloatHistogram)
@@ -76,50 +76,74 @@ type Parser interface {
 	// retrieved (including the case where no exemplars exist at all).
 	Exemplar(l *exemplar.Exemplar) bool
 
-	// CreatedTimestamp returns the created timestamp (in milliseconds) for the
+	// StartTimestamp returns the start timestamp (in milliseconds) for the
 	// current sample. It returns 0 if it is unknown e.g. if it wasn't set or
-	// if the scrape protocol or metric type does not support created timestamps.
-	CreatedTimestamp() int64
+	// if the scrape protocol or metric type does not support start timestamps.
+	StartTimestamp() int64
 
 	// Next advances the parser to the next sample.
 	// It returns (EntryInvalid, io.EOF) if no samples were read.
 	Next() (Entry, error)
 }
 
+// openMetrics2Version and openMetrics2RCVersion are the values of the
+// Content-Type version parameter that select the OpenMetrics 2.0 parser.
+const (
+	openMetrics2Version   = "2.0.0"
+	openMetrics2RCVersion = "2.0.0-rc"
+)
+
+func isOpenMetrics2Version(version string) bool {
+	return version == openMetrics2Version || version == openMetrics2RCVersion
+}
+
 // extractMediaType returns the mediaType of a required parser. It tries first to
 // extract a valid and supported mediaType from contentType. If that fails,
 // the provided fallbackType (possibly an empty string) is returned, together with
 // an error. fallbackType is used as-is without further validation.
-func extractMediaType(contentType, fallbackType string) (string, error) {
+// A contentType OpenMetrics 2.0.0 or 2.0.0-rc without the appropriate feature flag
+// set fails to fallback.
+// TODO(r.bizos): remove this constraint when OM2 is GA in Prometheus.
+func extractMediaType(contentType, fallbackType string, enableOpenMetrics2 bool) (mediaType, version string, err error) {
 	if contentType == "" {
 		if fallbackType == "" {
-			return "", errors.New("non-compliant scrape target sending blank Content-Type and no fallback_scrape_protocol specified for target")
+			return "", "", errors.New("non-compliant scrape target sending blank Content-Type and no fallback_scrape_protocol specified for target")
 		}
-		return fallbackType, fmt.Errorf("non-compliant scrape target sending blank Content-Type, using fallback_scrape_protocol %q", fallbackType)
+		return fallbackType, "", fmt.Errorf("non-compliant scrape target sending blank Content-Type, using fallback_scrape_protocol %q", fallbackType)
 	}
 
 	// We have a contentType, parse it.
-	mediaType, _, err := mime.ParseMediaType(contentType)
+	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		if fallbackType == "" {
 			retErr := fmt.Errorf("cannot parse Content-Type %q and no fallback_scrape_protocol for target", contentType)
-			return "", errors.Join(retErr, err)
+			return "", "", errors.Join(retErr, err)
 		}
 		retErr := fmt.Errorf("could not parse received Content-Type %q, using fallback_scrape_protocol %q", contentType, fallbackType)
-		return fallbackType, errors.Join(retErr, err)
+		return fallbackType, "", errors.Join(retErr, err)
+	}
+	version = params["version"]
+
+	// OpenMetrics 2.0 is experimental, so it is only usable when explicitly
+	// enabled.
+	if mediaType == "application/openmetrics-text" && isOpenMetrics2Version(version) && !enableOpenMetrics2 {
+		if fallbackType == "" {
+			return "", "", fmt.Errorf("received OpenMetrics 2.0 Content-Type %q, but the openmetrics2 feature flag is not enabled and no fallback_scrape_protocol specified for target", contentType)
+		}
+		return fallbackType, "", fmt.Errorf("received OpenMetrics 2.0 Content-Type %q, but the openmetrics2 feature flag is not enabled, using fallback_scrape_protocol %q", contentType, fallbackType)
 	}
 
 	// We have a valid media type, either we recognise it and can use it
 	// or we have to error.
 	switch mediaType {
 	case "application/openmetrics-text", "application/vnd.google.protobuf", "text/plain":
-		return mediaType, nil
+		return mediaType, version, nil
 	}
 	// We're here because we have no recognised mediaType.
 	if fallbackType == "" {
-		return "", fmt.Errorf("received unsupported Content-Type %q and no fallback_scrape_protocol specified for target", contentType)
+		return "", "", fmt.Errorf("received unsupported Content-Type %q and no fallback_scrape_protocol specified for target", contentType)
 	}
-	return fallbackType, fmt.Errorf("received unsupported Content-Type %q, using fallback_scrape_protocol %q", contentType, fallbackType)
+	return fallbackType, "", fmt.Errorf("received unsupported Content-Type %q, using fallback_scrape_protocol %q", contentType, fallbackType)
 }
 
 type ParserOptions struct {
@@ -127,17 +151,35 @@ type ParserOptions struct {
 	// in the parsed metrics.
 	EnableTypeAndUnitLabels bool
 
+	// IgnoreNativeHistograms causes the parser to completely ignore all
+	// parts of native histograms, but to keep the ability to convert
+	// classic histograms to NHCB. This has the implication that even a
+	// histogram that has some native parts but not a single classic bucket
+	// will be parsed as a classic histogram (with only the +Inf bucket and
+	// count and sum). Setting this also allows converting a classic
+	// histogram that already has a native representation to an NHCB. This
+	// option has no effect on parsers for formats that do not support
+	// native histograms.
+	IgnoreNativeHistograms bool
+
 	// ConvertClassicHistogramsToNHCB enables conversion of classic histograms
 	// to native histogram custom buckets (NHCB) format.
 	ConvertClassicHistogramsToNHCB bool
 
-	// KeepClassicOnClassicAndNativeHistograms causes parser to output classic histogram
-	// that is also present as a native histogram. (Proto parsing only).
+	// KeepClassicOnClassicAndNativeHistograms (always_scrape_classic_histograms in scrape
+	// config) causes the parser to also output classic histogram series when a histogram
+	// is present as both a native and classic histogram (in Protobuf or OpenMetrics 2.0),
+	// or when converting a classic histogram to NHCB via ConvertClassicHistogramsToNHCB.
 	KeepClassicOnClassicAndNativeHistograms bool
 
-	// OpenMetricsSkipCTSeries determines whether to skip `_created` timestamp series
+	// OpenMetricsSkipSTSeries determines whether to skip `_created` timestamp series
 	// during (OpenMetrics parsing only).
-	OpenMetricsSkipCTSeries bool
+	OpenMetricsSkipSTSeries bool
+
+	// EnableOpenMetrics2 enables the OpenMetrics 2.0 parser. When
+	// it is false, a Content-Type OpenMetrics 2.0 is treated as
+	// unsupported, so the fallback or failing if not set.
+	EnableOpenMetrics2 bool
 
 	// FallbackContentType specifies the fallback content type to use when the provided
 	// Content-Type header cannot be parsed or is not supported.
@@ -157,18 +199,28 @@ func New(b []byte, contentType string, st *labels.SymbolTable, opts ParserOption
 		st = labels.NewSymbolTable()
 	}
 
-	mediaType, err := extractMediaType(contentType, opts.FallbackContentType)
+	mediaType, version, err := extractMediaType(contentType, opts.FallbackContentType, opts.EnableOpenMetrics2)
 	// err may be nil or something we want to warn about.
 
 	var baseParser Parser
 	switch mediaType {
 	case "application/openmetrics-text":
+		if isOpenMetrics2Version(version) {
+			return NewOpenMetrics2Parser(b, st, opts), err
+		}
 		baseParser = NewOpenMetricsParser(b, st, func(o *openMetricsParserOptions) {
-			o.skipCTSeries = opts.OpenMetricsSkipCTSeries
+			o.skipSTSeries = opts.OpenMetricsSkipSTSeries
 			o.enableTypeAndUnitLabels = opts.EnableTypeAndUnitLabels
 		})
 	case "application/vnd.google.protobuf":
-		return NewProtobufParser(b, opts.KeepClassicOnClassicAndNativeHistograms, opts.ConvertClassicHistogramsToNHCB, opts.EnableTypeAndUnitLabels, st), err
+		return NewProtobufParser(
+			b,
+			opts.IgnoreNativeHistograms,
+			opts.KeepClassicOnClassicAndNativeHistograms,
+			opts.ConvertClassicHistogramsToNHCB,
+			opts.EnableTypeAndUnitLabels,
+			st,
+		), err
 	case "text/plain":
 		baseParser = NewPromParser(b, st, opts.EnableTypeAndUnitLabels)
 	default:
@@ -176,7 +228,10 @@ func New(b []byte, contentType string, st *labels.SymbolTable, opts ParserOption
 	}
 
 	if baseParser != nil && opts.ConvertClassicHistogramsToNHCB {
-		baseParser = NewNHCBParser(baseParser, st, opts.KeepClassicOnClassicAndNativeHistograms)
+		// OpenMetricsSkipSTSeries is set to true when the scrape loop
+		// wants start timestamps. NHCBParser uses it to decide if
+		// StartTimestamp calls are necessary.
+		baseParser = NewNHCBParser(baseParser, st, opts.KeepClassicOnClassicAndNativeHistograms, opts.OpenMetricsSkipSTSeries)
 	}
 
 	return baseParser, err

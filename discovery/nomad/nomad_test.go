@@ -1,4 +1,4 @@
-// Copyright 2022 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -127,6 +127,7 @@ func (m *SDMock) HandleServiceHashiCupsGet() {
 }
 
 func TestConfiguredService(t *testing.T) {
+	t.Parallel()
 	testCases := []struct {
 		name        string
 		server      string
@@ -140,6 +141,7 @@ func TestConfiguredService(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			conf := &SDConfig{
 				Server: tc.server,
 			}
@@ -150,7 +152,11 @@ func TestConfiguredService(t *testing.T) {
 			require.NoError(t, metrics.Register())
 			defer metrics.Unregister()
 
-			_, err := NewDiscovery(conf, nil, metrics)
+			_, err := NewDiscovery(conf, discovery.DiscovererOptions{
+				Logger:  nil,
+				Metrics: metrics,
+				SetName: "nomad",
+			})
 			if tc.acceptedURL {
 				require.NoError(t, err)
 			} else {
@@ -161,6 +167,7 @@ func TestConfiguredService(t *testing.T) {
 }
 
 func TestNomadSDRefresh(t *testing.T) {
+	t.Parallel()
 	sdmock := &NomadSDTestSuite{}
 	sdmock.SetupTest(t)
 	t.Cleanup(sdmock.TearDownSuite)
@@ -178,7 +185,11 @@ func TestNomadSDRefresh(t *testing.T) {
 	defer metrics.Unregister()
 	defer refreshMetrics.Unregister()
 
-	d, err := NewDiscovery(&cfg, promslog.NewNopLogger(), metrics)
+	d, err := NewDiscovery(&cfg, discovery.DiscovererOptions{
+		Logger:  promslog.NewNopLogger(),
+		Metrics: metrics,
+		SetName: "nomad",
+	})
 	require.NoError(t, err)
 
 	tgs, err := d.refresh(context.Background())

@@ -1,4 +1,4 @@
-// Copyright 2015 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -36,13 +36,15 @@ func newDiscovererMetrics(reg prometheus.Registerer, _ discovery.RefreshMetricsI
 				Namespace: namespace,
 				Name:      "sd_kuma_fetch_failures_total",
 				Help:      "The number of Kuma MADS fetch call failures.",
-			}),
+			},
+		),
 		fetchSkipUpdateCount: prometheus.NewCounter(
 			prometheus.CounterOpts{
 				Namespace: namespace,
 				Name:      "sd_kuma_fetch_skipped_updates_total",
 				Help:      "The number of Kuma MADS fetch calls that result in no updates to the targets.",
-			}),
+			},
+		),
 		fetchDuration: prometheus.NewSummary(
 			prometheus.SummaryOpts{
 				Namespace:  namespace,

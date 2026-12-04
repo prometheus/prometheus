@@ -1,4 +1,4 @@
-// Copyright 2013 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -64,7 +64,7 @@ func (r *ewmaRate) tick() {
 	}
 }
 
-// inc counts one event.
+// incr adds the given number of events.
 func (r *ewmaRate) incr(incr int64) {
 	r.newEvents.Add(incr)
 }

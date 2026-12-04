@@ -1,4 +1,4 @@
-// Copyright 2019 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -207,6 +207,33 @@ func TestDNS(t *testing.T) {
 				},
 			},
 		},
+		// .local names (mDNS) are sent as regular unicast queries, which return
+		// NXDOMAIN because no standard DNS server knows about them.
+		{
+			name: "A record query for .local name (NXDOMAIN)",
+			config: SDConfig{
+				Names:           []string{"myprinter.local."},
+				RefreshInterval: model.Duration(time.Minute),
+				Port:            80,
+				Type:            "A",
+			},
+			lookup: func(name string, qtype uint16, _ *slog.Logger) (*dns.Msg, error) {
+				m := &dns.Msg{}
+				m.SetRcode(&dns.Msg{
+					Question: []dns.Question{{
+						Name:   name,
+						Qtype:  qtype,
+						Qclass: dns.ClassINET,
+					}},
+				}, dns.RcodeNameError)
+				return m, nil
+			},
+			expected: []*targetgroup.Group{
+				{
+					Source: "myprinter.local.",
+				},
+			},
+		},
 		{
 			name: "MX record query",
 			config: SDConfig{
@@ -259,7 +286,11 @@ func TestDNS(t *testing.T) {
 			metrics := tc.config.NewDiscovererMetrics(reg, refreshMetrics)
 			require.NoError(t, metrics.Register())
 
-			sd, err := NewDiscovery(tc.config, nil, metrics)
+			sd, err := NewDiscovery(tc.config, discovery.DiscovererOptions{
+				Logger:  nil,
+				Metrics: metrics,
+				SetName: "dns",
+			})
 			require.NoError(t, err)
 			sd.lookupFn = tc.lookup
 

@@ -1,4 +1,4 @@
-// Copyright 2024 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -19,6 +19,7 @@ package prometheusremotewrite
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -32,6 +33,9 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
+	"github.com/prometheus/prometheus/model/value"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/util/teststorage"
 )
 
 type expectedBucketLayout struct {
@@ -360,6 +364,94 @@ func TestConvertBucketsLayout(t *testing.T) {
 			},
 		},
 		{
+			name: "empty bucket before merged buckets",
+			buckets: func() pmetric.ExponentialHistogramDataPointBuckets {
+				b := pmetric.NewExponentialHistogramDataPointBuckets()
+				b.SetOffset(0)
+				b.BucketCounts().FromRaw([]uint64{0, 0, 5, 3})
+				return b
+			},
+			wantLayout: map[int32]expectedBucketLayout{
+				0: {
+					wantSpans: []histogram.Span{
+						{
+							Offset: 1,
+							Length: 4,
+						},
+					},
+					wantDeltas: []int64{0, 0, 5, -2},
+				},
+				1: {
+					wantSpans: []histogram.Span{
+						{
+							Offset: 1,
+							Length: 2,
+						},
+					},
+					// Downscale:
+					// 0+0, 5+3 = 0, 8
+					wantDeltas: []int64{0, 8},
+				},
+				2: {
+					wantSpans: []histogram.Span{
+						{
+							Offset: 1,
+							Length: 1,
+						},
+					},
+					// Downscale:
+					// 0+0+5+3 = 8
+					wantDeltas: []int64{8},
+				},
+			},
+		},
+		{
+			name: "empty bucket between merged buckets",
+			buckets: func() pmetric.ExponentialHistogramDataPointBuckets {
+				b := pmetric.NewExponentialHistogramDataPointBuckets()
+				b.SetOffset(0)
+				b.BucketCounts().FromRaw([]uint64{1, 0, 0, 0, 5, 3})
+				return b
+			},
+			wantLayout: map[int32]expectedBucketLayout{
+				0: {
+					wantSpans: []histogram.Span{
+						{
+							Offset: 1,
+							Length: 1,
+						},
+						{
+							Offset: 3,
+							Length: 2,
+						},
+					},
+					wantDeltas: []int64{1, 4, -2},
+				},
+				1: {
+					wantSpans: []histogram.Span{
+						{
+							Offset: 1,
+							Length: 3,
+						},
+					},
+					// Downscale:
+					// 1+0, 0+0, 5+3 = 1, 0, 8
+					wantDeltas: []int64{1, -1, 8},
+				},
+				2: {
+					wantSpans: []histogram.Span{
+						{
+							Offset: 1,
+							Length: 2,
+						},
+					},
+					// Downscale:
+					// 1+0+0+0, 5+3+0+0 = 1, 8
+					wantDeltas: []int64{1, 7},
+				},
+			},
+		},
+		{
 			name:    "zero buckets",
 			buckets: pmetric.NewExponentialHistogramDataPointBuckets,
 			wantLayout: map[int32]expectedBucketLayout{
@@ -382,8 +474,8 @@ func TestConvertBucketsLayout(t *testing.T) {
 		for scaleDown, wantLayout := range tt.wantLayout {
 			t.Run(fmt.Sprintf("%s-scaleby-%d", tt.name, scaleDown), func(t *testing.T) {
 				gotSpans, gotDeltas := convertBucketsLayout(tt.buckets().BucketCounts().AsRaw(), tt.buckets().Offset(), scaleDown, true)
-				requireEqual(t, wantLayout.wantSpans, gotSpans)
-				requireEqual(t, wantLayout.wantDeltas, gotDeltas)
+				require.Equal(t, wantLayout.wantSpans, gotSpans)
+				require.Equal(t, wantLayout.wantDeltas, gotDeltas)
 			})
 		}
 	}
@@ -410,7 +502,7 @@ func BenchmarkConvertBucketLayout(b *testing.B) {
 			}
 		}
 		b.Run(fmt.Sprintf("gap %d", scenario.gap), func(b *testing.B) {
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				convertBucketsLayout(buckets.BucketCounts().AsRaw(), buckets.Offset(), 0, true)
 			}
 		})
@@ -448,12 +540,73 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 					Count:           4,
 					Sum:             10.1,
 					Schema:          1,
-					ZeroThreshold:   defaultZeroThreshold,
+					ZeroThreshold:   0,
 					ZeroCount:       1,
 					NegativeSpans:   []histogram.Span{{Offset: 2, Length: 2}},
 					NegativeBuckets: []int64{1, 0},
 					PositiveSpans:   []histogram.Span{{Offset: 2, Length: 2}},
 					PositiveBuckets: []int64{1, 0},
+				}
+			},
+		},
+		{
+			name: "convert exp. to native histogram with buckets below 1e-128 and unset zero_threshold",
+			exponentialHist: func() pmetric.ExponentialHistogramDataPoint {
+				pt := pmetric.NewExponentialHistogramDataPoint()
+				pt.SetStartTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetCount(2)
+				pt.SetSum(0)
+				pt.SetScale(0)
+
+				// Bucket (2^-430, 2^-429] is entirely below 1e-128.
+				pt.Positive().BucketCounts().FromRaw([]uint64{1})
+				pt.Positive().SetOffset(-430)
+
+				pt.Negative().BucketCounts().FromRaw([]uint64{1})
+				pt.Negative().SetOffset(-430)
+
+				return pt
+			},
+			wantNativeHist: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count:           2,
+					Sum:             0,
+					Schema:          0,
+					ZeroThreshold:   0,
+					ZeroCount:       0,
+					NegativeSpans:   []histogram.Span{{Offset: -429, Length: 1}},
+					NegativeBuckets: []int64{1},
+					PositiveSpans:   []histogram.Span{{Offset: -429, Length: 1}},
+					PositiveBuckets: []int64{1},
+				}
+			},
+		},
+		{
+			name: "convert exp. to native histogram with zero_threshold set",
+			exponentialHist: func() pmetric.ExponentialHistogramDataPoint {
+				pt := pmetric.NewExponentialHistogramDataPoint()
+				pt.SetStartTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetCount(2)
+				pt.SetSum(3)
+				pt.SetScale(0)
+				pt.SetZeroThreshold(0.5)
+
+				pt.Positive().BucketCounts().FromRaw([]uint64{2})
+				pt.Positive().SetOffset(0)
+
+				return pt
+			},
+			wantNativeHist: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count:           2,
+					Sum:             3,
+					Schema:          0,
+					ZeroThreshold:   0.5,
+					ZeroCount:       0,
+					PositiveSpans:   []histogram.Span{{Offset: 1, Length: 1}},
+					PositiveBuckets: []int64{2},
 				}
 			},
 		},
@@ -476,16 +629,23 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 
 				return pt
 			},
+			wantErrMessage: "cannot convert exponential to native histogram: sum is not set",
+		},
+		{
+			name: "convert exp. to native histogram with no sum and NoRecordedValue",
+			exponentialHist: func() pmetric.ExponentialHistogramDataPoint {
+				pt := pmetric.NewExponentialHistogramDataPoint()
+				pt.SetStartTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetScale(1)
+				pt.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				return pt
+			},
 			wantNativeHist: func() *histogram.Histogram {
 				return &histogram.Histogram{
-					Count:           4,
-					Schema:          1,
-					ZeroThreshold:   defaultZeroThreshold,
-					ZeroCount:       1,
-					NegativeSpans:   []histogram.Span{{Offset: 2, Length: 2}},
-					NegativeBuckets: []int64{1, 0},
-					PositiveSpans:   []histogram.Span{{Offset: 2, Length: 2}},
-					PositiveBuckets: []int64{1, 0},
+					Count:  value.StaleNaN,
+					Sum:    math.Float64frombits(value.StaleNaN),
+					Schema: 1,
 				}
 			},
 		},
@@ -521,7 +681,7 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 					Count:           6,
 					Sum:             10.1,
 					Schema:          8,
-					ZeroThreshold:   defaultZeroThreshold,
+					ZeroThreshold:   0,
 					ZeroCount:       1,
 					PositiveSpans:   []histogram.Span{{Offset: 2, Length: 3}},
 					PositiveBuckets: []int64{1, 0, 0}, // 1, 1, 1
@@ -552,7 +712,7 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 					Count:           6,
 					Sum:             10.1,
 					Schema:          8,
-					ZeroThreshold:   defaultZeroThreshold,
+					ZeroThreshold:   0,
 					ZeroCount:       1,
 					PositiveSpans:   []histogram.Span{{Offset: 1, Length: 2}},
 					PositiveBuckets: []int64{1, 1}, // 0+1, 1+1 = 1, 2
@@ -561,20 +721,64 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "downsample with empty buckets before merged buckets",
+			exponentialHist: func() pmetric.ExponentialHistogramDataPoint {
+				pt := pmetric.NewExponentialHistogramDataPoint()
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetCount(17)
+				pt.SetSum(10.1)
+				pt.SetScale(9)
+				pt.SetZeroCount(1)
+
+				pt.Positive().BucketCounts().FromRaw([]uint64{0, 0, 5, 3})
+				pt.Positive().SetOffset(0)
+
+				pt.Negative().BucketCounts().FromRaw([]uint64{1, 0, 0, 0, 5, 3})
+				pt.Negative().SetOffset(0)
+				return pt
+			},
+			wantNativeHist: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count:           17,
+					Sum:             10.1,
+					Schema:          8,
+					ZeroThreshold:   0,
+					ZeroCount:       1,
+					PositiveSpans:   []histogram.Span{{Offset: 1, Length: 2}},
+					PositiveBuckets: []int64{0, 8}, // 0+0, 5+3 = 0, 8
+					NegativeSpans:   []histogram.Span{{Offset: 1, Length: 3}},
+					NegativeBuckets: []int64{1, -1, 8}, // 1+0, 0+0, 5+3 = 1, 0, 8
+				}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			validateExponentialHistogramCount(t, tt.exponentialHist()) // Sanity check.
-			got, annots, err := exponentialToNativeHistogram(tt.exponentialHist(), pmetric.AggregationTemporalityCumulative)
+			pt := tt.exponentialHist()
+			if !pt.Flags().NoRecordedValue() {
+				validateExponentialHistogramCount(t, pt) // Sanity check.
+			}
+			got, annots, err := exponentialToNativeHistogram(pt, pmetric.AggregationTemporalityCumulative)
 			if tt.wantErrMessage != "" {
 				require.ErrorContains(t, err, tt.wantErrMessage)
+				require.Nil(t, got)
+				require.Empty(t, annots)
 				return
 			}
 
 			require.NoError(t, err)
 			require.Empty(t, annots)
-			require.Equal(t, tt.wantNativeHist(), got)
+			want := tt.wantNativeHist()
+			if pt.Flags().NoRecordedValue() {
+				require.True(t, value.IsStaleNaN(got.Sum))
+				require.True(t, want.Equals(got))
+				require.Equal(t, want.CounterResetHint, got.CounterResetHint)
+				return
+			}
+			require.Equal(t, want, got)
 			validateNativeHistogramCount(t, got)
+			validateNoZeroBucketOverlap(t, got)
 		})
 	}
 }
@@ -616,6 +820,18 @@ func validateNativeHistogramCount(t *testing.T, h *histogram.Histogram) {
 	require.Equal(t, want, actualCount, "native histogram count mismatch")
 }
 
+// validateNoZeroBucketOverlap checks that no populated bucket overlaps the zero bucket.
+func validateNoZeroBucketOverlap(t *testing.T, h *histogram.Histogram) {
+	for it := h.PositiveBucketIterator(); it.Next(); {
+		b := it.At()
+		require.GreaterOrEqualf(t, b.Lower, h.ZeroThreshold, "positive bucket %s overlaps the zero bucket with threshold %g", b.String(), h.ZeroThreshold)
+	}
+	for it := h.NegativeBucketIterator(); it.Next(); {
+		b := it.At()
+		require.LessOrEqualf(t, b.Upper, -h.ZeroThreshold, "negative bucket %s overlaps the zero bucket with threshold %g", b.String(), h.ZeroThreshold)
+	}
+}
+
 func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 	scopeAttrs := pcommon.NewMap()
 	scopeAttrs.FromRaw(map[string]any{
@@ -629,11 +845,13 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 		attributes: scopeAttrs,
 	}
 	tests := []struct {
-		name         string
-		metric       func() pmetric.Metric
-		scope        scope
-		promoteScope bool
-		wantSeries   func() []combinedHistogram
+		name               string
+		metric             func() pmetric.Metric
+		scope              scope
+		promoteScope       bool
+		wantSeries         func() []sample
+		wantWarnings       []string
+		wantWarningCatCnts map[WarningCategory]int
 	}{
 		{
 			name: "histogram data points with same labels and without scope promotion",
@@ -644,6 +862,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 
 				pt := metric.ExponentialHistogram().DataPoints().AppendEmpty()
 				pt.SetCount(7)
+				pt.SetSum(0)
 				pt.SetScale(1)
 				pt.Positive().SetOffset(-1)
 				pt.Positive().BucketCounts().FromRaw([]uint64{4, 2})
@@ -652,6 +871,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 
 				pt = metric.ExponentialHistogram().DataPoints().AppendEmpty()
 				pt.SetCount(4)
+				pt.SetSum(0)
 				pt.SetScale(1)
 				pt.Positive().SetOffset(-1)
 				pt.Positive().BucketCounts().FromRaw([]uint64{4, 2, 1})
@@ -662,43 +882,96 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			wantSeries: func() []combinedHistogram {
+			wantSeries: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_hist",
 					"attr", "test_attr",
 				)
-				return []combinedHistogram{
+				return []sample{
 					{
-						metricFamilyName: "test_hist",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           7,
 							Schema:          1,
-							ZeroThreshold:   defaultZeroThreshold,
+							ZeroThreshold:   0,
 							ZeroCount:       0,
 							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
 							PositiveBuckets: []int64{4, -2},
 						},
-						es: []exemplar.Exemplar{{Value: 1}},
+						ES: []exemplar.Exemplar{{Value: 1}},
 					},
 					{
-						metricFamilyName: "test_hist",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           4,
 							Schema:          1,
-							ZeroThreshold:   defaultZeroThreshold,
+							ZeroThreshold:   0,
 							ZeroCount:       0,
 							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 3}},
 							PositiveBuckets: []int64{4, -2, -1},
 						},
-						es: []exemplar.Exemplar{{Value: 2}},
+						ES: []exemplar.Exemplar{{Value: 2}},
+					},
+				}
+			},
+		},
+		{
+			name: "histogram data point with exemplars out of timestamp order",
+			metric: func() pmetric.Metric {
+				metric := pmetric.NewMetric()
+				metric.SetName("test_hist")
+				metric.SetEmptyExponentialHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+				pt := metric.ExponentialHistogram().DataPoints().AppendEmpty()
+				pt.SetCount(7)
+				pt.SetSum(0)
+				pt.SetScale(1)
+				pt.Positive().SetOffset(-1)
+				pt.Positive().BucketCounts().FromRaw([]uint64{4, 2})
+				newer := pt.Exemplars().AppendEmpty()
+				newer.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(2000)))
+				newer.SetDoubleValue(1)
+				older := pt.Exemplars().AppendEmpty()
+				older.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(1000)))
+				older.SetDoubleValue(2)
+				pt.Attributes().PutStr("attr", "test_attr")
+
+				return metric
+			},
+			scope:        defaultScope,
+			promoteScope: false,
+			wantSeries: func() []sample {
+				lbls := labels.FromStrings(
+					model.MetricNameLabel, "test_hist",
+					"attr", "test_attr",
+				)
+				return []sample{
+					{
+						MF: "test_hist",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
+							Count:           7,
+							Schema:          1,
+							ZeroThreshold:   0,
+							ZeroCount:       0,
+							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+							PositiveBuckets: []int64{4, -2},
+						},
+						ES: []exemplar.Exemplar{
+							{Value: 2, Ts: 1000, HasTs: true},
+							{Value: 1, Ts: 2000, HasTs: true},
+						},
 					},
 				}
 			},
@@ -712,6 +985,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 
 				pt := metric.ExponentialHistogram().DataPoints().AppendEmpty()
 				pt.SetCount(7)
+				pt.SetSum(0)
 				pt.SetScale(1)
 				pt.Positive().SetOffset(-1)
 				pt.Positive().BucketCounts().FromRaw([]uint64{4, 2})
@@ -720,6 +994,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 
 				pt = metric.ExponentialHistogram().DataPoints().AppendEmpty()
 				pt.SetCount(4)
+				pt.SetSum(0)
 				pt.SetScale(1)
 				pt.Positive().SetOffset(-1)
 				pt.Positive().BucketCounts().FromRaw([]uint64{4, 2, 1})
@@ -730,7 +1005,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: true,
-			wantSeries: func() []combinedHistogram {
+			wantSeries: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_hist",
 					"attr", "test_attr",
@@ -740,38 +1015,38 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 					"otel_scope_attr1", "value1",
 					"otel_scope_attr2", "value2",
 				)
-				return []combinedHistogram{
+				return []sample{
 					{
-						metricFamilyName: "test_hist",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           7,
 							Schema:          1,
-							ZeroThreshold:   defaultZeroThreshold,
+							ZeroThreshold:   0,
 							ZeroCount:       0,
 							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
 							PositiveBuckets: []int64{4, -2},
 						},
-						es: []exemplar.Exemplar{{Value: 1}},
+						ES: []exemplar.Exemplar{{Value: 1}},
 					},
 					{
-						metricFamilyName: "test_hist",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           4,
 							Schema:          1,
-							ZeroThreshold:   defaultZeroThreshold,
+							ZeroThreshold:   0,
 							ZeroCount:       0,
 							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 3}},
 							PositiveBuckets: []int64{4, -2, -1},
 						},
-						es: []exemplar.Exemplar{{Value: 2}},
+						ES: []exemplar.Exemplar{{Value: 2}},
 					},
 				}
 			},
@@ -785,6 +1060,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 
 				pt := metric.ExponentialHistogram().DataPoints().AppendEmpty()
 				pt.SetCount(7)
+				pt.SetSum(0)
 				pt.SetScale(1)
 				pt.Positive().SetOffset(-1)
 				pt.Positive().BucketCounts().FromRaw([]uint64{4, 2})
@@ -793,6 +1069,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 
 				pt = metric.ExponentialHistogram().DataPoints().AppendEmpty()
 				pt.SetCount(4)
+				pt.SetSum(0)
 				pt.SetScale(1)
 				pt.Negative().SetOffset(-1)
 				pt.Negative().BucketCounts().FromRaw([]uint64{4, 2, 1})
@@ -803,7 +1080,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			wantSeries: func() []combinedHistogram {
+			wantSeries: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_hist",
 					"attr", "test_attr",
@@ -813,40 +1090,108 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 					"attr", "test_attr_two",
 				)
 
-				return []combinedHistogram{
+				return []sample{
 					{
-						metricFamilyName: "test_hist",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           7,
 							Schema:          1,
-							ZeroThreshold:   defaultZeroThreshold,
+							ZeroThreshold:   0,
 							ZeroCount:       0,
 							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
 							PositiveBuckets: []int64{4, -2},
 						},
-						es: []exemplar.Exemplar{{Value: 1}},
+						ES: []exemplar.Exemplar{{Value: 1}},
 					},
 					{
-						metricFamilyName: "test_hist",
-						ls:               labelsAnother,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist",
+						L:  labelsAnother,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           4,
 							Schema:          1,
-							ZeroThreshold:   defaultZeroThreshold,
+							ZeroThreshold:   0,
 							ZeroCount:       0,
 							NegativeSpans:   []histogram.Span{{Offset: 0, Length: 3}},
 							NegativeBuckets: []int64{4, -2, -1},
 						},
-						es: []exemplar.Exemplar{{Value: 2}},
+						ES: []exemplar.Exemplar{{Value: 2}},
 					},
 				}
+			},
+		},
+		{
+			name: "drops data point without sum while keeping valid and stale points",
+			metric: func() pmetric.Metric {
+				metric := pmetric.NewMetric()
+				metric.SetName("test_hist")
+				metric.SetEmptyExponentialHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+				dropped := metric.ExponentialHistogram().DataPoints().AppendEmpty()
+				dropped.SetCount(6)
+				dropped.SetScale(1)
+				dropped.Positive().SetOffset(-1)
+				dropped.Positive().BucketCounts().FromRaw([]uint64{4, 2})
+				dropped.Attributes().PutStr("attr", "missing_sum")
+
+				valid := metric.ExponentialHistogram().DataPoints().AppendEmpty()
+				valid.SetCount(4)
+				valid.SetSum(3.5)
+				valid.SetScale(1)
+				valid.Positive().SetOffset(-1)
+				valid.Positive().BucketCounts().FromRaw([]uint64{4})
+				valid.Attributes().PutStr("attr", "with_sum")
+
+				stale := metric.ExponentialHistogram().DataPoints().AppendEmpty()
+				stale.SetScale(1)
+				stale.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				stale.Attributes().PutStr("attr", "stale_no_sum")
+
+				return metric
+			},
+			scope:        defaultScope,
+			promoteScope: false,
+			wantSeries: func() []sample {
+				return []sample{
+					{
+						MF: "test_hist",
+						L:  labels.FromStrings(model.MetricNameLabel, "test_hist", "attr", "with_sum"),
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
+							Count:           4,
+							Sum:             3.5,
+							Schema:          1,
+							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+							PositiveBuckets: []int64{4},
+						},
+					},
+					{
+						MF: "test_hist",
+						L:  labels.FromStrings(model.MetricNameLabel, "test_hist", "attr", "stale_no_sum"),
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
+							Count:  value.StaleNaN,
+							Sum:    math.Float64frombits(value.StaleNaN),
+							Schema: 1,
+						},
+					},
+				}
+			},
+			wantWarnings: []string{
+				`exponential histogram data point for metric "test_hist" has no sum set and is dropped`,
+			},
+			wantWarningCatCnts: map[WarningCategory]int{
+				WarningCategoryHistogramMissingSum: 1,
 			},
 		},
 	}
@@ -854,32 +1199,39 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			metric := tt.metric()
 
-			mockAppender := &mockCombinedAppender{}
-			converter := NewPrometheusConverter(mockAppender)
+			appTest := teststorage.NewAppendable()
+			app := appTest.AppenderV2(t.Context())
+			converter := NewPrometheusConverter(app)
 			namer := otlptranslator.MetricNamer{
 				WithMetricSuffixes: true,
 			}
 			name, err := namer.Build(TranslatorMetricFromOtelMetric(metric))
 			require.NoError(t, err)
+			settings := Settings{
+				PromoteScopeMetadata: tt.promoteScope,
+			}
+			resource := pcommon.NewResource()
+
+			// Initialize resource and scope context as FromMetrics would.
+			require.NoError(t, converter.setResourceContext(resource, settings))
+			require.NoError(t, converter.setScopeContext(tt.scope, settings))
+
 			annots, err := converter.addExponentialHistogramDataPoints(
 				context.Background(),
 				metric.ExponentialHistogram().DataPoints(),
-				pcommon.NewResource(),
-				Settings{
-					PromoteScopeMetadata: tt.promoteScope,
-				},
+				settings,
 				pmetric.AggregationTemporalityCumulative,
-				tt.scope,
-				Metadata{
+				storage.AOptions{
 					MetricFamilyName: name,
 				},
 			)
 			require.NoError(t, err)
-			require.Empty(t, annots)
+			ws, _ := annots.AsStrings("", 0, 0)
+			require.ElementsMatch(t, tt.wantWarnings, ws)
+			require.Equal(t, tt.wantWarningCatCnts, CountWarningsByCategory(annots))
 
-			require.NoError(t, mockAppender.Commit())
-
-			requireEqual(t, tt.wantSeries(), mockAppender.histograms)
+			require.NoError(t, app.Commit())
+			teststorage.RequireEqual(t, tt.wantSeries(), appTest.ResultSamples())
 		})
 	}
 }
@@ -1010,7 +1362,7 @@ func BenchmarkConvertHistogramBucketsToNHCBLayout(b *testing.B) {
 			}
 		}
 		b.Run(fmt.Sprintf("gap %d", scenario.gap), func(b *testing.B) {
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				offset := getBucketOffset(buckets)
 				convertBucketsLayout(buckets, int32(offset), 0, false)
 			}
@@ -1050,6 +1402,30 @@ func TestHistogramToCustomBucketsHistogram(t *testing.T) {
 			},
 		},
 		{
+			name: "convert hist to custom buckets hist with zero sum",
+			hist: func() pmetric.HistogramDataPoint {
+				pt := pmetric.NewHistogramDataPoint()
+				pt.SetStartTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetCount(4)
+				pt.SetSum(0)
+
+				pt.BucketCounts().FromRaw([]uint64{2, 2, 0})
+				pt.ExplicitBounds().FromRaw([]float64{0, 1})
+				return pt
+			},
+			wantNativeHist: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count:           4,
+					Sum:             0,
+					Schema:          -53,
+					PositiveSpans:   []histogram.Span{{Offset: 0, Length: 3}},
+					PositiveBuckets: []int64{2, 0, -2},
+					CustomValues:    []float64{0, 1},
+				}
+			},
+		},
+		{
 			name: "convert hist to custom buckets hist with no sum",
 			hist: func() pmetric.HistogramDataPoint {
 				pt := pmetric.NewHistogramDataPoint()
@@ -1061,29 +1437,52 @@ func TestHistogramToCustomBucketsHistogram(t *testing.T) {
 				pt.ExplicitBounds().FromRaw([]float64{0, 1})
 				return pt
 			},
+			wantErrMessage: "cannot convert explicit histogram to native histogram with custom buckets: sum is not set",
+		},
+		{
+			name: "convert hist to custom buckets hist with no sum and NoRecordedValue",
+			hist: func() pmetric.HistogramDataPoint {
+				pt := pmetric.NewHistogramDataPoint()
+				pt.SetStartTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				pt.ExplicitBounds().FromRaw([]float64{0, 1})
+				return pt
+			},
 			wantNativeHist: func() *histogram.Histogram {
 				return &histogram.Histogram{
-					Count:           4,
-					Schema:          -53,
-					PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
-					PositiveBuckets: []int64{2, 0},
-					CustomValues:    []float64{0, 1},
+					Count:        value.StaleNaN,
+					Sum:          math.Float64frombits(value.StaleNaN),
+					Schema:       -53,
+					CustomValues: []float64{0, 1},
 				}
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			validateHistogramCount(t, tt.hist())
-			got, annots, err := explicitHistogramToCustomBucketsHistogram(tt.hist(), pmetric.AggregationTemporalityCumulative)
+			pt := tt.hist()
+			if !pt.Flags().NoRecordedValue() {
+				validateHistogramCount(t, pt)
+			}
+			got, annots, err := explicitHistogramToCustomBucketsHistogram(pt, pmetric.AggregationTemporalityCumulative)
 			if tt.wantErrMessage != "" {
 				require.ErrorContains(t, err, tt.wantErrMessage)
+				require.Nil(t, got)
+				require.Empty(t, annots)
 				return
 			}
 
 			require.NoError(t, err)
 			require.Empty(t, annots)
-			require.Equal(t, tt.wantNativeHist(), got)
+			want := tt.wantNativeHist()
+			if pt.Flags().NoRecordedValue() {
+				require.True(t, value.IsStaleNaN(got.Sum))
+				require.True(t, want.Equals(got))
+				require.Equal(t, want.CounterResetHint, got.CounterResetHint)
+				return
+			}
+			require.Equal(t, want, got)
 			validateNativeHistogramCount(t, got)
 		})
 	}
@@ -1102,11 +1501,13 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 		attributes: scopeAttrs,
 	}
 	tests := []struct {
-		name         string
-		metric       func() pmetric.Metric
-		scope        scope
-		promoteScope bool
-		wantSeries   func() []combinedHistogram
+		name               string
+		metric             func() pmetric.Metric
+		scope              scope
+		promoteScope       bool
+		wantSeries         func() []sample
+		wantWarnings       []string
+		wantWarningCatCnts map[WarningCategory]int
 	}{
 		{
 			name: "histogram data points with same labels and without scope promotion",
@@ -1135,19 +1536,19 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			wantSeries: func() []combinedHistogram {
+			wantSeries: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_hist_to_nhcb",
 					"attr", "test_attr",
 				)
-				return []combinedHistogram{
+				return []sample{
 					{
-						metricFamilyName: "test_hist_to_nhcb",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist_to_nhcb",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           3,
 							Sum:             3,
 							Schema:          -53,
@@ -1155,15 +1556,15 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 							PositiveBuckets: []int64{2, -2, 1},
 							CustomValues:    []float64{5, 10},
 						},
-						es: []exemplar.Exemplar{{Value: 1}},
+						ES: []exemplar.Exemplar{{Value: 1}},
 					},
 					{
-						metricFamilyName: "test_hist_to_nhcb",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist_to_nhcb",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           11,
 							Sum:             5,
 							Schema:          -53,
@@ -1171,7 +1572,59 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 							PositiveBuckets: []int64{3, 5, -8},
 							CustomValues:    []float64{0, 1},
 						},
-						es: []exemplar.Exemplar{{Value: 2}},
+						ES: []exemplar.Exemplar{{Value: 2}},
+					},
+				}
+			},
+		},
+		{
+			name: "histogram data point with exemplars out of timestamp order",
+			metric: func() pmetric.Metric {
+				metric := pmetric.NewMetric()
+				metric.SetName("test_hist_to_nhcb")
+				metric.SetEmptyHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+				pt := metric.Histogram().DataPoints().AppendEmpty()
+				pt.SetCount(3)
+				pt.SetSum(3)
+				pt.BucketCounts().FromRaw([]uint64{2, 0, 1})
+				pt.ExplicitBounds().FromRaw([]float64{5, 10})
+				newer := pt.Exemplars().AppendEmpty()
+				newer.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(2000)))
+				newer.SetDoubleValue(1)
+				older := pt.Exemplars().AppendEmpty()
+				older.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(1000)))
+				older.SetDoubleValue(12)
+				pt.Attributes().PutStr("attr", "test_attr")
+
+				return metric
+			},
+			scope:        defaultScope,
+			promoteScope: false,
+			wantSeries: func() []sample {
+				lbls := labels.FromStrings(
+					model.MetricNameLabel, "test_hist_to_nhcb",
+					"attr", "test_attr",
+				)
+				return []sample{
+					{
+						MF: "test_hist_to_nhcb",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
+							Count:           3,
+							Sum:             3,
+							Schema:          -53,
+							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 3}},
+							PositiveBuckets: []int64{2, -2, 1},
+							CustomValues:    []float64{5, 10},
+						},
+						ES: []exemplar.Exemplar{
+							{Value: 12, Ts: 1000, HasTs: true},
+							{Value: 1, Ts: 2000, HasTs: true},
+						},
 					},
 				}
 			},
@@ -1203,7 +1656,7 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: true,
-			wantSeries: func() []combinedHistogram {
+			wantSeries: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_hist_to_nhcb",
 					"attr", "test_attr",
@@ -1213,14 +1666,14 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 					"otel_scope_attr1", "value1",
 					"otel_scope_attr2", "value2",
 				)
-				return []combinedHistogram{
+				return []sample{
 					{
-						metricFamilyName: "test_hist_to_nhcb",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist_to_nhcb",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           3,
 							Sum:             3,
 							Schema:          -53,
@@ -1228,15 +1681,15 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 							PositiveBuckets: []int64{2, -2, 1},
 							CustomValues:    []float64{5, 10},
 						},
-						es: []exemplar.Exemplar{{Value: 1}},
+						ES: []exemplar.Exemplar{{Value: 1}},
 					},
 					{
-						metricFamilyName: "test_hist_to_nhcb",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist_to_nhcb",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           11,
 							Sum:             5,
 							Schema:          -53,
@@ -1244,7 +1697,7 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 							PositiveBuckets: []int64{3, 5, -8},
 							CustomValues:    []float64{0, 1},
 						},
-						es: []exemplar.Exemplar{{Value: 2}},
+						ES: []exemplar.Exemplar{{Value: 2}},
 					},
 				}
 			},
@@ -1276,7 +1729,7 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 			},
 			scope:        defaultScope,
 			promoteScope: false,
-			wantSeries: func() []combinedHistogram {
+			wantSeries: func() []sample {
 				lbls := labels.FromStrings(
 					model.MetricNameLabel, "test_hist_to_nhcb",
 					"attr", "test_attr",
@@ -1286,14 +1739,14 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 					"attr", "test_attr_two",
 				)
 
-				return []combinedHistogram{
+				return []sample{
 					{
-						metricFamilyName: "test_hist_to_nhcb",
-						ls:               lbls,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist_to_nhcb",
+						L:  lbls,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           6,
 							Sum:             3,
 							Schema:          -53,
@@ -1301,15 +1754,15 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 							PositiveBuckets: []int64{4, -2},
 							CustomValues:    []float64{0, 1},
 						},
-						es: []exemplar.Exemplar{{Value: 1}},
+						ES: []exemplar.Exemplar{{Value: 1}},
 					},
 					{
-						metricFamilyName: "test_hist_to_nhcb",
-						ls:               labelsAnother,
-						meta:             metadata.Metadata{},
-						t:                0,
-						ct:               0,
-						h: &histogram.Histogram{
+						MF: "test_hist_to_nhcb",
+						L:  labelsAnother,
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
 							Count:           11,
 							Sum:             5,
 							Schema:          -53,
@@ -1317,9 +1770,77 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 							PositiveBuckets: []int64{3, 5},
 							CustomValues:    []float64{0, 1},
 						},
-						es: []exemplar.Exemplar{{Value: 2}},
+						ES: []exemplar.Exemplar{{Value: 2}},
 					},
 				}
+			},
+		},
+		{
+			name: "drops data point without sum while keeping valid and stale points",
+			metric: func() pmetric.Metric {
+				metric := pmetric.NewMetric()
+				metric.SetName("test_hist_to_nhcb")
+				metric.SetEmptyHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+				dropped := metric.Histogram().DataPoints().AppendEmpty()
+				dropped.SetCount(3)
+				dropped.BucketCounts().FromRaw([]uint64{2, 0, 1})
+				dropped.ExplicitBounds().FromRaw([]float64{5, 10})
+				dropped.Attributes().PutStr("attr", "missing_sum")
+
+				valid := metric.Histogram().DataPoints().AppendEmpty()
+				valid.SetCount(6)
+				valid.SetSum(0)
+				valid.BucketCounts().FromRaw([]uint64{4, 2, 0})
+				valid.ExplicitBounds().FromRaw([]float64{0, 1})
+				valid.Attributes().PutStr("attr", "with_sum")
+
+				stale := metric.Histogram().DataPoints().AppendEmpty()
+				stale.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				stale.ExplicitBounds().FromRaw([]float64{0, 1})
+				stale.Attributes().PutStr("attr", "stale_no_sum")
+
+				return metric
+			},
+			scope:        defaultScope,
+			promoteScope: false,
+			wantSeries: func() []sample {
+				return []sample{
+					{
+						MF: "test_hist_to_nhcb",
+						L:  labels.FromStrings(model.MetricNameLabel, "test_hist_to_nhcb", "attr", "with_sum"),
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
+							Count:           6,
+							Sum:             0,
+							Schema:          -53,
+							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 3}},
+							PositiveBuckets: []int64{4, -2, -2},
+							CustomValues:    []float64{0, 1},
+						},
+					},
+					{
+						MF: "test_hist_to_nhcb",
+						L:  labels.FromStrings(model.MetricNameLabel, "test_hist_to_nhcb", "attr", "stale_no_sum"),
+						M:  metadata.Metadata{},
+						T:  0,
+						ST: 0,
+						H: &histogram.Histogram{
+							Count:        value.StaleNaN,
+							Sum:          math.Float64frombits(value.StaleNaN),
+							Schema:       -53,
+							CustomValues: []float64{0, 1},
+						},
+					},
+				}
+			},
+			wantWarnings: []string{
+				`histogram data point for metric "test_hist_to_nhcb" has no sum set and is dropped`,
+			},
+			wantWarningCatCnts: map[WarningCategory]int{
+				WarningCategoryHistogramMissingSum: 1,
 			},
 		},
 	}
@@ -1327,34 +1848,41 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			metric := tt.metric()
 
-			mockAppender := &mockCombinedAppender{}
-			converter := NewPrometheusConverter(mockAppender)
+			appTest := teststorage.NewAppendable()
+			app := appTest.AppenderV2(t.Context())
+			converter := NewPrometheusConverter(app)
 			namer := otlptranslator.MetricNamer{
 				WithMetricSuffixes: true,
 			}
 			name, err := namer.Build(TranslatorMetricFromOtelMetric(metric))
 			require.NoError(t, err)
+			settings := Settings{
+				ConvertHistogramsToNHCB: true,
+				PromoteScopeMetadata:    tt.promoteScope,
+			}
+			resource := pcommon.NewResource()
+
+			// Initialize resource and scope context as FromMetrics would.
+			require.NoError(t, converter.setResourceContext(resource, settings))
+			require.NoError(t, converter.setScopeContext(tt.scope, settings))
+
 			annots, err := converter.addCustomBucketsHistogramDataPoints(
 				context.Background(),
 				metric.Histogram().DataPoints(),
-				pcommon.NewResource(),
-				Settings{
-					ConvertHistogramsToNHCB: true,
-					PromoteScopeMetadata:    tt.promoteScope,
-				},
+				settings,
 				pmetric.AggregationTemporalityCumulative,
-				tt.scope,
-				Metadata{
+				storage.AOptions{
 					MetricFamilyName: name,
 				},
 			)
 
 			require.NoError(t, err)
-			require.Empty(t, annots)
+			ws, _ := annots.AsStrings("", 0, 0)
+			require.ElementsMatch(t, tt.wantWarnings, ws)
+			require.Equal(t, tt.wantWarningCatCnts, CountWarningsByCategory(annots))
 
-			require.NoError(t, mockAppender.Commit())
-
-			requireEqual(t, tt.wantSeries(), mockAppender.histograms)
+			require.NoError(t, app.Commit())
+			teststorage.RequireEqual(t, tt.wantSeries(), appTest.ResultSamples())
 		})
 	}
 }
