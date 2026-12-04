@@ -5661,7 +5661,7 @@ func TestOOOCompactedChunksNotReloadedAfterDeleteAndRestart(t *testing.T) {
 			uncompactedMinTS := wantUncompacted[0].T()
 			uncompactedMaxTS := wantUncompacted[len(wantUncompacted)-1].T()
 
-			require.NoError(t, db.Delete(t.Context(), 0, hour, labels.MustNewMatcher(labels.MatchEqual, "__name__", "m")))
+			require.NoError(t, db.Delete(t.Context(), 0, 2*hour-1, labels.MustNewMatcher(labels.MatchEqual, "__name__", "m")))
 
 			querySeries := func(d *DB, metric labels.Labels, mint, maxt int64) []chunks.Sample {
 				q, err := d.Querier(mint, maxt)
@@ -5670,7 +5670,7 @@ func TestOOOCompactedChunksNotReloadedAfterDeleteAndRestart(t *testing.T) {
 				return res[metric.String()]
 			}
 
-			require.Empty(t, querySeries(db, m, 0, hour), "deleted OOO samples must not be queryable before restart")
+			require.Empty(t, querySeries(db, m, 0, 2*hour-1), "deleted OOO samples must not be queryable before restart")
 			require.Equal(t, wantUncompacted, querySeries(db, m, uncompactedMinTS, uncompactedMaxTS), "uncompacted OOO samples must remain queryable")
 			require.Equal(t, wantKeep, querySeries(db, keep, 4*hour, 6*hour), "in-order keep samples must be queryable before restart")
 
@@ -5688,7 +5688,7 @@ func TestOOOCompactedChunksNotReloadedAfterDeleteAndRestart(t *testing.T) {
 			var roDeleted []int64
 			var roUncompacted []chunks.Sample
 			for _, s := range roSamples {
-				if s.T() <= hour {
+				if s.T() < 2*hour {
 					roDeleted = append(roDeleted, s.T())
 				} else if s.T() >= uncompactedMinTS && s.T() <= uncompactedMaxTS {
 					roUncompacted = append(roUncompacted, s)
@@ -5718,7 +5718,8 @@ func TestOOOCompactedChunksNotReloadedAfterDeleteAndRestart(t *testing.T) {
 			require.True(t, sawCompactedOOOBelowCutoff, "expected compacted OOO chunk to remain in chunks_head on disk")
 			require.True(t, sawUncompactedOOOAboveCutoff, "expected post-compaction mmapped OOO chunk above minOOOMmapRef")
 
-			require.Empty(t, querySeries(db2, m, 0, hour), "deleted OOO samples must stay deleted after restart")
+			require.Equal(t, uncompactedMinTS, db2.head.MinOOOTime(), "loadMmappedChunks must not reload compacted OOO chunks")
+			require.Empty(t, querySeries(db2, m, 0, 2*hour-1), "deleted OOO samples must stay deleted after restart")
 			require.Equal(t, wantUncompacted, querySeries(db2, m, uncompactedMinTS, uncompactedMaxTS), "uncompacted OOO samples must survive restart")
 			require.Equal(t, wantKeep, querySeries(db2, keep, 4*hour, 6*hour), "in-order chunks below minOOOMmapRef must stay intact after restart")
 
@@ -5728,7 +5729,7 @@ func TestOOOCompactedChunksNotReloadedAfterDeleteAndRestart(t *testing.T) {
 			db3, err := Open(dir, nil, nil, opts, nil)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, db3.Close()) }()
-			require.Empty(t, querySeries(db3, m, 0, hour), "deleted OOO samples must stay deleted even after CleanTombstones and second restart")
+			require.Empty(t, querySeries(db3, m, 0, 2*hour-1), "deleted OOO samples must stay deleted even after CleanTombstones and second restart")
 			require.Equal(t, wantUncompacted, querySeries(db3, m, uncompactedMinTS, uncompactedMaxTS), "uncompacted OOO samples must remain after CleanTombstones")
 			require.Equal(t, wantKeep, querySeries(db3, keep, 4*hour, 6*hour), "in-order keep samples must remain after CleanTombstones")
 		})

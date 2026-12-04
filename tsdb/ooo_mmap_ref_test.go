@@ -115,7 +115,7 @@ func TestHeadInitSkipsMinOOOMmapRefWhenWALDisabledWithoutSnapshot(t *testing.T) 
 	require.Zero(t, h.minOOOMmapRef.Load())
 
 	// truncateOOO must also skip persisting when WAL and snapshots are both disabled.
-	require.NoError(t, h.truncateOOO(0, staleRef))
+	require.NoError(t, h.truncateOOO(0, testOOOMmapRef(3, 512)))
 	got, ok, err := readMinOOOMmapRef(mmappedChunksDir(dir))
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -233,11 +233,15 @@ func TestLoadWBLMmapMarkerHandlesMinOOOMmapRef(t *testing.T) {
 	minRef := testOOOMmapRef(2, 100)
 	h.minOOOMmapRef.Store(uint64(minRef))
 
-	// Prepare two series with live oooHeadChunks so we can observe which one gets cleared.
-	sKeep, _, _ := h.getOrCreate(1, labels.FromStrings("__name__", "keep_ooo"), false)
-	sKeep.ooo = &memSeriesOOOFields{oooHeadChunk: &oooHeadChunk{minTime: 10, maxTime: 20}}
-	sWipe, _, _ := h.getOrCreate(2, labels.FromStrings("__name__", "wipe_ooo"), false)
-	sWipe.ooo = &memSeriesOOOFields{oooHeadChunk: &oooHeadChunk{minTime: 10, maxTime: 20}}
+	// Prepare three known series with live oooHeadChunks covering <, ==, and > minOOOMmapRef;
+	// all known-series markers must still clear oooHeadChunk so uncompacted samples already
+	// mmapped before a crash/compaction are not re-mmapped past minOOOMmapRef on restart.
+	sBelow, _, _ := h.getOrCreate(1, labels.FromStrings("__name__", "below_ooo"), false)
+	sBelow.ooo = &memSeriesOOOFields{oooHeadChunk: &oooHeadChunk{minTime: 10, maxTime: 20}}
+	sEqual, _, _ := h.getOrCreate(2, labels.FromStrings("__name__", "equal_ooo"), false)
+	sEqual.ooo = &memSeriesOOOFields{oooHeadChunk: &oooHeadChunk{minTime: 10, maxTime: 20}}
+	sAbove, _, _ := h.getOrCreate(3, labels.FromStrings("__name__", "above_ooo"), false)
+	sAbove.ooo = &memSeriesOOOFields{oooHeadChunk: &oooHeadChunk{minTime: 10, maxTime: 20}}
 
 	wblDir := filepath.Join(h.opts.ChunkDirRoot, "wbl")
 	wl, err := wlog.NewSize(nil, nil, wblDir, 32768, compression.None)
@@ -247,12 +251,15 @@ func TestLoadWBLMmapMarkerHandlesMinOOOMmapRef(t *testing.T) {
 	buf := enc.MmapMarkers([]record.RefMmapMarker{
 		// Initial marker with MmapRef == 0 for an unknown series must still count.
 		{Ref: 999, MmapRef: 0},
-		// Already-compacted marker (<= minOOOMmapRef) for unknown series must not count.
+		// Already-compacted markers (< and == minOOOMmapRef) for unknown series must not count.
 		{Ref: 998, MmapRef: testOOOMmapRef(1, 50)},
-		// Stale/below-cutoff marker for known series must not wipe oooHeadChunk.
-		{Ref: sKeep.ref, MmapRef: testOOOMmapRef(1, 50)},
-		// Marker above minOOOMmapRef for known series must be processed and wipe oooHeadChunk.
-		{Ref: sWipe.ref, MmapRef: testOOOMmapRef(3, 50)},
+		{Ref: 997, MmapRef: minRef},
+		// Unknown series marker strictly above minOOOMmapRef must count.
+		{Ref: 996, MmapRef: testOOOMmapRef(3, 50)},
+		// Known series markers at <, ==, and > minOOOMmapRef must all clear oooHeadChunk.
+		{Ref: sBelow.ref, MmapRef: testOOOMmapRef(1, 50)},
+		{Ref: sEqual.ref, MmapRef: minRef},
+		{Ref: sAbove.ref, MmapRef: testOOOMmapRef(3, 50)},
 	}, nil)
 	require.NoError(t, wl.Log(buf))
 	require.NoError(t, wl.Close())
@@ -264,9 +271,10 @@ func TestLoadWBLMmapMarkerHandlesMinOOOMmapRef(t *testing.T) {
 	lastMmapRef := testOOOMmapRef(4, 0)
 	require.NoError(t, h.loadWBL(wlog.NewReader(sr), labels.NewSymbolTable(), map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{}, lastMmapRef))
 
-	require.NotNil(t, sKeep.ooo.oooHeadChunk, "marker <= minOOOMmapRef must not wipe oooHeadChunk")
-	require.Nil(t, sWipe.ooo.oooHeadChunk, "marker > minOOOMmapRef must wipe oooHeadChunk")
-	require.Equal(t, 1.0, prom_testutil.ToFloat64(h.metrics.wblReplayUnknownRefsTotal.WithLabelValues("mmap_markers")))
+	require.Nil(t, sBelow.ooo.oooHeadChunk, "known-series marker < minOOOMmapRef must still clear oooHeadChunk")
+	require.Nil(t, sEqual.ooo.oooHeadChunk, "known-series marker == minOOOMmapRef must still clear oooHeadChunk")
+	require.Nil(t, sAbove.ooo.oooHeadChunk, "known-series marker > minOOOMmapRef must clear oooHeadChunk")
+	require.Equal(t, 2.0, prom_testutil.ToFloat64(h.metrics.wblReplayUnknownRefsTotal.WithLabelValues("mmap_markers")))
 }
 
 func TestCompactOOOHeadPersistFailureLeavesLastGarbageCollectedMmapRefUnchanged(t *testing.T) {

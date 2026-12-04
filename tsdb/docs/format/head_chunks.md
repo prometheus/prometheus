@@ -44,7 +44,7 @@ Head chunks use the highest bit of the `encoding` field to indicate whether it i
 
 ## `min_ooo_mmap_ref`
 
-When out-of-order head compaction compacts m-mapped OOO chunks whose segment file cannot be truncated yet because it still holds uncompacted in-order chunks, the highest compacted `ChunkDiskMapperRef` is persisted to `chunks_head/min_ooo_mmap_ref` (17 bytes, big-endian) so restarts skip reloading already-compacted OOO chunks:
+On every out-of-order head compaction with a non-zero `minOOOMmapRef`, the highest compacted `ChunkDiskMapperRef` is persisted to `chunks_head/min_ooo_mmap_ref` (17 bytes, big-endian) so restarts skip reloading already-compacted OOO chunks. When `chunks_head/` has fewer or no chunk segments on disk at startup, `Head.Init` clamps the cutoff to the last remaining reference or deletes the file:
 
 ```
 ┌──────────────────────────────┬───────────────┬───────────────────────────────┬──────────────────────┐

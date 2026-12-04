@@ -996,6 +996,7 @@ func (h *Head) Init(minValidTime int64) error {
 				}
 				if persistErr != nil {
 					h.logger.Warn("Failed to update persisted min OOO mmap ref", "err", persistErr)
+					h.persistedMinOOOMmapRef.Store(0)
 				} else {
 					h.persistedMinOOOMmapRef.Store(uint64(lastMmapRef))
 				}
@@ -1929,14 +1930,6 @@ func (h *Head) truncateWAL(mint int64) error {
 	return nil
 }
 
-// truncateOOO
-//   - waits for any pending reads that potentially touch chunks less than or equal to newMinOOOMmapRef
-//   - truncates the OOO WBL files whose index is strictly less than lastWBLFile.
-//   - garbage collects all the m-map chunks from the memory that are less than or equal to newMinOOOMmapRef
-//     and then deletes the series that do not have any data anymore.
-//
-// The caller is responsible for ensuring that no further queriers will be created that reference chunks less
-// than or equal to newMinOOOMmapRef before calling truncateOOO.
 func (h *Head) persistMinOOOMmapRef(ref chunks.ChunkDiskMapperRef) error {
 	if h.opts.ChunkDirRoot == "" || (h.wal == nil && !h.opts.EnableMemorySnapshotOnShutdown) {
 		return nil
@@ -1951,6 +1944,14 @@ func (h *Head) persistMinOOOMmapRef(ref chunks.ChunkDiskMapperRef) error {
 	return nil
 }
 
+// truncateOOO
+//   - waits for any pending reads that potentially touch chunks less than or equal to newMinOOOMmapRef
+//   - truncates the OOO WBL files whose index is strictly less than lastWBLFile.
+//   - garbage collects all the m-map chunks from the memory that are less than or equal to newMinOOOMmapRef
+//     and then deletes the series that do not have any data anymore.
+//
+// The caller is responsible for ensuring that no further queriers will be created that reference chunks less
+// than or equal to newMinOOOMmapRef before calling truncateOOO.
 func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMapperRef) error {
 	curMinOOOMmapRef := chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())
 	if newMinOOOMmapRef.GreaterThan(curMinOOOMmapRef) {

@@ -1088,9 +1088,6 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 					// initialization.
 					continue
 				}
-				if rm.MmapRef != 0 && !rm.MmapRef.GreaterThan(minOOOMmapRef) {
-					continue
-				}
 
 				if r, ok := multiRef[rm.Ref]; ok {
 					pinnedSeries[rm.Ref] = struct{}{}
@@ -1099,8 +1096,10 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 
 				ms := h.series.getByID(rm.Ref)
 				if ms == nil {
-					mmapMarkerUnknownRefs.Inc()
-					missingSeries[rm.Ref] = struct{}{}
+					if rm.MmapRef == 0 || rm.MmapRef.GreaterThan(minOOOMmapRef) {
+						mmapMarkerUnknownRefs.Inc()
+						missingSeries[rm.Ref] = struct{}{}
+					}
 					continue
 				}
 				idx := uint64(ms.ref) % uint64(concurrency)
