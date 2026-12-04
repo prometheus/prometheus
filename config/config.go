@@ -1708,7 +1708,7 @@ type QueueConfig struct {
 
 	// EXPERIMENTAL: Optional list of label names used to assign series to shards
 	// instead of hashing by internal series reference ID. Series sharing the same
-	// values for these labels are grouped into round-robin buckets of up to
+	// values for these labels are grouped into buckets of up to
 	// max_samples_per_send series, improving batch locality and Remote Write 2.0
 	// symbol-table deduplication while striping large groups across shards. Series
 	// with only a subset of the specified labels are grouped by whichever

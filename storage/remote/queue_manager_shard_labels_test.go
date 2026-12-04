@@ -593,7 +593,65 @@ func TestQueueManagerShardByLabelsBoundedStriping(t *testing.T) {
 		for _, s := range series {
 			require.Equal(t, first[s.Ref], m.seriesShardKeys[s.Ref])
 		}
-		require.Equal(t, uint64(1), m.nextShardBucket)
+		require.Len(t, m.shardGroups, 1)
+		for _, g := range m.shardGroups {
+			require.Equal(t, 10, g.count)
+			require.Equal(t, 10, g.active)
+		}
+	})
+
+	t.Run("homogeneous targets slightly above bucket size avoid even-odd shard skew", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			numShards        = 16 // Even shard count, like default max_shards=50.
+			bucketSize       = 100
+			seriesPerTarget  = 105 // 1 full bucket + 5-series tail bucket per target.
+			numTargets       = 160
+			totalSeriesCount = numTargets * seriesPerTarget
+		)
+		cfg := testDefaultQueueConfig()
+		cfg.MinShards = numShards
+		cfg.MaxShards = numShards
+		cfg.MaxSamplesPerSend = bucketSize
+		cfg.ShardByLabels = model.LabelNames{"job", "instance"}
+
+		m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, NewNopWriteClient(), remoteapi.WriteV2MessageType, false, false, false)
+
+		// Log all series for each target contiguously, matching real scrapes.
+		var (
+			series []record.RefSeries
+			ref    chunks.HeadSeriesRef
+		)
+		for tgt := range numTargets {
+			inst := fmt.Sprintf("10.244.%d.%d:8080", tgt/256, tgt%256)
+			for s := range seriesPerTarget {
+				ref++
+				series = append(series, record.RefSeries{
+					Ref: ref,
+					Labels: labels.FromStrings(
+						"__name__", fmt.Sprintf("metric_%d", s),
+						"job", "app",
+						"instance", inst,
+					),
+				})
+			}
+		}
+		m.StoreSeries(series, 0)
+
+		var evenSeries, oddSeries int
+		for _, s := range series {
+			if (m.seriesShardKeys[s.Ref]%numShards)%2 == 0 {
+				evenSeries++
+			} else {
+				oddSeries++
+			}
+		}
+		require.Equal(t, totalSeriesCount, evenSeries+oddSeries)
+		// A global counter would assign every full bucket to even shards (>95% of all series);
+		// hash-seeded buckets keep even and odd shards roughly balanced.
+		require.Less(t, evenSeries, totalSeriesCount*60/100)
+		require.Less(t, oddSeries, totalSeriesCount*60/100)
 	})
 }
 

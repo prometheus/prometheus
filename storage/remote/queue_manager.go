@@ -491,12 +491,11 @@ type QueueManager struct {
 	shardByLabels   []string // Sorted, deduplicated label names for custom sharding; empty uses series ref.
 	shardBucketSize int      // Maximum series per label-group bucket before striping to a new bucket.
 
-	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, seriesShardKeys, shardGroups, nextShardBucket, shardHashBuf, droppedSeries, the NHCB fields and builder.
+	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, seriesShardKeys, shardGroups, shardHashBuf, droppedSeries, the NHCB fields and builder.
 	seriesLabels     map[chunks.HeadSeriesRef]labels.Labels
 	seriesMetadata   map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]
 	seriesShardKeys  map[chunks.HeadSeriesRef]uint64 // Nil when shardByLabels is empty.
 	shardGroups      map[uint64]shardGroup           // Nil when shardByLabels is empty; keyed by Labels.HashForLabels.
-	nextShardBucket  uint64                          // Monotonic round-robin bucket ID across label groups.
 	shardHashBuf     []byte                          // Scratch space for Labels.HashForLabels.
 	droppedSeries    map[chunks.HeadSeriesRef]struct{}
 	nhcbSeriesBounds map[chunks.HeadSeriesRef]*nhcbLayout // Layout of each converted NHCB series.
@@ -1520,21 +1519,23 @@ func (t *QueueManager) StoreSeries(series []record.RefSeries, index int) {
 	}
 }
 
-// shardGroup tracks bounded round-robin bucket assignment for one label-hash
-// group so groups larger than max_samples_per_send stripe across shards.
+// shardGroup tracks bounded bucket assignment for one label-hash group so
+// groups larger than max_samples_per_send stripe across shards.
 type shardGroup struct {
 	bucketID uint64
 	count    int // Series currently assigned to bucketID.
 	active   int // Live series across all buckets of this group, for SeriesReset cleanup.
 }
 
-// computeShardKey assigns a bounded round-robin bucket ID for the configured
-// shardByLabels on lbls. Once a group fills shardBucketSize series (matching
+// computeShardKey assigns a bounded bucket ID for the configured shardByLabels
+// on lbls. New groups start at the label hash so homogeneous targets slightly
+// above shardBucketSize do not align their full and tail buckets on even/odd
+// shards. Once a group fills shardBucketSize series (matching
 // max_samples_per_send, where RW2 per-batch symbol tables already saturate),
-// subsequent series roll over to a new consecutive bucket ID so large targets
-// spread evenly across shards without losing per-batch locality or per-series
-// ordering. Series lacking all configured labels fall back to ref so unmatched
-// series spread across shards instead of collapsing onto one shard.
+// subsequent series roll over to g.bucketID+1 so large targets spread evenly
+// across shards without losing per-batch locality or per-series ordering.
+// Series lacking all configured labels fall back to ref so unmatched series
+// spread across shards instead of collapsing onto one shard.
 // Caller must hold t.seriesMtx.
 func (t *QueueManager) computeShardKey(ref chunks.HeadSeriesRef, lbls labels.Labels) uint64 {
 	var h uint64
@@ -1543,9 +1544,10 @@ func (t *QueueManager) computeShardKey(ref chunks.HeadSeriesRef, lbls labels.Lab
 		return uint64(ref)
 	}
 	g, ok := t.shardGroups[h]
-	if !ok || g.count >= t.shardBucketSize {
-		g.bucketID = t.nextShardBucket
-		t.nextShardBucket++
+	if !ok {
+		g.bucketID = h
+	} else if g.count >= t.shardBucketSize {
+		g.bucketID++
 		g.count = 0
 	}
 	g.count++

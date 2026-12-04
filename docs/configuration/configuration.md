@@ -4319,7 +4319,7 @@ queue_config:
   # EXPERIMENTAL: Optional list of label names used to assign series to shards
   # instead of hashing by internal series reference ID. Evaluated after
   # external_labels and write_relabel_configs are applied. Series sharing the
-  # same values for these labels are grouped into round-robin buckets of up to
+  # same values for these labels are grouped into buckets of up to
   # max_samples_per_send series, which improves batch locality and Remote Write
   # 2.0 symbol-table deduplication while striping large targets or groups across
   # shards. Series with only a subset of the specified labels are grouped by
