@@ -120,9 +120,14 @@ type scrapePool struct {
 	// newLoop injection for testing purposes.
 	injectTestNewLoop func(scrapeLoopOptions) loop
 
-	metrics    *scrapeMetrics
-	buffers    *pool.Pool
-	offsetSeed uint64
+	metrics             *scrapeMetrics
+	buffers             *pool.Pool
+	offsetSeed          uint64
+	connRefreshInterval time.Duration
+	// connRefreshCancel stops the running connection refresh goroutine. Nil when none is running.
+	// connRefreshDone is closed when that goroutine exits. Both are guarded by mtx.
+	connRefreshCancel context.CancelFunc
+	connRefreshDone   chan struct{}
 }
 
 type labelLimits struct {
@@ -199,7 +204,56 @@ func newScrapePool(
 		offsetSeed:           offsetSeed,
 	}
 	sp.metrics.targetScrapePoolTargetLimit.WithLabelValues(sp.config.JobName).Set(float64(sp.config.TargetLimit))
+	sp.restartConnRefresh(time.Duration(cfg.ConnectionRefreshInterval))
 	return sp, nil
+}
+
+// restartConnRefresh stops the running connection refresh goroutine, if any, and starts
+// a new one when interval is positive. It is a no-op if the interval is unchanged.
+// The caller must hold sp.mtx, unless sp is not yet shared.
+func (sp *scrapePool) restartConnRefresh(interval time.Duration) {
+	if interval == sp.connRefreshInterval {
+		return
+	}
+	if sp.connRefreshCancel != nil {
+		sp.connRefreshCancel()
+		sp.connRefreshCancel, sp.connRefreshDone = nil, nil
+	}
+	sp.connRefreshInterval = interval
+	if interval <= 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(sp.ctx)
+	done := make(chan struct{})
+	sp.connRefreshCancel, sp.connRefreshDone = cancel, done
+	go sp.runConnRefresh(ctx, interval, done)
+}
+
+// runConnRefresh periodically closes idle HTTP connections so that the next
+// scrape re-dials and re-resolves DNS for all targets in this pool.
+// It exits when ctx is cancelled, which happens on pool stop and when reload
+// changes the interval.
+func (sp *scrapePool) runConnRefresh(ctx context.Context, interval time.Duration, done chan<- struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sp.mtx.Lock()
+			// Reload may have cancelled ctx and swapped sp.client while this
+			// goroutine waited for the lock.
+			if ctx.Err() != nil {
+				sp.mtx.Unlock()
+				return
+			}
+			client := sp.client
+			sp.mtx.Unlock()
+			client.CloseIdleConnections()
+		}
+	}
 }
 
 func (sp *scrapePool) newLoop(opts scrapeLoopOptions) loop {
@@ -342,6 +396,7 @@ func (sp *scrapePool) reload(cfg *config.ScrapeConfig) error {
 
 	reuseCache := reusableCache(sp.config, cfg)
 	sp.config = cfg
+	sp.restartConnRefresh(time.Duration(cfg.ConnectionRefreshInterval))
 	oldClient := sp.client
 	sp.client = client
 	// The new configuration may change the HTTP client settings, so the
@@ -3260,11 +3315,28 @@ func newScrapeClient(cfg config_util.HTTPClientConfig, name string, optFuncs ...
 	if err != nil {
 		return nil, fmt.Errorf("error creating HTTP client: %w", err)
 	}
-	client.Transport = otelhttp.NewTransport(
-		client.Transport,
-		otelhttp.WithClientTrace(func(ctx context.Context) *httptrace.ClientTrace {
-			return otelhttptrace.NewClientTrace(ctx, otelhttptrace.WithoutSubSpans())
-		}),
-	)
+	client.Transport = &tracingTransport{
+		Transport: otelhttp.NewTransport(
+			client.Transport,
+			otelhttp.WithClientTrace(func(ctx context.Context) *httptrace.ClientTrace {
+				return otelhttptrace.NewClientTrace(ctx, otelhttptrace.WithoutSubSpans())
+			}),
+		),
+		base: client.Transport,
+	}
 	return client, nil
+}
+
+// tracingTransport forwards CloseIdleConnections to the base transport.
+// otelhttp.Transport does not implement it, so without this wrapper
+// http.Client.CloseIdleConnections does nothing for scrape clients.
+type tracingTransport struct {
+	*otelhttp.Transport
+	base http.RoundTripper
+}
+
+func (t *tracingTransport) CloseIdleConnections() {
+	if ci, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
 }
