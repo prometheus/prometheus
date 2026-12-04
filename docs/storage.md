@@ -152,6 +152,18 @@ extra space required by in-progress compactions (see [Compaction](#compaction)),
 which keep both the source blocks and the newly compacted block on disk at the
 same time before the old blocks are removed.
 
+### Monitoring WAL disk usage
+
+Track `prometheus_tsdb_wal_storage_size_bytes`, which measures the WAL directory
+including checkpoints, alongside free space on the filesystem that holds
+`storage.tsdb.path`.
+
+If the WAL keeps growing across compaction cycles, check for increases in
+`prometheus_tsdb_checkpoint_creations_failed_total` and
+`prometheus_tsdb_wal_truncations_failed_total`. These counters help identify
+failed checkpoint creation and WAL truncation, respectively. Check the
+Prometheus logs for the corresponding errors.
+
 ## Remote storage integrations
 
 Prometheus's local storage is limited to a single node's scalability and durability.
