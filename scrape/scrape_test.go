@@ -50,6 +50,7 @@ import (
 	"github.com/grafana/regexp"
 	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	config_util "github.com/prometheus/common/config"
@@ -2440,6 +2441,117 @@ func TestScrapeLoopAppendOpenMetrics2(t *testing.T) {
 	foreachAppendable(t, func(t *testing.T, appV2 bool) {
 		testScrapeLoopAppendOpenMetrics2(t, appV2)
 	})
+}
+
+func TestScrapeLoopAppendNativeOnlyHistogram(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	// Include consecutive native-only samples and valid samples in the same
+	// family. Also check an entirely native-only family before the summary.
+	for _, variant := range []string{"a_native", "b_empty", "c_dual", "d_native", "e_classic", "f_native"} {
+		opts := prometheus.HistogramOpts{
+			Name:        "mixed_seconds",
+			Help:        "Mixed histogram representations.",
+			ConstLabels: prometheus.Labels{"variant": variant},
+		}
+		if variant != "e_classic" {
+			opts.NativeHistogramBucketFactor = 1.1
+			opts.NativeHistogramZeroThreshold = prometheus.NativeHistogramZeroThresholdZero
+		}
+		if variant == "c_dual" || variant == "e_classic" {
+			opts.Buckets = []float64{1}
+		}
+		h := prometheus.NewHistogram(opts)
+		reg.MustRegister(h)
+		if variant != "b_empty" {
+			h.Observe(0.5)
+			h.Observe(2)
+		}
+	}
+	native := prometheus.NewHistogram(prometheus.HistogramOpts{Name: "native_seconds", NativeHistogramBucketFactor: 1.1})
+	native.Observe(3)
+	summary := prometheus.NewSummary(prometheus.SummaryOpts{Name: "summary_seconds"})
+	summary.Observe(4)
+	reg.MustRegister(native, summary)
+
+	om2, err := expfmt.NewOpenMetricsFormat(expfmt.OpenMetricsVersion_2_0_0)
+	require.NoError(t, err)
+	protobuf := expfmt.NewFormat(expfmt.TypeProtoDelim)
+	handler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{AcceptedFormats: []expfmt.Format{protobuf, om2}})
+	for name, format := range map[string]expfmt.Format{"protobuf": protobuf, "openmetrics2": om2} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)
+			req.Header.Set("Accept", string(format))
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+			require.Equal(t, http.StatusOK, resp.Code)
+			contentType := resp.Header().Get("Content-Type")
+			require.Contains(t, contentType, string(format))
+
+			for _, tc := range []struct {
+				name                  string
+				native, keep, convert bool
+			}{
+				{name: "ignore_native"},
+				{name: "ignore_native_keep_classic", keep: true},
+				{name: "ignore_native_convert_classic", keep: true, convert: true},
+				{name: "scrape_native", native: true},
+				{name: "scrape_native_keep_classic", native: true, keep: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					foreachAppendable(t, func(t *testing.T, appV2 bool) {
+						s := teststorage.NewAppendable()
+						sl, _ := newTestScrapeLoop(t, withAppendable(s, appV2), func(sl *scrapeLoop) {
+							sl.enableOpenMetrics2 = true
+							sl.enableNativeHistogramScraping = tc.native
+							sl.alwaysScrapeClassicHist = tc.keep
+							sl.convertClassicHistToNHCB = tc.convert
+						})
+						app := sl.appender()
+						_, _, _, err := app.append(resp.Body.Bytes(), contentType, time.Now())
+						require.NoError(t, err)
+						require.NoError(t, app.Commit())
+
+						type sampleKey struct{ name, variant, le string }
+						floats := map[sampleKey]float64{}
+						histograms := map[sampleKey][2]float64{}
+						for _, sample := range s.ResultSamples() {
+							key := sampleKey{sample.L.Get(labels.MetricName), sample.L.Get("variant"), sample.L.Get("le")}
+							if sample.H != nil {
+								histograms[key] = [2]float64{float64(sample.H.Count), sample.H.Sum}
+								require.Equal(t, tc.convert, histogram.IsCustomBucketsSchema(sample.H.Schema))
+							} else {
+								require.Nil(t, sample.FH)
+								floats[key] = sample.V
+							}
+						}
+						wantFloats := map[sampleKey]float64{{name: "summary_seconds_count"}: 1, {name: "summary_seconds_sum"}: 4}
+						for _, variant := range []string{"c_dual", "e_classic"} {
+							if variant == "c_dual" && tc.native && !tc.keep {
+								continue
+							}
+							wantFloats[sampleKey{"mixed_seconds_count", variant, ""}] = 2
+							wantFloats[sampleKey{"mixed_seconds_sum", variant, ""}] = 2.5
+							wantFloats[sampleKey{"mixed_seconds_bucket", variant, "1.0"}] = 1
+							wantFloats[sampleKey{"mixed_seconds_bucket", variant, "+Inf"}] = 2
+						}
+						require.Equal(t, wantFloats, floats)
+						wantHistograms := map[sampleKey][2]float64{}
+						if tc.native {
+							for _, variant := range []string{"a_native", "c_dual", "d_native", "f_native"} {
+								wantHistograms[sampleKey{name: "mixed_seconds", variant: variant}] = [2]float64{2, 2.5}
+							}
+							wantHistograms[sampleKey{name: "mixed_seconds", variant: "b_empty"}] = [2]float64{}
+							wantHistograms[sampleKey{name: "native_seconds"}] = [2]float64{1, 3}
+						} else if tc.convert {
+							wantHistograms[sampleKey{name: "mixed_seconds", variant: "c_dual"}] = [2]float64{2, 2.5}
+							wantHistograms[sampleKey{name: "mixed_seconds", variant: "e_classic"}] = [2]float64{2, 2.5}
+						}
+						require.Equal(t, wantHistograms, histograms)
+					})
+				})
+			}
+		})
+	}
 }
 
 func testScrapeLoopAppendOpenMetrics2(t *testing.T, appV2 bool) {
@@ -6465,7 +6577,7 @@ metric: <
 			}},
 		},
 		{
-			title:                           "Native histogram with ST, exemplars but ingestion disabled",
+			title:                           "Native-only histogram with ST and exemplars is skipped when ingestion is disabled",
 			contentType:                     "application/vnd.google.protobuf",
 			enableNativeHistogramsIngestion: false,
 			scrapeText: `name: "test_histogram"
@@ -6541,11 +6653,6 @@ metric: <
 >
 
 `,
-			samples: []sample{
-				{L: labels.FromStrings("__name__", "test_histogram_count"), ST: st, T: 1234568, V: 175},
-				{L: labels.FromStrings("__name__", "test_histogram_sum"), ST: st, T: 1234568, V: 0.0008280461746287094},
-				{L: labels.FromStrings("__name__", "test_histogram_bucket", "le", "+Inf"), ST: st, T: 1234568, V: 175},
-			},
 		},
 	} {
 		t.Run(test.title, func(t *testing.T) {
