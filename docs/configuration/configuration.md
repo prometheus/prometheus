@@ -2509,9 +2509,11 @@ HTTP-based service discovery provides a more generic way to configure static tar
 and serves as an interface to plug in custom service discovery mechanisms.
 
 It fetches targets from an HTTP endpoint containing a list of zero or more
-`<static_config>`s. The target must reply with an HTTP 200 response.
-The HTTP header `Content-Type` must be `application/json`, and the body must be
-valid JSON.
+`<static_config>`s. The target must reply with an HTTP `200` response (or `304 Not Modified`
+when conditional GET validators match). The HTTP header `Content-Type` must be
+`application/json`, and the body must be valid JSON. Prometheus advertises
+`Accept-Encoding: zstd, gzip` and supports uncompressed, `gzip`, and `zstd`
+responses.
 
 Example response body:
 
@@ -2527,9 +2529,15 @@ Example response body:
 ]
 ```
 
-The endpoint is queried periodically at the specified refresh interval.
-The `prometheus_sd_http_failures_total` counter metric tracks the number of
-refresh failures.
+The endpoint is queried periodically at the specified refresh interval, using
+conditional GET (`If-None-Match` / `If-Modified-Since`) when `ETag` or
+`Last-Modified` headers are returned. On errors, Prometheus backs off
+exponentially with jitter and honors `Retry-After` headers on HTTP `429` and
+`503` responses.
+
+The `prometheus_sd_http_failures_total`, `prometheus_sd_http_requests_total`,
+`prometheus_sd_http_response_bytes_total`, and
+`prometheus_sd_http_stale_expirations_total` metrics track HTTP SD activity.
 
 Each target has a meta label `__meta_url` during the
 [relabeling phase](#relabel_config). Its value is set to the
@@ -2540,11 +2548,25 @@ There is a list of
 discovery mechanism.
 
 ```yaml
-# URL from which the targets are fetched.
+# URL from which the targets are fetched. Must use the http or https scheme.
 url: <string>
 
 # Refresh interval to re-query the endpoint.
 [ refresh_interval: <duration> | default = 60s ]
+
+# Timeout for each HTTP SD request. Defaults to refresh_interval when unset.
+[ request_timeout: <duration> ]
+
+# Maximum uncompressed response body size in bytes. 0 means no limit.
+[ body_size_limit: <size> | default = 0 ]
+
+# Maximum duration cached targets are retained without a successful refresh
+# or 304 response before being cleared. 0 disables stale target expiration.
+[ max_stale_duration: <duration> | default = 0s ]
+
+# Optional path to atomically persist the latest target snapshot and cache
+# validators (ETag, Last-Modified) across restarts.
+[ cache_file: <filename> ]
 
 # HTTP client settings, including authentication methods (such as basic auth and
 # authorization), proxy configurations, TLS options, custom HTTP headers, etc.
