@@ -632,6 +632,29 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 			wantErrMessage: "cannot convert exponential to native histogram: sum is not set",
 		},
 		{
+			name: "convert exp. to native histogram with NoRecordedValue keeps no buckets",
+			exponentialHist: func() pmetric.ExponentialHistogramDataPoint {
+				pt := pmetric.NewExponentialHistogramDataPoint()
+				pt.SetStartTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetScale(1)
+				pt.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				pt.Positive().BucketCounts().FromRaw([]uint64{1, 2})
+				pt.Positive().SetOffset(1)
+				pt.Negative().BucketCounts().FromRaw([]uint64{3})
+				pt.Negative().SetOffset(1)
+				pt.SetZeroCount(4)
+				return pt
+			},
+			wantNativeHist: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count:  0,
+					Sum:    math.Float64frombits(value.StaleNaN),
+					Schema: 1,
+				}
+			},
+		},
+		{
 			name: "convert exp. to native histogram with no sum and NoRecordedValue",
 			exponentialHist: func() pmetric.ExponentialHistogramDataPoint {
 				pt := pmetric.NewExponentialHistogramDataPoint()
@@ -643,7 +666,7 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 			},
 			wantNativeHist: func() *histogram.Histogram {
 				return &histogram.Histogram{
-					Count:  value.StaleNaN,
+					Count:  0,
 					Sum:    math.Float64frombits(value.StaleNaN),
 					Schema: 1,
 				}
@@ -1180,7 +1203,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 						T:  0,
 						ST: 0,
 						H: &histogram.Histogram{
-							Count:  value.StaleNaN,
+							Count:  0,
 							Sum:    math.Float64frombits(value.StaleNaN),
 							Schema: 1,
 						},
@@ -1451,7 +1474,7 @@ func TestHistogramToCustomBucketsHistogram(t *testing.T) {
 			},
 			wantNativeHist: func() *histogram.Histogram {
 				return &histogram.Histogram{
-					Count:        value.StaleNaN,
+					Count:        0,
 					Sum:          math.Float64frombits(value.StaleNaN),
 					Schema:       -53,
 					CustomValues: []float64{0, 1},
@@ -1828,7 +1851,7 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 						T:  0,
 						ST: 0,
 						H: &histogram.Histogram{
-							Count:        value.StaleNaN,
+							Count:        0,
 							Sum:          math.Float64frombits(value.StaleNaN),
 							Schema:       -53,
 							CustomValues: []float64{0, 1},
