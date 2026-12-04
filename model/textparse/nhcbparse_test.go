@@ -607,32 +607,91 @@ hist_bucket{c="d",le="1.0"} 2 2000
 		t.Run(ct.name, func(t *testing.T) {
 			for _, tc := range tests {
 				t.Run(tc.name, func(t *testing.T) {
-					exp := []parsedEntry{
-						{m: "hist", typ: model.MetricTypeHistogram},
-						{
-							m:    `hist{a="b"}`,
-							lset: labels.FromStrings("__name__", "hist", "a", "b"),
-							shs:  histAB,
-						}, {
-							m:    `hist{c="d"}`,
-							lset: labels.FromStrings("__name__", "hist", "c", "d"),
-							shs:  histCD,
-						},
+					// The converted NHCB carries the timestamp of the first
+					// classic series (nil if it had none). The classic series
+					// passed through with keepClassic carry their own
+					// original timestamps, which are the same values.
+					nhcbAB := parsedEntry{
+						m:    `hist{a="b"}`,
+						lset: labels.FromStrings("__name__", "hist", "a", "b"),
+						shs:  histAB,
 					}
 					if tc.tsAB != nil {
-						exp[1].t = int64p(*tc.tsAB * ct.tsScale)
+						nhcbAB.t = int64p(*tc.tsAB * ct.tsScale)
+					}
+					nhcbCD := parsedEntry{
+						m:    `hist{c="d"}`,
+						lset: labels.FromStrings("__name__", "hist", "c", "d"),
+						shs:  histCD,
 					}
 					if tc.tsCD != nil {
-						exp[2].t = int64p(*tc.tsCD * ct.tsScale)
-					}
-					if ct.expEOFComment {
-						exp = append(exp, parsedEntry{comment: "# EOF"})
+						nhcbCD.t = int64p(*tc.tsCD * ct.tsScale)
 					}
 
-					p, err := New([]byte(tc.input), ct.contentType, labels.NewSymbolTable(), ParserOptions{ConvertClassicHistogramsToNHCB: true})
-					require.NoError(t, err)
-					got := testParse(t, p)
-					requireEntries(t, exp, got)
+					// keepClassic mirrors the always_scrape_classic_histograms
+					// option (KeepClassicOnClassicAndNativeHistograms): the
+					// classic series are also passed through, interleaved
+					// with the converted NHCBs.
+					for _, keepClassic := range []bool{false, true} {
+						t.Run("keepClassic="+strconv.FormatBool(keepClassic), func(t *testing.T) {
+							exp := []parsedEntry{
+								{m: "hist", typ: model.MetricTypeHistogram},
+							}
+							if keepClassic {
+								exp = append(exp,
+									parsedEntry{
+										m:    `hist_count{a="b"}`,
+										lset: labels.FromStrings("__name__", "hist_count", "a", "b"),
+										v:    2,
+										t:    nhcbAB.t,
+									}, parsedEntry{
+										m:    `hist_sum{a="b"}`,
+										lset: labels.FromStrings("__name__", "hist_sum", "a", "b"),
+										v:    42.0,
+										t:    nhcbAB.t,
+									}, parsedEntry{
+										m:    `hist_bucket{a="b",le="1.0"}`,
+										lset: labels.FromStrings("__name__", "hist_bucket", "a", "b", "le", "1.0"),
+										v:    1,
+										t:    nhcbAB.t,
+									},
+								)
+							}
+							exp = append(exp, nhcbAB)
+							if keepClassic {
+								exp = append(exp,
+									parsedEntry{
+										m:    `hist_count{c="d"}`,
+										lset: labels.FromStrings("__name__", "hist_count", "c", "d"),
+										v:    3,
+										t:    nhcbCD.t,
+									}, parsedEntry{
+										m:    `hist_sum{c="d"}`,
+										lset: labels.FromStrings("__name__", "hist_sum", "c", "d"),
+										v:    7.0,
+										t:    nhcbCD.t,
+									}, parsedEntry{
+										m:    `hist_bucket{c="d",le="1.0"}`,
+										lset: labels.FromStrings("__name__", "hist_bucket", "c", "d", "le", "1.0"),
+										v:    2,
+										t:    nhcbCD.t,
+									},
+								)
+							}
+							exp = append(exp, nhcbCD)
+							if ct.expEOFComment {
+								exp = append(exp, parsedEntry{comment: "# EOF"})
+							}
+
+							p, err := New([]byte(tc.input), ct.contentType, labels.NewSymbolTable(), ParserOptions{
+								ConvertClassicHistogramsToNHCB:          true,
+								KeepClassicOnClassicAndNativeHistograms: keepClassic,
+							})
+							require.NoError(t, err)
+							got := testParse(t, p)
+							requireEntries(t, exp, got)
+						})
+					}
 				})
 			}
 		})
