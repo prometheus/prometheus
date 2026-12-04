@@ -171,6 +171,11 @@ func TestAPI_SearchEndpoints_UnavailableStorage(t *testing.T) {
 		expectedError string
 	}{
 		{
+			name:          "nil querier",
+			newQueryable:  func() errorTestQueryable { return errorTestQueryable{} },
+			expectedError: "search not supported by storage",
+		},
+		{
 			name:          "querier error",
 			newQueryable:  func() errorTestQueryable { return errorTestQueryable{err: tsdb.ErrNotReady} },
 			expectedError: tsdb.ErrNotReady.Error(),

@@ -1150,7 +1150,9 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 
 	searcher, ok := q.(storage.Searcher)
 	if !ok {
-		_ = q.Close()
+		if q != nil {
+			_ = q.Close()
+		}
 		api.respondError(w, &apiError{errorUnavailable, errors.New("search not supported by storage")}, nil)
 		return nil
 	}
