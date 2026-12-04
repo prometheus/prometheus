@@ -864,3 +864,50 @@ http_requests_total{code="200"} 2 1624528800.000
 		})
 	}
 }
+
+func TestQueryMetadataHeaders(t *testing.T) {
+	t.Parallel()
+	for _, command := range []string{"series", "labels"} {
+		t.Run(command, func(t *testing.T) {
+			t.Parallel()
+			for _, withHeaders := range []bool{false, true} {
+				t.Run(strconv.FormatBool(withHeaders), func(t *testing.T) {
+					t.Parallel()
+					requests := make(chan http.Header, 1)
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						requests <- r.Header.Clone()
+						if withHeaders && (r.Header.Get("X-Scope-OrgID") != "tenant-a" || r.Header.Get("X-Custom") != "value") {
+							w.WriteHeader(http.StatusUnauthorized)
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						fmt.Fprint(w, `{"status":"success","data":[]}`)
+					}))
+					defer server.Close()
+					args := []string{"-test.main", "query", command, server.URL}
+					if command == "series" {
+						args = append(args, "--match=up")
+					} else {
+						args = append(args, "__name__")
+					}
+					if withHeaders {
+						args = append(args, "--header=X-Scope-OrgID=tenant-a", "--header=X-Custom=value")
+					}
+					output, err := exec.Command(promtoolPath, args...).CombinedOutput()
+					require.NoError(t, err, "%s", output)
+					select {
+					case headers := <-requests:
+						if withHeaders {
+							require.Equal(t, "tenant-a", headers.Get("X-Scope-OrgID"))
+							require.Equal(t, "value", headers.Get("X-Custom"))
+						} else {
+							require.Empty(t, headers.Get("X-Scope-OrgID"))
+						}
+					default:
+						t.Fatal("Query did not reach the server")
+					}
+				})
+			}
+		})
+	}
+}
