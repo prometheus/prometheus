@@ -694,6 +694,13 @@ func (db *DBReadOnly) loadDataAsQueryable(maxt int64) (storage.SampleAndChunkQue
 	if err != nil {
 		return nil, err
 	}
+	if minOOOMmapRef, ok, err := readMinOOOMmapRef(mmappedChunksDir(db.dir)); err != nil {
+		db.logger.Warn("Failed to read persisted min OOO mmap ref", "err", err)
+	} else if ok {
+		if err := writeMinOOOMmapRef(mmappedChunksDir(db.sandboxDir), minOOOMmapRef); err != nil {
+			return nil, err
+		}
+	}
 	opts.ChunkDirRoot = db.sandboxDir
 	head, err := NewHead(nil, db.logger, nil, nil, opts, NewHeadStats())
 	if err != nil {
@@ -1720,6 +1727,9 @@ func (db *DB) compactOOOHead(ctx context.Context) error {
 	lastWBLFile, minOOOMmapRef := oooHead.LastWBLFile(), oooHead.LastMmapRef()
 	if lastWBLFile != 0 || minOOOMmapRef != 0 {
 		if minOOOMmapRef != 0 {
+			if err := db.head.persistMinOOOMmapRef(minOOOMmapRef); err != nil {
+				return fmt.Errorf("persist min ooo mmap ref: %w", err)
+			}
 			// Ensure that no more queriers are created that will reference chunks we're about to garbage collect.
 			// truncateOOO waits for any existing queriers that reference chunks we're about to garbage collect to
 			// complete before running garbage collection, so we don't need to do that here.
