@@ -128,7 +128,7 @@ endif
 %: common-% ;
 
 .PHONY: common-all
-common-all: ## Run all Prometheus quality checks and build.
+common-all: ## Run all quality checks and build.
 common-all: precheck style check_license lint yamllint unused build test
 
 .PHONY: common-style
@@ -142,7 +142,7 @@ common-style: ## Check Go code formatting with gofmt.
 	fi
 
 .PHONY: common-check_license
-common-check_license: ## Verify Prometheus license headers in Go files.
+common-check_license: ## Check license headers in Go files.
 	@echo ">> checking license header"
 	@licRes=$$(for file in $$(git ls-files '*.go' ':!:vendor/*' || find . -path ./vendor -prune -o -type f -iname '*.go' -print) ; do \
                awk 'NR<=3' $$file | grep -Eq "(Copyright|generated|GENERATED)" || echo $$file; \
@@ -164,7 +164,7 @@ common-deps: ## Download Go module dependencies.
 	$(GO) mod download
 
 .PHONY: update-go-deps
-update-go-deps: ## Update all Go dependencies to latest versions.
+update-go-deps: ## Update direct Go dependencies to latest versions.
 	@echo ">> updating Go dependencies"
 	# GOTOOLCHAIN prevents go get from pulling deps that require a newer Go version.
 	@for m in $$($(GO) list -mod=readonly -m -f '{{ if and (not .Indirect) (not .Main)}}{{.Path}}{{end}}' all); do \
@@ -233,33 +233,33 @@ common-staticcheck: ## Run static code analysis (deprecated, use lint).
 common-staticcheck: lint
 
 .PHONY: common-unused
-common-unused: ## Check for unused dependencies in go.mod.
+common-unused: ## Check for unused or missing dependencies in go.mod.
 	@echo ">> running check for unused/missing packages in go.mod"
 	$(GO) mod tidy
 	@git diff --exit-code -- go.sum go.mod
 
 .PHONY: common-build
-common-build: ## Build Prometheus project binaries using promu.
+common-build: ## Build project binaries using promu.
 common-build: promu
 	@echo ">> building binaries"
 	$(PROMU) build --prefix $(PREFIX) $(PROMU_BINARIES)
 
 .PHONY: common-tarball
-common-tarball: ## Create Prometheus release tarball with binaries.
+common-tarball: ## Create release tarball with binaries.
 common-tarball: promu
 	@echo ">> building release tarball"
 	$(PROMU) tarball --prefix $(PREFIX) $(BIN_DIR)
 
 .PHONY: common-docker-repo-name
-common-docker-repo-name: ## Print Prometheus Docker repository name.
+common-docker-repo-name: ## Print Docker repository name.
 	@echo "$(DOCKER_REPO)/$(DOCKER_IMAGE_NAME)"
 
 .PHONY: common-docker $(BUILD_DOCKER_ARCHS)
-common-docker: ## Build Prometheus Docker images for all architectures.
+common-docker: ## Build Docker images for all architectures.
 common-docker: $(BUILD_DOCKER_ARCHS)
 
 .PHONY: common-docker-current-arch
-common-docker-current-arch: ## Build Prometheus Docker image for the host architecture only.
+common-docker-current-arch: ## Build Docker image for the host architecture only.
 	$(MAKE) common-docker-$(GOHOSTARCH)
 
 # DOCKER_ARCHS holds promu architecture names, which are not OCI platform strings.
@@ -303,7 +303,7 @@ $(BUILD_DOCKER_ARCHS): common-docker-%:
 	done
 
 .PHONY: common-docker-publish $(PUBLISH_DOCKER_ARCHS)
-common-docker-publish: ## Push Prometheus Docker images to registry.
+common-docker-publish: ## Push Docker images to registry.
 common-docker-publish: $(PUBLISH_DOCKER_ARCHS)
 $(PUBLISH_DOCKER_ARCHS): common-docker-publish-%:
 	@for variant in $(DOCKERFILE_VARIANTS_WITH_NAMES); do \
@@ -331,7 +331,7 @@ $(PUBLISH_DOCKER_ARCHS): common-docker-publish-%:
 
 DOCKER_MAJOR_VERSION_TAG = $(firstword $(subst ., ,$(shell cat VERSION)))
 .PHONY: common-docker-tag-latest $(TAG_DOCKER_ARCHS)
-common-docker-tag-latest: ## Tag Prometheus Docker images as latest and version.
+common-docker-tag-latest: ## Tag Docker images as latest and version.
 common-docker-tag-latest: $(TAG_DOCKER_ARCHS)
 $(TAG_DOCKER_ARCHS): common-docker-tag-latest-%:
 	@for variant in $(DOCKERFILE_VARIANTS_WITH_NAMES); do \
@@ -350,7 +350,7 @@ $(TAG_DOCKER_ARCHS): common-docker-tag-latest-%:
 	done
 
 .PHONY: common-docker-manifest
-common-docker-manifest: ## Create and push multi-arch Prometheus Docker manifest.
+common-docker-manifest: ## Create and push multi-arch Docker manifest.
 	@for variant in $(DOCKERFILE_VARIANTS_WITH_NAMES); do \
 		dockerfile=$${variant#*:}; \
 		variant_name=$${variant%%:*}; \
@@ -407,7 +407,7 @@ common-docker-manifest: ## Create and push multi-arch Prometheus Docker manifest
 	done
 
 .PHONY: promu
-promu: ## Install or ensure promu Prometheus build tool is available.
+promu: ## Install promu build tool.
 promu: $(PROMU)
 
 $(PROMU):
@@ -435,7 +435,7 @@ common-print-golangci-lint-version: ## Print the golangci-lint version in use.
 	@echo $(GOLANGCI_LINT_VERSION)
 
 .PHONY: precheck
-precheck:: ## Run prerequisite checks for required Prometheus tools.
+precheck:: ## Run prerequisite checks for required tools.
 
 define PRECHECK_COMMAND_template =
 precheck:: $(1)_precheck

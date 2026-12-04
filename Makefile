@@ -43,7 +43,7 @@ ifdef PREBUILT_ASSETS_STATIC_DIR
 endif
 
 .PHONY: help
-help: ## Displays commands and their descriptions.
+help: ## Display commands and their descriptions.
 	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[38;2;230;82;44m<target>\033[0m\n\nMain Targets:\n"} /^[a-z0-9A-Z_-]+:.*?##/ { printf "  \033[38;2;230;82;44m%-20s\033[0m %s\n", $$1, $$2 }' Makefile
 	@echo ""
 	@echo "Common Targets:"
@@ -123,13 +123,13 @@ generate-promql-functions: ui-install ## Generate PromQL function signatures and
 	@cd $(UI_PATH)/mantine-ui && pnpm exec prettier --write --print-width 120 src/promql/functionSignatures.ts src/promql/functionDocs.tsx
 
 .PHONY: check-generated-promql-functions
-check-generated-promql-functions: generate-promql-functions ## Verify generated PromQL function files for the web UI are up to date.
+check-generated-promql-functions: generate-promql-functions ## Check generated PromQL function files for the web UI are up to date.
 	@echo ">> checking generated PromQL functions"
 	@git diff --exit-code -- $(UI_PATH)/mantine-ui/src/promql/functionSignatures.ts $(UI_PATH)/mantine-ui/src/promql/functionDocs.tsx || (echo "Generated PromQL function files are out of date. Please run 'make generate-promql-functions' and commit the changes." && false)
 
 .PHONY: assets
 ifndef SKIP_UI_BUILD
-assets: ## Build and embed Prometheus web UI assets (Skipped if using pre-built assets).
+assets: ## Build Prometheus web UI assets (Skipped if using pre-built assets).
 assets: check-node-version ui-install ui-build
 else
 assets:
@@ -182,7 +182,7 @@ else
 endif
 
 .PHONY: check-generated-parser
-check-generated-parser: clean-parser promql/parser/generated_parser.y.go ## Verify Prometheus PromQL parser is up to date.
+check-generated-parser: clean-parser promql/parser/generated_parser.y.go ## Check Prometheus PromQL parser is up to date.
 	@echo ">> checking generated parser"
 	@git diff --exit-code -- promql/parser/generated_parser.y.go || (echo "Generated parser is out of date. Please run 'make parser' and commit the changes." && false)
 
@@ -208,7 +208,7 @@ tarball: common-tarball ## Create Prometheus release tarball.
 docker: common-docker ## Build Prometheus Docker image.
 
 .PHONY: build
-build: assets assets-compress common-build ## Build complete Prometheus binary with UI assets.
+build: assets assets-compress common-build ## Build Prometheus binaries with UI assets.
 
 .PHONY: bench_tsdb
 bench_tsdb: ## Run Prometheus TSDB benchmarks and generate profiling reports.
@@ -229,7 +229,7 @@ cli-documentation: ## Generate Prometheus and promtool command-line documentatio
 	$(GO) run ./cmd/promtool/ write-documentation > docs/command-line/promtool.md
 
 .PHONY: check-go-mod-version
-check-go-mod-version: ## Verify Prometheus go.mod version consistency.
+check-go-mod-version: ## Check Prometheus go.mod version consistency.
 	@echo ">> checking go.mod version matching"
 	@./scripts/check-go-mod-version.sh
 
@@ -260,7 +260,7 @@ check-node-version: ## Check Node.js version.
 	@./scripts/check-node-version.sh
 
 .PHONY: bump-go-version
-bump-go-version: ## Update Go version to minor version.
+bump-go-version: ## Bump Go minor version.
 	@echo ">> bumping Go minor version"
 	@./scripts/bump_go_version.sh
 
