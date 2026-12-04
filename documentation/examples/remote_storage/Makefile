@@ -11,11 +11,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-.PHONY: help
-help: ## Displays commands and their descriptions.
-	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[38;2;230;82;44m<target>\033[0m\n\nMain Targets:\n"} /^[a-z0-9A-Z_-]+:.*?##/ { printf "  \033[38;2;230;82;44m%-20s\033[0m %s\n", $$1, $$2 }' Makefile
+
+include ../../../Makefile.common
+
 build: ## Build Prometheus remote storage adapter examples.
 	@echo ">> building example_write_adapter"
 	@$(GO) build -o example_write_adapter/example_write_adapter ./example_write_adapter
 	@echo ">> building remote_storage_adapter"
 	@$(GO) build -o remote_storage_adapter/remote_storage_adapter ./remote_storage_adapter
+
+.PHONY: help
+help: ## Display commands and their descriptions.
+	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[38;2;230;82;44m<target>\033[0m\n\nMain Targets:\n"} /^[a-z0-9A-Z_-]+:.*?##/ { printf "  \033[38;2;230;82;44m%-20s\033[0m %s\n", $$1, $$2 }' Makefile

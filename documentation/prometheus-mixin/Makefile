@@ -17,7 +17,7 @@ dashboards_out: mixin.libsonnet config.libsonnet dashboards.libsonnet
 	jsonnet -J vendor -m dashboards_out dashboards.jsonnet
 
 lint: ## Lint Jsonnet files and validate Prometheus alert rules.
-lint: prometheus_alerts.yaml 
+lint: prometheus_alerts.yaml
 	find . -name 'vendor' -prune -o -name '*.libsonnet' -print -o -name '*.jsonnet' -print | \
 		while read f; do \
 			$(JSONNET_FMT) "$$f" | diff -u "$$f" -; \
@@ -30,5 +30,8 @@ jb_install: ## Install Jsonnet dependencies using jsonnet-bundler.
 	jb install
 
 clean: ## Remove generated files (dashboards and alert rules).
-clean: 
-		rm -rf dashboards_out prometheus_alerts.yaml
+	rm -rf dashboards_out prometheus_alerts.yaml
+
+.PHONY: help
+help: ## Display commands and their descriptions.
+	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[38;2;230;82;44m<target>\033[0m\n\nMain Targets:\n"} /^[a-z0-9A-Z_.-]+:.*?##/ { printf "  \033[38;2;230;82;44m%-20s\033[0m %s\n", $$1, $$2 }' Makefile
