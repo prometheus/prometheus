@@ -736,18 +736,17 @@ func TestQueueManagerShardByLabelsBatchLocality(t *testing.T) {
 	c := NewTestWriteClient(remoteapi.WriteV2MessageType)
 	m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, c, remoteapi.WriteV2MessageType, false, false, false)
 
-	// Interleave refs so ref%numShards would mix job-alpha and job-beta across every shard.
-	// With round-robin buckets of 10 series, the 40 series land on 4 distinct shards (2 per job).
+	// Interleave refs across 3 jobs (coprime to numShards=16) so default
+	// ref%numShards mixes all jobs on every shard. With hash-seeded buckets of
+	// 10 series, each job's 20 series stay on its own 2 shards.
+	jobs := []string{"job-alpha", "job-beta", "job-gamma"}
 	var (
 		series  []record.RefSeries
 		samples []record.RefSample
 	)
-	for i := range 40 {
+	for i := range 60 {
 		ref := chunks.HeadSeriesRef(i)
-		job := "job-alpha"
-		if i%2 == 1 {
-			job = "job-beta"
-		}
+		job := jobs[i%len(jobs)]
 		series = append(series, record.RefSeries{
 			Ref:    ref,
 			Labels: labels.FromStrings("__name__", fmt.Sprintf("m_%d", i), "job", job),
