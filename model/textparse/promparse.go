@@ -252,7 +252,7 @@ func (*PromParser) Histogram() ([]byte, *int64, *histogram.Histogram, *histogram
 // Must only be called after Next returned a help entry.
 // The returned byte slices become invalid after the next call to Next.
 func (p *PromParser) Help() ([]byte, []byte) {
-	m := p.l.b[p.offsets[0]:p.offsets[1]]
+	m := unreplaceBytes(p.l.b[p.offsets[0]:p.offsets[1]])
 
 	// Replacer causes allocations. Replace only when necessary.
 	if bytes.IndexByte(p.text, byte('\\')) >= 0 {
@@ -265,7 +265,7 @@ func (p *PromParser) Help() ([]byte, []byte) {
 // Must only be called after Next returned a type entry.
 // The returned byte slices become invalid after the next call to Next.
 func (p *PromParser) Type() ([]byte, model.MetricType) {
-	return p.l.b[p.offsets[0]:p.offsets[1]], p.mtype
+	return unreplaceBytes(p.l.b[p.offsets[0]:p.offsets[1]]), p.mtype
 }
 
 // Unit returns the metric name and unit in the current entry.
@@ -570,6 +570,16 @@ func unreplace(s string) string {
 		return lvalReplacer.Replace(s)
 	}
 	return s
+}
+
+// unreplaceBytes undoes the escaping of a quoted metric or label name, the same
+// way unreplace does for strings. The returned slice must not be modified.
+func unreplaceBytes(b []byte) []byte {
+	// Replacer causes allocations. Replace only when necessary.
+	if bytes.IndexByte(b, byte('\\')) >= 0 {
+		return []byte(lvalReplacer.Replace(string(b)))
+	}
+	return b
 }
 
 func yoloString(b []byte) string {
