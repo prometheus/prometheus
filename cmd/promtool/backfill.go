@@ -86,7 +86,14 @@ func getCompatibleBlockDuration(maxBlockDuration int64) int64 {
 }
 
 func createBlocks(input []byte, mint, maxt, blockDuration int64, maxSamplesInAppender int, outputDir string, humanReadable, quiet bool, customLabels map[string]string) (returnErr error) {
-	mint = blockDuration * (mint / blockDuration)
+	// Start at the block that contains mint. Go's integer division rounds toward zero, so for a
+	// mint before the Unix epoch it gives the start of the next block, and the samples before
+	// that block would be skipped.
+	start := blockDuration * (mint / blockDuration)
+	if start > mint {
+		start -= blockDuration
+	}
+	mint = start
 
 	db, err := tsdb.OpenDBReadOnly(outputDir, "", nil)
 	if err != nil {

@@ -447,6 +447,47 @@ http_requests_total{code="400"} 1 1565166113.989
 			},
 		},
 		{
+			ToParse: `# HELP temperature_celsius The temperature in degrees Celsius.
+# TYPE temperature_celsius gauge
+temperature_celsius{site="a"} 12.5 -3600
+temperature_celsius{site="a"} 12 -1
+temperature_celsius{site="a"} 11.5 3600
+# EOF
+`,
+			IsOk:                 true,
+			Description:          "Samples before the Unix epoch that do not start at a block boundary.",
+			MaxSamplesInAppender: 5000,
+			Expected: struct {
+				MinTime       int64
+				MaxTime       int64
+				NumBlocks     int
+				BlockDuration int64
+				Samples       []backfillSample
+			}{
+				MinTime:       -3600000,
+				MaxTime:       3600000,
+				NumBlocks:     2,
+				BlockDuration: tsdb.DefaultBlockDuration,
+				Samples: []backfillSample{
+					{
+						Timestamp: -3600000,
+						Value:     12.5,
+						Labels:    labels.FromStrings("__name__", "temperature_celsius", "site", "a"),
+					},
+					{
+						Timestamp: -1000,
+						Value:     12,
+						Labels:    labels.FromStrings("__name__", "temperature_celsius", "site", "a"),
+					},
+					{
+						Timestamp: 3600000,
+						Value:     11.5,
+						Labels:    labels.FromStrings("__name__", "temperature_celsius", "site", "a"),
+					},
+				},
+			},
+		},
+		{
 			ToParse: `# HELP http_requests_total The total number of HTTP requests.
 # TYPE http_requests_total counter
 http_requests_total{code="200"} 1021 1565133713.989
