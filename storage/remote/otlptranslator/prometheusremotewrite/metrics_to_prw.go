@@ -60,6 +60,10 @@ type Settings struct {
 	// LabelNamePreserveMultipleUnderscores enables preserving of multiple
 	// consecutive underscores in label names when AllowUTF8 is false.
 	LabelNamePreserveMultipleUnderscores bool
+	// EnableOpenMetricsFloatLabels formats classic histogram le and summary
+	// quantile labels as OpenMetrics canonical floats instead of using
+	// strconv.FormatFloat.
+	EnableOpenMetricsFloatLabels bool
 }
 
 // cachedResourceLabels holds precomputed labels constant for all datapoints in a ResourceMetrics.
