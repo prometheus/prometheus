@@ -2532,6 +2532,62 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 	}
 }
 
+// Simulates the endpoint being down while two shards each hold a batch that ages out at a different time.
+// Each shard must trim its own batch, whatever the other shard is doing.
+func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			sampleAgeLimit := 2 * time.Second
+
+			cfg := config.DefaultQueueConfig
+			cfg.MinShards = 2
+			cfg.MaxShards = 2
+			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+			cfg.BatchSendDeadline = model.Duration(50 * time.Millisecond)
+			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
+			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
+			c := NewTestWriteClient(protoMsg)
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, time.Second, c, protoMsg)
+
+			// Series refs 0 and 1 land on shards 0 and 1.
+			recs := testwal.GenerateRecords(recCase{
+				NoST:             protoMsg == remoteapi.WriteV1MessageType,
+				Series:           2,
+				SamplesPerSeries: 1,
+			})
+			m.StoreSeries(recs.Series, 0)
+			sampleFor := func(ref int) record.RefSample {
+				s := recs.Samples[ref]
+				s.T = time.Now().UnixMilli()
+				return s
+			}
+
+			m.Start()
+			defer m.Stop()
+
+			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			start := time.Now()
+			require.True(t, m.Append([]record.RefSample{sampleFor(0)}))
+			time.Sleep(time.Until(start.Add(sampleAgeLimit / 2)))
+			fresh := sampleFor(1)
+			require.True(t, m.Append([]record.RefSample{fresh}))
+			// Shard 0's batch has been past the limit for 400ms, shard 1's has 600ms to go.
+			time.Sleep(time.Until(start.Add(sampleAgeLimit * 6 / 5)))
+
+			// expectSamples resets what was received, so it runs before recovery to catch
+			// a stale batch sent right after.
+			c.expectSamples([]record.RefSample{fresh}, recs.Series)
+			c.SetReturnError(nil)
+			c.waitForExpectedData(t, 10*time.Second)
+
+			c.mtx.Lock()
+			defer c.mtx.Unlock()
+			require.Equal(t, c.expectedSamples, c.receivedSamples)
+		})
+	}
+}
+
 func filterTsLimit(limit int64, ts prompb.TimeSeries) bool {
 	return limit > ts.Samples[0].Timestamp
 }
