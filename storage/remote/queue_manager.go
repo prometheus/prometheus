@@ -47,7 +47,6 @@ import (
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/prompb"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
-	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/record"
@@ -488,18 +487,15 @@ type QueueManager struct {
 	mode        remoteapi.WriteMode
 	compr       compression.Type
 
-	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, droppedSeries, the NHCB fields and builder.
-	seriesLabels     map[chunks.HeadSeriesRef]labels.Labels
-	seriesMetadata   map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]
-	droppedSeries    map[chunks.HeadSeriesRef]struct{}
+	seriesMtx        sync.Mutex // Covers series (labels, metadata, dropped), the NHCB fields and builder.
+	series           seriesTable
 	nhcbSeriesBounds map[chunks.HeadSeriesRef]*nhcbLayout // Layout of each converted NHCB series.
 	nhcbLayouts      map[string]*nhcbLayout               // Keyed by the encoded bounds.
 	nhcbLayoutKey    []byte                               // Scratch space for layout keys.
 	nhcbCounts       []float64                            // Scratch space for bucket counts.
 	builder          *labels.Builder
 
-	seriesSegmentMtx     sync.Mutex // Covers seriesSegmentIndexes - if you also lock seriesMtx, take seriesMtx first.
-	seriesSegmentIndexes map[chunks.HeadSeriesRef]int
+	seriesSegmentMtx sync.Mutex // Covers segment numbers in series - if you also lock seriesMtx, take seriesMtx first.
 
 	shards      *shards
 	numShards   int
@@ -568,13 +564,10 @@ func NewQueueManager(
 		enableTypeAndUnitLabels: enableTypeAndUnitLabels,
 		failedRequestLogging:    failedRequestLogging,
 
-		seriesLabels:         make(map[chunks.HeadSeriesRef]labels.Labels),
-		seriesMetadata:       make(map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]),
-		seriesSegmentIndexes: make(map[chunks.HeadSeriesRef]int),
-		droppedSeries:        make(map[chunks.HeadSeriesRef]struct{}),
-		nhcbSeriesBounds:     make(map[chunks.HeadSeriesRef]*nhcbLayout),
-		nhcbLayouts:          make(map[string]*nhcbLayout),
-		builder:              labels.NewBuilder(labels.EmptyLabels()),
+		series:           newSeriesTable(),
+		nhcbSeriesBounds: make(map[chunks.HeadSeriesRef]*nhcbLayout),
+		nhcbLayouts:      make(map[string]*nhcbLayout),
+		builder:          labels.NewBuilder(labels.EmptyLabels()),
 
 		numShards:   cfg.MinShards,
 		reshardChan: make(chan int),
@@ -804,7 +797,7 @@ func isV2TimeSeriesOldFilter(metrics *queueManagerMetrics, baseTime time.Time, s
 // seriesMetricType returns the effective MetricType for a series from type-and-unit labels or cached WAL metadata.
 func (t *QueueManager) seriesMetricType(lbls labels.Labels, meta unique.Handle[metadata.Metadata]) model.MetricType {
 	if t.enableTypeAndUnitLabels {
-		if mType := schema.NewMetadataFromLabels(lbls).Type; mType != model.MetricTypeUnknown {
+		if mType := metadataFromLabelsWithExternal(lbls, t.sendExternalLabels()).Type; mType != model.MetricTypeUnknown {
 			return mType
 		}
 	}
@@ -841,7 +834,7 @@ func (t *QueueManager) shouldDropFloatSampleForMode(ref chunks.HeadSeriesRef, st
 	}
 	// Staleness markers (isStale) are exempt from the start-timestamp check because scrape and recording rules emit StaleNaN with st=0.
 	if t.mode == remoteapi.WriteModeStatelessST && st == 0 && !isStale {
-		name := lbls.Get(model.MetricNameLabel)
+		name := labelValueWithExternal(lbls, t.sendExternalLabels(), model.MetricNameLabel)
 		if mType == model.MetricTypeCounter || (mType == model.MetricTypeSummary && (strings.HasSuffix(name, "_sum") || strings.HasSuffix(name, "_count"))) {
 			t.dataDropped.incr(1)
 			t.metrics.droppedSamplesTotal.WithLabelValues(reasonMissingStartTimestamp).Inc()
@@ -888,10 +881,12 @@ outer:
 			continue
 		}
 		t.seriesMtx.Lock()
-		lbls, ok := t.seriesLabels[s.Ref]
-		if !ok {
+		// TODO(cstyan): Handle or at least log an error if no metadata is found.
+		// See https://github.com/prometheus/prometheus/issues/14405
+		lbls, meta, state := t.series.get(s.Ref)
+		if state != seriesKept {
 			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[s.Ref]; !ok {
+			if state == seriesUnknown {
 				t.logger.Info("Dropped sample for series that was not explicitly dropped via relabelling", "ref", s.Ref)
 				t.metrics.droppedSamplesTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
 			} else {
@@ -900,9 +895,6 @@ outer:
 			t.seriesMtx.Unlock()
 			continue
 		}
-		// TODO(cstyan): Handle or at least log an error if no metadata is found.
-		// See https://github.com/prometheus/prometheus/issues/14405
-		meta := t.seriesMetadata[s.Ref]
 		if t.convertNHCBToClassic {
 			if _, ok := t.nhcbSeriesBounds[s.Ref]; ok {
 				// A float sample for a converted NHCB series is either its stale marker or
@@ -971,11 +963,11 @@ outer:
 			continue
 		}
 		t.seriesMtx.Lock()
-		lbls, ok := t.seriesLabels[e.Ref]
-		if !ok {
+		lbls, meta, state := t.series.get(e.Ref)
+		if state != seriesKept {
 			// Track dropped exemplars in the same EWMA for sharding calc.
 			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[e.Ref]; !ok {
+			if state == seriesUnknown {
 				t.logger.Info("Dropped exemplar for series that was not explicitly dropped via relabelling", "ref", e.Ref)
 				t.metrics.droppedExemplarsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
 			} else {
@@ -986,7 +978,7 @@ outer:
 		}
 		if t.convertNHCBToClassic {
 			if layout, ok := t.nhcbSeriesBounds[e.Ref]; ok {
-				if baseName := lbls.Get(model.MetricNameLabel); baseName != "" {
+				if baseName := labelValueWithExternal(lbls, t.sendExternalLabels(), model.MetricNameLabel); baseName != "" {
 					le := layout.le[len(layout.bounds)] // +Inf, for values above every bound.
 					for i, b := range layout.bounds {
 						if e.V <= b {
@@ -1001,7 +993,6 @@ outer:
 				}
 			}
 		}
-		meta := t.seriesMetadata[e.Ref]
 		t.seriesMtx.Unlock()
 		// This will only loop if the queues are being resharded.
 		backoff := t.cfg.MinBackoff
@@ -1109,7 +1100,7 @@ func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts in
 			sType:          tSample,
 		})
 	}
-	baseName := lbls.Get(model.MetricNameLabel)
+	baseName := labelValueWithExternal(lbls, t.sendExternalLabels(), model.MetricNameLabel)
 	var (
 		count, sum float64
 		err        error
@@ -1242,10 +1233,10 @@ outer:
 			t.logger.Warn("Dropped native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
 			continue
 		}
-		lbls, ok := t.seriesLabels[h.Ref]
-		if !ok {
+		lbls, meta, state := t.series.get(h.Ref)
+		if state != seriesKept {
 			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[h.Ref]; !ok {
+			if state == seriesUnknown {
 				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
 				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
 			} else {
@@ -1254,7 +1245,6 @@ outer:
 			t.seriesMtx.Unlock()
 			continue
 		}
-		meta := t.seriesMetadata[h.Ref]
 		if transition {
 			var replacement *timeSeries
 			if t.sendNativeHistograms {
@@ -1341,10 +1331,10 @@ outer:
 			t.logger.Warn("Dropped float native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
 			continue
 		}
-		lbls, ok := t.seriesLabels[h.Ref]
-		if !ok {
+		lbls, meta, state := t.series.get(h.Ref)
+		if state != seriesKept {
 			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[h.Ref]; !ok {
+			if state == seriesUnknown {
 				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
 				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
 			} else {
@@ -1353,7 +1343,6 @@ outer:
 			t.seriesMtx.Unlock()
 			continue
 		}
-		meta := t.seriesMetadata[h.Ref]
 		if transition {
 			var replacement *timeSeries
 			if t.sendNativeHistograms {
@@ -1458,19 +1447,39 @@ func (t *QueueManager) StoreSeries(series []record.RefSeries, index int) {
 	defer t.seriesMtx.Unlock()
 	t.seriesSegmentMtx.Lock()
 	defer t.seriesSegmentMtx.Unlock()
-	for _, s := range series {
-		// Just make sure all the Refs of Series will insert into seriesSegmentIndexes map for tracking.
-		t.seriesSegmentIndexes[s.Ref] = index
+	seg := clampSeg(index)
+	hasRelabel := len(t.relabelConfigs) > 0
+	deferExternal := t.deferExternalLabels()
+	var lastPageID uint64
+	var lastPage *seriesPage
+	for i, s := range series {
+		pageID := uint64(s.Ref) >> seriesPageShift
+		preferDense := i+seriesPageSparseMax < len(series) &&
+			uint64(series[i+seriesPageSparseMax].Ref)>>seriesPageShift == pageID
+
+		if !hasRelabel {
+			// Without write_relabel_configs, external_labels (if any) are merged
+			// at send time so each series keeps its original label backing string.
+			t.series.setSeries(s.Ref, s.Labels, false, seg, preferDense, &lastPageID, &lastPage)
+			continue
+		}
 
 		t.builder.Reset(s.Labels)
 		processExternalLabels(t.builder, t.externalLabels)
 		keep := relabel.ProcessBuilder(t.builder, t.relabelConfigs...)
 		if !keep {
-			t.droppedSeries[s.Ref] = struct{}{}
+			t.series.setSeries(s.Ref, labels.EmptyLabels(), true, seg, preferDense, &lastPageID, &lastPage)
 			continue
 		}
-		lbls := t.builder.Labels()
-		t.seriesLabels[s.Ref] = lbls
+		var lbls labels.Labels
+		if deferExternal {
+			// Filter-only relabel configs never mutate labels, so keep the
+			// original label set and merge externalLabels at send time.
+			lbls = s.Labels
+		} else {
+			lbls = t.builder.Labels()
+		}
+		t.series.setSeries(s.Ref, lbls, false, seg, preferDense, &lastPageID, &lastPage)
 	}
 }
 
@@ -1483,11 +1492,12 @@ func (t *QueueManager) StoreMetadata(meta []record.RefMetadata) {
 	t.seriesMtx.Lock()
 	defer t.seriesMtx.Unlock()
 	for _, m := range meta {
-		t.seriesMetadata[m.Ref] = unique.Make(metadata.Metadata{
+		handle := unique.Make(metadata.Metadata{
 			Type: record.ToMetricType(m.Type),
 			Unit: m.Unit,
 			Help: m.Help,
 		})
+		t.series.setMeta(m.Ref, handle, t.seriesSegmentMtx.Lock, t.seriesSegmentMtx.Unlock)
 	}
 }
 
@@ -1496,34 +1506,36 @@ func (t *QueueManager) StoreMetadata(meta []record.RefMetadata) {
 func (t *QueueManager) UpdateSeriesSegment(series []record.RefSeries, index int) {
 	t.seriesSegmentMtx.Lock()
 	defer t.seriesSegmentMtx.Unlock()
-	for _, s := range series {
-		t.seriesSegmentIndexes[s.Ref] = index
-	}
+	t.series.updateSegmentSeries(series, clampSeg(index))
+}
+
+// UpdateSeriesSegmentRefs updates the segment number held against the series
+// references so older series can be trimmed in SeriesReset without decoding
+// label sets from checkpoints.
+func (t *QueueManager) UpdateSeriesSegmentRefs(refs []chunks.HeadSeriesRef, index int) {
+	t.seriesSegmentMtx.Lock()
+	defer t.seriesSegmentMtx.Unlock()
+	t.series.updateSegmentRefs(refs, clampSeg(index))
 }
 
 // SeriesReset is used when reading a checkpoint. WAL Watcher should have
 // stored series records with the checkpoints index number, so we can now
-// delete any ref ID's lower than that # from the two maps.
+// delete any ref ID's lower than that # from the series table.
 func (t *QueueManager) SeriesReset(index int) {
 	t.seriesMtx.Lock()
 	defer t.seriesMtx.Unlock()
 	t.seriesSegmentMtx.Lock()
 	defer t.seriesSegmentMtx.Unlock()
-	// Check for series that are in segments older than the checkpoint
-	// that were not also present in the checkpoint.
-	for k, v := range t.seriesSegmentIndexes {
-		if v >= index {
-			continue
+	var onDelete func(chunks.HeadSeriesRef)
+	if len(t.nhcbSeriesBounds) > 0 {
+		onDelete = func(ref chunks.HeadSeriesRef) {
+			if layout, ok := t.nhcbSeriesBounds[ref]; ok {
+				t.releaseNHCBLayout(layout)
+				delete(t.nhcbSeriesBounds, ref)
+			}
 		}
-		delete(t.seriesSegmentIndexes, k)
-		delete(t.seriesLabels, k)
-		delete(t.seriesMetadata, k)
-		delete(t.droppedSeries, k)
-		if layout, ok := t.nhcbSeriesBounds[k]; ok {
-			t.releaseNHCBLayout(layout)
-		}
-		delete(t.nhcbSeriesBounds, k)
 	}
+	t.series.reset(clampSeg(index), onDelete)
 }
 
 // SetClient updates the client used by a queue. Used when only client specific
@@ -1538,6 +1550,21 @@ func (t *QueueManager) client() WriteClient {
 	t.clientMtx.RLock()
 	defer t.clientMtx.RUnlock()
 	return t.storeClient
+}
+
+// deferExternalLabels reports whether externalLabels are merged at send time
+// instead of copied into every stored series label set.
+func (t *QueueManager) deferExternalLabels() bool {
+	return len(t.externalLabels) > 0 && relabelConfigsAreFilterOnly(t.relabelConfigs)
+}
+
+// sendExternalLabels returns the externalLabels slice that must be merged at
+// send time, or nil if externalLabels are empty or already baked into stored labels.
+func (t *QueueManager) sendExternalLabels() []labels.Label {
+	if t.deferExternalLabels() {
+		return t.externalLabels
+	}
+	return nil
 }
 
 // processExternalLabels merges externalLabels into b. If b contains
@@ -2047,9 +2074,10 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 	defer stop()
 
 	sendBatch := func(batch []timeSeries, protoMsg remoteapi.WriteMessageType, compr compression.Type, timer bool) {
+		sendExt := s.qm.sendExternalLabels()
 		switch protoMsg {
 		case remoteapi.WriteV1MessageType:
-			nPendingSamples, nPendingExemplars, nPendingHistograms := populateTimeSeries(batch, pendingData, s.qm.sendExemplars, s.qm.sendNativeHistograms)
+			nPendingSamples, nPendingExemplars, nPendingHistograms := populateTimeSeries(batch, pendingData, sendExt, s.qm.sendExemplars, s.qm.sendNativeHistograms)
 			n := nPendingSamples + nPendingExemplars + nPendingHistograms
 			if timer {
 				s.qm.logger.Debug("runShard timer ticked, sending buffered data", "samples", nPendingSamples,
@@ -2057,7 +2085,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 			}
 			_ = s.sendSamples(ctx, pendingData[:n], nPendingSamples, nPendingExemplars, nPendingHistograms, pBuf, encBuf, compr)
 		case remoteapi.WriteV2MessageType:
-			nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars := populateV2TimeSeries(&symbolTable, batch, pendingDataV2, seriesIdx, s.qm.sendExemplars, s.qm.sendNativeHistograms, s.qm.enableTypeAndUnitLabels, s.qm.mode)
+			nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars := populateV2TimeSeries(&symbolTable, batch, pendingDataV2, seriesIdx, sendExt, s.qm.sendExemplars, s.qm.sendNativeHistograms, s.qm.enableTypeAndUnitLabels, s.qm.mode)
 			if nUnexpectedMetadata > 0 {
 				s.qm.logger.Warn("unexpected metadata sType in populateV2TimeSeries", "count", nUnexpectedMetadata)
 			}
@@ -2118,7 +2146,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 	}
 }
 
-func populateTimeSeries(batch []timeSeries, pendingData []prompb.TimeSeries, sendExemplars, sendNativeHistograms bool) (int, int, int) {
+func populateTimeSeries(batch []timeSeries, pendingData []prompb.TimeSeries, externalLabels []labels.Label, sendExemplars, sendNativeHistograms bool) (int, int, int) {
 	var nPendingSamples, nPendingExemplars, nPendingHistograms int
 	for nPending, d := range batch {
 		pendingData[nPending].Samples = pendingData[nPending].Samples[:0]
@@ -2132,7 +2160,7 @@ func populateTimeSeries(batch []timeSeries, pendingData []prompb.TimeSeries, sen
 		// Number of pending samples is limited by the fact that sendSamples (via sendSamplesWithBackoff)
 		// retries endlessly, so once we reach max samples, if we can never send to the endpoint we'll
 		// stop reading from the queue. This makes it safe to reference pendingSamples by index.
-		pendingData[nPending].Labels = prompb.FromLabels(d.seriesLabels, pendingData[nPending].Labels)
+		pendingData[nPending].Labels = fromLabelsWithExternal(d.seriesLabels, externalLabels, pendingData[nPending].Labels)
 
 		switch d.sType {
 		case tSample:
@@ -2436,7 +2464,7 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 	return accumulatedStats, err
 }
 
-func initV2TimeSeriesMetadata(ts *writev2.TimeSeries, symbolTable *writev2.SymbolsTable, d *timeSeries, enableTypeAndUnitLabels bool) {
+func initV2TimeSeriesMetadata(ts *writev2.TimeSeries, symbolTable *writev2.SymbolsTable, d *timeSeries, externalLabels []labels.Label, enableTypeAndUnitLabels bool) {
 	var (
 		mType = model.MetricTypeUnknown
 		unit  string
@@ -2449,7 +2477,7 @@ func initV2TimeSeriesMetadata(ts *writev2.TimeSeries, symbolTable *writev2.Symbo
 		help = meta.Help
 	}
 	if enableTypeAndUnitLabels {
-		m := schema.NewMetadataFromLabels(d.seriesLabels)
+		m := metadataFromLabelsWithExternal(d.seriesLabels, externalLabels)
 		if m.Type != model.MetricTypeUnknown {
 			mType = m.Type
 		}
@@ -2495,14 +2523,14 @@ type exemplarTarget struct {
 // recent scrape (though batch order rather than timestamp ordering is used). Scanning in
 // reverse lets us return on the first match while selecting the same last live entry as the
 // forward-overwrite pass that builds seriesIdx.
-func findExemplarTargetLinear(batch []timeSeries, nSeriesWithData int, seriesLabels labels.Labels) int {
+func findExemplarTargetLinear(batch []timeSeries, nSeriesWithData int, seriesLabels labels.Labels, externalLabels []labels.Label) int {
 	dataIdx := nSeriesWithData
 	for i := len(batch) - 1; i >= 0; i-- {
 		if batch[i].sType == tExemplar || batch[i].sType == tMetadata {
 			continue
 		}
 		dataIdx--
-		if !isStaleTimeSeries(&batch[i]) && labels.Equal(batch[i].seriesLabels, seriesLabels) {
+		if !isStaleTimeSeries(&batch[i]) && equalWithExternal(batch[i].seriesLabels, seriesLabels, externalLabels) {
 			return dataIdx
 		}
 	}
@@ -2515,24 +2543,26 @@ func findExemplarTargetLinear(batch []timeSeries, nSeriesWithData int, seriesLab
 // convert_nhcb_to_classic expands one ref into multiple _bucket/_count/_sum series,
 // write_relabel_configs can map distinct refs to identical label sets, and buffered
 // timeSeries items do not carry HeadSeriesRef.
-func findExemplarTargetIndex(batch []timeSeries, nSeriesWithData int, seriesIdx map[uint64]exemplarTarget, seriesLabels labels.Labels) int {
+func findExemplarTargetIndex(batch []timeSeries, nSeriesWithData int, seriesIdx map[uint64]exemplarTarget, seriesLabels labels.Labels, externalLabels []labels.Label) int {
 	if len(seriesIdx) == 0 {
 		return -1
 	}
-	target, ok := seriesIdx[seriesLabels.Hash()]
+	target, ok := seriesIdx[hashWithExternal(seriesLabels, externalLabels)]
 	if !ok {
 		return -1
 	}
-	if labels.Equal(batch[target.batchIdx].seriesLabels, seriesLabels) {
+	if equalWithExternal(batch[target.batchIdx].seriesLabels, seriesLabels, externalLabels) {
 		return target.dataIdx
 	}
 
 	// Hash collision fallback: scan in reverse for the latest matching live TimeSeries.
-	return findExemplarTargetLinear(batch, nSeriesWithData, seriesLabels)
+	return findExemplarTargetLinear(batch, nSeriesWithData, seriesLabels, externalLabels)
 }
 
-func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries, pendingData []writev2.TimeSeries, seriesIdx map[uint64]exemplarTarget, sendExemplars, sendNativeHistograms, enableTypeAndUnitLabels bool, mode remoteapi.WriteMode) (int, int, int, int, int, int) {
+func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries, pendingData []writev2.TimeSeries, seriesIdx map[uint64]exemplarTarget, externalLabels []labels.Label, sendExemplars, sendNativeHistograms, enableTypeAndUnitLabels bool, mode remoteapi.WriteMode) (int, int, int, int, int, int) {
 	var nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars, nExemplars int
+	var extSyms externalLabelSymbols
+	extSyms.init(externalLabels)
 
 	for i := range batch {
 		d := &batch[i]
@@ -2557,13 +2587,13 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 			// Empty string is always symbol ref 0 in writev2.SymbolsTable.
 			ts.Metadata = writev2.Metadata{}
 		} else {
-			initV2TimeSeriesMetadata(ts, symbolTable, d, enableTypeAndUnitLabels)
+			initV2TimeSeriesMetadata(ts, symbolTable, d, externalLabels, enableTypeAndUnitLabels)
 		}
 
 		// Number of pending samples is limited by the fact that sendSamples (via sendSamplesWithBackoff)
 		// retries endlessly, so once we reach max samples, if we can never send to the endpoint we'll
 		// stop reading from the queue. This makes it safe to reference pendingSamples by index.
-		ts.LabelsRefs = symbolTable.SymbolizeLabels(d.seriesLabels, ts.LabelsRefs)
+		ts.LabelsRefs = extSyms.symbolizeLabels(symbolTable, d.seriesLabels, ts.LabelsRefs)
 		switch d.sType {
 		case tSample:
 			ts.Samples = append(ts.Samples, writev2.Sample{
@@ -2601,7 +2631,7 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 				continue
 			}
 			if !isStaleTimeSeries(&batch[i]) {
-				seriesIdx[batch[i].seriesLabels.Hash()] = exemplarTarget{batchIdx: i, dataIdx: dataIdx}
+				seriesIdx[hashWithExternal(batch[i].seriesLabels, externalLabels)] = exemplarTarget{batchIdx: i, dataIdx: dataIdx}
 			}
 			dataIdx++
 		}
@@ -2618,9 +2648,9 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 		attachedIdx := -1
 		if nSeriesWithData > 0 {
 			if useIndex {
-				attachedIdx = findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, d.seriesLabels)
+				attachedIdx = findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, d.seriesLabels, externalLabels)
 			} else {
-				attachedIdx = findExemplarTargetLinear(batch, nSeriesWithData, d.seriesLabels)
+				attachedIdx = findExemplarTargetLinear(batch, nSeriesWithData, d.seriesLabels, externalLabels)
 			}
 		}
 		if attachedIdx >= 0 {
@@ -2641,7 +2671,7 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 		if sendNativeHistograms {
 			ts.Histograms = ts.Histograms[:0]
 		}
-		ts.LabelsRefs = symbolTable.SymbolizeLabels(d.seriesLabels, ts.LabelsRefs)
+		ts.LabelsRefs = extSyms.symbolizeLabels(symbolTable, d.seriesLabels, ts.LabelsRefs)
 		ts.Exemplars = append(ts.Exemplars[:0], writev2.Exemplar{
 			LabelsRefs: symbolTable.SymbolizeLabels(d.exemplarLabels, nil), // TODO(bwplotka): Reuse Exemplar.LabelsRefs slice across batches.
 			Value:      d.value,
@@ -2650,7 +2680,7 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 		if !enableTypeAndUnitLabels && metadata.IsZeroHandle(d.metadata) {
 			ts.Metadata = writev2.Metadata{}
 		} else {
-			initV2TimeSeriesMetadata(ts, symbolTable, d, enableTypeAndUnitLabels)
+			initV2TimeSeriesMetadata(ts, symbolTable, d, externalLabels, enableTypeAndUnitLabels)
 		}
 		nPendingExemplars++
 		nSeries++

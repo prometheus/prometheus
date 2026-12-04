@@ -15,12 +15,14 @@ package record
 
 import (
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/util/zeropool"
 )
 
 // BuffersPool offers pool of zero-ed record buffers.
 type BuffersPool struct {
 	series          zeropool.Pool[[]RefSeries]
+	seriesRefs      zeropool.Pool[[]chunks.HeadSeriesRef]
 	samples         zeropool.Pool[[]RefSample]
 	exemplars       zeropool.Pool[[]RefExemplar]
 	histograms      zeropool.Pool[[]RefHistogramSample]
@@ -46,6 +48,18 @@ func (p *BuffersPool) PutRefSeries(b []RefSeries) {
 		b[i].Labels = labels.EmptyLabels()
 	}
 	p.series.Put(b[:0])
+}
+
+func (p *BuffersPool) GetSeriesRefs(capacity int) []chunks.HeadSeriesRef {
+	b := p.seriesRefs.Get()
+	if b == nil {
+		return make([]chunks.HeadSeriesRef, 0, capacity)
+	}
+	return b
+}
+
+func (p *BuffersPool) PutSeriesRefs(b []chunks.HeadSeriesRef) {
+	p.seriesRefs.Put(b[:0])
 }
 
 func (p *BuffersPool) GetSamples(capacity int) []RefSample {

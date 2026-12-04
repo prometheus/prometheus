@@ -406,8 +406,8 @@ func TestWALMetadataDelivery(t *testing.T) {
 	qm.StoreSeries(recs.Series, 0)
 	qm.StoreMetadata(recs.Metadata)
 
-	require.Len(t, qm.seriesLabels, n)
-	require.Len(t, qm.seriesMetadata, n)
+	require.Equal(t, n, qm.series.labelsLen())
+	require.Equal(t, n, qm.series.metaLen())
 
 	c.expectSamples(recs.Samples, recs.Series)
 	c.expectMetadataForBatch(recs.Metadata, recs.Series, recs.Samples, nil, nil, nil)
@@ -533,18 +533,18 @@ func TestSeriesReset(t *testing.T) {
 				m.StoreSeries(series, i)
 				m.StoreMetadata(metadata)
 			}
-			require.Len(t, m.seriesLabels, numSegments*numSeries)
-			// V2 stores metadata in seriesMetadata map for inline sending.
-			// V1 sends metadata separately via MetadataWatcher, so seriesMetadata is not populated.
+			require.Equal(t, numSegments*numSeries, m.series.labelsLen())
+			// V2 stores metadata in series table for inline sending.
+			// V1 sends metadata separately via MetadataWatcher, so metadata is not populated.
 			if protoMsg == remoteapi.WriteV2MessageType {
-				require.Len(t, m.seriesMetadata, numSegments*numSeries)
+				require.Equal(t, numSegments*numSeries, m.series.metaLen())
 			}
 
 			m.SeriesReset(2)
-			require.Len(t, m.seriesLabels, numSegments*numSeries/2)
-			// Verify metadata is also reset for V2
+			require.Equal(t, numSegments*numSeries/2, m.series.labelsLen())
+			// Verify metadata is also reset for V2.
 			if protoMsg == remoteapi.WriteV2MessageType {
-				require.Len(t, m.seriesMetadata, numSegments*numSeries/2)
+				require.Equal(t, numSegments*numSeries/2, m.series.metaLen())
 			}
 		})
 	}
@@ -2256,7 +2256,7 @@ func BenchmarkBuildWriteRequest(b *testing.B) {
 
 		totalSize := 0
 		for b.Loop() {
-			populateTimeSeries(batch, seriesBuff, true, true)
+			populateTimeSeries(batch, seriesBuff, nil, true, true)
 			req, _, _, err := buildWriteRequest(noopLogger, seriesBuff, nil, pBuf, nil, cEnc, compression.Snappy)
 			if err != nil {
 				b.Fatal(err)
@@ -2304,7 +2304,7 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 		pBuf := []byte{}
 
 		// Warm reusable buffers (LabelsRefs, pBuf, cEnc) so iteration-0 growth does not skew allocs/op.
-		nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, true, true, false, remoteapi.WriteModeNone)
+		nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, nil, true, true, false, remoteapi.WriteModeNone)
 		if _, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, "snappy"); err != nil {
 			b.Fatal(err)
 		}
@@ -2313,7 +2313,7 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 		totalSize := 0
 		for b.Loop() {
 			symbolTable.Reset()
-			nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, true, true, false, remoteapi.WriteModeNone)
+			nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, nil, true, true, false, remoteapi.WriteModeNone)
 			req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, "snappy")
 			if err != nil {
 				b.Fatal(err)
@@ -2983,7 +2983,7 @@ func TestPopulateV2TimeSeries_UnexpectedMetadata(t *testing.T) {
 	}
 
 	_, nSamples, nExemplars, nHistograms, nUnexpected, _ := populateV2TimeSeries(
-		&symbolTable, batch, pendingData, nil, false, false, false, remoteapi.WriteModeNone,
+		&symbolTable, batch, pendingData, nil, nil, false, false, false, remoteapi.WriteModeNone,
 	)
 
 	require.Equal(t, 2, nSamples, "Should count 2 samples")
@@ -3100,6 +3100,7 @@ func TestPopulateV2TimeSeries_TypeAndUnitLabels(t *testing.T) {
 				&symbolTable,
 				batch,
 				pendingData,
+				nil,
 				nil,
 				false, // sendExemplars
 				false, // sendNativeHistograms
@@ -3266,6 +3267,7 @@ func TestPopulateV2TimeSeries_MetadataAndTypeAndUnit(t *testing.T) {
 				batch,
 				pendingData,
 				nil,
+				nil,
 				false,
 				false,
 				tc.enableTypeAndUnit,
@@ -3353,7 +3355,7 @@ func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
 		// Size pendingData to the exact number of output series (11) to verify attached and dropped exemplars do not index out of bounds.
 		pendingData := make([]writev2.TimeSeries, 11)
 		nSeries, nSamples, nExemplars, nHistograms, nUnexpected, nDropped := populateV2TimeSeries(
-			&symbolTable, batch, pendingData, nil, true, true, false, remoteapi.WriteModeStateless,
+			&symbolTable, batch, pendingData, nil, nil, true, true, false, remoteapi.WriteModeStateless,
 		)
 
 		require.Equal(t, 11, nSeries)
@@ -3413,7 +3415,7 @@ func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
 			{sType: tSample, seriesLabels: sHist, value: 44, timestamp: 500},
 		}
 		nSeries, nSamples, nExemplars, nHistograms, _, nDropped = populateV2TimeSeries(
-			&symbolTable, nextBatch, pendingData, nil, true, true, false, remoteapi.WriteModeStateless,
+			&symbolTable, nextBatch, pendingData, nil, nil, true, true, false, remoteapi.WriteModeStateless,
 		)
 		require.Equal(t, 2, nSeries)
 		require.Equal(t, 2, nSamples)
@@ -3454,7 +3456,7 @@ func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
 			{},
 		}
 		nSeries, nSamples, nExemplars, nHistograms, _, nDropped := populateV2TimeSeries(
-			&symbolTable, batch, pendingData, nil, true, true, false, remoteapi.WriteModeNone,
+			&symbolTable, batch, pendingData, nil, nil, true, true, false, remoteapi.WriteModeNone,
 		)
 
 		require.Equal(t, 4, nSeries)
@@ -3519,10 +3521,10 @@ func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
 			sDetached.Hash():  collidingTarget,
 		}
 
-		require.Equal(t, 2, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sCounter))
-		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sStaleOnly))
-		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sDetached))
-		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, nil, sCounter))
+		require.Equal(t, 2, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sCounter, nil))
+		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sStaleOnly, nil))
+		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sDetached, nil))
+		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, nil, sCounter, nil))
 	})
 
 	t.Run("reusing seriesIdx across consecutive batches clears stale entries", func(t *testing.T) {
@@ -3543,7 +3545,7 @@ func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
 			{sType: tExemplar, seriesLabels: sFloatHist, exemplarLabels: exLabels, value: 5, timestamp: 100},
 		}
 		nSeries, nSamples, nExemplars, _, _, nDropped := populateV2TimeSeries(
-			&symbolTable, batch1, pendingData, seriesIdx, true, true, false, remoteapi.WriteModeStateless,
+			&symbolTable, batch1, pendingData, seriesIdx, nil, true, true, false, remoteapi.WriteModeStateless,
 		)
 		require.Equal(t, 3, nSeries)
 		require.Equal(t, 3, nSamples)
@@ -3561,7 +3563,7 @@ func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
 			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: exLabels, value: 5, timestamp: 201},
 		}
 		nSeries, nSamples, nExemplars, _, _, nDropped = populateV2TimeSeries(
-			&symbolTable, batch2, pendingData, seriesIdx, true, true, false, remoteapi.WriteModeStateless,
+			&symbolTable, batch2, pendingData, seriesIdx, nil, true, true, false, remoteapi.WriteModeStateless,
 		)
 		require.Equal(t, 0, nSeries)
 		require.Equal(t, 0, nSamples)
@@ -3579,7 +3581,7 @@ func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
 			{sType: tExemplar, seriesLabels: sDetached, exemplarLabels: exLabels, value: 5, timestamp: 300},
 		}
 		nSeries, nSamples, nExemplars, _, _, nDropped = populateV2TimeSeries(
-			&symbolTable, batch3, pendingData, seriesIdx, true, true, false, remoteapi.WriteModeStateless,
+			&symbolTable, batch3, pendingData, seriesIdx, nil, true, true, false, remoteapi.WriteModeStateless,
 		)
 		require.Equal(t, 1, nSeries)
 		require.Equal(t, 1, nSamples)
