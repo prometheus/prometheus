@@ -24,6 +24,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,6 +90,8 @@ type SDConfig struct {
 	RefreshInterval  model.Duration          `yaml:"refresh_interval,omitempty"`
 	RequestTimeout   model.Duration          `yaml:"request_timeout,omitempty"`
 	BodySizeLimit    units.Base2Bytes        `yaml:"body_size_limit,omitempty"`
+	MaxStaleDuration model.Duration          `yaml:"max_stale_duration,omitempty"`
+	CacheFile        string                  `yaml:"cache_file,omitempty"`
 	URL              string                  `yaml:"url"`
 }
 
@@ -108,6 +111,9 @@ func (c *SDConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discovery.Di
 // SetDirectory joins any relative file paths with dir.
 func (c *SDConfig) SetDirectory(dir string) {
 	c.HTTPClientConfig.SetDirectory(dir)
+	if c.CacheFile != "" {
+		c.CacheFile = config.JoinDir(dir, c.CacheFile)
+	}
 }
 
 // UnmarshalYAML implements the yaml.Unmarshaler interface.
@@ -137,23 +143,30 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if c.BodySizeLimit < 0 {
 		return errors.New("body_size_limit must not be negative")
 	}
+	if c.MaxStaleDuration < 0 {
+		return errors.New("max_stale_duration must not be negative")
+	}
 	return c.HTTPClientConfig.Validate()
 }
 
 // Discovery provides service discovery functionality based
 // on HTTP endpoints that return target groups in JSON format.
 type Discovery struct {
-	logger          *slog.Logger
-	url             string
-	client          *http.Client
-	refreshInterval time.Duration
-	requestTimeout  time.Duration
-	bodySizeLimit   int64
-	tgLastLength    int
-	etag            string
-	lastModified    string
-	metrics         *httpMetrics
-	refreshMetrics  atomic.Pointer[discovery.RefreshMetrics]
+	logger           *slog.Logger
+	url              string
+	client           *http.Client
+	refreshInterval  time.Duration
+	requestTimeout   time.Duration
+	bodySizeLimit    int64
+	maxStaleDuration time.Duration
+	cacheFile        string
+	tgLastLength     int
+	activeGroups     map[string]*targetgroup.Group
+	lastSuccess      time.Time
+	etag             string
+	lastModified     string
+	metrics          *httpMetrics
+	refreshMetrics   atomic.Pointer[discovery.RefreshMetrics]
 }
 
 // NewDiscovery returns a new HTTP discovery for the given config.
@@ -179,13 +192,16 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*Discovery,
 	}
 
 	d := &Discovery{
-		logger:          opts.Logger,
-		url:             conf.URL,
-		client:          client,
-		refreshInterval: refreshInterval, // Stored to be sent as headers and govern polling.
-		requestTimeout:  requestTimeout,
-		bodySizeLimit:   int64(conf.BodySizeLimit),
-		metrics:         m,
+		logger:           opts.Logger,
+		url:              conf.URL,
+		client:           client,
+		refreshInterval:  refreshInterval, // Stored to be sent as headers and govern polling.
+		requestTimeout:   requestTimeout,
+		bodySizeLimit:    int64(conf.BodySizeLimit),
+		maxStaleDuration: time.Duration(conf.MaxStaleDuration),
+		cacheFile:        conf.CacheFile,
+		activeGroups:     make(map[string]*targetgroup.Group),
+		metrics:          m,
 	}
 	d.UpdateSetName(opts.SetName)
 	return d, nil
@@ -198,6 +214,14 @@ func (d *Discovery) UpdateSetName(setName string) {
 
 // Run implements discovery.Discoverer.
 func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
+	if cached := d.loadCache(time.Now()); len(cached) > 0 {
+		select {
+		case ch <- cached:
+		case <-ctx.Done():
+			return
+		}
+	}
+
 	consecutiveFailures := 0
 
 	for {
@@ -214,6 +238,13 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 				return
 			}
 			d.logger.Error("Unable to refresh target groups", "err", err.Error())
+			if expired := d.expireIfStale(time.Now()); len(expired) > 0 {
+				select {
+				case ch <- expired:
+				case <-ctx.Done():
+					return
+				}
+			}
 			consecutiveFailures++
 			wait = d.errorWait(consecutiveFailures, res.retryAfter)
 		} else {
@@ -228,14 +259,87 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 			}
 		}
 
-		timer := time.NewTimer(wait)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
+		if !d.waitWithStaleCheck(ctx, ch, wait) {
 			return
 		}
 	}
+}
+
+func (d *Discovery) waitWithStaleCheck(ctx context.Context, ch chan<- []*targetgroup.Group, wait time.Duration) bool {
+	if wait <= 0 {
+		wait = time.Millisecond
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	for {
+		var staleCh <-chan time.Time
+		var staleTimer *time.Timer
+		if rem, ok := d.timeUntilStale(time.Now()); ok {
+			staleTimer = time.NewTimer(rem)
+			staleCh = staleTimer.C
+		}
+
+		select {
+		case <-timer.C:
+			if staleTimer != nil {
+				staleTimer.Stop()
+			}
+			return true
+		case <-staleCh:
+			if expired := d.expireIfStale(time.Now()); len(expired) > 0 {
+				select {
+				case ch <- expired:
+				case <-ctx.Done():
+					return false
+				}
+			}
+		case <-ctx.Done():
+			if staleTimer != nil {
+				staleTimer.Stop()
+			}
+			return false
+		}
+	}
+}
+
+func (d *Discovery) timeUntilStale(now time.Time) (time.Duration, bool) {
+	if d.maxStaleDuration <= 0 || d.lastSuccess.IsZero() || len(d.activeGroups) == 0 {
+		return 0, false
+	}
+	rem := max(d.maxStaleDuration-now.Sub(d.lastSuccess), 0)
+	return rem, true
+}
+
+func (d *Discovery) expireIfStale(now time.Time) []*targetgroup.Group {
+	if d.maxStaleDuration <= 0 || d.lastSuccess.IsZero() || len(d.activeGroups) == 0 {
+		return nil
+	}
+	if now.Sub(d.lastSuccess) < d.maxStaleDuration {
+		return nil
+	}
+
+	sources := make([]string, 0, len(d.activeGroups))
+	for src := range d.activeGroups {
+		sources = append(sources, src)
+	}
+	slices.Sort(sources)
+
+	expired := make([]*targetgroup.Group, 0, len(sources))
+	for _, src := range sources {
+		expired = append(expired, &targetgroup.Group{Source: src})
+	}
+
+	d.activeGroups = make(map[string]*targetgroup.Group)
+	d.tgLastLength = 0
+	// Clear cache validators so the next healthy response repopulates targets instead of returning 304.
+	d.etag = ""
+	d.lastModified = ""
+	d.removeCache()
+	d.metrics.staleExpirationsTotal.Inc()
+	d.logger.Warn("Clearing stale HTTP SD targets after max_stale_duration elapsed", "age", now.Sub(d.lastSuccess), "max_stale_duration", d.maxStaleDuration)
+
+	return expired
 }
 
 func (d *Discovery) errorWait(consecutiveFailures int, retryAfter time.Duration) time.Duration {
@@ -338,6 +442,9 @@ func (d *Discovery) refreshPoll(ctx context.Context) (pollResult, error) {
 		if lm := resp.Header.Get("Last-Modified"); lm != "" {
 			d.lastModified = lm
 		}
+		now := time.Now()
+		d.lastSuccess = now
+		d.saveCache(now)
 		return pollResult{notModified: true}, nil
 	}
 
@@ -382,18 +489,52 @@ func (d *Discovery) refreshPoll(ctx context.Context) (pollResult, error) {
 		tg.Labels[httpSDURLLabel] = model.LabelValue(d.url)
 	}
 
-	// Generate empty updates for sources that disappeared.
-	l := len(targetGroups)
-	for i := l; i < d.tgLastLength; i++ {
-		targetGroups = append(targetGroups, &targetgroup.Group{Source: urlSource(d.url, i)})
-	}
-	d.tgLastLength = l
+	targetGroups = d.applyV1Snapshot(targetGroups)
 
 	// Update cache validators only after the response has been fully validated.
 	d.etag = resp.Header.Get("ETag")
 	d.lastModified = resp.Header.Get("Last-Modified")
+	now := time.Now()
+	d.lastSuccess = now
+	d.saveCache(now)
 
 	return pollResult{tgs: targetGroups}, nil
+}
+
+func (d *Discovery) applyV1Snapshot(targetGroups []*targetgroup.Group) []*targetgroup.Group {
+	newActive := make(map[string]*targetgroup.Group, len(targetGroups))
+	seen := make(map[string]struct{}, len(targetGroups))
+
+	for _, tg := range targetGroups {
+		seen[tg.Source] = struct{}{}
+		if len(tg.Targets) > 0 {
+			newActive[tg.Source] = tg
+		}
+	}
+
+	// Generate empty updates for v1 index sources that disappeared.
+	l := len(targetGroups)
+	for i := l; i < d.tgLastLength; i++ {
+		src := urlSource(d.url, i)
+		seen[src] = struct{}{}
+		targetGroups = append(targetGroups, &targetgroup.Group{Source: src})
+	}
+
+	// Generate empty updates for any other previously active sources (e.g. from cache).
+	var extra []string
+	for src := range d.activeGroups {
+		if _, ok := seen[src]; !ok {
+			extra = append(extra, src)
+		}
+	}
+	slices.Sort(extra)
+	for _, src := range extra {
+		targetGroups = append(targetGroups, &targetgroup.Group{Source: src})
+	}
+
+	d.activeGroups = newActive
+	d.tgLastLength = l
+	return targetGroups
 }
 
 func (d *Discovery) readResponseBody(resp *http.Response) ([]byte, error) {
