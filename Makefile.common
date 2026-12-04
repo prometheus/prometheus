@@ -259,7 +259,7 @@ common-docker: ## Build Prometheus Docker images for all architectures.
 common-docker: $(BUILD_DOCKER_ARCHS)
 
 .PHONY: common-docker-current-arch
-common-docker-current-arch:
+common-docker-current-arch: ## Build Prometheus Docker image for the host architecture only.
 	$(MAKE) common-docker-$(GOHOSTARCH)
 
 # DOCKER_ARCHS holds promu architecture names, which are not OCI platform strings.
@@ -431,7 +431,7 @@ $(GOLANGCI_LINT):
 endif
 
 .PHONY: common-print-golangci-lint-version
-common-print-golangci-lint-version:
+common-print-golangci-lint-version: ## Print the golangci-lint version in use.
 	@echo $(GOLANGCI_LINT_VERSION)
 
 .PHONY: precheck

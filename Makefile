@@ -60,13 +60,13 @@ upgrade-npm-deps: ## Upgrade Prometheus web UI npm dependencies to latest versio
 	./scripts/npm-deps.sh "latest"
 
 .PHONY: bump-versions
-bump-versions:
+bump-versions: ## Bump the Prometheus version in CHANGELOG.md and the web UI packages.
 	./scripts/bump_changelog_version.sh
 	$(MAKE) ui-bump-version
 	git add CHANGELOG.md
 
 .PHONY: test-scripts
-test-scripts:
+test-scripts: ## Run tests for the Prometheus release scripts.
 	@echo ">> testing release scripts"
 	./scripts/bump_changelog_version_test.sh
 
@@ -114,7 +114,7 @@ ui-lint: ## Lint Prometheus web UI code.
 	cd $(UI_PATH)/react-app && pnpm run lint
 
 .PHONY: generate-promql-functions
-generate-promql-functions: ui-install
+generate-promql-functions: ui-install ## Generate PromQL function signatures and documentation for the web UI.
 	@echo ">> generating PromQL function signatures"
 	@cd $(UI_PATH)/mantine-ui/src/promql/tools && $(GO) run ./gen_functions_list > ../functionSignatures.ts
 	@echo ">> generating PromQL function documentation"
@@ -123,7 +123,7 @@ generate-promql-functions: ui-install
 	@cd $(UI_PATH)/mantine-ui && pnpm exec prettier --write --print-width 120 src/promql/functionSignatures.ts src/promql/functionDocs.tsx
 
 .PHONY: check-generated-promql-functions
-check-generated-promql-functions: generate-promql-functions
+check-generated-promql-functions: generate-promql-functions ## Verify generated PromQL function files for the web UI are up to date.
 	@echo ">> checking generated PromQL functions"
 	@git diff --exit-code -- $(UI_PATH)/mantine-ui/src/promql/functionSignatures.ts $(UI_PATH)/mantine-ui/src/promql/functionDocs.tsx || (echo "Generated PromQL function files are out of date. Please run 'make generate-promql-functions' and commit the changes." && false)
 
@@ -149,7 +149,7 @@ assets-tarball: assets
 	scripts/package_assets.sh
 
 .PHONY: protoc
-protoc:
+protoc: ## Install the protoc Protocol Buffers compiler.
 	@echo ">> Installing protoc"
 	$(eval PROTOC_TMP := $(shell mktemp))
 	curl -s -o $(PROTOC_TMP) -L $(PROTOC_URL) 
@@ -234,7 +234,7 @@ check-go-mod-version: ## Verify Prometheus go.mod version consistency.
 	@./scripts/check-go-mod-version.sh
 
 .PHONY: update-features-testdata
-update-features-testdata:
+update-features-testdata: ## Update test data for the Prometheus features API test.
 	@echo ">> updating features testdata"
 	@$(GO) test ./cmd/prometheus -run TestFeaturesAPI -update-features
 
@@ -247,7 +247,7 @@ update-all-go-deps: update-go-deps ## Update all Prometheus Go dependencies incl
 	@$(GO) work sync
 
 .PHONY: update-go-deps-in-dir
-update-go-deps-in-dir:
+update-go-deps-in-dir: ## Update Go dependencies in the Go module directory given by DIR.
 	@echo ">> updating Go dependencies in ./$(DIR)/"
 	# GOTOOLCHAIN prevents go get from pulling deps that require a newer Go version.
 	@cd ./$(DIR) && for m in $$($(GO) list -mod=readonly -m -f '{{ if and (not .Indirect) (not .Main)}}{{.Path}}{{end}}' all); do \
@@ -265,6 +265,6 @@ bump-go-version: ## Update Go version to minor version.
 	@./scripts/bump_go_version.sh
 
 .PHONY: generate-fuzzing-seed-corpus
-generate-fuzzing-seed-corpus:
+generate-fuzzing-seed-corpus: ## Generate the seed corpus for Prometheus fuzz tests.
 	@echo ">> Generating fuzzing seed corpus"
 	@$(GO) generate -tags fuzzing ./util/fuzzing/corpus_gen
