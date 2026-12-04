@@ -1977,10 +1977,13 @@ func TestMergeQuerierWithSecondaries_SelectAfterNext(t *testing.T) {
 	// The info function selects its info series once it has read its first argument, after the first Next of the
 	// sets selected before. A secondary querier panicked on such a Select, in the merge querier's goroutine.
 	errStorage := errors.New("storage error")
+	warnStorage := errors.New("storage warning")
 	for _, tc := range []struct {
 		name string
-		// The secondary's error on the first Select, and on the one after the first set's first Next.
+		// The secondary's error on the first Select, and its response to the one after the first set's first Next.
 		firstErr, secondErr error
+		secondResp          []string
+		secondWarnings      annotations.Annotations
 
 		expectedSeries           []labels.Labels
 		expectedWarnings         []error
@@ -1988,6 +1991,7 @@ func TestMergeQuerierWithSecondaries_SelectAfterNext(t *testing.T) {
 	}{
 		{
 			name:                     "secondary answers both",
+			secondResp:               []string{"b"},
 			expectedSeries:           []labels.Labels{labels.FromStrings("test", "a"), labels.FromStrings("test", "b")},
 			expectedSecondarySelects: 2,
 		},
@@ -1995,8 +1999,18 @@ func TestMergeQuerierWithSecondaries_SelectAfterNext(t *testing.T) {
 			// The second set's own failure is a warning, as the first set's would be.
 			name:                     "secondary fails the second",
 			secondErr:                errStorage,
+			secondResp:               []string{"b"},
 			expectedSeries:           []labels.Labels{labels.FromStrings("test", "a")},
 			expectedWarnings:         []error{errStorage},
+			expectedSecondarySelects: 2,
+		},
+		{
+			// The second Select returns only a warning, as a nested secondary does once
+			// the first Next has already reported the failure of the sets before it.
+			name:                     "secondary returns only a warning",
+			secondWarnings:           annotations.New().Add(warnStorage),
+			expectedSeries:           []labels.Labels{labels.FromStrings("test", "a")},
+			expectedWarnings:         []error{warnStorage},
 			expectedSecondarySelects: 2,
 		},
 		{
@@ -2017,7 +2031,9 @@ func TestMergeQuerierWithSecondaries_SelectAfterNext(t *testing.T) {
 			first := q.Select(t.Context(), false, nil)
 			require.True(t, first.Next())
 
+			secondary.resp = tc.secondResp
 			secondary.err = tc.secondErr
+			secondary.warnings = tc.secondWarnings
 			second := q.Select(t.Context(), false, nil)
 			var lbls []labels.Labels
 			for second.Next() {
