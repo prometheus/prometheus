@@ -2251,7 +2251,6 @@ func createDummyTimeSeries(instances int) []timeSeries {
 		| tee ${bench}.txt
 */
 func BenchmarkBuildWriteRequest(b *testing.B) {
-	noopLogger := promslog.NewNopLogger()
 	bench := func(b *testing.B, batch []timeSeries) {
 		cEnc := compression.NewSyncEncodeBuffer()
 		seriesBuff := make([]prompb.TimeSeries, len(batch))
@@ -2264,7 +2263,7 @@ func BenchmarkBuildWriteRequest(b *testing.B) {
 		totalSize := 0
 		for b.Loop() {
 			populateTimeSeries(batch, seriesBuff, true, true)
-			req, _, _, err := buildWriteRequest(noopLogger, seriesBuff, nil, pBuf, nil, cEnc, compression.Snappy)
+			req, _, _, err := buildWriteRequest(seriesBuff, nil, pBuf, cEnc, compression.Snappy)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -2298,7 +2297,6 @@ func BenchmarkBuildWriteRequest(b *testing.B) {
 		| tee ${bench}.txt
 */
 func BenchmarkBuildV2WriteRequest(b *testing.B) {
-	noopLogger := promslog.NewNopLogger()
 	bench := func(b *testing.B, batch []timeSeries) {
 		symbolTable := writev2.NewSymbolTable()
 		cEnc := compression.NewSyncEncodeBuffer()
@@ -2312,7 +2310,7 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 
 		// Warm reusable buffers (LabelsRefs, pBuf, cEnc) so iteration-0 growth does not skew allocs/op.
 		nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, true, true, false, remoteapi.WriteModeNone)
-		if _, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, "snappy"); err != nil {
+		if _, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, "snappy"); err != nil {
 			b.Fatal(err)
 		}
 
@@ -2321,7 +2319,7 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 		for b.Loop() {
 			symbolTable.Reset()
 			nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, true, true, false, remoteapi.WriteModeNone)
-			req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, "snappy")
+			req, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, "snappy")
 			if err != nil {
 				b.Fatal(err)
 			}

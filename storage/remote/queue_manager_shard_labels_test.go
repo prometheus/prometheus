@@ -21,7 +21,6 @@ import (
 
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/common/model"
-	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/config"
@@ -899,8 +898,6 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 		}
 	}
 
-	noopLogger := promslog.NewNopLogger()
-
 	for _, batchSize := range []int{200, 2000} {
 		for _, tc := range []struct {
 			name          string
@@ -967,7 +964,7 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 
 				// Warm reusable buffers.
 				nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batches[0], seriesBuff, nil, false, false, false, remoteapi.WriteModeNone)
-				if _, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, compression.Snappy); err != nil {
+				if _, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, compression.Snappy); err != nil {
 					b.Fatal(err)
 				}
 
@@ -980,7 +977,7 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 					for _, batch := range batches {
 						symbolTable.Reset()
 						nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, nil, false, false, false, remoteapi.WriteModeNone)
-						req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, compression.Snappy)
+						req, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, compression.Snappy)
 						if err != nil {
 							b.Fatal(err)
 						}
