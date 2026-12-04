@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/prometheus/prometheus/util/teststorage"
@@ -410,6 +412,203 @@ func TestFromMetrics(t *testing.T) {
 		require.Equal(t, []string{
 			"histogram data point has zero count, but non-zero sum: 155.000000",
 		}, ws)
+	})
+
+	t.Run("histogram without sum", func(t *testing.T) {
+		ts := pcommon.NewTimestampFromTime(time.Unix(100, 0))
+		tsMs := ts.AsTime().UnixMilli()
+
+		for _, tc := range []struct {
+			name               string
+			settings           Settings
+			buildMetrics       func(pmetric.MetricSlice)
+			wantSamples        []sample
+			wantWarnings       []string
+			wantWarningCatCnts map[WarningCategory]int
+		}{
+			{
+				name: "exponential histogram drops missing sum and keeps valid and stale points",
+				buildMetrics: func(ms pmetric.MetricSlice) {
+					m := ms.AppendEmpty()
+					m.SetName("exp_hist")
+					eh := m.SetEmptyExponentialHistogram()
+					eh.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+					missing := eh.DataPoints().AppendEmpty()
+					missing.SetTimestamp(ts)
+					missing.SetCount(2)
+					missing.SetScale(1)
+					missing.Positive().BucketCounts().FromRaw([]uint64{2})
+					missing.Attributes().PutStr("kind", "missing")
+
+					valid := eh.DataPoints().AppendEmpty()
+					valid.SetTimestamp(ts)
+					valid.SetCount(2)
+					valid.SetSum(0)
+					valid.SetScale(1)
+					valid.Positive().BucketCounts().FromRaw([]uint64{1})
+					valid.Negative().BucketCounts().FromRaw([]uint64{1})
+					valid.Attributes().PutStr("kind", "zero_sum")
+
+					stale := eh.DataPoints().AppendEmpty()
+					stale.SetTimestamp(ts)
+					stale.SetScale(1)
+					stale.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+					stale.Attributes().PutStr("kind", "stale")
+				},
+				wantSamples: []sample{
+					{
+						MF: "exp_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "exp_hist", "kind", "zero_sum"),
+						T: tsMs,
+						H: &histogram.Histogram{
+							Count:           2,
+							Sum:             0,
+							Schema:          1,
+							PositiveSpans:   []histogram.Span{{Offset: 1, Length: 1}},
+							PositiveBuckets: []int64{1},
+							NegativeSpans:   []histogram.Span{{Offset: 1, Length: 1}},
+							NegativeBuckets: []int64{1},
+						},
+					},
+					{
+						MF: "exp_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "exp_hist", "kind", "stale"),
+						T: tsMs,
+						H: &histogram.Histogram{
+							Count:  value.StaleNaN,
+							Sum:    math.Float64frombits(value.StaleNaN),
+							Schema: 1,
+						},
+					},
+				},
+				wantWarnings: []string{
+					`exponential histogram data point for metric "exp_hist" has no sum set and is dropped`,
+				},
+				wantWarningCatCnts: map[WarningCategory]int{
+					WarningCategoryHistogramMissingSum: 1,
+				},
+			},
+			{
+				name:     "NHCB histogram drops missing sum and keeps valid and stale points",
+				settings: Settings{ConvertHistogramsToNHCB: true},
+				buildMetrics: func(ms pmetric.MetricSlice) {
+					m := ms.AppendEmpty()
+					m.SetName("nhcb_hist")
+					h := m.SetEmptyHistogram()
+					h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+					missing := h.DataPoints().AppendEmpty()
+					missing.SetTimestamp(ts)
+					missing.SetCount(3)
+					missing.BucketCounts().FromRaw([]uint64{1, 2})
+					missing.ExplicitBounds().FromRaw([]float64{1})
+					missing.Attributes().PutStr("kind", "missing")
+
+					valid := h.DataPoints().AppendEmpty()
+					valid.SetTimestamp(ts)
+					valid.SetCount(3)
+					valid.SetSum(0)
+					valid.BucketCounts().FromRaw([]uint64{1, 2})
+					valid.ExplicitBounds().FromRaw([]float64{1})
+					valid.Attributes().PutStr("kind", "zero_sum")
+
+					stale := h.DataPoints().AppendEmpty()
+					stale.SetTimestamp(ts)
+					stale.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+					stale.ExplicitBounds().FromRaw([]float64{1})
+					stale.Attributes().PutStr("kind", "stale")
+				},
+				wantSamples: []sample{
+					{
+						MF: "nhcb_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "nhcb_hist", "kind", "zero_sum"),
+						T: tsMs,
+						H: &histogram.Histogram{
+							Count:           3,
+							Sum:             0,
+							Schema:          -53,
+							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+							PositiveBuckets: []int64{1, 1},
+							CustomValues:    []float64{1},
+						},
+					},
+					{
+						MF: "nhcb_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "nhcb_hist", "kind", "stale"),
+						T: tsMs,
+						H: &histogram.Histogram{
+							Count:        value.StaleNaN,
+							Sum:          math.Float64frombits(value.StaleNaN),
+							Schema:       -53,
+							CustomValues: []float64{1},
+						},
+					},
+				},
+				wantWarnings: []string{
+					`histogram data point for metric "nhcb_hist" has no sum set and is dropped`,
+				},
+				wantWarningCatCnts: map[WarningCategory]int{
+					WarningCategoryHistogramMissingSum: 1,
+				},
+			},
+			{
+				name:     "classic histogram omits _sum without dropping point",
+				settings: Settings{ConvertHistogramsToNHCB: false},
+				buildMetrics: func(ms pmetric.MetricSlice) {
+					m := ms.AppendEmpty()
+					m.SetName("classic_hist")
+					h := m.SetEmptyHistogram()
+					h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+					dp := h.DataPoints().AppendEmpty()
+					dp.SetTimestamp(ts)
+					dp.SetCount(3)
+					dp.BucketCounts().FromRaw([]uint64{1, 2})
+					dp.ExplicitBounds().FromRaw([]float64{1})
+				},
+				wantSamples: []sample{
+					{
+						MF: "classic_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "classic_hist_count"),
+						T: tsMs, V: 3,
+					},
+					{
+						MF: "classic_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "classic_hist_bucket", "le", "1"),
+						T: tsMs, V: 1,
+					},
+					{
+						MF: "classic_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "classic_hist_bucket", "le", "+Inf"),
+						T: tsMs, V: 3,
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				request := pmetricotlp.NewExportRequest()
+				ms := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+				tc.buildMetrics(ms)
+
+				appTest := teststorage.NewAppendable()
+				app := appTest.AppenderV2(t.Context())
+				converter := NewPrometheusConverter(app)
+				annots, err := converter.FromMetrics(t.Context(), request.Metrics(), tc.settings)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantWarningCatCnts, CountWarningsByCategory(annots))
+				ws, infos := annots.AsStrings("", 0, 0)
+				require.Empty(t, infos)
+				require.ElementsMatch(t, tc.wantWarnings, ws)
+				require.NoError(t, app.Commit())
+				for _, es := range tc.wantSamples {
+					if es.H != nil {
+						require.NoError(t, es.H.Validate(), "expected histogram for %s does not validate", es.L)
+					}
+				}
+				teststorage.RequireEqual(t, tc.wantSamples, appTest.ResultSamples())
+			})
+		}
 	})
 
 	t.Run("empty data points are surfaced as warnings", func(t *testing.T) {
