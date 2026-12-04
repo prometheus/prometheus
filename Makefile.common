@@ -128,10 +128,15 @@ endif
 %: common-% ;
 
 .PHONY: common-all
+common-all: ## Run all quality checks and build.
 common-all: precheck style check_license lint yamllint unused build test
 
+.PHONY: common-help
+common-help: ## Display commands and their descriptions.
+	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[38;2;230;82;44m<target>\033[0m\n"} FNR == 1 { printf "\n%s:\n", FILENAME } /^[a-zA-Z0-9_.-]+:.*##/ { printf "  \033[38;2;230;82;44m%-20s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+
 .PHONY: common-style
-common-style:
+common-style: ## Check Go code formatting with gofmt.
 	@echo ">> checking code style"
 	@fmtRes=$$($(GOFMT) -d $$(git ls-files '*.go' ':!:vendor/*' || find . -path ./vendor -prune -o -name '*.go' -print)); \
 	if [ -n "$${fmtRes}" ]; then \
@@ -141,7 +146,7 @@ common-style:
 	fi
 
 .PHONY: common-check_license
-common-check_license:
+common-check_license: ## Check license headers in Go files.
 	@echo ">> checking license header"
 	@licRes=$$(for file in $$(git ls-files '*.go' ':!:vendor/*' || find . -path ./vendor -prune -o -type f -iname '*.go' -print) ; do \
                awk 'NR<=3' $$file | grep -Eq "(Copyright|generated|GENERATED)" || echo $$file; \
@@ -158,12 +163,12 @@ common-check_license:
 	fi
 
 .PHONY: common-deps
-common-deps:
+common-deps: ## Download Go module dependencies.
 	@echo ">> getting dependencies"
 	$(GO) mod download
 
 .PHONY: update-go-deps
-update-go-deps:
+update-go-deps: ## Update direct Go dependencies to latest versions.
 	@echo ">> updating Go dependencies"
 	# GOTOOLCHAIN prevents go get from pulling deps that require a newer Go version.
 	@for m in $$($(GO) list -mod=readonly -m -f '{{ if and (not .Indirect) (not .Main)}}{{.Path}}{{end}}' all); do \
@@ -172,11 +177,13 @@ update-go-deps:
 	$(GO) mod tidy
 
 .PHONY: common-test-short
+common-test-short: ## Run short Go tests only.
 common-test-short: $(GOTEST_DIR)
 	@echo ">> running short tests"
 	$(GOTEST) -short $(GOOPTS) $(pkgs)
 
 .PHONY: common-test
+common-test: ## Run all Go tests including race detection.
 common-test: $(GOTEST_DIR)
 	@echo ">> running all tests"
 	$(GOTEST) $(test-flags) $(GOOPTS) $(pkgs)
@@ -185,6 +192,7 @@ $(GOTEST_DIR):
 	@mkdir -p $@
 
 .PHONY: common-format
+common-format: ## Format Go code with gofmt and golangci-lint.
 common-format: $(GOLANGCI_LINT)
 	@echo ">> formatting code"
 	$(GO) fmt $(pkgs)
@@ -194,11 +202,12 @@ ifdef GOLANGCI_LINT
 endif
 
 .PHONY: common-vet
-common-vet:
+common-vet: ## Run Go vet static analysis.
 	@echo ">> vetting code"
 	$(GO) vet $(GOOPTS) $(pkgs)
 
 .PHONY: common-lint
+common-lint: ## Run golangci-lint code analysis.
 common-lint: $(GOLANGCI_LINT)
 ifdef GOLANGCI_LINT
 	@echo ">> running golangci-lint"
@@ -206,6 +215,7 @@ ifdef GOLANGCI_LINT
 endif
 
 .PHONY: common-lint-fix
+common-lint-fix: ## Run golangci-lint with auto-fix enabled.
 common-lint-fix: $(GOLANGCI_LINT)
 ifdef GOLANGCI_LINT
 	@echo ">> running golangci-lint fix"
@@ -213,7 +223,7 @@ ifdef GOLANGCI_LINT
 endif
 
 .PHONY: common-yamllint
-common-yamllint:
+common-yamllint: ## Lint all YAML files in repository.
 	@echo ">> running yamllint on all YAML files in the repository"
 ifeq (, $(shell command -v yamllint 2> /dev/null))
 	@echo "yamllint not installed so skipping"
@@ -223,33 +233,37 @@ endif
 
 # For backward-compatibility.
 .PHONY: common-staticcheck
+common-staticcheck: ## Run static code analysis (deprecated, use lint).
 common-staticcheck: lint
 
 .PHONY: common-unused
-common-unused:
+common-unused: ## Check for unused or missing dependencies in go.mod.
 	@echo ">> running check for unused/missing packages in go.mod"
 	$(GO) mod tidy
 	@git diff --exit-code -- go.sum go.mod
 
 .PHONY: common-build
+common-build: ## Build project binaries using promu.
 common-build: promu
 	@echo ">> building binaries"
 	$(PROMU) build --prefix $(PREFIX) $(PROMU_BINARIES)
 
 .PHONY: common-tarball
+common-tarball: ## Create release tarball with binaries.
 common-tarball: promu
 	@echo ">> building release tarball"
 	$(PROMU) tarball --prefix $(PREFIX) $(BIN_DIR)
 
 .PHONY: common-docker-repo-name
-common-docker-repo-name:
+common-docker-repo-name: ## Print Docker repository name.
 	@echo "$(DOCKER_REPO)/$(DOCKER_IMAGE_NAME)"
 
 .PHONY: common-docker $(BUILD_DOCKER_ARCHS)
+common-docker: ## Build Docker images for all architectures.
 common-docker: $(BUILD_DOCKER_ARCHS)
 
 .PHONY: common-docker-current-arch
-common-docker-current-arch:
+common-docker-current-arch: ## Build Docker image for the host architecture only.
 	$(MAKE) common-docker-$(GOHOSTARCH)
 
 # DOCKER_ARCHS holds promu architecture names, which are not OCI platform strings.
@@ -293,6 +307,7 @@ $(BUILD_DOCKER_ARCHS): common-docker-%:
 	done
 
 .PHONY: common-docker-publish $(PUBLISH_DOCKER_ARCHS)
+common-docker-publish: ## Push Docker images to registry.
 common-docker-publish: $(PUBLISH_DOCKER_ARCHS)
 $(PUBLISH_DOCKER_ARCHS): common-docker-publish-%:
 	@for variant in $(DOCKERFILE_VARIANTS_WITH_NAMES); do \
@@ -320,6 +335,7 @@ $(PUBLISH_DOCKER_ARCHS): common-docker-publish-%:
 
 DOCKER_MAJOR_VERSION_TAG = $(firstword $(subst ., ,$(shell cat VERSION)))
 .PHONY: common-docker-tag-latest $(TAG_DOCKER_ARCHS)
+common-docker-tag-latest: ## Tag Docker images as latest and version.
 common-docker-tag-latest: $(TAG_DOCKER_ARCHS)
 $(TAG_DOCKER_ARCHS): common-docker-tag-latest-%:
 	@for variant in $(DOCKERFILE_VARIANTS_WITH_NAMES); do \
@@ -338,7 +354,7 @@ $(TAG_DOCKER_ARCHS): common-docker-tag-latest-%:
 	done
 
 .PHONY: common-docker-manifest
-common-docker-manifest:
+common-docker-manifest: ## Create and push multi-arch Docker manifest.
 	@for variant in $(DOCKERFILE_VARIANTS_WITH_NAMES); do \
 		dockerfile=$${variant#*:}; \
 		variant_name=$${variant%%:*}; \
@@ -395,6 +411,7 @@ common-docker-manifest:
 	done
 
 .PHONY: promu
+promu: ## Install promu build tool.
 promu: $(PROMU)
 
 $(PROMU):
@@ -405,7 +422,7 @@ $(PROMU):
 	rm -r $(PROMU_TMP)
 
 .PHONY: common-proto
-common-proto:
+common-proto: ## Generate Go code from protobuf files.
 	@echo ">> generating code from proto files"
 	@./scripts/genproto.sh
 
@@ -418,11 +435,11 @@ $(GOLANGCI_LINT):
 endif
 
 .PHONY: common-print-golangci-lint-version
-common-print-golangci-lint-version:
+common-print-golangci-lint-version: ## Print the golangci-lint version in use.
 	@echo $(GOLANGCI_LINT_VERSION)
 
 .PHONY: precheck
-precheck::
+precheck:: ## Run prerequisite checks for required tools.
 
 define PRECHECK_COMMAND_template =
 precheck:: $(1)_precheck

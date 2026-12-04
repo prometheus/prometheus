@@ -14,7 +14,7 @@
 
 include ../../../Makefile.common
 
-build:
+build: ## Build Prometheus remote storage adapter examples.
 	@echo ">> building example_write_adapter"
 	@$(GO) build -o example_write_adapter/example_write_adapter ./example_write_adapter
 	@echo ">> building remote_storage_adapter"
