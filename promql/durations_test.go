@@ -96,11 +96,11 @@ func TestDurationVisitor(t *testing.T) {
 
 func TestCalculateDuration(t *testing.T) {
 	tests := []struct {
-		name            string
-		expr            parser.Expr
-		expected        time.Duration
-		errorMessage    string
-		allowedNegative bool
+		name                string
+		expr                parser.Expr
+		expected            time.Duration
+		errorMessage        string
+		allowZeroOrNegative bool
 	}{
 		{
 			name: "addition",
@@ -188,8 +188,8 @@ func TestCalculateDuration(t *testing.T) {
 				RHS: &parser.NumberLiteral{Val: 5},
 				Op:  parser.SUB,
 			},
-			expected:        -5 * time.Second,
-			allowedNegative: true,
+			expected:            -5 * time.Second,
+			allowZeroOrNegative: true,
 		},
 		{
 			name: "step",
@@ -273,8 +273,8 @@ func TestCalculateDuration(t *testing.T) {
 				RHS: &parser.NumberLiteral{Val: 0.5},
 				Op:  parser.POW,
 			},
-			errorMessage:    "duration is NaN or infinite",
-			allowedNegative: true,
+			errorMessage:        "duration is NaN or infinite",
+			allowZeroOrNegative: true,
 		},
 		{
 			name: "infinity from huge power",
@@ -291,6 +291,17 @@ func TestCalculateDuration(t *testing.T) {
 			errorMessage: "duration is out of range",
 		},
 		{
+			name:         "duration rounds down to zero",
+			expr:         &parser.NumberLiteral{Val: 0.00025},
+			errorMessage: "duration must be greater than 0",
+		},
+		{
+			name:                "zero after conversion is allowed for offsets",
+			expr:                &parser.NumberLiteral{Val: 0.00025},
+			allowZeroOrNegative: true,
+			expected:            0,
+		},
+		{
 			name: "duration just below the upper bound is accepted",
 			expr: &parser.NumberLiteral{Val: 1e9},
 			// 1e9 seconds is below 1<<63/1e9 seconds (~9.22e9), so it is
@@ -302,7 +313,7 @@ func TestCalculateDuration(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			v := &durationVisitor{step: 1 * time.Second, queryRange: 5 * time.Minute}
-			result, err := v.calculateDuration(tt.expr, tt.allowedNegative)
+			result, err := v.calculateDuration(tt.expr, tt.allowZeroOrNegative)
 			if tt.errorMessage != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.errorMessage)
