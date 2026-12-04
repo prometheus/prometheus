@@ -1562,9 +1562,18 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
 	// the variable.
 	var evalRange time.Duration
+	// The selectors evalInfo narrows before they're selected. A call is visited before its arguments.
+	var deferred map[*parser.VectorSelector]struct{}
 
 	parser.Inspect(s.Expr, func(node parser.Node, path []parser.Node) error {
 		switch n := node.(type) {
+		case *parser.Call:
+			if vs := infoPushdownSelector(n); vs != nil {
+				if deferred == nil {
+					deferred = map[*parser.VectorSelector]struct{}{}
+				}
+				deferred[vs] = struct{}{}
+			}
 		case *parser.VectorSelector:
 			if isInfoDataLabelSelector(n, path) {
 				// Nothing reads its series, and it would select every series carrying its labels, whatever their name.
@@ -1584,6 +1593,10 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 			}
 			evalRange = 0
 			hints.By, hints.Grouping = extractGroupsFromPath(path)
+			if _, ok := deferred[n]; ok {
+				n.UnexpandedSeriesSet = &deferredSeriesSet{querier: querier, ctx: ctx, hints: hints, selector: n}
+				break
+			}
 			selectCtx, selectSpan := otel.Tracer("").Start(ctx, "querierSelect", trace.WithAttributes(
 				attribute.String("selector", n.String()),
 				attribute.Int64("start", hints.Start),
