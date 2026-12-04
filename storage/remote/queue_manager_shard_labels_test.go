@@ -261,9 +261,16 @@ func TestQueueManagerShardByLabelsMissingAndPartial(t *testing.T) {
 	require.Equal(t, m.seriesShardKeys[3], m.seriesShardKeys[4])
 	require.NotEqual(t, m.seriesShardKeys[1], m.seriesShardKeys[3])
 
-	require.Equal(t, uint64(100), m.seriesShardKeys[100])
-	require.Equal(t, uint64(101), m.seriesShardKeys[101])
-	require.Equal(t, uint64(102), m.seriesShardKeys[102])
+	for _, ref := range []chunks.HeadSeriesRef{100, 101, 102} {
+		_, ok := m.seriesShardKeys[ref]
+		require.False(t, ok, "unmatched series %d must not occupy seriesShardKeys", ref)
+		require.Equal(t, uint64(ref), m.shardKey(ref))
+	}
+
+	// Evicting both matched and unmatched series leaves no leaked state.
+	m.SeriesReset(1)
+	require.Empty(t, m.seriesShardKeys)
+	require.Empty(t, m.shardGroups)
 }
 
 func TestQueueManagerShardByLabelsRelabelAndExternalLabels(t *testing.T) {

@@ -1511,9 +1511,12 @@ func (t *QueueManager) StoreSeries(series []record.RefSeries, index int) {
 		if t.seriesShardKeys != nil {
 			// Keep an existing ref on its assigned shard bucket so repeated
 			// StoreSeries calls cannot shift a live series mid-flight or
-			// double-count group occupancy.
+			// double-count group occupancy. Series matching none of
+			// shardByLabels are omitted and fall back to uint64(ref) in shardKey.
 			if _, ok := t.seriesShardKeys[s.Ref]; !ok {
-				t.seriesShardKeys[s.Ref] = t.computeShardKey(s.Ref, lbls)
+				if key, ok := t.computeShardKey(lbls); ok {
+					t.seriesShardKeys[s.Ref] = key
+				}
 			}
 		}
 	}
@@ -1534,14 +1537,14 @@ type shardGroup struct {
 // max_samples_per_send, where RW2 per-batch symbol tables already saturate),
 // subsequent series roll over to g.bucketID+1 so large targets spread evenly
 // across shards without losing per-batch locality or per-series ordering.
-// Series lacking all configured labels fall back to ref so unmatched series
-// spread across shards instead of collapsing onto one shard.
+// Returns (0, false) when lbls matches none of shardByLabels so callers omit
+// the map entry and fall back to uint64(ref).
 // Caller must hold t.seriesMtx.
-func (t *QueueManager) computeShardKey(ref chunks.HeadSeriesRef, lbls labels.Labels) uint64 {
+func (t *QueueManager) computeShardKey(lbls labels.Labels) (uint64, bool) {
 	var h uint64
 	h, t.shardHashBuf = lbls.HashForLabels(t.shardHashBuf, t.shardByLabels...)
 	if len(t.shardHashBuf) == 0 {
-		return uint64(ref)
+		return 0, false
 	}
 	g, ok := t.shardGroups[h]
 	if !ok {
@@ -1553,7 +1556,7 @@ func (t *QueueManager) computeShardKey(ref chunks.HeadSeriesRef, lbls labels.Lab
 	g.count++
 	g.active++
 	t.shardGroups[h] = g
-	return g.bucketID
+	return g.bucketID, true
 }
 
 // releaseShardKey decrements group occupancy for an evicted series and removes
@@ -1581,11 +1584,13 @@ func (t *QueueManager) releaseShardKey(lbls labels.Labels, shardKey uint64) {
 }
 
 // shardKey returns the cached shard routing key for ref, or ref when custom
-// label-based sharding is disabled.
+// label-based sharding is disabled or ref matched none of shardByLabels.
 // Caller must hold t.seriesMtx.
 func (t *QueueManager) shardKey(ref chunks.HeadSeriesRef) uint64 {
 	if t.seriesShardKeys != nil {
-		return t.seriesShardKeys[ref]
+		if key, ok := t.seriesShardKeys[ref]; ok {
+			return key
+		}
 	}
 	return uint64(ref)
 }
