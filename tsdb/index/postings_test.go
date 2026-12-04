@@ -38,6 +38,17 @@ import (
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
+func requirePostings(t *testing.T, want []storage.SeriesRef, p Postings) {
+	t.Helper()
+	got, err := ExpandPostings(p)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func orderViolation(id, maximum storage.SeriesRef) string {
+	return fmt.Sprintf("cannot add series ID %d to ordered postings with maximum ID %d", id, maximum)
+}
+
 func TestMemPostings_Add(t *testing.T) {
 	// Every series in this test has lset, so its labels are the ones a deletion affects.
 	lset := labels.FromStrings("shared", "value")
@@ -50,15 +61,6 @@ func TestMemPostings_Add(t *testing.T) {
 		lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 		p.Delete(deleted, affected)
 	}
-	requirePostings := func(t *testing.T, want []storage.SeriesRef, p Postings) {
-		t.Helper()
-		got, err := ExpandPostings(p)
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	}
-	orderViolation := func(id, maximum storage.SeriesRef) string {
-		return fmt.Sprintf("cannot add series ID %d to ordered postings with maximum ID %d", id, maximum)
-	}
 
 	for _, tc := range []struct {
 		name         string
@@ -67,17 +69,17 @@ func TestMemPostings_Add(t *testing.T) {
 		ensureOrder  bool
 		deleted      []storage.SeriesRef
 		add          storage.SeriesRef
-		want         []storage.SeriesRef // Postings after adding.
+		want         []storage.SeriesRef // Expected postings after Add (unchanged when Add panics).
 		wantPanicMax storage.SeriesRef   // If nonzero, adding panics, reporting this maximum ID.
 	}{
 		{name: "empty", add: 0, want: []storage.SeriesRef{0}},
 		{name: "increasing", existing: []storage.SeriesRef{1, 3}, add: 4, want: []storage.SeriesRef{1, 3, 4}},
 		{name: "equal", existing: []storage.SeriesRef{1, 3}, add: 3, want: []storage.SeriesRef{1, 3, 3}},
-		{name: "decreasing", existing: []storage.SeriesRef{1, 3}, add: 2, wantPanicMax: 3},
+		{name: "decreasing", existing: []storage.SeriesRef{1, 3}, add: 2, want: []storage.SeriesRef{1, 3}, wantPanicMax: 3},
 		{name: "unordered", unordered: true, existing: []storage.SeriesRef{3, 1}, add: 2, want: []storage.SeriesRef{1, 2, 3}},
 		{name: "after sorting", unordered: true, ensureOrder: true, existing: []storage.SeriesRef{3, 1}, add: 4, want: []storage.SeriesRef{1, 3, 4}},
-		{name: "decreasing after sorting", unordered: true, ensureOrder: true, existing: []storage.SeriesRef{3, 1}, add: 2, wantPanicMax: 3},
-		{name: "nonmaximum deleted", existing: []storage.SeriesRef{1, 3, 5}, deleted: []storage.SeriesRef{3}, add: 4, wantPanicMax: 5},
+		{name: "decreasing after sorting", unordered: true, ensureOrder: true, existing: []storage.SeriesRef{3, 1}, add: 2, want: []storage.SeriesRef{1, 3}, wantPanicMax: 3},
+		{name: "nonmaximum deleted", existing: []storage.SeriesRef{1, 3, 5}, deleted: []storage.SeriesRef{3}, add: 4, want: []storage.SeriesRef{1, 5}, wantPanicMax: 5},
 		{name: "maximum deleted", existing: []storage.SeriesRef{1, 3}, deleted: []storage.SeriesRef{3}, add: 2, want: []storage.SeriesRef{1, 2}},
 		{name: "all deleted", existing: []storage.SeriesRef{1, 3}, deleted: []storage.SeriesRef{1, 3}, add: 0, want: []storage.SeriesRef{0}},
 	} {
@@ -97,7 +99,20 @@ func TestMemPostings_Add(t *testing.T) {
 			}
 
 			if tc.wantPanicMax != 0 {
-				require.PanicsWithValue(t, orderViolation(tc.add, tc.wantPanicMax), func() { p.Add(tc.add, lset) })
+				rejected := labels.FromStrings("shared", "value", "rejected", "value")
+				require.PanicsWithValue(t, orderViolation(tc.add, tc.wantPanicMax), func() { p.Add(tc.add, rejected) })
+				require.True(t, p.mtx.TryLock(), "a recovered panic left postings locked")
+				p.mtx.Unlock()
+				requirePostings(t, tc.want, p.All())
+				requirePostings(t, tc.want, p.Postings(t.Context(), "shared", "value"))
+				requirePostings(t, nil, p.Postings(t.Context(), "rejected", "value"))
+				require.Empty(t, p.LabelValues(t.Context(), "rejected", nil))
+
+				nextID := tc.wantPanicMax + 1
+				p.Add(nextID, lset)
+				wantAfter := append(slices.Clone(tc.want), nextID)
+				requirePostings(t, wantAfter, p.All())
+				requirePostings(t, wantAfter, p.Postings(t.Context(), "shared", "value"))
 				return
 			}
 			p.Add(tc.add, lset)
@@ -124,6 +139,11 @@ func TestMemPostings_Add(t *testing.T) {
 
 		p.Add(largestID, lset)
 		require.PanicsWithValue(t, orderViolation(largestID-1, largestID), func() { p.Add(largestID-1, lset) })
+		require.True(t, p.mtx.TryLock(), "a recovered panic left postings locked")
+		p.mtx.Unlock()
+		requirePostings(t, []storage.SeriesRef{0, largestID}, p.All())
+		p.Add(largestID, lset)
+		requirePostings(t, []storage.SeriesRef{0, largestID, largestID}, p.All())
 	})
 
 	t.Run("retained iterators", func(t *testing.T) {
@@ -171,34 +191,6 @@ func BenchmarkMemPostings_Add(b *testing.B) {
 						}
 					}
 				})
-			}
-		})
-	}
-}
-
-func BenchmarkMemPostings_DeleteBound(b *testing.B) {
-	const count = 1024
-	series := make([]labels.Labels, count)
-	for i := range series {
-		series[i] = labels.FromStrings("job", "bench", "series", strconv.Itoa(i+1))
-	}
-	for _, removed := range []int{1, 128} {
-		b.Run(fmt.Sprintf("removed=%d", removed), func(b *testing.B) {
-			deleted := map[storage.SeriesRef]struct{}{}
-			affected := map[labels.Label]struct{}{}
-			for i := count - removed; i < count; i++ {
-				deleted[storage.SeriesRef(i+1)] = struct{}{}
-				series[i].Range(func(l labels.Label) { affected[l] = struct{}{} })
-			}
-			b.ResetTimer()
-			for range b.N {
-				b.StopTimer()
-				p := NewMemPostings()
-				for i, lset := range series {
-					p.Add(storage.SeriesRef(i+1), lset)
-				}
-				b.StartTimer()
-				p.Delete(deleted, affected)
 			}
 		})
 	}
@@ -1173,58 +1165,109 @@ func TestMemPostings_Delete(t *testing.T) {
 
 	t.Run("bound during deletion yields", func(t *testing.T) {
 		// Delete periodically releases the lock so that readers can proceed, and
-		// concurrent writers can then call Add. At every release the cached maximum
-		// must equal the all-series tail: a lower value would let Add append an ID
-		// below one that is still indexed, unsorting the postings.
-		synctest.Test(t, func(t *testing.T) {
-			p := NewMemPostings()
-			p.Add(1, labels.FromStrings("survivor", "value"))
-			// Enough affected labels for Delete to release the lock before it
-			// reaches the all-series list; it currently does so every 512 labels.
-			const labelCount = 2048
-			pairs := make([]string, 0, 2*labelCount)
-			affected := make(map[labels.Label]struct{}, labelCount)
-			for i := range labelCount {
-				name := fmt.Sprintf("delete_%04d", i)
-				pairs = append(pairs, name, "value")
-				affected[labels.Label{Name: name, Value: "value"}] = struct{}{}
-			}
-			p.Add(3, labels.FromStrings(pairs...))
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				p.Delete(map[storage.SeriesRef]struct{}{3: {}}, affected)
-			}()
-			// Let Delete finish if an assertion fails, so the bubble can exit.
-			defer func() { <-done }()
-
-			// The cache is read directly because Add only exposes it by panicking.
-			boundAndTail := func() (bound, tail storage.SeriesRef) {
-				p.mtx.RLock()
-				defer p.mtx.RUnlock()
-				if all := p.m[allPostingsKey.Name][allPostingsKey.Value]; len(all) > 0 {
-					tail = all[len(all)-1]
+		// concurrent writers can then call Add. Until every affected label list
+		// drops the deleted maximum ID, the bound must stay at that ID even when
+		// allPostingsKey is also passed in affected.
+		t.Run("allPostingsKey in affected", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := NewMemPostings()
+				// Enough affected labels for Delete to yield multiple times before it
+				// reaches the all-series list; it currently yields every 512 labels.
+				// Sharing all labels with series 1 keeps affectedLabelNames empty so
+				// every yield happens before allPostingsKey is processed.
+				const labelCount = 2048
+				pairs := make([]string, 0, 2*labelCount)
+				affected := make(map[labels.Label]struct{}, labelCount+1)
+				for i := range labelCount {
+					name := fmt.Sprintf("shared_%04d", i)
+					pairs = append(pairs, name, "value")
+					affected[labels.Label{Name: name, Value: "value"}] = struct{}{}
 				}
-				return p.maxID, tail
-			}
-			var tails []storage.SeriesRef
-			for deleting := true; deleting; {
-				// Wait until Delete either pauses with the lock released or returns.
-				synctest.Wait()
-				select {
-				case <-done:
-					deleting = false
-				default:
+				allName, allValue := AllPostingsKey()
+				affected[labels.Label{Name: allName, Value: allValue}] = struct{}{}
+
+				shared := labels.FromStrings(pairs...)
+				p.Add(1, shared)
+				p.Add(3, shared)
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					p.Delete(map[storage.SeriesRef]struct{}{3: {}}, affected)
+				}()
+				// Let Delete finish if an assertion fails, so the bubble can exit.
+				defer func() { <-done }()
+
+				yields := 0
+				for deleting := true; deleting; {
+					// Wait until Delete either pauses with the lock released or returns.
+					synctest.Wait()
+					select {
+					case <-done:
+						deleting = false
+					default:
+						yields++
+						require.PanicsWithValue(t, orderViolation(2, 3), func() {
+							p.Add(2, labels.FromStrings("concurrent", "low"))
+						})
+						// Advance the fake clock so that a paused Delete resumes.
+						time.Sleep(time.Millisecond)
+					}
 				}
-				bound, tail := boundAndTail()
-				require.Equal(t, tail, bound, "cached maximum differs from the all-series tail")
-				tails = append(tails, tail)
-				// Advance the fake clock so that a paused Delete resumes.
-				time.Sleep(time.Millisecond)
-			}
-			require.Contains(t, tails, storage.SeriesRef(3), "Delete must release the lock before removing the series from the all-series list")
-			require.Equal(t, storage.SeriesRef(1), tails[len(tails)-1])
+				require.Positive(t, yields, "Delete must yield before removing the series from the all-series list")
+				p.Add(2, labels.FromStrings("after", "delete"))
+				requirePostings(t, []storage.SeriesRef{1, 2}, p.All())
+				requirePostings(t, []storage.SeriesRef{1}, p.Postings(t.Context(), "shared_0000", "value"))
+			})
+		})
+
+		t.Run("concurrent higher Add during yield", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := NewMemPostings()
+				p.Add(1, labels.FromStrings("survivor", "value"))
+				const labelCount = 2048
+				pairs := make([]string, 0, 2*labelCount)
+				affected := make(map[labels.Label]struct{}, labelCount)
+				for i := range labelCount {
+					name := fmt.Sprintf("delete_%04d", i)
+					pairs = append(pairs, name, "value")
+					affected[labels.Label{Name: name, Value: "value"}] = struct{}{}
+				}
+				p.Add(3, labels.FromStrings(pairs...))
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					p.Delete(map[storage.SeriesRef]struct{}{3: {}}, affected)
+				}()
+				// Let Delete finish if an assertion fails, so the bubble can exit.
+				defer func() { <-done }()
+
+				addedDuringYield := false
+				for deleting := true; deleting; {
+					synctest.Wait()
+					select {
+					case <-done:
+						deleting = false
+					default:
+						if !addedDuringYield {
+							require.PanicsWithValue(t, orderViolation(2, 3), func() {
+								p.Add(2, labels.FromStrings("concurrent", "low"))
+							})
+							p.Add(4, labels.FromStrings("concurrent", "high", "delete_0000", "value"))
+							addedDuringYield = true
+						}
+						time.Sleep(time.Millisecond)
+					}
+				}
+				require.True(t, addedDuringYield, "Delete must yield before removing the series from the all-series list")
+				requirePostings(t, []storage.SeriesRef{1, 4}, p.All())
+				requirePostings(t, []storage.SeriesRef{4}, p.Postings(t.Context(), "concurrent", "high"))
+				requirePostings(t, []storage.SeriesRef{4}, p.Postings(t.Context(), "delete_0000", "value"))
+				require.PanicsWithValue(t, orderViolation(3, 4), func() {
+					p.Add(3, labels.FromStrings("after", "delete"))
+				})
+			})
 		})
 	})
 }

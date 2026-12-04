@@ -72,10 +72,6 @@ type MemPostings struct {
 	lvs map[string][]string
 
 	ordered bool
-
-	// When ordered and mtx is released, maxID is the all-series tail or zero if empty.
-	// Its value is unspecified while unordered.
-	maxID storage.SeriesRef
 }
 
 const defaultLabelNamesMapSize = 512
@@ -304,11 +300,6 @@ func (p *MemPostings) EnsureOrder(numberOfConcurrentProcesses int) {
 	close(workc)
 	wg.Wait()
 
-	all := p.m[allPostingsKey.Name][allPostingsKey.Value]
-	p.maxID = 0
-	if len(all) > 0 {
-		p.maxID = all[len(all)-1]
-	}
 	p.ordered = true
 }
 
@@ -333,16 +324,15 @@ func (p *MemPostings) Delete(deleted map[storage.SeriesRef]struct{}, affected ma
 			delete(p.m[l.Name], l.Value)
 			affectedLabelNames[l.Name] = struct{}{}
 		}
-		if l == allPostingsKey {
-			p.maxID = 0
-			if len(repl) > 0 {
-				p.maxID = repl[len(repl)-1]
-			}
-		}
 	}
 
 	i := 0
 	for l := range affected {
+		if l == allPostingsKey {
+			// Process allPostingsKey last so the ordered-insert bound stays at or above
+			// any deleted ID still present in unprocessed label lists across lock yields.
+			continue
+		}
 		i++
 		process(l)
 
@@ -420,18 +410,25 @@ func (p *MemPostings) Iter(f func(labels.Label, Postings) error) error {
 func (p *MemPostings) Add(id storage.SeriesRef, lset labels.Labels) {
 	p.mtx.Lock()
 
-	maxID := p.maxID
-	if p.ordered && id < maxID {
+	nm, ok := p.m[allPostingsKey.Name]
+	if !ok {
+		nm = map[string][]storage.SeriesRef{}
+		p.m[allPostingsKey.Name] = nm
+	}
+	all, ok := nm[allPostingsKey.Value]
+	if !ok {
+		p.lvs[allPostingsKey.Name] = appendWithExponentialGrowth(p.lvs[allPostingsKey.Name], allPostingsKey.Value)
+	} else if p.ordered && len(all) > 0 && id < all[len(all)-1] {
+		maxID := all[len(all)-1]
 		// Unlock first so that a recovered panic does not block readers and writers.
 		p.mtx.Unlock()
 		panic(fmt.Sprintf("cannot add series ID %d to ordered postings with maximum ID %d", id, maxID))
 	}
+	nm[allPostingsKey.Value] = appendWithExponentialGrowth(all, id)
 
 	lset.Range(func(l labels.Label) {
 		p.addFor(id, l)
 	})
-	p.addFor(id, allPostingsKey)
-	p.maxID = id
 
 	p.mtx.Unlock()
 }
