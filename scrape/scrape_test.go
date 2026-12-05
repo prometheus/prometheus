@@ -227,18 +227,19 @@ func TestScrapePoolConnectionRefreshCancelledWhileLocked(t *testing.T) {
 	oldClient := &http.Client{Transport: &closeCountingTransport{closed: &oldCloses}}
 	newClient := &http.Client{Transport: &closeCountingTransport{closed: &newCloses}}
 
+	sp := &scrapePool{client: oldClient}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sp := &scrapePool{ctx: ctx, cancel: cancel, client: oldClient}
+	tick := make(chan time.Time)
+	done := make(chan struct{})
+	go sp.runConnRefresh(ctx, tick, done)
 
-	// Hold sp.mtx as reload does, long enough for the ticker to fire and the
-	// goroutine to block on the lock.
+	// Hold sp.mtx as reload does. The unbuffered send returns only once the
+	// goroutine has taken the tick branch, so it then waits for sp.mtx.
 	sp.mtx.Lock()
-	sp.restartConnRefresh(time.Millisecond)
-	done := sp.connRefreshDone
-	time.Sleep(50 * time.Millisecond)
+	tick <- time.Now()
 	// Stop the goroutine and swap the client under the same lock, as reload does.
-	sp.restartConnRefresh(0)
+	cancel()
 	sp.client = newClient
 	sp.mtx.Unlock()
 
@@ -265,66 +266,85 @@ func TestScrapePoolConnectionRefreshReconnectsToChangedBackend(t *testing.T) {
 	}
 	oldBackend, newBackend := startBackend("old"), startBackend("new")
 
-	for _, tc := range []struct {
-		name     string
-		interval time.Duration
-		expected string
-	}{
-		{name: "disabled", interval: 0, expected: "old"},
-		{name: "enabled", interval: 10 * time.Millisecond, expected: "new"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	// setup returns a scrape pool whose target hostname resolves to the old
+	// backend, a function that scrapes it once, and a function that switches
+	// the hostname to the new backend.
+	setup := func(t *testing.T, interval time.Duration) (scrape func() (string, error), switchBackend func()) {
+		// resolved simulates the DNS record of the target hostname.
+		resolved := atomic.NewString(oldBackend.Listener.Addr().String())
+		var dialer net.Dialer
+		opts := &Options{
+			HTTPClientOptions: []config_util.HTTPClientOption{
+				config_util.WithDialContextFunc(func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return dialer.DialContext(ctx, network, resolved.Load())
+				}),
+			},
+		}
+		cfg := &config.ScrapeConfig{
+			JobName:                    "test",
+			ScrapeInterval:             model.Duration(time.Second),
+			ScrapeTimeout:              model.Duration(time.Second),
+			MetricNameValidationScheme: model.UTF8Validation,
+			MetricNameEscapingScheme:   model.AllowUTF8,
+			ConnectionRefreshInterval:  model.Duration(interval),
+		}
+		sp, err := newScrapePool(cfg, teststorage.NewAppendable(), nil, 0, nil, nil, opts, newTestScrapeMetrics(t))
+		require.NoError(t, err)
+		t.Cleanup(sp.stop)
 
-			// resolved simulates the DNS record of the target hostname.
-			resolved := atomic.NewString(oldBackend.Listener.Addr().String())
-			var dialer net.Dialer
-			opts := &Options{
-				HTTPClientOptions: []config_util.HTTPClientOption{
-					config_util.WithDialContextFunc(func(ctx context.Context, network, _ string) (net.Conn, error) {
-						return dialer.DialContext(ctx, network, resolved.Load())
-					}),
-				},
+		scrape = func() (string, error) {
+			sp.mtx.Lock()
+			client := sp.client
+			sp.mtx.Unlock()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://target.example/metrics", http.NoBody)
+			if err != nil {
+				return "", err
 			}
-			cfg := &config.ScrapeConfig{
-				JobName:                    "test",
-				ScrapeInterval:             model.Duration(time.Second),
-				ScrapeTimeout:              model.Duration(time.Second),
-				MetricNameValidationScheme: model.UTF8Validation,
-				MetricNameEscapingScheme:   model.AllowUTF8,
-				ConnectionRefreshInterval:  model.Duration(tc.interval),
+			resp, err := client.Do(req)
+			if err != nil {
+				return "", err
 			}
-			sp, err := newScrapePool(cfg, teststorage.NewAppendable(), nil, 0, nil, nil, opts, newTestScrapeMetrics(t))
-			require.NoError(t, err)
-			defer sp.stop()
-
-			scrape := func() string {
-				sp.mtx.Lock()
-				client := sp.client
-				sp.mtx.Unlock()
-				resp, err := client.Get("http://target.example/metrics")
-				require.NoError(t, err)
-				defer resp.Body.Close()
-				body, err := io.ReadAll(resp.Body)
-				require.NoError(t, err)
-				return string(body)
-			}
-
-			require.Equal(t, "old", scrape())
-			resolved.Store(newBackend.Listener.Addr().String())
-
-			// Scrape across several refresh intervals and keep the last response.
-			// With refresh enabled, stop as soon as the new backend answers.
-			var got string
-			for range 20 {
-				if got = scrape(); got == "new" {
-					break
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
-			require.Equal(t, tc.expected, got)
-		})
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			return string(body), err
+		}
+		switchBackend = func() { resolved.Store(newBackend.Listener.Addr().String()) }
+		return scrape, switchBackend
 	}
+
+	t.Run("disabled", func(t *testing.T) {
+		t.Parallel()
+
+		scrape, switchBackend := setup(t, 0)
+		got, err := scrape()
+		require.NoError(t, err)
+		require.Equal(t, "old", got)
+
+		switchBackend()
+		// The idle connection to the old backend keeps being reused.
+		for range 5 {
+			got, err := scrape()
+			require.NoError(t, err)
+			require.Equal(t, "old", got)
+		}
+	})
+
+	t.Run("enabled", func(t *testing.T) {
+		t.Parallel()
+
+		scrape, switchBackend := setup(t, 10*time.Millisecond)
+		got, err := scrape()
+		require.NoError(t, err)
+		require.Equal(t, "old", got)
+
+		switchBackend()
+		require.Eventually(t, func() bool {
+			got, err := scrape()
+			return err == nil && got == "new"
+		}, 5*time.Second, 5*time.Millisecond, "scrapes did not reach the new backend")
+	})
 }
 
 // closeCountingTransport counts CloseIdleConnections calls.

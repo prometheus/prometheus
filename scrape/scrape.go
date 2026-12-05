@@ -226,22 +226,24 @@ func (sp *scrapePool) restartConnRefresh(interval time.Duration) {
 	ctx, cancel := context.WithCancel(sp.ctx)
 	done := make(chan struct{})
 	sp.connRefreshCancel, sp.connRefreshDone = cancel, done
-	go sp.runConnRefresh(ctx, interval, done)
+	ticker := time.NewTicker(interval)
+	go func() {
+		defer ticker.Stop()
+		sp.runConnRefresh(ctx, ticker.C, done)
+	}()
 }
 
-// runConnRefresh periodically closes idle HTTP connections so that the next
-// scrape re-dials and re-resolves DNS for all targets in this pool.
+// runConnRefresh closes idle HTTP connections of the pool's client on every
+// tick, so that later scrapes dial new connections and re-resolve DNS.
 // It exits when ctx is cancelled, which happens on pool stop and when reload
 // changes the interval.
-func (sp *scrapePool) runConnRefresh(ctx context.Context, interval time.Duration, done chan<- struct{}) {
+func (sp *scrapePool) runConnRefresh(ctx context.Context, tick <-chan time.Time, done chan<- struct{}) {
 	defer close(done)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-tick:
 			sp.mtx.Lock()
 			// Reload may have cancelled ctx and swapped sp.client while this
 			// goroutine waited for the lock.
