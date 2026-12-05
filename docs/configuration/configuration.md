@@ -384,11 +384,13 @@ job_name: <job_name>
 [ metrics_path: <path> | default = /metrics ]
 
 # How often to close idle HTTP connections to the targets of this job.
-# The next scrape of each target opens a new connection, which re-resolves
-# DNS for targets addressed by hostname. Use this when a target hostname can
-# point to a different IP address over time.
-# Active connections, such as an in-progress scrape, are not interrupted.
-# 0 disables periodic closing, and idle connections are reused indefinitely.
+# A scrape that finds no reusable connection dials a new one, which
+# re-resolves DNS for targets addressed by hostname. This can help when a
+# target hostname points to a different IP address over time.
+# Only idle connections are closed. Connections in use, including HTTP/2
+# connections that stay active, are not closed and may continue to be reused.
+# 0 disables periodic closing. Idle connections are then closed only by the
+# HTTP client's idle connection timeout.
 [ connection_refresh_interval: <duration> | default = 0 ]
 
 # honor_labels controls how Prometheus handles conflicts between labels that are
