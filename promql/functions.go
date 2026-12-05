@@ -2063,6 +2063,40 @@ func funcQuantileOverTime(vectorVals []Vector, matrixVal Matrix, args parser.Exp
 	return append(enh.Out, Sample{F: quantile(q, values)}), annos
 }
 
+// === quantile_rank_over_time(Matrix parser.ValueTypeMatrix) (Vector, Annotations) ===
+func funcQuantileRankOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+	if len(matrixVal) == 0 {
+		return enh.Out, nil
+	}
+	samples := matrixVal[0]
+	if len(samples.Floats) == 0 {
+		return enh.Out, nil
+	}
+	var annos annotations.Annotations
+	if len(samples.Histograms) > 0 {
+		annos.Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(samples.Metric), args[0].PositionRange()))
+	}
+	return aggrOverTime(matrixVal, enh, func(s Series) float64 {
+		// The value to rank is the most recent float sample in the range.
+		current := s.Floats[len(s.Floats)-1].F
+		if math.IsNaN(current) {
+			return math.NaN()
+		}
+		// NaN samples cannot be ordered, so they are excluded from the ranking.
+		var lessOrEqual, count float64
+		for _, f := range s.Floats {
+			if math.IsNaN(f.F) {
+				continue
+			}
+			count++
+			if f.F <= current {
+				lessOrEqual++
+			}
+		}
+		return lessOrEqual / count
+	}), annos
+}
+
 func varianceOverTime(matrixVal Matrix, args parser.Expressions, enh *EvalNodeHelper, varianceToResult func(float64) float64) (Vector, annotations.Annotations) {
 	if len(matrixVal) == 0 {
 		return enh.Out, nil
@@ -3062,6 +3096,7 @@ var FunctionCalls = map[string]FunctionCall{
 	"predict_linear":               funcPredictLinear,
 	"present_over_time":            funcPresentOverTime,
 	"quantile_over_time":           funcQuantileOverTime,
+	"quantile_rank_over_time":      funcQuantileRankOverTime,
 	"range":                        nil, // Folded into NumberLiteral by foldQueryContextFunctions.
 	"rate":                         funcRate,
 	"resets":                       funcResets,
