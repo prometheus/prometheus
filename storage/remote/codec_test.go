@@ -552,6 +552,27 @@ func TestConcreteSeriesIterator_FloatAndHistogramSamples(t *testing.T) {
 	require.Equal(t, chunkenc.ValNone, it.Seek(1))
 }
 
+func TestConcreteSeriesIterator_NoopSeekBeforeTypeChange(t *testing.T) {
+	h := tsdbutil.GenerateTestHistograms(1)[0]
+	for _, tc := range []struct {
+		floatTS, histogramTS int64
+		first, second        chunkenc.ValueType
+	}{
+		{1, 2, chunkenc.ValFloat, chunkenc.ValHistogram},
+		{2, 1, chunkenc.ValHistogram, chunkenc.ValFloat},
+	} {
+		series := concreteSeries{
+			floats:     []prompb.Sample{{Timestamp: tc.floatTS, Value: 1}},
+			histograms: []prompb.Histogram{prompb.FromIntHistogram(tc.histogramTS, h)},
+		}
+		it := series.Iterator(nil)
+		require.Equal(t, tc.first, it.Next())
+		require.Equal(t, tc.first, it.Seek(1))
+		require.Equal(t, tc.second, it.Next())
+		require.Equal(t, int64(2), it.AtT())
+	}
+}
+
 func TestConcreteSeriesIterator_HistogramSamplesWithInvalidSchema(t *testing.T) {
 	for _, schema := range []int32{-100, 100} {
 		t.Run(fmt.Sprintf("schema=%d", schema), func(t *testing.T) {
