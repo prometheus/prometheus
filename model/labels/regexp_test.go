@@ -1570,6 +1570,113 @@ func BenchmarkFastRegexMatcher_ConcatenatedPattern(b *testing.B) {
 	}
 }
 
+func TestFastRegexMatcher_OptimizeAlternatingLiterals_Escaped(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pattern    string
+		wantFast   bool // Expects optimizeAlternatingLiterals to succeed without compiling m.re.
+		wantErr    bool
+		wantSet    []string
+		matches    []string
+		nonMatches []string
+	}{
+		{
+			name:       "single escaped IPv4 literal",
+			pattern:    `10\.0\.0\.1:8080`,
+			wantFast:   true,
+			wantSet:    []string{"10.0.0.1:8080"},
+			matches:    []string{"10.0.0.1:8080"},
+			nonMatches: []string{"10x0x0x1:8080", "10.0.0.2:8080"},
+		},
+		{
+			name:       "alternating escaped IPv4 literals",
+			pattern:    `10\.0\.0\.1:8080|10\.0\.0\.2:8080`,
+			wantFast:   true,
+			wantSet:    []string{"10.0.0.1:8080", "10.0.0.2:8080"},
+			matches:    []string{"10.0.0.1:8080", "10.0.0.2:8080"},
+			nonMatches: []string{"10x0x0x1:8080", "10.0.0.3:8080"},
+		},
+		{
+			name:       "alternating escaped IPv6 literals",
+			pattern:    `\[::1\]:9100|\[2001:db8::1\]:9100`,
+			wantFast:   true,
+			wantSet:    []string{"[::1]:9100", "[2001:db8::1]:9100"},
+			matches:    []string{"[::1]:9100", "[2001:db8::1]:9100"},
+			nonMatches: []string{"::1:9100", "[::2]:9100"},
+		},
+		{
+			// Escaped pipe must stay part of a single literal rather than splitting into alternates.
+			name:       "single literal with escaped pipe",
+			pattern:    `a\|b`,
+			wantFast:   true,
+			wantSet:    []string{"a|b"},
+			matches:    []string{"a|b"},
+			nonMatches: []string{"a", "b"},
+		},
+		{
+			name:       "escaped backslash before pipe",
+			pattern:    `a\\|b`,
+			wantFast:   true,
+			wantSet:    []string{`a\`, "b"},
+			matches:    []string{`a\`, "b"},
+			nonMatches: []string{"a|b", `a\\`},
+		},
+		{
+			name:       "all QuoteMeta metacharacters",
+			pattern:    regexp.QuoteMeta(`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`) + `|` + regexp.QuoteMeta(`x.y`),
+			wantFast:   true,
+			wantSet:    []string{`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`, `x.y`},
+			matches:    []string{`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`, `x.y`},
+			nonMatches: []string{"xay"},
+		},
+		{
+			name:       "escaped literal with empty alternate",
+			pattern:    `10\.0\.0\.1|`,
+			wantFast:   true,
+			wantSet:    []string{"10.0.0.1", ""},
+			matches:    []string{"10.0.0.1", ""},
+			nonMatches: []string{"10x0x0x1"},
+		},
+		{
+			// Non-metacharacter escape (\d) must fall back to RE2 parsing.
+			name:       "character class escape falls back",
+			pattern:    `\d|a`,
+			wantFast:   false,
+			matches:    []string{"5", "a"},
+			nonMatches: []string{"d", "55"},
+		},
+		{
+			// Trailing dangling backslash must fall back so syntax.Parse reports the parse error.
+			name:    "dangling backslash errors",
+			pattern: `a\`,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m, err := NewFastRegexMatcher(tc.pattern)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if tc.wantFast {
+				require.Nil(t, m.re, "expected optimizeAlternatingLiterals fast path without compiling m.re")
+				require.True(t, m.HasSetMatches())
+				require.Equal(t, tc.wantSet, m.SetMatches())
+			} else {
+				require.NotNil(t, m.re)
+			}
+			for _, s := range tc.matches {
+				require.True(t, m.MatchString(s), "expected %q to match %q", tc.pattern, s)
+			}
+			for _, s := range tc.nonMatches {
+				require.False(t, m.MatchString(s), "expected %q not to match %q", tc.pattern, s)
+			}
+		})
+	}
+}
+
 func BenchmarkFastRegexMatcher_AlternatingQuotedLiterals(b *testing.B) {
 	joinQuoted := func(vals []string) string {
 		var sb strings.Builder

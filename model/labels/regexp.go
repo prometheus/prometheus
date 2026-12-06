@@ -358,38 +358,87 @@ func (m *FastRegexMatcher) GetRegexString() string {
 	return m.reString
 }
 
+// isRegexMetaByte reports whether b is one of the 14 ASCII regex metacharacters escaped by regexp.QuoteMeta.
+func isRegexMetaByte(b byte) bool {
+	switch b {
+	case '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+		return true
+	}
+	return false
+}
+
 // optimizeAlternatingLiterals optimizes a regex of the form
 //
 //	`literal1|literal2|literal3|...`
 //
-// this function returns an optimized StringMatcher or nil if the regex
+// where each literal contains no unescaped regex metacharacters (backslash-escaped metacharacters from
+// regexp.QuoteMeta are unescaped in place). It returns an optimized StringMatcher or nil if the regex
 // cannot be optimized in this way, and a list of setMatches up to maxSetMatches.
 func optimizeAlternatingLiterals(s string) (StringMatcher, []string) {
 	if s == "" {
 		return emptyStringMatcher{}, nil
 	}
 
-	estimatedAlternates := strings.Count(s, "|") + 1
+	var (
+		multiMatcher multiStringMatcherBuilder
+		first        string
+		hasFirst     bool
+		buf          strings.Builder
+		segStart     int
+		usingBuf     bool
+	)
 
-	// If there are no alternates, check if the string is a literal
-	if estimatedAlternates == 1 {
-		if regexp.QuoteMeta(s) == s {
-			return &equalStringMatcher{s: s, caseSensitive: true}, []string{s}
+	emit := func(end int) {
+		var lit string
+		if usingBuf {
+			buf.WriteString(s[segStart:end])
+			lit = buf.String()
+			buf.Reset()
+			usingBuf = false
+		} else {
+			lit = s[segStart:end]
 		}
-		return nil, nil
+		if !hasFirst {
+			first = lit
+			hasFirst = true
+			return
+		}
+		if multiMatcher == nil {
+			// Upper bound on alternates (strings.Count may overcount escaped \|).
+			estimatedAlternates := strings.Count(s[end:], "|") + 2
+			multiMatcher = newEqualMultiStringMatcher(true, estimatedAlternates, 0, 0)
+			multiMatcher.add(first)
+		}
+		multiMatcher.add(lit)
 	}
 
-	multiMatcher := newEqualMultiStringMatcher(true, estimatedAlternates, 0, 0)
-
-	for subMatch := range strings.SplitSeq(s, "|") {
-		// break if any of the submatches are not literals
-		if regexp.QuoteMeta(subMatch) != subMatch {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !isRegexMetaByte(b) {
+			continue
+		}
+		switch b {
+		case '|':
+			emit(i)
+			segStart = i + 1
+		case '\\':
+			if i+1 >= len(s) || !isRegexMetaByte(s[i+1]) {
+				return nil, nil
+			}
+			usingBuf = true
+			buf.WriteString(s[segStart:i])
+			buf.WriteByte(s[i+1])
+			i++
+			segStart = i + 1
+		default:
 			return nil, nil
 		}
-
-		multiMatcher.add(subMatch)
 	}
+	emit(len(s))
 
+	if multiMatcher == nil {
+		return &equalStringMatcher{s: first, caseSensitive: true}, []string{first}
+	}
 	return multiMatcher, multiMatcher.setMatches()
 }
 
