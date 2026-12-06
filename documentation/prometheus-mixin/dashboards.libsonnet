@@ -17,9 +17,12 @@ local row = panel.row;
       + panel.timeSeries.queryOptions.withInterval('$interval')
     ,
 
+    // Keeps the defaults for configs that override grafanaPrometheus without '+:'.
+    local grafanaPrometheus = (import 'config.libsonnet')._config.grafanaPrometheus + $._config.grafanaPrometheus,
+
     local intervalVariable =
-      variable.interval.new('interval', $._config.grafanaPrometheus.intervalOptions)
-      + variable.interval.withAutoOption($._config.grafanaPrometheus.intervalAutoCount, $._config.grafanaPrometheus.minimumTimeInterval)
+      variable.interval.new('interval', grafanaPrometheus.intervalOptions)
+      + variable.interval.withAutoOption(grafanaPrometheus.intervalAutoCount, grafanaPrometheus.minimumTimeInterval)
       + variable.interval.generalOptions.withLabel('interval')
     ,
 
