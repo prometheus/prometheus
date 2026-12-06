@@ -278,9 +278,9 @@ otlp:
     included:
       - k8s.cluster.name
       - deployment.environment.name
-      - k8s.namespace.*
+      - k8s.deployment.*
     excluded:
-      - k8s.pod.uid
+      - k8s.deployment.uid
 ```
 
 ### Pattern matching rules
