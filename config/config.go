@@ -124,6 +124,11 @@ func Load(s string, logger *slog.Logger) (*Config, error) {
 	default:
 		return nil, fmt.Errorf("unsupported OTLP translation strategy %q", cfg.OTLPConfig.TranslationStrategy)
 	}
+	if rcl := cfg.OTLPConfig.ResourceConstantLabels; rcl != nil &&
+		len(rcl.Included) == 0 && len(rcl.Excluded) > 0 &&
+		!slices.ContainsFunc(rcl.Excluded, IsMatchAllWildcard) {
+		logger.Warn("otlp.resource_constant_labels configures 'excluded' without 'included', which promotes all non-excluded resource attributes to metric labels; set 'included: [\"*\"]' explicitly to silence this warning or specify an allowlist to avoid series churn")
+	}
 	cfg.loaded = true
 	return cfg, nil
 }
@@ -1951,6 +1956,20 @@ func sanitizeAttributes(attributes []string, adjective string) error {
 		attributes[i] = attr
 	}
 	return err
+}
+
+// IsMatchAllWildcard reports whether pattern is non-empty and consists solely of '*',
+// meaning it matches every string.
+func IsMatchAllWildcard(pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	for i := range len(pattern) {
+		if pattern[i] != '*' {
+			return false
+		}
+	}
+	return true
 }
 
 // GlobToRegexp compiles an OpenTelemetry IncludeExclude wildcard pattern into a

@@ -450,7 +450,7 @@ func NewPromoteResourceAttributes(otlpCfg config.OTLPConfig) *PromoteResourceAtt
 			p.promoteAll = true
 		} else {
 			for _, pattern := range rcl.Included {
-				if isMatchAllWildcard(pattern) {
+				if config.IsMatchAllWildcard(pattern) {
 					p.promoteAll = true
 					p.includedExact = nil
 					p.includedPatterns = nil
@@ -469,7 +469,7 @@ func NewPromoteResourceAttributes(otlpCfg config.OTLPConfig) *PromoteResourceAtt
 			}
 		}
 		for _, pattern := range rcl.Excluded {
-			if isMatchAllWildcard(pattern) {
+			if config.IsMatchAllWildcard(pattern) {
 				// All attributes are excluded; promote nothing.
 				return &PromoteResourceAttributes{}
 			}
@@ -505,20 +505,6 @@ func NewPromoteResourceAttributes(otlpCfg config.OTLPConfig) *PromoteResourceAtt
 		}
 	}
 	return p
-}
-
-// isMatchAllWildcard reports whether pattern is non-empty and consists solely of '*',
-// meaning it matches every string.
-func isMatchAllWildcard(pattern string) bool {
-	if pattern == "" {
-		return false
-	}
-	for i := range len(pattern) {
-		if pattern[i] != '*' {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *PromoteResourceAttributes) shouldPromote(name string) bool {

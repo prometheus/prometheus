@@ -14,6 +14,7 @@
 package config
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/prometheus/common/promslog"
@@ -213,6 +214,70 @@ func TestOTLPResourceConstantLabels(t *testing.T) {
 			var got Config
 			require.NoError(t, yaml.UnmarshalStrict(out, &got))
 			require.Equal(t, tc.want, got.OTLPConfig.ResourceConstantLabels)
+		})
+	}
+}
+
+func TestOTLPResourceConstantLabelsExcludedOnlyWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		input    string
+		wantWarn bool
+	}{
+		{
+			name:     "omitted does not warn",
+			input:    "otlp:\n",
+			wantWarn: false,
+		},
+		{
+			name:     "empty block does not warn",
+			input:    "otlp:\n  resource_constant_labels: {}\n",
+			wantWarn: false,
+		},
+		{
+			name: "included and excluded does not warn",
+			input: `otlp:
+  resource_constant_labels:
+    included: ["*"]
+    excluded: ["k8s.pod.uid"]
+`,
+			wantWarn: false,
+		},
+		{
+			name: "excluded only warns",
+			input: `otlp:
+  resource_constant_labels:
+    excluded: ["k8s.pod.uid"]
+`,
+			wantWarn: true,
+		},
+		{
+			name: "excluded only with star does not warn",
+			input: `otlp:
+  resource_constant_labels:
+    excluded: ["k8s.pod.uid", "*"]
+`,
+			wantWarn: false,
+		},
+		{
+			name: "excluded only with multi-star does not warn",
+			input: `otlp:
+  resource_constant_labels:
+    excluded: ["**"]
+`,
+			wantWarn: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := promslog.New(&promslog.Config{Writer: &logs})
+			_, err := Load(tc.input, logger)
+			require.NoError(t, err)
+			if tc.wantWarn {
+				require.Contains(t, logs.String(), "otlp.resource_constant_labels configures 'excluded' without 'included'")
+			} else {
+				require.Empty(t, logs.String())
+			}
 		})
 	}
 }
