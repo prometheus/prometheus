@@ -468,6 +468,14 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 		}
 	}
 
+	// An expression can be checked between the last rule evaluation and the next one.
+	if len(tg.PromqlExprTests) > 0 && maxt.Sub(mint)%evalInterval != 0 {
+		suite.WithSamplesTill(maxt, func(loadErr error) { err = loadErr })
+		if err != nil {
+			return append(errs, err)
+		}
+	}
+
 	// Checking promql expressions.
 Outer:
 	for _, testCase := range tg.PromqlExprTests {
