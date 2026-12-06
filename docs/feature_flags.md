@@ -283,6 +283,8 @@ otlp:
       - k8s.deployment.uid
 ```
 
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features), where it is reported as `resource_constant_labels` in the `otlp_receiver` category.
+
 ### Pattern matching rules
 
 * Patterns are case-sensitive and matched against original OTLP resource attribute keys before Prometheus label name sanitization.
