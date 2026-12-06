@@ -235,6 +235,8 @@ func TestEngine_InfoPushdownNarrowsSelects(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		query infoQuery
+		// lookupMatchers, if set, are the exact matchers expected on the lookup select; otherwise isLookup() is checked.
+		lookupMatchers []string
 		// pushed are the matchers the first argument's select gets besides its own.
 		pushed []string
 	}{
@@ -246,6 +248,47 @@ func TestEngine_InfoPushdownNarrowsSelects(t *testing.T) {
 		{
 			name:   "range function",
 			query:  instantInfoQuery(`info(rate(metric[2m]), {node="X"})`, 10*time.Minute),
+			pushed: []string{`instance=~"a|c"`, `job=~"1|2"`},
+		},
+		{
+			name:   "first_over_time",
+			query:  instantInfoQuery(`info(first_over_time(metric[2m]), {node="X"})`, 10*time.Minute),
+			pushed: []string{`instance=~"a|c"`, `job=~"1|2"`},
+		},
+		{
+			// Forwarding job="1" as a quoted regexp narrows the lookup to target a alone, pushes instance=~"a",
+			// and skips redundantly pushing job="1".
+			name:           "first argument naming job",
+			query:          instantInfoQuery(`info(metric{job="1"}, {node="X"})`, 10*time.Minute),
+			lookupMatchers: []string{`__name__="target_info"`, `instance=~".*"`, `job=~"1"`, `node="X"`},
+			pushed:         []string{`instance=~"a"`},
+		},
+		{
+			// Forwarding instance="a" as a quoted regexp narrows the lookup to target a alone, pushes job=~"1",
+			// and skips redundantly pushing instance="a".
+			name:           "first argument naming instance",
+			query:          instantInfoQuery(`info(metric{instance="a"}, {node="X"})`, 10*time.Minute),
+			lookupMatchers: []string{`__name__="target_info"`, `instance=~"a"`, `job=~".*"`, `node="X"`},
+			pushed:         []string{`job=~"1"`},
+		},
+		{
+			// Both identifying labels already have equality matchers on the base selector, so nothing extra is pushed
+			// while the lookup still runs once and is reused by fetchInfoSeries.
+			name:           "first argument naming both instance and job",
+			query:          instantInfoQuery(`info(metric{instance="a", job="1"}, {node="X"})`, 10*time.Minute),
+			lookupMatchers: []string{`__name__="target_info"`, `instance=~"a"`, `job=~"1"`, `node="X"`},
+		},
+		{
+			// A set-matching regex on job is forwarded to the lookup and still narrowed on the base selector.
+			name:           "first argument naming job set regex",
+			query:          instantInfoQuery(`info(metric{job=~"1|9"}, {node="X"})`, 10*time.Minute),
+			lookupMatchers: []string{`__name__="target_info"`, `instance=~".*"`, `job=~"1|9"`, `node="X"`},
+			pushed:         []string{`instance=~"a"`, `job=~"1"`},
+		},
+		{
+			// A scanning regex on job is not forwarded to the lookup, which falls back to job=~".*".
+			name:   "first argument with scanning regex on job",
+			query:  instantInfoQuery(`info(metric{job=~"1.*"}, {node="X"})`, 10*time.Minute),
 			pushed: []string{`instance=~"a|c"`, `job=~"1|2"`},
 		},
 		{
@@ -288,7 +331,11 @@ func TestEngine_InfoPushdownNarrowsSelects(t *testing.T) {
 			require.Len(t, unnarrowedInfo, 1, "one select of target_info without narrowing, in %v", unnarrowed)
 			info := selectsOf(selects, "target_info")
 			require.Len(t, info, 1, "target_info is selected once, by the lookup, in %v", selects)
-			require.True(t, info[0].isLookup(), "the lookup names both identifying labels: %v", info[0])
+			if tc.lookupMatchers != nil {
+				require.ElementsMatch(t, tc.lookupMatchers, info[0].matchers)
+			} else {
+				require.True(t, info[0].isLookup(), "the lookup names both identifying labels: %v", info[0])
+			}
 			require.Equal(t, unnarrowedInfo[0].hints, info[0].hints)
 
 			unnarrowedBase := selectsOf(unnarrowed, "metric")
@@ -493,6 +540,11 @@ load 1m
 		{name: "no info series", query: `info(metric, {node="Z"})`},
 		{name: "info series with neither identifying label", query: `info(metric, {node="W"})`},
 		{
+			// Forwarding instance="z" makes the lookup find no matching info series, skipping the base select.
+			name:  "first argument with non-matching instance",
+			query: `info(metric{instance="z"}, {node="X"})`,
+		},
+		{
 			// The first argument's evaluation errors are raised as without narrowing.
 			name:  "first argument failing",
 			query: `info(irate(metric[3m] anchored), {node="Z"})`,
@@ -651,6 +703,17 @@ load 1m
 	requireSameInfoResult(t, want, got)
 }
 
+// hookNextSeriesSet invokes onNext on each Next call, letting tests trigger context cancellation or deadline expiry
+// during lookup iteration.
+type hookNextSeriesSet struct {
+	storage.SeriesSet
+	onNext func(storage.SeriesSet) bool
+}
+
+func (s hookNextSeriesSet) Next() bool {
+	return s.onNext(s.SeriesSet)
+}
+
 // TestEngine_InfoPushdownSelectFailures checks that the deferred select's warnings and errors surface as the first
 // argument's select's do without narrowing, and that the lookup's error fails the query, as narrowing by part of the
 // info series would drop base series.
@@ -659,6 +722,7 @@ func TestEngine_InfoPushdownSelectFailures(t *testing.T) {
 	engine := newInfoPushdownTestEngine(t, true)
 	query := instantInfoQuery(`info(metric, {node="X"})`, 10*time.Minute)
 	errSelect := errors.New("select failed")
+	errWarning := errors.New("lookup warning")
 
 	for _, tc := range []struct {
 		name string
@@ -706,6 +770,20 @@ func TestEngine_InfoPushdownSelectFailures(t *testing.T) {
 				require.ErrorIs(t, got.Err, errSelect)
 			},
 		},
+		{
+			name: "lookup error preserves warnings",
+			replace: func(sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+				if !sel.isLookup() {
+					return set
+				}
+				return warningSeriesSet{SeriesSet: storage.ErrSeriesSet(errSelect), warning: errWarning}
+			},
+			check: func(t *testing.T, want, got *promql.Result) {
+				require.NoError(t, want.Err)
+				require.ErrorIs(t, got.Err, errSelect)
+				require.Contains(t, resultWarnings(got), errWarning.Error())
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder.replace = func(_ context.Context, sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
@@ -716,41 +794,141 @@ func TestEngine_InfoPushdownSelectFailures(t *testing.T) {
 			tc.check(t, want, got)
 		})
 	}
+
+	t.Run("lookup canceled", func(t *testing.T) {
+		defer promql.SetInfoPushdownMaxSeries(infoPushdownTestMaxSeries)()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		recorder.replace = func(_ context.Context, sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+			if !sel.isLookup() {
+				return set
+			}
+			// Cancel inside Next while returning true so the in-loop contextDone check triggers.
+			return hookNextSeriesSet{SeriesSet: set, onNext: func(inner storage.SeriesSet) bool {
+				cancel()
+				return inner.Next()
+			}}
+		}
+		qry, err := engine.NewInstantQuery(ctx, recorder, nil, query.expr, query.start)
+		require.NoError(t, err)
+		t.Cleanup(qry.Close)
+		res := qry.Exec(ctx)
+		var canceled promql.ErrQueryCanceled
+		require.ErrorAs(t, res.Err, &canceled)
+	})
+
+	t.Run("lookup timed out", func(t *testing.T) {
+		defer promql.SetInfoPushdownMaxSeries(infoPushdownTestMaxSeries)()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		defer cancel()
+		recorder.replace = func(selCtx context.Context, sel recordedSelect, set storage.SeriesSet) storage.SeriesSet {
+			if !sel.isLookup() {
+				return set
+			}
+			// Wait for the deadline and return false with Err() == nil so the post-loop contextDone check triggers.
+			return hookNextSeriesSet{SeriesSet: set, onNext: func(storage.SeriesSet) bool {
+				<-selCtx.Done()
+				return false
+			}}
+		}
+		qry, err := engine.NewInstantQuery(t.Context(), recorder, nil, query.expr, query.start)
+		require.NoError(t, err)
+		t.Cleanup(qry.Close)
+		res := qry.Exec(ctx)
+		var timeout promql.ErrQueryTimeout
+		require.ErrorAs(t, res.Err, &timeout)
+	})
 }
 
 // TestEngine_InfoPushdownChargesLookupSeries checks that the info series the lookup reads count against the query's
-// series: of a narrow first argument and a broad filter, up to the cap it charges them all, and the join reuses them,
-// and past it, those it read before stopping, and the join's own.
+// series: of a narrow non-identifying first argument and a broad filter, up to the cap it charges them all, and the
+// join reuses them, and past it, those it read including the overflow probe, and the join's own; forwarding instance=
+// avoids reading unrelated info series; and a query maxSeries limit caps or skips the speculative lookup so it neither
+// falsely fails narrow queries nor disables selective pushdowns.
 func TestEngine_InfoPushdownChargesLookupSeries(t *testing.T) {
 	testStorage := promqltest.LoadedStorage(t, `
 load 1m
-	metric{instance="a", job="1"} 1
-	metric{instance="b", job="1"} 1
-	metric{instance="c", job="1"} 1
-	metric{instance="d", job="1"} 1
-	metric{instance="e", job="1"} 1
+	metric{instance="a", job="1", route="only-a"} 1
+	metric{instance="b", job="1", route="other"} 1
+	metric{instance="c", job="1", route="other"} 1
+	metric{instance="d", job="1", route="other"} 1
+	metric{instance="e", job="1", route="other"} 1
+	metric{instance="f", job="2", route="other"} 1
 	target_info{instance="a", job="1", node="X"} 1
 	target_info{instance="b", job="1", node="X"} 1
 	target_info{instance="c", job="1", node="X"} 1
 	target_info{instance="d", job="1", node="X"} 1
 	target_info{instance="e", job="1", node="X"} 1
+	target_info{instance="f", job="2", node="Y"} 1
 `)
-	engine := newQueryCostEngine(t)
-	query := instantInfoQuery(`info(metric{instance="a"}, {node="X"})`, 0)
 
 	for _, tc := range []struct {
-		name      string
-		maxSeries int
-		// series are those charged: the lookup's, the base series, and those of the join's own select.
+		name           string
+		expr           string
+		maxSeries      int
+		queryMaxSeries uint64
+		// series are those charged: the lookup's (including its +1 overflow probe when over cap), the base series, and
+		// those of the join's own select.
 		series int64
 	}{
-		{name: "without narrowing", maxSeries: 0, series: 2},
-		{name: "under the cap", maxSeries: infoPushdownTestMaxSeries, series: 5 + 1},
-		{name: "over the cap", maxSeries: 3, series: 3 + 1 + 1},
+		{
+			name:      "without narrowing",
+			expr:      `info(metric{route="only-a"}, {node="X"})`,
+			maxSeries: 0,
+			series:    2,
+		},
+		{
+			name:      "under the cap",
+			expr:      `info(metric{route="only-a"}, {node="X"})`,
+			maxSeries: infoPushdownTestMaxSeries,
+			series:    5 + 1,
+		},
+		{
+			name:      "over the cap",
+			expr:      `info(metric{route="only-a"}, {node="X"})`,
+			maxSeries: 3,
+			series:    4 + 1 + 1,
+		},
+		{
+			// Forwarding instance="a" limits the lookup to a's target_info alone.
+			name:      "first argument naming instance",
+			expr:      `info(metric{instance="a"}, {node="X"})`,
+			maxSeries: infoPushdownTestMaxSeries,
+			series:    1 + 1,
+		},
+		{
+			// Remaining budget of 3 yields budgetCap == 0, so the speculative lookup is skipped instead of tripping
+			// ErrTooManySeries.
+			name:           "tight query limit skips speculative lookup",
+			expr:           `info(metric{route="only-a"}, {node="X"})`,
+			maxSeries:      infoPushdownTestMaxSeries,
+			queryMaxSeries: 3,
+			series:         2,
+		},
+		{
+			// Remaining budget of 7 yields budgetCap == 2, so the lookup stops after 3 series (within half the budget)
+			// and leaves room for the 2-series base + join.
+			name:           "moderate query limit caps speculative lookup",
+			expr:           `info(metric{route="only-a"}, {node="X"})`,
+			maxSeries:      infoPushdownTestMaxSeries,
+			queryMaxSeries: 7,
+			series:         3 + 1 + 1,
+		},
+		{
+			// Without pushdown all 6 metric series would exceed limit 5; with budgetCap == 1 the selective node="Y"
+			// lookup reads 1 target_info and narrows metric to 1.
+			name:           "moderate query limit still narrows selective filter",
+			expr:           `info(metric, {node="Y"})`,
+			maxSeries:      infoPushdownTestMaxSeries,
+			queryMaxSeries: 5,
+			series:         1 + 1,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			defer promql.SetInfoPushdownMaxSeries(tc.maxSeries)()
-			qry, err := engine.NewInstantQuery(t.Context(), testStorage, nil, query.expr, query.start)
+			engine := newQueryCostEngine(t)
+			engine.SetQueryLimits(tc.queryMaxSeries, 0, 0)
+			qry, err := engine.NewInstantQuery(t.Context(), testStorage, nil, tc.expr, time.Unix(0, 0))
 			require.NoError(t, err)
 			t.Cleanup(qry.Close)
 			require.NoError(t, qry.Exec(t.Context()).Err)
@@ -927,8 +1105,8 @@ load 1m
 }
 
 // newRemoteReadTestQueryable returns a queryable reading remote over remote read, with externalLabels as this
-// server's, and remoteExternalLabels as the remote's.
-func newRemoteReadTestQueryable(t *testing.T, remote storage.SampleAndChunkQueryable, externalLabels, remoteExternalLabels labels.Labels) storage.Queryable {
+// server's, remoteExternalLabels as the remote's, and requiredMatchers gating selects to the remote.
+func newRemoteReadTestQueryable(t *testing.T, remote storage.SampleAndChunkQueryable, externalLabels, remoteExternalLabels labels.Labels, requiredMatchers []*labels.Matcher) storage.Queryable {
 	handler := promremote.NewReadHandler(nil, nil, remote, func() config.Config {
 		return config.Config{GlobalConfig: config.GlobalConfig{ExternalLabels: remoteExternalLabels}}
 	}, 1e6, 1, 1048576)
@@ -942,13 +1120,15 @@ func newRemoteReadTestQueryable(t *testing.T, remote storage.SampleAndChunkQuery
 		ChunkedReadLimit: config.DefaultChunkedReadLimit,
 	})
 	require.NoError(t, err)
-	return promremote.NewSampleAndChunkQueryableClient(client, externalLabels, nil, true, func() (int64, error) { return 0, nil })
+	return promremote.NewSampleAndChunkQueryableClient(client, externalLabels, requiredMatchers, true, func() (int64, error) { return 0, nil })
 }
 
-// TestEngine_InfoPushdownWithRemoteRead checks info's narrowing over remote read, where external labels named job make
-// the remote's answer depend on which labels a select names. With this server's, remote read adds an equality matcher
-// for each one a select doesn't name, and strips the label from the series. With the remote's, the remote adds its
-// labels to the series lacking them, but matches its own data by a regexp matcher, such as the pushed ones.
+// TestEngine_InfoPushdownWithRemoteRead checks info's narrowing over remote read, where external labels named job and
+// required_matchers make the remote's answer depend on which labels and matcher types a select uses. With this
+// server's external labels, remote read adds an equality matcher for each one a select doesn't name, and strips the
+// label from the series. With the remote's, the remote adds its labels to the series lacking them, but matches its own
+// data by a regexp matcher, such as the pushed ones; similarly, required_matchers only admit selects carrying matching
+// equality matchers.
 func TestEngine_InfoPushdownWithRemoteRead(t *testing.T) {
 	// Enough info series that the remote's stream outlasts what the client buffers, about 8KiB, so that reading it on
 	// after its context is canceled reads the canceled connection.
@@ -958,11 +1138,16 @@ func TestEngine_InfoPushdownWithRemoteRead(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name                                 string
+		name string
+		// query defaults to info(metric, {node="X"}).
+		query                                string
 		local, remote                        string
 		externalLabels, remoteExternalLabels labels.Labels
+		requiredMatchers                     []*labels.Matcher
 		// maxSeries, if set, is the cap in place of infoPushdownTestMaxSeries.
 		maxSeries int
+		// want, if set, is the expected answer for the unnarrowed query.
+		want []string
 		// narrowed is the answer with narrowing, if not the same as without it.
 		narrowed []string
 	}{
@@ -1013,6 +1198,60 @@ load 1m
 			narrowed:             []string{},
 		},
 		{
+			// Forwarded equality matchers use quoted regexps so a remote with external job="svc" does not rewrite the
+			// lookup's job matcher to job="" and exclude a stored target_info, and IPv6 brackets are matched literally.
+			name:  "remote's external label, stored info series with identifying matchers",
+			query: `info(metric{instance="[::1]:9100", job="svc"}, {node="X"})`,
+			local: `
+load 1m
+	metric{instance="[::1]:9100", job="svc"} 1
+`,
+			remote: `
+load 1m
+	target_info{instance="[::1]:9100", job="svc", node="X"} 1
+`,
+			remoteExternalLabels: labels.FromStrings("job", "svc"),
+			want: []string{
+				`{__name__="metric", instance="[::1]:9100", job="svc", node="X"}`,
+			},
+		},
+		{
+			// Pushed single-value matchers stay regexps (job=~"svc"), so they do not newly satisfy remote_read's
+			// required_matchers and admit remote series that the original selector excluded.
+			name: "required matchers not satisfied by pushed matchers",
+			local: `
+load 1m
+	metric{instance="a", job="svc", src="local"} 1
+	target_info{instance="a", job="svc", node="X"} 1
+`,
+			remote: `
+load 1m
+	metric{instance="a", job="svc", src="remote"} 1
+`,
+			requiredMatchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "svc")},
+			want: []string{
+				`{__name__="metric", instance="a", job="svc", node="X", src="local"}`,
+			},
+		},
+		{
+			// When the original selector satisfies required_matchers, the narrowed base select keeps the original
+			// equality matcher and continues to read from the remote.
+			name:  "required matchers satisfied by original selector",
+			query: `info(metric{job="svc"}, {node="X"})`,
+			local: `
+load 1m
+	target_info{instance="a", job="svc", node="X"} 1
+`,
+			remote: `
+load 1m
+	metric{instance="a", job="svc"} 1
+`,
+			requiredMatchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "svc")},
+			want: []string{
+				`{__name__="metric", instance="a", job="svc", node="X"}`,
+			},
+		},
+		{
 			// The lookup stops reading the remote's stream, which then reports its cancellation from Next.
 			name: "lookup over the cap",
 			remote: `
@@ -1027,11 +1266,15 @@ load 1m
 			local := promqltest.LoadedStorage(t, tc.local)
 			remote := promqltest.LoadedStorage(t, tc.remote)
 			fanout := storage.NewFanout(promslog.NewNopLogger(), local, secondaryTestStorage{
-				queryable: newRemoteReadTestQueryable(t, remote, tc.externalLabels, tc.remoteExternalLabels),
+				queryable: newRemoteReadTestQueryable(t, remote, tc.externalLabels, tc.remoteExternalLabels, tc.requiredMatchers),
 				merged:    true,
 			})
 			engine := newInfoPushdownTestEngine(t, true)
-			query := instantInfoQuery(`info(metric, {node="X"})`, 0)
+			expr := tc.query
+			if expr == "" {
+				expr = `info(metric, {node="X"})`
+			}
+			query := instantInfoQuery(expr, 0)
 			maxSeries := infoPushdownTestMaxSeries
 			if tc.maxSeries != 0 {
 				maxSeries = tc.maxSeries
@@ -1039,6 +1282,9 @@ load 1m
 
 			want := infoResultSeries(t, execInfoQuery(t, engine, fanout, query, 0))
 			got := infoResultSeries(t, execInfoQuery(t, engine, fanout, query, maxSeries))
+			if tc.want != nil {
+				require.Equal(t, tc.want, want)
+			}
 			if tc.narrowed == nil {
 				require.NotEmpty(t, want)
 				require.Equal(t, want, got)

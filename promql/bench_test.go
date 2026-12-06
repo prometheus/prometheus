@@ -865,6 +865,12 @@ func BenchmarkInfoFunctionPushdown(b *testing.B) {
 			name:  "service base with broad literal filter",
 			query: `info(rate(http_server_request_duration_seconds_count{job="namespace-3/service-3"}[2m]), {k8s_cluster_name="cluster-1"})`,
 		},
+		{
+			// One target's series selected by a non-identifying label, with a filter every target_info matches, so the
+			// lookup cannot be narrowed by job or instance and hits its cap.
+			name:  "non-identifying narrow base with broad literal filter",
+			query: `info(rate(http_server_request_duration_seconds_count{canary="true"}[2m]), {k8s_cluster_name="cluster-1"})`,
+		},
 	})
 }
 
@@ -917,13 +923,19 @@ func generateInfoPushdownBenchmarkSeries(tb testing.TB, stor *teststorage.TestSt
 		)}}
 		for _, route := range routes {
 			for _, code := range statusCodes {
-				t.series = append(t.series, labels.FromStrings(
+				lbls := []string{
 					"__name__", "http_server_request_duration_seconds_count",
 					"instance", instance,
 					"job", job,
 					"http_route", route,
 					"http_status_code", code,
-				))
+				}
+				if i == 501 {
+					// Target 501 (node-1, service-1, live the full range) gives the non-identifying narrow-base
+					// benchmark 10 series without altering the targets queried by the other cases.
+					lbls = append(lbls, "canary", "true")
+				}
+				t.series = append(t.series, labels.FromStrings(lbls...))
 			}
 		}
 		t.refs = make([]storage.SeriesRef, len(t.series))

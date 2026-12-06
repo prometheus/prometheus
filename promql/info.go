@@ -42,10 +42,11 @@ const targetInfo = "target_info"
 var identifyingLabels = [...]string{"instance", "job"}
 
 // infoPushdownMaxSeries is the most info series that info's lookup of the job and instance values its data label
-// selector matches reads before narrowing the first argument to them; past it, the first argument is selected whole,
-// and the info series as without the lookup. Counting series bounds what the lookup reads and charges to the query,
-// and the values pushed, of which there are at most as many: up to 255, the pushed matchers keep TSDB's set matching,
-// which looks up each value's postings, rather than matching every value of the label. 0 turns narrowing off.
+// selector matches keeps before narrowing the first argument to them; past it, the first argument is selected whole,
+// and the info series as without the lookup. Detecting overflow pulls one more series, so the lookup reads and
+// charges at most infoPushdownMaxSeries+1 series while pushing at most infoPushdownMaxSeries values: up to 255, the
+// pushed matchers keep TSDB's set matching, which looks up each value's postings, rather than matching every value of
+// the label. 0 turns narrowing off.
 var infoPushdownMaxSeries = 255
 
 // infoPushdownRangeFunctions are the functions of a range vector that info's first argument may apply and still be
@@ -53,7 +54,7 @@ var infoPushdownMaxSeries = 255
 var infoPushdownRangeFunctions = map[string]struct{}{
 	"rate": {}, "irate": {}, "increase": {}, "delta": {}, "idelta": {}, "deriv": {}, "changes": {}, "resets": {},
 	"avg_over_time": {}, "min_over_time": {}, "max_over_time": {}, "sum_over_time": {}, "count_over_time": {},
-	"last_over_time": {}, "present_over_time": {}, "stddev_over_time": {}, "stdvar_over_time": {},
+	"first_over_time": {}, "last_over_time": {}, "present_over_time": {}, "stddev_over_time": {}, "stdvar_over_time": {},
 }
 
 // infoFirstArgumentSelector returns the selector of first, an info call's first argument, if first is a vector
@@ -118,14 +119,11 @@ func infoPushdownSelector(call *parser.Call) *parser.VectorSelector {
 	var nameMatchers []*labels.Matcher
 	namesValues := false
 	for _, m := range call.Args[1].(*parser.VectorSelector).LabelMatchers {
-		switch {
-		case m.Name == model.MetricNameLabel:
+		if m.Name == model.MetricNameLabel {
 			nameMatchers = append(nameMatchers, m)
-		case m.Type == labels.MatchEqual:
-			namesValues = namesValues || m.Value != ""
-		case m.Type == labels.MatchRegexp:
-			namesValues = namesValues || (len(m.SetMatches()) > 0 && !m.Matches(""))
+			continue
 		}
+		namesValues = namesValues || matcherNamesValues(m)
 	}
 	if !namesValues {
 		return nil
@@ -137,6 +135,19 @@ func infoPushdownSelector(call *parser.Call) *parser.VectorSelector {
 		return nil
 	}
 	return vs
+}
+
+// matcherNamesValues reports whether m names a finite set of non-empty values that TSDB resolves via direct postings
+// lookups rather than scanning every value of the label.
+func matcherNamesValues(m *labels.Matcher) bool {
+	switch m.Type {
+	case labels.MatchEqual:
+		return m.Value != ""
+	case labels.MatchRegexp:
+		return m.HasSetMatches() && !m.Matches("")
+	default:
+		return false
+	}
 }
 
 func matchesAll(ms []*labels.Matcher, v string) bool {
@@ -286,18 +297,63 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 	return res, annots
 }
 
-// narrowInfoFirstArgument looks up the info series that the data label and name matchers alone match, and narrows
-// deferred, the first argument's selector, to the job and instance values they have, handing it evalCtx. It returns
-// them, and whether fetchInfoSeries may take its info series from them, which narrowing needs too: they must have been
-// read to the end, without warnings, as from a secondary querier that failed. Otherwise deferred selects its own
-// matchers. The lookup selects under lookupCtx, a child of evalCtx canceled by cancel, and its error fails the query,
-// as fetchInfoSeries' does: narrowing by part of the info series would drop base series.
+// narrowInfoFirstArgument looks up the info series that the data label, name, and direct-lookup identifying matchers
+// from the first argument match, and narrows deferred, the first argument's selector, to the job and instance values
+// they have, handing it evalCtx. It returns them, and whether fetchInfoSeries may take its info series from them,
+// which narrowing needs too: they must have been read to the end, without warnings, as from a secondary querier that
+// failed. Otherwise deferred selects its own matchers. The lookup selects under lookupCtx, a child of evalCtx canceled
+// by cancel, and its error fails the query, as fetchInfoSeries' does: narrowing by part of the info series would drop
+// base series.
 func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context, cancel context.CancelFunc, deferred *deferredSeriesSet, dataLabelMatchers map[string][]*labels.Matcher, nameMatchers []*labels.Matcher, hints storage.SelectHints) ([]storage.Series, bool, annotations.Annotations) {
-	// Match-alls for the identifying labels, which fetchInfoSeries' selects always name, so that remote read adds an
-	// external label's matcher here only where it adds one to those (see storage/remote's querier). TSDB ignores them.
+	maxSeries := infoPushdownMaxSeries
+	if ev.budget != nil && ev.budget.maxSeries > 0 {
+		// Keep the speculative lookup (including its +1 overflow probe) within half the remaining series budget so it
+		// cannot itself trip ErrTooManySeries and leaves at least half the budget (at least 2 series for a minimal
+		// base + join fallback) when it overflows.
+		budgetCap := (ev.budget.maxSeries-ev.budget.series)/2 - 1
+		if budgetCap <= 0 {
+			deferred.narrow(evalCtx, nil, false)
+			return nil, false, nil
+		}
+		if budgetCap < int64(maxSeries) {
+			maxSeries = int(budgetCap)
+		}
+	}
+
+	// Forward direct-lookup identifying matchers from the first argument so narrow queries (e.g. a single service or
+	// instance) don't scan or sort every info series matching a broad data-label filter. Emit match-alls for any
+	// remaining identifying labels, which fetchInfoSeries' selects always name, so that remote read adds an external
+	// label's matcher here only where it adds one to those (see storage/remote's querier). TSDB ignores them.
+	var (
+		named [len(identifyingLabels)]bool
+		exact [len(identifyingLabels)]bool
+	)
 	matchers := make([]*labels.Matcher, 0, len(identifyingLabels)+len(dataLabelMatchers)+len(nameMatchers))
-	for _, name := range identifyingLabels {
-		matchers = append(matchers, labels.MustNewMatcher(labels.MatchRegexp, name, ".*"))
+	for _, m := range deferred.selector.LabelMatchers {
+		if !matcherNamesValues(m) {
+			continue
+		}
+		for i, name := range identifyingLabels {
+			if m.Name != name {
+				continue
+			}
+			forwarded := m
+			if m.Type == labels.MatchEqual {
+				exact[i] = true
+				// Forward as a quoted regexp so the lookup matches fetchInfoSeries'
+				// remote-read external-label and required-matcher semantics while
+				// keeping TSDB's direct postings lookup via SetMatches.
+				forwarded = labels.MustNewMatcher(labels.MatchRegexp, m.Name, regexp.QuoteMeta(m.Value))
+			}
+			matchers = append(matchers, forwarded)
+			named[i] = true
+			break
+		}
+	}
+	for i, name := range identifyingLabels {
+		if !named[i] {
+			matchers = append(matchers, labels.MustNewMatcher(labels.MatchRegexp, name, ".*"))
+		}
 	}
 	for name, ms := range dataLabelMatchers {
 		if name != model.MetricNameLabel {
@@ -310,20 +366,23 @@ func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context,
 	var series []storage.Series
 	complete := true
 	for set.Next() {
-		if err := lookupCtx.Err(); err != nil {
-			ev.error(err)
+		if err := contextDone(lookupCtx, "expression evaluation"); err != nil {
+			ev.error(errWithWarnings{err, set.Warnings()})
 		}
-		if len(series) == infoPushdownMaxSeries {
+		ev.samplesStats.IncrementSeries(1)
+		ev.consumeSeries()
+		if len(series) == maxSeries {
 			complete = false
 			break
 		}
 		series = append(series, set.At())
-		ev.samplesStats.IncrementSeries(1)
-		ev.consumeSeries()
 	}
 	ws := set.Warnings()
+	if err := contextDone(lookupCtx, "expression evaluation"); err != nil {
+		ev.error(errWithWarnings{err, ws})
+	}
 	if err := set.Err(); err != nil {
-		ev.error(err)
+		ev.error(errWithWarnings{err, ws})
 	}
 	if !complete {
 		// End a stream without another Next, which would report the cancellation as an error.
@@ -333,15 +392,16 @@ func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context,
 		deferred.narrow(evalCtx, nil, false)
 		return nil, false, ws
 	}
-	extra, empty := infoPushdownMatchers(series)
+	extra, empty := infoPushdownMatchers(series, exact)
 	deferred.narrow(evalCtx, extra, empty)
 	return series, true, ws
 }
 
 // infoPushdownMatchers returns a matcher of the values of each identifying label every one of series has, leaving out
 // the series with neither label, which join no base series, and whether there are none but those. A label some lack
-// isn't matched, as the base series they join lack it too.
-func infoPushdownMatchers(series []storage.Series) ([]*labels.Matcher, bool) {
+// isn't matched, as the base series they join lack it too, and labels marked in skip are omitted because the first
+// argument already has an exact equality matcher on them.
+func infoPushdownMatchers(series []storage.Series, skip [len(identifyingLabels)]bool) ([]*labels.Matcher, bool) {
 	var (
 		values   [len(identifyingLabels)]map[string]struct{}
 		lacking  [len(identifyingLabels)]bool
@@ -373,14 +433,16 @@ func infoPushdownMatchers(series []storage.Series) ([]*labels.Matcher, bool) {
 	}
 	var matchers []*labels.Matcher
 	for i, name := range identifyingLabels {
-		if !lacking[i] {
+		if !lacking[i] && !skip[i] {
+			// Keep regexp matchers even for single values so pushed matchers cannot newly satisfy
+			// remote_read.required_matchers, while TSDB still uses direct postings lookups via SetMatches.
 			matchers = append(matchers, identifyingValuesMatcher(name, values[i]))
 		}
 	}
 	return matchers, false
 }
 
-// identifyingValuesMatcher returns a matcher of the label name's values, quoted, as a value can hold regexp
+// identifyingValuesMatcher returns a regexp matcher of the label name's values, quoted, as a value can hold regexp
 // metacharacters, such as an IPv6 instance's brackets.
 func identifyingValuesMatcher(name string, values map[string]struct{}) *labels.Matcher {
 	var sb strings.Builder
