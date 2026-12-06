@@ -1569,3 +1569,44 @@ func BenchmarkFastRegexMatcher_ConcatenatedPattern(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkFastRegexMatcher_AlternatingQuotedLiterals(b *testing.B) {
+	joinQuoted := func(vals []string) string {
+		var sb strings.Builder
+		for i, v := range vals {
+			if i > 0 {
+				sb.WriteByte('|')
+			}
+			sb.WriteString(regexp.QuoteMeta(v))
+		}
+		return sb.String()
+	}
+
+	ipv4 := make([]string, 255)
+	fqdn := make([]string, 255)
+	for i := range 255 {
+		ipv4[i] = fmt.Sprintf("10.%d.%d.%d:8080", (i*7)%256, (i*13)%256, (i*17)%256)
+		fqdn[i] = fmt.Sprintf("pod-%03d.svc-%02d.ns-%02d.cluster.local:8080", i, i%20, i%5)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		pattern string
+	}{
+		{name: "255_ipv4", pattern: joinQuoted(ipv4)},
+		{name: "255_fqdn", pattern: joinQuoted(fqdn)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				m, err := NewFastRegexMatcher(tc.pattern)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if !m.HasSetMatches() {
+					b.Fatal("expected set matches")
+				}
+			}
+		})
+	}
+}
