@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 
 	"github.com/prometheus/prometheus/model/histogram"
@@ -1176,6 +1177,10 @@ func (it *histogramIterator) Next() ValueType {
 		it.pSpans, it.nSpans = posSpans, negSpans
 		it.customValues = customValues
 		numPBuckets, numNBuckets := countSpans(posSpans), countSpans(negSpans)
+		if numPBuckets < 0 || numNBuckets < 0 || numPBuckets+numNBuckets > it.br.remainingBits() {
+			it.err = io.ErrUnexpectedEOF
+			return ValNone
+		}
 		// The code below recycles existing slices in case this iterator
 		// was reset and already has slices of a sufficient capacity.
 		if numPBuckets > 0 {

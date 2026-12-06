@@ -1885,3 +1885,16 @@ func TestHistogramIteratorReduceSchema(t *testing.T) {
 func TestHistogramChunkOverFlowPanics(t *testing.T) {
 	testChunkOverFlowPanics(t, EncHistogram, ValHistogram)
 }
+
+func TestHistogramUntrustedSpanLength(t *testing.T) {
+	// 13-byte chunk claiming 1<<26 buckets in a single positive span.
+	data := []byte{0x00, 0x01, 0x00, 0x00, 0x47, 0xf8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00}
+	for _, enc := range []Encoding{EncHistogram, EncFloatHistogram} {
+		c, err := FromData(enc, data)
+		require.NoError(t, err)
+
+		it := c.Iterator(nil)
+		require.Equal(t, ValNone, it.Next())
+		require.Error(t, it.Err())
+	}
+}

@@ -161,6 +161,13 @@ func newBReader(b []byte) bstreamReader {
 	}
 }
 
+func (b *bstreamReader) remainingBits() int {
+	if b.streamOffset >= len(b.stream) {
+		return int(b.valid)
+	}
+	return (len(b.stream)-b.streamOffset)*8 + int(b.valid)
+}
+
 func (b *bstreamReader) readBit() (bit, error) {
 	if b.valid == 0 {
 		if !b.loadNextBuffer(1) {
