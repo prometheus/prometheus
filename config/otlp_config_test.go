@@ -39,6 +39,15 @@ func TestOTLPResourceConstantLabels(t *testing.T) {
 			want:  &OTLPResourceConstantLabels{},
 		},
 		{
+			name: "explicit empty lists normalize to nil",
+			input: `otlp:
+  resource_constant_labels:
+    included: []
+    excluded: []
+`,
+			want: &OTLPResourceConstantLabels{},
+		},
+		{
 			name: "included with wildcards and trimmed whitespace",
 			input: `otlp:
   resource_constant_labels:

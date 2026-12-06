@@ -1901,7 +1901,16 @@ func (c *OTLPConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		if excErr := validateResourceConstantLabelPatterns(c.ResourceConstantLabels.Excluded, "excluded"); excErr != nil {
 			err = errors.Join(err, fmt.Errorf("invalid 'resource_constant_labels.excluded': %w", excErr))
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if len(c.ResourceConstantLabels.Included) == 0 {
+			c.ResourceConstantLabels.Included = nil
+		}
+		if len(c.ResourceConstantLabels.Excluded) == 0 {
+			c.ResourceConstantLabels.Excluded = nil
+		}
+		return nil
 	}
 
 	if c.PromoteAllResourceAttributes {
