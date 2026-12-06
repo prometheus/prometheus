@@ -51,6 +51,9 @@ type OTLPOptions struct {
 	LookbackDelta time.Duration
 	// Add type and unit labels to the metrics.
 	EnableTypeAndUnitLabels bool
+	// EnableOpenMetricsFloatLabels formats classic histogram le and summary
+	// quantile labels as OpenMetrics canonical floats.
+	EnableOpenMetricsFloatLabels bool
 }
 
 // NewOTLPWriteHandler creates a http.Handler that accepts OTLP write requests and
@@ -62,12 +65,13 @@ func NewOTLPWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appenda
 	}
 
 	ex := &rwExporter{
-		logger:                  logger,
-		appendable:              newOTLPInstrumentedAppendable(reg, appendable),
-		config:                  configFunc,
-		allowDeltaTemporality:   opts.NativeDelta,
-		lookbackDelta:           opts.LookbackDelta,
-		enableTypeAndUnitLabels: opts.EnableTypeAndUnitLabels,
+		logger:                       logger,
+		appendable:                   newOTLPInstrumentedAppendable(reg, appendable),
+		config:                       configFunc,
+		allowDeltaTemporality:        opts.NativeDelta,
+		lookbackDelta:                opts.LookbackDelta,
+		enableTypeAndUnitLabels:      opts.EnableTypeAndUnitLabels,
+		enableOpenMetricsFloatLabels: opts.EnableOpenMetricsFloatLabels,
 		converterPool: sync.Pool{
 			New: func() any {
 				return otlptranslator.NewPrometheusConverter(nil)
@@ -112,14 +116,15 @@ func NewOTLPWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appenda
 }
 
 type rwExporter struct {
-	logger                  *slog.Logger
-	appendable              storage.AppendableV2
-	config                  func() config.Config
-	allowDeltaTemporality   bool
-	lookbackDelta           time.Duration
-	enableTypeAndUnitLabels bool
-	translationWarnings     *prometheus.CounterVec
-	converterPool           sync.Pool
+	logger                       *slog.Logger
+	appendable                   storage.AppendableV2
+	config                       func() config.Config
+	allowDeltaTemporality        bool
+	lookbackDelta                time.Duration
+	enableTypeAndUnitLabels      bool
+	enableOpenMetricsFloatLabels bool
+	translationWarnings          *prometheus.CounterVec
+	converterPool                sync.Pool
 }
 
 func (rw *rwExporter) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) (err error) {
@@ -139,6 +144,7 @@ func (rw *rwExporter) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) (e
 		EnableTypeAndUnitLabels:              rw.enableTypeAndUnitLabels,
 		LabelNameUnderscoreSanitization:      otlpCfg.LabelNameUnderscoreSanitization,
 		LabelNamePreserveMultipleUnderscores: otlpCfg.LabelNamePreserveMultipleUnderscores,
+		EnableOpenMetricsFloatLabels:         rw.enableOpenMetricsFloatLabels,
 	})
 
 	defer func() {
