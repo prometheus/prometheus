@@ -1952,15 +1952,24 @@ func sanitizeAttributes(attributes []string, adjective string) error {
 	return err
 }
 
+// GlobToRegexp compiles an OpenTelemetry IncludeExclude wildcard pattern into a
+// case-sensitive RE2 regular expression, matching the OpenTelemetry Collector's
+// pkg/resourcetotelemetry implementation: '*' matches zero or more characters
+// (including newlines) and '?' matches any single Unicode character, with no
+// escape syntax for literal '*' or '?'.
+func GlobToRegexp(pattern string) (*regexp.Regexp, error) {
+	quoted := regexp.QuoteMeta(pattern)
+	regexStr := "(?s)^" + strings.ReplaceAll(strings.ReplaceAll(quoted, `\*`, `.*`), `\?`, `.`) + "$"
+	return regexp.Compile(regexStr)
+}
+
 func validateResourceConstantLabelPatterns(patterns []string, adjective string) error {
 	err := sanitizeAttributes(patterns, adjective)
 	for _, pattern := range patterns {
 		if pattern == "" || !strings.ContainsAny(pattern, "*?") {
 			continue
 		}
-		quoted := regexp.QuoteMeta(pattern)
-		regexStr := "(?s)^" + strings.ReplaceAll(strings.ReplaceAll(quoted, `\*`, `.*`), `\?`, `.`) + "$"
-		if _, compileErr := regexp.Compile(regexStr); compileErr != nil {
+		if _, compileErr := GlobToRegexp(pattern); compileErr != nil {
 			err = errors.Join(err, fmt.Errorf("invalid %s OTel resource attribute pattern %q: %w", adjective, pattern, compileErr))
 		}
 	}

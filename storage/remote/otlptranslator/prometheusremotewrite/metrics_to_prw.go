@@ -457,7 +457,7 @@ func NewPromoteResourceAttributes(otlpCfg config.OTLPConfig) *PromoteResourceAtt
 					break
 				}
 				if strings.ContainsAny(pattern, "*?") {
-					if re, err := globToRegexp(pattern); err == nil {
+					if re, err := config.GlobToRegexp(pattern); err == nil {
 						p.includedPatterns = append(p.includedPatterns, re)
 					}
 				} else {
@@ -474,7 +474,7 @@ func NewPromoteResourceAttributes(otlpCfg config.OTLPConfig) *PromoteResourceAtt
 				return &PromoteResourceAttributes{}
 			}
 			if strings.ContainsAny(pattern, "*?") {
-				if re, err := globToRegexp(pattern); err == nil {
+				if re, err := config.GlobToRegexp(pattern); err == nil {
 					p.excludedPatterns = append(p.excludedPatterns, re)
 				}
 			} else {
@@ -519,17 +519,6 @@ func isMatchAllWildcard(pattern string) bool {
 		}
 	}
 	return true
-}
-
-// globToRegexp compiles an OpenTelemetry IncludeExclude wildcard pattern into a
-// case-sensitive RE2 regular expression, matching the OpenTelemetry Collector's
-// pkg/resourcetotelemetry implementation: '*' matches zero or more characters
-// (including newlines) and '?' matches any single Unicode character, with no
-// escape syntax for literal '*' or '?'.
-func globToRegexp(pattern string) (*regexp.Regexp, error) {
-	quoted := regexp.QuoteMeta(pattern)
-	regexStr := "(?s)^" + strings.ReplaceAll(strings.ReplaceAll(quoted, `\*`, `.*`), `\?`, `.`) + "$"
-	return regexp.Compile(regexStr)
 }
 
 func (s *PromoteResourceAttributes) shouldPromote(name string) bool {

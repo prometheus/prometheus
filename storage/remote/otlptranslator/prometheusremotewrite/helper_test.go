@@ -2231,7 +2231,7 @@ func TestGlobToRegexp(t *testing.T) {
 			misses:  []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaac"},
 		},
 	} {
-		re, err := globToRegexp(tc.pattern)
+		re, err := config.GlobToRegexp(tc.pattern)
 		require.NoError(t, err, "pattern=%q", tc.pattern)
 		for _, s := range tc.matches {
 			require.True(t, re.MatchString(s), "pattern=%q should match %q", tc.pattern, s)
@@ -2242,7 +2242,7 @@ func TestGlobToRegexp(t *testing.T) {
 	}
 
 	// Invalid UTF-8 returns an error and does not panic in NewPromoteResourceAttributes.
-	_, err := globToRegexp("\x80*")
+	_, err := config.GlobToRegexp("\x80*")
 	require.Error(t, err)
 	require.NotPanics(t, func() {
 		p := NewPromoteResourceAttributes(config.OTLPConfig{
