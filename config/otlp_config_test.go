@@ -48,7 +48,7 @@ func TestOTLPResourceConstantLabels(t *testing.T) {
 			want: &OTLPResourceConstantLabels{},
 		},
 		{
-			name: "included with wildcards and trimmed whitespace",
+			name: "included with wildcards preserves whitespace",
 			input: `otlp:
   resource_constant_labels:
     included:
@@ -57,11 +57,11 @@ func TestOTLPResourceConstantLabels(t *testing.T) {
       - service.?
 `,
 			want: &OTLPResourceConstantLabels{
-				Included: []string{"k8s.cluster.name", "k8s.namespace.*", "service.?"},
+				Included: []string{"k8s.cluster.name", " k8s.namespace.* ", "service.?"},
 			},
 		},
 		{
-			name: "excluded only",
+			name: "excluded only preserves whitespace",
 			input: `otlp:
   resource_constant_labels:
     excluded:
@@ -69,7 +69,7 @@ func TestOTLPResourceConstantLabels(t *testing.T) {
       - " *.secret.* "
 `,
 			want: &OTLPResourceConstantLabels{
-				Excluded: []string{"k8s.pod.uid", "*.secret.*"},
+				Excluded: []string{"k8s.pod.uid", " *.secret.* "},
 			},
 		},
 		{
@@ -105,24 +105,24 @@ func TestOTLPResourceConstantLabels(t *testing.T) {
 			name: "invalid empty and duplicate included patterns",
 			input: `otlp:
   resource_constant_labels:
-    included: ["k8s.*", " k8s.* ", ""]
+    included: ["k8s.*", "k8s.*", ""]
 `,
 			wantErrs: []string{
 				`invalid 'resource_constant_labels.included'`,
-				`duplicated included OTel resource attribute "k8s.*"`,
-				`empty included OTel resource attribute`,
+				`duplicated included OTel resource attribute pattern "k8s.*"`,
+				`empty included OTel resource attribute pattern`,
 			},
 		},
 		{
 			name: "invalid empty and duplicate excluded patterns",
 			input: `otlp:
   resource_constant_labels:
-    excluded: ["k8s.pod.uid", " k8s.pod.uid ", "   "]
+    excluded: ["k8s.pod.uid", "k8s.pod.uid", ""]
 `,
 			wantErrs: []string{
 				`invalid 'resource_constant_labels.excluded'`,
-				`duplicated excluded OTel resource attribute "k8s.pod.uid"`,
-				`empty excluded OTel resource attribute`,
+				`duplicated excluded OTel resource attribute pattern "k8s.pod.uid"`,
+				`empty excluded OTel resource attribute pattern`,
 			},
 		},
 		{
@@ -173,17 +173,18 @@ func TestOTLPResourceConstantLabels(t *testing.T) {
 			wantErrs: []string{`'resource_constant_labels' cannot be configured simultaneously with 'promote_resource_attributes', 'promote_all_resource_attributes', or 'ignore_resource_attributes'`},
 		},
 		{
-			name: "invalid UTF-8 binary scalar in included and excluded patterns",
+			name: "invalid UTF-8 binary scalar in exact and wildcard patterns",
 			input: `otlp:
   resource_constant_labels:
-    included: [!!binary gCo=]
+    included: [!!binary gA==, !!binary gCo=]
     excluded: [!!binary gD8=]
 `,
 			wantErrs: []string{
 				`invalid 'resource_constant_labels.included'`,
-				`invalid included OTel resource attribute pattern`,
+				`invalid UTF-8 in included OTel resource attribute pattern "\x80"`,
+				`invalid UTF-8 in included OTel resource attribute pattern "\x80*"`,
 				`invalid 'resource_constant_labels.excluded'`,
-				`invalid excluded OTel resource attribute pattern`,
+				`invalid UTF-8 in excluded OTel resource attribute pattern "\x80?"`,
 			},
 		},
 		{

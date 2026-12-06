@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alecthomas/units"
 	"github.com/grafana/regexp"
@@ -1964,13 +1965,26 @@ func GlobToRegexp(pattern string) (*regexp.Regexp, error) {
 }
 
 func validateResourceConstantLabelPatterns(patterns []string, adjective string) error {
-	err := sanitizeAttributes(patterns, adjective)
+	seen := make(map[string]struct{}, len(patterns))
+	var err error
 	for _, pattern := range patterns {
-		if pattern == "" || !strings.ContainsAny(pattern, "*?") {
+		if pattern == "" {
+			err = errors.Join(err, fmt.Errorf("empty %s OTel resource attribute pattern", adjective))
 			continue
 		}
-		if _, compileErr := GlobToRegexp(pattern); compileErr != nil {
-			err = errors.Join(err, fmt.Errorf("invalid %s OTel resource attribute pattern %q: %w", adjective, pattern, compileErr))
+		if !utf8.ValidString(pattern) {
+			err = errors.Join(err, fmt.Errorf("invalid UTF-8 in %s OTel resource attribute pattern %q", adjective, pattern))
+			continue
+		}
+		if _, exists := seen[pattern]; exists {
+			err = errors.Join(err, fmt.Errorf("duplicated %s OTel resource attribute pattern %q", adjective, pattern))
+			continue
+		}
+		seen[pattern] = struct{}{}
+		if strings.ContainsAny(pattern, "*?") {
+			if _, compileErr := GlobToRegexp(pattern); compileErr != nil {
+				err = errors.Join(err, fmt.Errorf("invalid %s OTel resource attribute pattern %q: %w", adjective, pattern, compileErr))
+			}
 		}
 	}
 	return err
