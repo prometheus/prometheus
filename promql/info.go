@@ -28,6 +28,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/prometheus/prometheus/internal/selectcap"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/schema"
@@ -252,17 +253,13 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 	effectiveNameMatchers := effectiveInfoNameMatchers(infoNameMatchers)
 	selectHints := ev.infoSelectHints(nodeTimestamp, offset)
 
-	var (
-		annots      annotations.Annotations
-		preselected []storage.Series
-		reuse       bool
-	)
+	var annots annotations.Annotations
 	if vs := infoFirstArgumentSelector(args[0]); vs != nil && vs.Series == nil {
 		if deferred, ok := vs.UnexpandedSeriesSet.(*deferredSeriesSet); ok {
 			// Canceled by the time evalInfo returns, to end a remote read's stream the lookup stopped reading.
 			lookupCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			preselected, reuse, annots = ev.narrowInfoFirstArgument(ctx, lookupCtx, cancel, deferred, dataLabelMatchers, effectiveNameMatchers, selectHints)
+			annots = ev.narrowInfoFirstArgument(ctx, lookupCtx, cancel, deferred, dataLabelMatchers, effectiveNameMatchers, selectHints)
 		}
 	}
 
@@ -286,7 +283,7 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 		}
 	}
 
-	infoSeries, ws, err := ev.fetchInfoSeries(ctx, mat, ignoreSeries, dataLabelMatchers, selectHints, nodeTimestamp, offset, preselected, reuse)
+	infoSeries, ws, err := ev.fetchInfoSeries(ctx, mat, ignoreSeries, dataLabelMatchers, selectHints, nodeTimestamp, offset)
 	if err != nil {
 		ev.error(err)
 	}
@@ -297,14 +294,13 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 	return res, annots
 }
 
-// narrowInfoFirstArgument looks up the info series that the data label, name, and direct-lookup identifying matchers
-// from the first argument match, and narrows deferred, the first argument's selector, to the job and instance values
-// they have, handing it evalCtx. It returns them, and whether fetchInfoSeries may take its info series from them,
-// which narrowing needs too: they must have been read to the end, without warnings, as from a secondary querier that
-// failed. Otherwise deferred selects its own matchers. The lookup selects under lookupCtx, a child of evalCtx canceled
-// by cancel, and its error fails the query, as fetchInfoSeries' does: narrowing by part of the info series would drop
-// base series.
-func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context, cancel context.CancelFunc, deferred *deferredSeriesSet, dataLabelMatchers map[string][]*labels.Matcher, nameMatchers []*labels.Matcher, hints storage.SelectHints) ([]storage.Series, bool, annotations.Annotations) {
+// narrowInfoFirstArgument looks up the labels of the info series that the data label, name, and direct-lookup
+// identifying matchers from the first argument match, and narrows deferred, the first argument's selector, to the job
+// and instance values they have, handing it evalCtx. The lookup reads labels only, so fetchInfoSeries selects the info
+// series for the join again. If the lookup is incomplete or warns, deferred selects its own matchers. The lookup
+// selects under lookupCtx, a child of evalCtx canceled by cancel, and its error fails the query, as fetchInfoSeries'
+// does: narrowing by part of the info series would drop base series.
+func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context, cancel context.CancelFunc, deferred *deferredSeriesSet, dataLabelMatchers map[string][]*labels.Matcher, nameMatchers []*labels.Matcher, hints storage.SelectHints) annotations.Annotations {
 	maxSeries := infoPushdownMaxSeries
 	if ev.budget != nil && ev.budget.maxSeries > 0 {
 		// Keep the speculative lookup (including its +1 overflow probe) within half the remaining series budget so it
@@ -313,7 +309,7 @@ func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context,
 		budgetCap := (ev.budget.maxSeries-ev.budget.series)/2 - 1
 		if budgetCap <= 0 {
 			deferred.narrow(evalCtx, nil, false)
-			return nil, false, nil
+			return nil
 		}
 		if budgetCap < int64(maxSeries) {
 			maxSeries = int(budgetCap)
@@ -362,7 +358,13 @@ func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context,
 	}
 	matchers = append(matchers, nameMatchers...)
 
-	set := ev.querier.Select(lookupCtx, false, &hints, matchers...)
+	// Pass maxSeries via context so primary merge queriers (such as TSDB across
+	// head and blocks) can merge up to maxSeries unsorted and stop early on
+	// overflow without sorting all matching head postings first.
+	lookupHints := hints
+	// Only the identifying labels are needed, and the info series are selected again for the join.
+	lookupHints.Func = "series"
+	set := ev.querier.Select(selectcap.WithMaxSeries(lookupCtx, maxSeries), false, &lookupHints, matchers...)
 	var series []storage.Series
 	complete := true
 	for set.Next() {
@@ -390,11 +392,11 @@ func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context,
 	}
 	if !complete || len(ws) > 0 {
 		deferred.narrow(evalCtx, nil, false)
-		return nil, false, ws
+		return ws
 	}
 	extra, empty := infoPushdownMatchers(series, exact)
 	deferred.narrow(evalCtx, extra, empty)
-	return series, true, ws
+	return ws
 }
 
 // infoPushdownMatchers returns a matcher of the values of each identifying label every one of series has, leaving out
@@ -597,9 +599,7 @@ func (ev *evaluator) infoSelectHints(nodeTimestamp *int64, offset time.Duration)
 // fetchInfoSeries fetches info series given matching identifying labels in mat.
 // Series in ignoreSeries are not fetched.
 // dataLabelMatchers may be mutated.
-// With reusePreselected, it takes the info series from preselected, which narrowInfoFirstArgument read with the same
-// hints, rather than selecting them again.
-func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeries map[uint64]struct{}, dataLabelMatchers map[string][]*labels.Matcher, selectHints storage.SelectHints, atTimestamp *int64, offset time.Duration, preselected []storage.Series, reusePreselected bool) (Matrix, annotations.Annotations, error) {
+func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeries map[uint64]struct{}, dataLabelMatchers map[string][]*labels.Matcher, selectHints storage.SelectHints, atTimestamp *int64, offset time.Duration) (Matrix, annotations.Annotations, error) {
 	removeNameFromDataLabelMatchers := func() {
 		for name, ms := range dataLabelMatchers {
 			ms = slices.DeleteFunc(ms, func(m *labels.Matcher) bool {
@@ -645,17 +645,6 @@ func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeri
 		matchers = append(matchers, dataMatchers...)
 		matchers = append(matchers, effectiveNameMatchers...)
 
-		if reusePreselected {
-			// The preselected series are a superset of this select's, through the same querier, so those its matchers
-			// match are the series it would return, in the order storage returns them. They're charged already.
-			for _, s := range preselected {
-				if matchesLabels(matchers, s.Labels()) {
-					infoSeries = append(infoSeries, s)
-				}
-			}
-			continue
-		}
-
 		infoIt := ev.querier.Select(ctx, false, &selectHints, matchers...)
 		// Account for each info series in the shared query cost budget.
 		series, ws, err := ev.expandSeriesSet(ctx, infoIt)
@@ -671,15 +660,6 @@ func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeri
 	// modifiers, consistently at every step, rather than the raw evaluation timestamp.
 	infoMat := ev.evalSeries(ctx, infoSeries, offset, true, atTimestamp)
 	return infoMat, warnings, nil
-}
-
-func matchesLabels(ms []*labels.Matcher, lset labels.Labels) bool {
-	for _, m := range ms {
-		if !m.Matches(lset.Get(m.Name)) {
-			return false
-		}
-	}
-	return true
 }
 
 // infoIdentifyingMatcherSets returns one disjoint storage matcher set per

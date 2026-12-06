@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,7 +37,9 @@ import (
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
 	promremote "github.com/prometheus/prometheus/storage/remote"
+	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/util/annotations"
+	"github.com/prometheus/prometheus/util/teststorage"
 )
 
 // The tests of info's narrowing of its first argument compare a query's run with narrowing to its run with the cap set
@@ -224,9 +227,9 @@ func (s warningSeriesSet) Warnings() annotations.Annotations {
 }
 
 // TestEngine_InfoPushdownNarrowsSelects checks that an eligible info call's first argument is selected with the job
-// and instance values of the info series its data label selector matches, which info's lookup selects once with the
-// hints of the select that it replaces, and that the answer is info's without narrowing. The cases are the shapes of the
-// lookup's range, all reaching d's node="X" but the first two.
+// and instance values of the info series its data label selector matches, which info's lookup selects with the hints
+// of the select that it replaces, as labels only, and which the join selects again, and that the answer is info's
+// without narrowing. The cases are the shapes of the lookup's range, all reaching d's node="X" but the first two.
 func TestEngine_InfoPushdownNarrowsSelects(t *testing.T) {
 	recorder := &selectRecorder{Queryable: promqltest.LoadedStorage(t, infoPushdownTestLoad)}
 	engine := newInfoPushdownTestEngine(t, true)
@@ -272,8 +275,8 @@ func TestEngine_InfoPushdownNarrowsSelects(t *testing.T) {
 			pushed:         []string{`job=~"1"`},
 		},
 		{
-			// Both identifying labels already have equality matchers on the base selector, so nothing extra is pushed
-			// while the lookup still runs once and is reused by fetchInfoSeries.
+			// Both identifying labels already have equality matchers on the base selector, so nothing extra is pushed,
+			// and the lookup and the join select the same target_info series.
 			name:           "first argument naming both instance and job",
 			query:          instantInfoQuery(`info(metric{instance="a", job="1"}, {node="X"})`, 10*time.Minute),
 			lookupMatchers: []string{`__name__="target_info"`, `instance=~"a"`, `job=~"1"`, `node="X"`},
@@ -330,13 +333,15 @@ func TestEngine_InfoPushdownNarrowsSelects(t *testing.T) {
 			unnarrowedInfo := selectsOf(unnarrowed, "target_info")
 			require.Len(t, unnarrowedInfo, 1, "one select of target_info without narrowing, in %v", unnarrowed)
 			info := selectsOf(selects, "target_info")
-			require.Len(t, info, 1, "target_info is selected once, by the lookup, in %v", selects)
+			require.Len(t, info, 2, "target_info is selected by the lookup and again by the join, in %v", selects)
+			lookup := info[0]
 			if tc.lookupMatchers != nil {
-				require.ElementsMatch(t, tc.lookupMatchers, info[0].matchers)
+				require.ElementsMatch(t, tc.lookupMatchers, lookup.matchers)
 			} else {
-				require.True(t, info[0].isLookup(), "the lookup names both identifying labels: %v", info[0])
+				require.True(t, lookup.isLookup(), "the lookup names both identifying labels: %v", lookup)
 			}
-			require.Equal(t, unnarrowedInfo[0].hints, info[0].hints)
+			require.Equal(t, "series", lookup.hints.Func, "the lookup reads labels only")
+			require.Equal(t, unnarrowedInfo[0].hints, info[1].hints)
 
 			unnarrowedBase := selectsOf(unnarrowed, "metric")
 			require.Len(t, unnarrowedBase, 1)
@@ -841,10 +846,10 @@ func TestEngine_InfoPushdownSelectFailures(t *testing.T) {
 }
 
 // TestEngine_InfoPushdownChargesLookupSeries checks that the info series the lookup reads count against the query's
-// series: of a narrow non-identifying first argument and a broad filter, up to the cap it charges them all, and the
-// join reuses them, and past it, those it read including the overflow probe, and the join's own; forwarding instance=
-// avoids reading unrelated info series; and a query maxSeries limit caps or skips the speculative lookup so it neither
-// falsely fails narrow queries nor disables selective pushdowns.
+// series: of a narrow non-identifying first argument and a broad filter, up to the cap it charges them all, and past
+// it, those it read including the overflow probe, and in both cases those of the join's own select; forwarding
+// instance= avoids reading unrelated info series; and a query maxSeries limit caps or skips the speculative lookup so
+// it neither falsely fails narrow queries nor disables selective pushdowns.
 func TestEngine_InfoPushdownChargesLookupSeries(t *testing.T) {
 	testStorage := promqltest.LoadedStorage(t, `
 load 1m
@@ -881,7 +886,7 @@ load 1m
 			name:      "under the cap",
 			expr:      `info(metric{route="only-a"}, {node="X"})`,
 			maxSeries: infoPushdownTestMaxSeries,
-			series:    5 + 1,
+			series:    5 + 1 + 1,
 		},
 		{
 			name:      "over the cap",
@@ -894,7 +899,7 @@ load 1m
 			name:      "first argument naming instance",
 			expr:      `info(metric{instance="a"}, {node="X"})`,
 			maxSeries: infoPushdownTestMaxSeries,
-			series:    1 + 1,
+			series:    1 + 1 + 1,
 		},
 		{
 			// Remaining budget of 3 yields budgetCap == 0, so the speculative lookup is skipped instead of tripping
@@ -921,7 +926,7 @@ load 1m
 			expr:           `info(metric, {node="Y"})`,
 			maxSeries:      infoPushdownTestMaxSeries,
 			queryMaxSeries: 5,
-			series:         1 + 1,
+			series:         1 + 1 + 1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1294,4 +1299,310 @@ load 1m
 			require.Equal(t, tc.narrowed, got)
 		})
 	}
+}
+
+type recordedBlockSelect struct {
+	isHead     bool
+	sortSeries bool
+	sel        recordedSelect
+}
+
+type blockSelectRecorder struct {
+	mu      sync.Mutex
+	selects []recordedBlockSelect
+}
+
+func (r *blockSelectRecorder) take() []recordedBlockSelect {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.selects
+	r.selects = nil
+	return out
+}
+
+func (r *blockSelectRecorder) wrap(br tsdb.BlockReader, q storage.Querier) storage.Querier {
+	_, isHead := br.(*tsdb.RangeHead)
+	return &blockRecordingQuerier{Querier: q, r: r, isHead: isHead}
+}
+
+type blockRecordingQuerier struct {
+	storage.Querier
+	r      *blockSelectRecorder
+	isHead bool
+}
+
+func (q *blockRecordingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	sel := recordedSelect{}
+	for _, m := range matchers {
+		sel.matchers = append(sel.matchers, m.String())
+	}
+	slices.Sort(sel.matchers)
+	if hints != nil {
+		sel.hints = *hints
+	}
+	q.r.mu.Lock()
+	q.r.selects = append(q.r.selects, recordedBlockSelect{
+		isHead:     q.isHead,
+		sortSeries: sortSeries,
+		sel:        sel,
+	})
+	q.r.mu.Unlock()
+	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
+}
+
+// TestEngine_InfoPushdownWithCompactedBlock verifies that when TSDB merges head
+// and a compacted block, info()'s lookup uses bounded unsorted merge: it skips
+// sorting head postings, skips compacted blocks on head overflow, vertically
+// merges block and head chunks when under the cap, and preserves Fanout
+// secondary semantics.
+func TestEngine_InfoPushdownWithCompactedBlock(t *testing.T) {
+	const (
+		start    = int64(0)
+		mid      = int64(60 * 60 * 1000)
+		end      = int64(2 * 60 * 60 * 1000)
+		interval = int64(60 * 1000)
+		step     = 10 * time.Minute
+	)
+
+	var blockRec blockSelectRecorder
+	stor := teststorage.New(t, func(opts *tsdb.Options) {
+		opts.BlockQuerierFunc = func(br tsdb.BlockReader, mint, maxt int64) (storage.Querier, error) {
+			q, err := tsdb.NewBlockQuerier(br, mint, maxt)
+			if err != nil {
+				return nil, err
+			}
+			return blockRec.wrap(br, q), nil
+		}
+	})
+
+	// Five targets in cluster="c1" so a cap of 2 overflows in the head alone:
+	// - t0 (node="X", canary="true") spans both compacted block and head.
+	// - t1 (node="X") exists only in the compacted block (first hour).
+	// - t2..t5 (node="Y") exist in both block and head to push head count past cap=2.
+	type targetSpec struct {
+		instance, job, node string
+		canary              bool
+		blockOnly           bool
+	}
+	specs := []targetSpec{
+		{instance: "t0", job: "svc", node: "X", canary: true},
+		{instance: "t1", job: "svc", node: "X", blockOnly: true},
+		{instance: "t2", job: "svc", node: "Y"},
+		{instance: "t3", job: "svc", node: "Y"},
+		{instance: "t4", job: "svc", node: "Y"},
+		{instance: "t5", job: "svc", node: "Y"},
+	}
+	for ts := start; ts <= end; ts += interval {
+		app := stor.AppenderV2(t.Context())
+		for _, sp := range specs {
+			if sp.blockOnly && ts >= mid {
+				continue
+			}
+			infoLset := labels.FromStrings(
+				"__name__", "target_info",
+				"instance", sp.instance,
+				"job", sp.job,
+				"cluster", "c1",
+				"node", sp.node,
+			)
+			_, err := app.Append(0, infoLset, 0, ts, 1, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+
+			metricLbls := []string{
+				"__name__", "metric",
+				"instance", sp.instance,
+				"job", sp.job,
+			}
+			if sp.canary {
+				metricLbls = append(metricLbls, "canary", "true")
+			}
+			_, err = app.Append(0, labels.FromStrings(metricLbls...), 0, ts, float64(ts/interval), nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+	stor.ForceHeadMMap()
+	// Compact the first hour into a persistent block so queries over [start, end]
+	// merge head and block queriers.
+	require.NoError(t, stor.CompactHead(tsdb.NewRangeHead(stor.Head(), start, mid-1)))
+
+	engine := newInfoPushdownTestEngine(t, true)
+	rangeQ := func(expr string) infoQuery {
+		return rangeInfoQuery(expr, time.Duration(start), time.Duration(end)*time.Millisecond, step)
+	}
+
+	t.Run("broad non-identifying lookup overflows head without sorting head or querying block", func(t *testing.T) {
+		query := rangeQ(`info(rate(metric{canary="true"}[2m]), {cluster="c1"})`)
+		want := execInfoQuery(t, engine, stor, query, 0)
+		blockRec.take()
+
+		got := execInfoQuery(t, engine, stor, query, 2)
+		sels := blockRec.take()
+		requireSameInfoResult(t, want, got)
+		require.NotEmpty(t, sortedInfoResult(got))
+
+		var headLookups, blockLookups []recordedBlockSelect
+		for _, s := range sels {
+			if s.sel.isLookup() {
+				if s.isHead {
+					headLookups = append(headLookups, s)
+				} else {
+					blockLookups = append(blockLookups, s)
+				}
+			}
+		}
+		require.Len(t, headLookups, 1, "head should serve the lookup once")
+		require.False(t, headLookups[0].sortSeries, "head lookup must not request sorted series")
+		require.Empty(t, blockLookups, "compacted block must be skipped once head overflows the cap")
+	})
+
+	t.Run("selective lookup under cap merges compacted block and head chunks without head sort", func(t *testing.T) {
+		// node="X" matches 2 targets: t0 spans block+head and t1 is block-only.
+		query := rangeQ(`info(rate(metric[2m]), {node="X"})`)
+		want := execInfoQuery(t, engine, stor, query, 0)
+		blockRec.take()
+
+		got := execInfoQuery(t, engine, stor, query, 10)
+		sels := blockRec.take()
+		requireSameInfoResult(t, want, got)
+
+		// Confirm both the block-only target (t1) and the spanning target (t0)
+		// produced enriched samples across the full range.
+		mat, err := got.Matrix()
+		require.NoError(t, err)
+		require.Len(t, mat, 2)
+
+		var headInfo, blockInfo []recordedBlockSelect
+		for _, s := range sels {
+			if s.sel.has(`__name__="target_info"`) {
+				if s.isHead {
+					headInfo = append(headInfo, s)
+				} else {
+					blockInfo = append(blockInfo, s)
+				}
+			}
+		}
+		require.Len(t, headInfo, 2, "target_info selected by the lookup and the join on head")
+		require.Len(t, blockInfo, 2, "target_info selected by the lookup and the join on block")
+		require.True(t, headInfo[0].sel.isLookup())
+		require.True(t, blockInfo[0].sel.isLookup())
+		require.Equal(t, "series", headInfo[0].sel.hints.Func, "head lookup reads labels only")
+		require.Equal(t, "series", blockInfo[0].sel.hints.Func, "block lookup reads labels only")
+		require.False(t, headInfo[0].sortSeries, "head lookup under cap must not request sorted series")
+		require.False(t, blockInfo[0].sortSeries, "block lookup under cap must not request sorted series")
+	})
+
+	t.Run("fanout with multi-block primary overflow preserves secondary semantics", func(t *testing.T) {
+		secondary := promqltest.LoadedStorage(t, `
+load 10m
+	metric{instance="s", job="svc", canary="true"} 1x12
+	other{instance="s", job="svc"} 1x12
+	target_info{instance="s", job="svc", cluster="c1"} 1x12
+`)
+		errSecondary := errors.New("secondary failed")
+		query := rangeQ(`info(metric{canary="true"}, {cluster="c1"}) or other`)
+
+		for _, failLookup := range []bool{false, true} {
+			t.Run(fmt.Sprintf("failLookup=%t", failLookup), func(t *testing.T) {
+				fanout := storage.NewFanout(promslog.NewNopLogger(), stor, secondaryTestStorage{
+					queryable: failingSelectQueryable{
+						Queryable: secondary,
+						fail: func(sel recordedSelect) bool {
+							return failLookup && sel.isLookup()
+						},
+						err: errSecondary,
+					},
+					merged: true,
+				})
+				blockRec.take()
+				got := execInfoQuery(t, engine, fanout, query, 2)
+				sels := blockRec.take()
+				require.NoError(t, got.Err)
+
+				var headLookups, blockLookups []recordedBlockSelect
+				for _, s := range sels {
+					if s.sel.isLookup() {
+						if s.isHead {
+							headLookups = append(headLookups, s)
+						} else {
+							blockLookups = append(blockLookups, s)
+						}
+					}
+				}
+				require.Len(t, headLookups, 1, "head should serve the lookup once")
+				require.False(t, headLookups[0].sortSeries, "head lookup under Fanout must not request sorted series")
+				require.Empty(t, blockLookups, "compacted block must be skipped once head overflows the cap")
+
+				mat, err := got.Matrix()
+				require.NoError(t, err)
+				gotSeries := make([]string, 0, len(mat))
+				for _, s := range mat {
+					gotSeries = append(gotSeries, s.Metric.String())
+				}
+				slices.Sort(gotSeries)
+
+				if failLookup {
+					// Secondary's lookup failure triggers its all-or-nothing check,
+					// emptying both its info and sibling "other" series and warning.
+					require.Equal(t, []string{
+						`{__name__="metric", canary="true", cluster="c1", instance="t0", job="svc"}`,
+					}, gotSeries)
+					require.Equal(t, []string{errSecondary.Error()}, resultWarnings(got))
+				} else {
+					require.Equal(t, []string{
+						`{__name__="metric", canary="true", cluster="c1", instance="s", job="svc"}`,
+						`{__name__="metric", canary="true", cluster="c1", instance="t0", job="svc"}`,
+						`{__name__="other", instance="s", job="svc"}`,
+					}, gotSeries)
+					require.Empty(t, resultWarnings(got))
+				}
+			})
+		}
+	})
+}
+
+// TestEngine_InfoPushdownWithNativeHistogramsAsClassic verifies that when
+// EnableNativeHistogramsAsClassic is enabled and info() probes a synthesized
+// classic histogram metric (e.g. resource_count backed by an NHCB), clearing the
+// labels-only hint on the NHCB select lets conversion read samples so pushdown
+// narrows the base selector instead of returning an empty result.
+func TestEngine_InfoPushdownWithNativeHistogramsAsClassic(t *testing.T) {
+	stor := promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="a", job="1"} 10
+	metric{instance="b", job="2"} 20
+	resource{instance="a", job="1", node="X"} {{schema:-53 sum:5 count:4 custom_values:[1 2] buckets:[1 2 1]}}
+	resource{instance="b", job="2", node="Y"} {{schema:-53 sum:3 count:2 custom_values:[1 2] buckets:[0 1 1]}}
+`)
+	recorder := &selectRecorder{Queryable: stor}
+	engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples:                      promqltest.DefaultMaxSamplesPerQuery,
+		Timeout:                         10 * time.Second,
+		EnableNativeHistogramsAsClassic: true,
+		Parser:                          parser.NewParser(promqltest.TestParserOpts),
+	})
+	query := instantInfoQuery(`info(metric, {__name__="resource_count", node="X"})`, 0)
+
+	want := execInfoQuery(t, engine, recorder, query, 0)
+	recorder.take()
+	got := execInfoQuery(t, engine, recorder, query, infoPushdownTestMaxSeries)
+	selects := recorder.take()
+
+	requireSameInfoResult(t, want, got)
+	require.Equal(t, []string{`{__name__="metric", instance="a", job="1", node="X"}`}, infoResultSeries(t, got))
+
+	base := selectsOf(selects, "metric")
+	require.Len(t, base, 1)
+	require.ElementsMatch(t, []string{`__name__="metric"`, `instance=~"a"`, `job=~"1"`}, base[0].matchers)
+
+	// The lookup's classic select keeps Func="series", while the NHCB select clears
+	// it so conversion can read histogram samples; the join's NHCB select keeps "info".
+	classicSelects := selectsOf(selects, "resource_count")
+	require.Len(t, classicSelects, 2)
+	require.Equal(t, "series", classicSelects[0].hints.Func)
+
+	nhcbSelects := selectsOf(selects, "resource")
+	require.Len(t, nhcbSelects, 2)
+	require.Empty(t, nhcbSelects[0].hints.Func)
+	require.Equal(t, "info", nhcbSelects[1].hints.Func)
 }

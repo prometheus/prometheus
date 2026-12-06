@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/prometheus/prometheus/internal/selectcap"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
@@ -2733,6 +2734,275 @@ func BenchmarkMergeSearchSets(b *testing.B) {
 			require.NoError(b, rs.Err())
 			rs.Close()
 			merged.Close()
+		}
+	})
+}
+
+func TestMergeQuerier_SelectWithMaxSeries(t *testing.T) {
+	errChild := errors.New("child error")
+	warnFirst := errors.New("first child warning")
+	warnSecond := errors.New("second child warning")
+
+	series := func(val string, samples ...chunks.Sample) Series {
+		return NewListSeries(labels.FromStrings("test", val), samples)
+	}
+
+	collect := func(t *testing.T, set SeriesSet) ([]Series, annotations.Annotations, error) {
+		t.Helper()
+		var got []Series
+		for set.Next() {
+			got = append(got, set.At())
+		}
+		return got, set.Warnings(), set.Err()
+	}
+
+	for _, tc := range []struct {
+		name              string
+		children          []*mockQuerier
+		maxSeries         int
+		sortSeries        bool
+		hints             *SelectHints
+		wantLabels        []string
+		wantSamples       map[string][]chunks.Sample
+		wantSortedReqs    [][]bool
+		wantMergeCalls    int
+		wantErr           error
+		wantWarnings      []error
+		assertMergeCalled bool
+	}{
+		{
+			name: "empty children",
+			children: []*mockQuerier{
+				{},
+				{},
+			},
+			maxSeries:         2,
+			wantSortedReqs:    [][]bool{{false}, {false}},
+			assertMergeCalled: true,
+			wantMergeCalls:    0,
+		},
+		{
+			// Single overlapping series exercises the 1-entry fast path without
+			// hash map allocation while still vertically merging samples.
+			name: "single overlapping series merges samples",
+			children: []*mockQuerier{
+				{toReturn: []Series{series("a", fSample{t: 2, f: 2})}},
+				{toReturn: []Series{series("a", fSample{t: 1, f: 1})}},
+			},
+			maxSeries:  2,
+			wantLabels: []string{"a"},
+			wantSamples: map[string][]chunks.Sample{
+				"a": {fSample{t: 1, f: 1}, fSample{t: 2, f: 2}},
+			},
+			wantSortedReqs:    [][]bool{{false}, {false}},
+			assertMergeCalled: true,
+			wantMergeCalls:    1,
+		},
+		{
+			name: "under cap unsorted overlapping children merge and sort",
+			children: []*mockQuerier{
+				{toReturn: []Series{
+					series("z", fSample{t: 1, f: 10}),
+					series("a", fSample{t: 2, f: 2}),
+				}},
+				{toReturn: []Series{
+					series("m", fSample{t: 1, f: 5}),
+					series("a", fSample{t: 1, f: 1}),
+				}},
+			},
+			maxSeries:  3,
+			wantLabels: []string{"a", "m", "z"},
+			wantSamples: map[string][]chunks.Sample{
+				"a": {fSample{t: 1, f: 1}, fSample{t: 2, f: 2}},
+				"m": {fSample{t: 1, f: 5}},
+				"z": {fSample{t: 1, f: 10}},
+			},
+			wantSortedReqs:    [][]bool{{false}, {false}},
+			assertMergeCalled: true,
+			wantMergeCalls:    1,
+		},
+		{
+			// At exactly maxSeries distinct series, overlapping series from later
+			// children must merge into existing entries rather than triggering overflow.
+			name: "exact cap with overlapping second child does not overflow",
+			children: []*mockQuerier{
+				{toReturn: []Series{
+					series("b", fSample{t: 2, f: 20}),
+					series("a", fSample{t: 2, f: 2}),
+				}},
+				{toReturn: []Series{
+					series("a", fSample{t: 1, f: 1}),
+					series("b", fSample{t: 1, f: 10}),
+				}},
+			},
+			maxSeries:  2,
+			wantLabels: []string{"a", "b"},
+			wantSamples: map[string][]chunks.Sample{
+				"a": {fSample{t: 1, f: 1}, fSample{t: 2, f: 2}},
+				"b": {fSample{t: 1, f: 10}, fSample{t: 2, f: 20}},
+			},
+			wantSortedReqs:    [][]bool{{false}, {false}},
+			assertMergeCalled: true,
+			wantMergeCalls:    2,
+		},
+		{
+			// When child 0 alone overflows maxSeries with sortSeries=false, child 1
+			// is never selected and the maxSeries+1 series are returned unsorted
+			// without calling mergeFn.
+			name: "overflow on first child skips remaining children and sorting",
+			children: []*mockQuerier{
+				{toReturn: []Series{series("c"), series("a"), series("b"), series("d")}},
+				{toReturn: []Series{series("e")}},
+			},
+			maxSeries:         2,
+			sortSeries:        false,
+			wantLabels:        []string{"c", "a", "b"},
+			wantSortedReqs:    [][]bool{{false}, nil},
+			assertMergeCalled: true,
+			wantMergeCalls:    0,
+		},
+		{
+			// With sortSeries=true (e.g. under Fanout), overflow still avoids sorting
+			// child 0 and skips child 1, but sorts the maxSeries+1 returned series
+			// to satisfy the outer merge heap's ordering invariant.
+			name: "overflow with sortSeries true sorts returned series",
+			children: []*mockQuerier{
+				{toReturn: []Series{series("c"), series("a"), series("b"), series("d")}},
+				{toReturn: []Series{series("e")}},
+			},
+			maxSeries:         2,
+			sortSeries:        true,
+			wantLabels:        []string{"a", "b", "c"},
+			wantSortedReqs:    [][]bool{{false}, nil},
+			assertMergeCalled: true,
+			wantMergeCalls:    0,
+		},
+		{
+			// Overflow across children 0 and 1 skips child 2 and skips mergeFn even
+			// for series that overlapped between children 0 and 1.
+			name: "overflow across children skips later child and mergeFn",
+			children: []*mockQuerier{
+				{toReturn: []Series{series("b"), series("a")}},
+				{toReturn: []Series{series("a"), series("c"), series("d")}},
+				{toReturn: []Series{series("e")}},
+			},
+			maxSeries:         2,
+			sortSeries:        true,
+			wantLabels:        []string{"a", "b", "c"},
+			wantSortedReqs:    [][]bool{{false}, {false}, nil},
+			assertMergeCalled: true,
+			wantMergeCalls:    0,
+		},
+		{
+			// Explicit hints.Limit requires the lexicographically smallest merged
+			// series, so bounded unsorted merge must not activate.
+			name: "hints.Limit bypasses bounded unsorted merge",
+			children: []*mockQuerier{
+				{toReturn: []Series{series("d"), series("a")}},
+				{toReturn: []Series{series("c"), series("b")}},
+			},
+			maxSeries:      1,
+			hints:          &SelectHints{Limit: 2},
+			wantLabels:     []string{"a", "b"},
+			wantSortedReqs: [][]bool{{true}, {true}},
+		},
+		{
+			name: "child error preserves accumulated warnings",
+			children: []*mockQuerier{
+				{toReturn: []Series{series("a")}, warnings: annotations.New().Add(warnFirst)},
+				{warnings: annotations.New().Add(warnSecond), err: errChild},
+			},
+			maxSeries:      2,
+			wantSortedReqs: [][]bool{{false}, {false}},
+			wantErr:        errChild,
+			wantWarnings:   []error{warnFirst, warnSecond},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primaries := make([]Querier, len(tc.children))
+			for i, c := range tc.children {
+				primaries[i] = c
+			}
+			mergeCalls := 0
+			mergeFn := func(s ...Series) Series {
+				mergeCalls++
+				return ChainedSeriesMerge(s...)
+			}
+			q := NewMergeQuerier(primaries, nil, mergeFn)
+			ctx := selectcap.WithMaxSeries(t.Context(), tc.maxSeries)
+			got, ws, err := collect(t, q.Select(ctx, tc.sortSeries, tc.hints))
+
+			require.ErrorIs(t, err, tc.wantErr)
+			require.ElementsMatch(t, tc.wantWarnings, ws.AsErrors())
+
+			var gotLabels []string
+			for _, s := range got {
+				v := s.Labels().Get("test")
+				gotLabels = append(gotLabels, v)
+				if wantSmpls, ok := tc.wantSamples[v]; ok {
+					actSmpls, actErr := ExpandSamples(s.Iterator(nil), nil)
+					require.NoError(t, actErr)
+					require.Equal(t, wantSmpls, actSmpls)
+				}
+			}
+			require.Equal(t, tc.wantLabels, gotLabels)
+
+			for i, c := range tc.children {
+				require.Equal(t, tc.wantSortedReqs[i], c.sortedSeriesRequested, "child %d sortSeries requests", i)
+			}
+			if tc.assertMergeCalled {
+				require.Equal(t, tc.wantMergeCalls, mergeCalls)
+			}
+		})
+	}
+
+	t.Run("canceled context stops before selecting children", func(t *testing.T) {
+		c0 := &mockQuerier{toReturn: []Series{series("a")}}
+		c1 := &mockQuerier{toReturn: []Series{series("b")}}
+		q := NewMergeQuerier([]Querier{c0, c1}, nil, ChainedSeriesMerge)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		got, _, err := collect(t, q.Select(selectcap.WithMaxSeries(ctx, 2), false, nil))
+		require.Empty(t, got)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, c0.sortedSeriesRequested)
+		require.Empty(t, c1.sortedSeriesRequested)
+	})
+
+	t.Run("fanout with nested multi-primary overflow preserves secondary semantics", func(t *testing.T) {
+		p0 := &mockQuerier{toReturn: []Series{series("z"), series("a"), series("m"), series("q")}}
+		p1 := &mockQuerier{toReturn: []Series{series("b")}}
+		primary := NewMergeQuerier([]Querier{p0, p1}, nil, ChainedSeriesMerge)
+
+		errSecondary := errors.New("secondary failed")
+		secondary := &mockQuerier{toReturn: []Series{series("s")}}
+		fanout := NewMergeQuerier([]Querier{primary}, []Querier{secondary}, ChainedSeriesMerge)
+
+		// First select (e.g. a sibling selector) is registered with secondaryQuerier
+		// before the capped lookup triggers secondaryQuerier.once.Do.
+		otherSet := fanout.Select(t.Context(), false, nil)
+		secondary.err = errSecondary
+		lookupSet := fanout.Select(selectcap.WithMaxSeries(t.Context(), 2), false, nil)
+
+		gotLookup, lookupWs, err := collect(t, lookupSet)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []error{errSecondary}, lookupWs.AsErrors())
+		// Primary returned maxSeries+1=3 sorted series without sorting p0 or selecting p1.
+		var gotLabels []string
+		for _, s := range gotLookup {
+			gotLabels = append(gotLabels, s.Labels().Get("test"))
+		}
+		require.Equal(t, []string{"a", "m", "z"}, gotLabels)
+		require.Equal(t, []bool{true, false}, p0.sortedSeriesRequested)
+		require.Equal(t, []bool{true}, p1.sortedSeriesRequested)
+
+		// Secondary's all-or-nothing check emptied its contribution to otherSet too.
+		gotOther, _, err := collect(t, otherSet)
+		require.NoError(t, err)
+		for _, s := range gotOther {
+			require.NotEqual(t, "s", s.Labels().Get("test"))
 		}
 	})
 }
