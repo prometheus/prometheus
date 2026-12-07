@@ -17,12 +17,15 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"reflect"
+	"slices"
 	"time"
 
 	config_util "github.com/prometheus/common/config"
 	"github.com/prometheus/common/version"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -139,17 +142,7 @@ func buildTracerProvider(ctx context.Context, tracingCfg config.TracingConfig) (
 		return nil, nil, err
 	}
 
-	// Create a resource describing the service and the runtime.
-	res, err := resource.New(
-		ctx,
-		resource.WithSchemaURL(semconv.SchemaURL),
-		resource.WithAttributes(
-			semconv.ServiceNameKey.String(serviceName),
-			semconv.ServiceVersionKey.String(version.Version),
-		),
-		resource.WithProcessRuntimeDescription(),
-		resource.WithTelemetrySDK(),
-	)
+	res, err := buildResource(ctx, tracingCfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -172,6 +165,27 @@ func buildTracerProvider(ctx context.Context, tracingCfg config.TracingConfig) (
 
 		return nil
 	}, nil
+}
+
+// buildResource creates a resource describing the service and the runtime.
+// User-configured resource attributes take precedence over built-in ones.
+func buildResource(ctx context.Context, tracingCfg config.TracingConfig) (*resource.Resource, error) {
+	attrs := make([]attribute.KeyValue, 0, len(tracingCfg.ResourceAttributes))
+	for _, k := range slices.Sorted(maps.Keys(tracingCfg.ResourceAttributes)) {
+		attrs = append(attrs, attribute.String(k, tracingCfg.ResourceAttributes[k]))
+	}
+	return resource.New(
+		ctx,
+		resource.WithSchemaURL(semconv.SchemaURL),
+		resource.WithAttributes(
+			semconv.ServiceNameKey.String(serviceName),
+			semconv.ServiceVersionKey.String(version.Version),
+		),
+		resource.WithProcessRuntimeDescription(),
+		resource.WithTelemetrySDK(),
+		// Applied last so that user-configured attributes take precedence.
+		resource.WithAttributes(attrs...),
+	)
 }
 
 // getClient returns an appropriate OTLP client (either gRPC or HTTP), based

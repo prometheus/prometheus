@@ -1,0 +1,4 @@
+tracing:
+  endpoint: "localhost:4317"
+  resource_attributes:
+    "": "foo"

@@ -14,12 +14,14 @@
 package tracing
 
 import (
+	"context"
 	"testing"
 
 	config_util "github.com/prometheus/common/config"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/prometheus/prometheus/config"
@@ -73,6 +75,48 @@ func TestReinstallingTracerProvider(t *testing.T) {
 	cfg2.TracingConfig.Compression = "gzip"
 	require.NoError(t, m.ApplyConfig(&cfg2))
 	require.NotEqual(t, tpSecondConfig, otel.GetTracerProvider())
+	tpThirdConfig := otel.GetTracerProvider()
+
+	// Changing resource attributes should reinstall provider.
+	cfg2.TracingConfig.ResourceAttributes = map[string]string{"service.instance.id": "replica-1"}
+	require.NoError(t, m.ApplyConfig(&cfg2))
+	require.NotEqual(t, tpThirdConfig, otel.GetTracerProvider())
+}
+
+func TestBuildResource(t *testing.T) {
+	attrMap := func(res *resource.Resource) map[string]string {
+		m := make(map[string]string)
+		for _, kv := range res.Attributes() {
+			m[string(kv.Key)] = kv.Value.AsString()
+		}
+		return m
+	}
+
+	t.Run("defaults", func(t *testing.T) {
+		res, err := buildResource(context.Background(), config.TracingConfig{})
+		require.NoError(t, err)
+		got := attrMap(res)
+		require.Equal(t, "prometheus", got["service.name"])
+		require.Contains(t, got, "telemetry.sdk.name")
+		require.NotContains(t, got, "service.instance.id")
+	})
+
+	t.Run("user attributes override built-ins", func(t *testing.T) {
+		res, err := buildResource(context.Background(), config.TracingConfig{
+			ResourceAttributes: map[string]string{
+				"service.name":        "prometheus-team-a",
+				"service.instance.id": "replica-1",
+				"team":                "observability",
+			},
+		})
+		require.NoError(t, err)
+		got := attrMap(res)
+		require.Equal(t, "prometheus-team-a", got["service.name"])
+		require.Equal(t, "replica-1", got["service.instance.id"])
+		require.Equal(t, "observability", got["team"])
+		// Built-in attributes not overridden are preserved.
+		require.Contains(t, got, "telemetry.sdk.name")
+	})
 }
 
 func TestReinstallingTracerProviderWithTLS(t *testing.T) {

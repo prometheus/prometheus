@@ -4523,6 +4523,13 @@ Note that exemplar storage is still considered experimental and must be enabled 
 headers:
   [ <string>: <string> ... ]
 
+# Resource attributes attached to exported spans, e.g. service.instance.id to
+# distinguish HA replicas. They take precedence over the built-in attributes
+# (such as service.name). Values support environment variable expansion in the
+# form ${VAR}, like global external labels.
+resource_attributes:
+  [ <string>: <string> ... ]
+
 # Compression key for supported compression types. Supported compression: gzip.
 [ compression: <string> ]
 

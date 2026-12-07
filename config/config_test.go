@@ -1843,6 +1843,10 @@ var expectedConf = &Config{
 		Compression: "gzip",
 		Timeout:     model.Duration(5 * time.Second),
 		Headers:     map[string]string{"foo": "bar"},
+		ResourceAttributes: map[string]string{
+			"service.instance.id": "replica-1",
+			"team":                "observability",
+		},
 		TLSConfig: config.TLSConfig{
 			CertFile:           filepath.FromSlash("testdata/valid_cert_file"),
 			KeyFile:            filepath.FromSlash("testdata/valid_key_file"),
@@ -2829,6 +2833,10 @@ var expectedErrors = []struct {
 		errMsg:   "invalid compression type foo provided, valid options: gzip",
 	},
 	{
+		filename: "tracing_empty_resource_attribute.bad.yml",
+		errMsg:   "resource attribute key must not be empty",
+	},
+	{
 		filename: "uyuni_no_server.bad.yml",
 		errMsg:   "Uyuni SD configuration requires server host",
 	},
@@ -3049,6 +3057,25 @@ func TestExpandExternalLabels(t *testing.T) {
 	c, err = LoadFile("testdata/external_labels.good.yml", false, promslog.NewNopLogger())
 	require.NoError(t, err)
 	testutil.RequireEqual(t, labels.FromStrings("bar", "foo", "baz", "fooTestValuebar", "foo", "TestValue", "qux", "foo${TEST}", "xyz", "foo$bar"), c.GlobalConfig.ExternalLabels)
+}
+
+func TestExpandTracingResourceAttributes(t *testing.T) {
+	cfgYAML := `
+tracing:
+  endpoint: localhost:4317
+  resource_attributes:
+    service.instance.id: ${TEST_INSTANCE}
+    team: foo${TEST_INSTANCE}bar
+`
+	t.Setenv("TEST_INSTANCE", "")
+	c, err := Load(cfgYAML, promslog.NewNopLogger())
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"service.instance.id": "", "team": "foobar"}, c.TracingConfig.ResourceAttributes)
+
+	t.Setenv("TEST_INSTANCE", "replica-1")
+	c, err = Load(cfgYAML, promslog.NewNopLogger())
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"service.instance.id": "replica-1", "team": "fooreplica-1bar"}, c.TracingConfig.ResourceAttributes)
 }
 
 func TestAgentMode(t *testing.T) {

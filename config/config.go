@@ -104,6 +104,10 @@ func Load(s string, logger *slog.Logger) (*Config, error) {
 		cfg.GlobalConfig.ExternalLabels = b.Labels()
 	}
 
+	for k, v := range cfg.TracingConfig.ResourceAttributes {
+		cfg.TracingConfig.ResourceAttributes[k] = expandEnv(v, logger)
+	}
+
 	switch cfg.OTLPConfig.TranslationStrategy {
 	case otlptranslator.UnderscoreEscapingWithSuffixes, otlptranslator.UnderscoreEscapingWithoutSuffixes:
 	case "":
@@ -1272,6 +1276,9 @@ type TracingConfig struct {
 	Headers          map[string]string `yaml:"headers,omitempty"`
 	Compression      string            `yaml:"compression,omitempty"`
 	Timeout          model.Duration    `yaml:"timeout,omitempty"`
+	// ResourceAttributes are attached to exported spans, taking precedence
+	// over the built-in resource attributes (e.g. service.name).
+	ResourceAttributes map[string]string `yaml:"resource_attributes,omitempty"`
 }
 
 // SetDirectory joins any relative file paths with dir.
@@ -1291,6 +1298,12 @@ func (t *TracingConfig) UnmarshalYAML(unmarshal func(any) error) error {
 
 	if err := validateHeadersForTracing(t.Headers); err != nil {
 		return err
+	}
+
+	for k := range t.ResourceAttributes {
+		if k == "" {
+			return errors.New("resource attribute key must not be empty")
+		}
 	}
 
 	if t.Endpoint == "" {
