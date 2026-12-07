@@ -50,10 +50,11 @@ import (
 )
 
 const (
-	sdJobsPath          = "/jobs/targets.json"
-	sdAlertmanagersPath = "/alertmanagers/targets.json"
-	sdMetricsPath       = "/metrics"
-	alertmanagerPathLbl = "__alerts_path__"
+	sdJobsPath              = "/jobs/targets.json"
+	sdAlertmanagersPath     = "/alertmanagers/targets.json"
+	sdMetricsPath           = "/metrics"
+	alertmanagerPathLbl     = "__alerts_path__"
+	defaultInitialSyncGrace = 5 * time.Second
 )
 
 // httpSDTargetGroup matches the JSON format expected by Prometheus HTTP SD.
@@ -93,15 +94,24 @@ type wrappedSDConfig struct {
 	wrapped  *trackingConfig
 }
 
-// sdReadinessTracker tracks providers that completed a refresh with zero targets.
+// sdReadinessTracker tracks full-snapshot providers that completed a refresh
+// with zero targets and bounded initial-sync grace deadlines for incremental
+// providers (such as file, kubernetes, consul, and zookeeper).
 type sdReadinessTracker struct {
 	mu            sync.RWMutex
+	grace         time.Duration
 	reportedEmpty map[int]bool
+	incremental   map[int]time.Time
 }
 
-func newSDReadinessTracker() *sdReadinessTracker {
+func newSDReadinessTracker(grace time.Duration) *sdReadinessTracker {
+	if grace < 0 {
+		grace = defaultInitialSyncGrace
+	}
 	return &sdReadinessTracker{
+		grace:         grace,
 		reportedEmpty: make(map[int]bool),
+		incremental:   make(map[int]time.Time),
 	}
 }
 
@@ -117,6 +127,21 @@ func (t *sdReadinessTracker) isReportedEmpty(groupID int) bool {
 	return t.reportedEmpty[groupID]
 }
 
+func (t *sdReadinessTracker) markIncremental(groupID int) {
+	t.mu.Lock()
+	if _, exists := t.incremental[groupID]; !exists {
+		t.incremental[groupID] = time.Now().Add(t.grace)
+	}
+	t.mu.Unlock()
+}
+
+func (t *sdReadinessTracker) incrementalDeadline(groupID int) (time.Time, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	deadline, ok := t.incremental[groupID]
+	return deadline, ok
+}
+
 func (t *sdReadinessTracker) prune(activeGroupIDs map[int]struct{}) {
 	t.mu.Lock()
 	for id := range t.reportedEmpty {
@@ -124,11 +149,31 @@ func (t *sdReadinessTracker) prune(activeGroupIDs map[int]struct{}) {
 			delete(t.reportedEmpty, id)
 		}
 	}
+	for id := range t.incremental {
+		if _, ok := activeGroupIDs[id]; !ok {
+			delete(t.incremental, id)
+		}
+	}
 	t.mu.Unlock()
 }
 
+// isFullSnapshotDiscoverer reports whether d emits complete target snapshots
+// per send (static, refresh.Discovery-backed pollers, and kuma) rather than
+// per-source incremental updates (file, kubernetes, consul, zookeeper).
+func isFullSnapshotDiscoverer(cfg discovery.Config, d discovery.Discoverer) bool {
+	if _, ok := cfg.(discovery.StaticConfig); ok {
+		return true
+	}
+	if _, ok := d.(interface{ UpdateSetName(string) }); ok {
+		return true
+	}
+	return cfg.Name() == "kuma"
+}
+
 // trackingConfig wraps a discovery.Config so sdServer can distinguish an
-// unreported/failing provider from one that genuinely refreshed with 0 targets.
+// unreported/failing full-snapshot provider from one that genuinely refreshed
+// with 0 targets, and assign an initial-sync grace window to incremental
+// providers without spawning proxy goroutines for them.
 type trackingConfig struct {
 	discovery.Config
 	tracker *sdReadinessTracker
@@ -139,6 +184,10 @@ func (c *trackingConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discov
 	d, err := c.Config.NewDiscoverer(opts)
 	if err != nil {
 		return nil, err
+	}
+	if !isFullSnapshotDiscoverer(c.Config, d) {
+		c.tracker.markIncremental(c.groupID)
+		return d, nil
 	}
 	return &trackingDiscoverer{
 		Discoverer: d,
@@ -213,40 +262,35 @@ type sdLifecycle struct {
 }
 
 type sdServer struct {
-	logger         *slog.Logger
-	relabel        bool
-	tracker        *sdReadinessTracker
-	prevWrapped    []wrappedSDConfig
-	nextGroupID    int
-	metricsHandler http.Handler
-	lifecycle      *sdLifecycle
+	logger           *slog.Logger
+	relabel          bool
+	initialSyncGrace time.Duration
+	tracker          *sdReadinessTracker
+	prevWrapped      []wrappedSDConfig
+	nextGroupID      int
+	metricsHandler   http.Handler
+	lifecycle        *sdLifecycle
 
 	mu            sync.RWMutex
 	endpoints     []sdEndpoint
 	views         []sdView
 	endpointReady []bool
+	groupTargets  map[int][]*targetgroup.Group
 	payloads      map[string][]byte
 	viewReady     map[string]bool
+	startupReady  bool
 
 	mux *http.ServeMux
 }
 
 func scrapeConfigDefaultLabels(scfg *config.ScrapeConfig) map[string]string {
-	defaults := map[string]string{
-		model.JobLabel:                           scfg.JobName,
-		model.ScrapeIntervalLabel:                scfg.ScrapeInterval.String(),
-		model.ScrapeTimeoutLabel:                 scfg.ScrapeTimeout.String(),
-		model.MetricsPathLabel:                   scfg.MetricsPath,
-		model.SchemeLabel:                        scfg.Scheme,
-		"__convert_classic_histograms_to_nhcb__": strconv.FormatBool(scfg.ConvertClassicHistogramsToNHCBEnabled()),
-		"__always_scrape_classic_histograms__":   strconv.FormatBool(scfg.AlwaysScrapeClassicHistogramsEnabled()),
-		"__scrape_native_histograms__":           strconv.FormatBool(scfg.ScrapeNativeHistogramsEnabled()),
-	}
-	for k, v := range scfg.Params {
-		if len(v) > 0 {
-			defaults[model.ParamLabelPrefix+k] = v[0]
-		}
-	}
+	lb := labels.NewBuilder(labels.EmptyLabels())
+	scrape.PopulateDiscoveredLabels(lb, scfg, nil, nil)
+	res := lb.Labels()
+	defaults := make(map[string]string, res.Len())
+	res.Range(func(l labels.Label) {
+		defaults[l.Name] = l.Value
+	})
 	return defaults
 }
 
@@ -254,6 +298,19 @@ func alertmanagerConfigDefaultLabels(amcfg *config.AlertmanagerConfig) map[strin
 	return map[string]string{
 		model.SchemeLabel:   amcfg.Scheme,
 		alertmanagerPathLbl: path.Join("/", amcfg.PathPrefix, fmt.Sprintf("/api/%v/alerts", string(amcfg.APIVersion))),
+	}
+}
+
+// escapeSDJobName escapes a job name for a single URL path segment, including
+// "." and ".." so http.ServeMux does not clean and redirect them.
+func escapeSDJobName(jobName string) string {
+	switch jobName {
+	case ".":
+		return "%2E"
+	case "..":
+		return "%2E%2E"
+	default:
+		return url.PathEscape(jobName)
 	}
 }
 
@@ -268,7 +325,7 @@ func buildEndpointsAndViews(snap sdConfigSnapshot) ([]sdEndpoint, []sdView) {
 	)
 
 	for _, scfg := range snap.scrapeConfigs {
-		escapedJob := url.PathEscape(scfg.JobName)
+		escapedJob := escapeSDJobName(scfg.JobName)
 		jobPath := fmt.Sprintf("/jobs/%s/targets.json", escapedJob)
 		var jobIndices []int
 
@@ -280,6 +337,7 @@ func buildEndpointsAndViews(snap sdConfigSnapshot) ([]sdEndpoint, []sdView) {
 				sdConfig:     sdCfg,
 				scrapeConfig: scfg,
 				defaults:     scrapeConfigDefaultLabels(scfg),
+				groupID:      -1,
 			})
 			allJobIndices = append(allJobIndices, epIdx)
 			jobIndices = append(jobIndices, epIdx)
@@ -307,6 +365,7 @@ func buildEndpointsAndViews(snap sdConfigSnapshot) ([]sdEndpoint, []sdView) {
 				sdConfig: sdCfg,
 				amConfig: amcfg,
 				defaults: alertmanagerConfigDefaultLabels(amcfg),
+				groupID:  -1,
 			})
 			allAMIndices = append(allAMIndices, epIdx)
 			amIndices = append(amIndices, epIdx)
@@ -353,25 +412,28 @@ func newSDServer(snap sdConfigSnapshot, applyRelabel bool, metricsHandler http.H
 	}
 
 	s := &sdServer{
-		logger:         log,
-		relabel:        applyRelabel,
-		metricsHandler: metricsHandler,
-		lifecycle:      lifecycle,
-		endpoints:      endpoints,
-		views:          views,
-		endpointReady:  make([]bool, len(endpoints)),
-		payloads:       payloads,
-		viewReady:      viewReady,
-		mux:            http.NewServeMux(),
+		logger:           log,
+		relabel:          applyRelabel,
+		initialSyncGrace: defaultInitialSyncGrace,
+		metricsHandler:   metricsHandler,
+		lifecycle:        lifecycle,
+		endpoints:        endpoints,
+		views:            views,
+		endpointReady:    make([]bool, len(endpoints)),
+		groupTargets:     make(map[int][]*targetgroup.Group),
+		payloads:         payloads,
+		viewReady:        viewReady,
+		startupReady:     viewReady[sdJobsPath] && viewReady[sdAlertmanagersPath],
+		mux:              http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
-func (s *sdServer) isAllReady() bool {
+func (s *sdServer) isStartupReady() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.viewReady[sdJobsPath] && s.viewReady[sdAlertmanagersPath]
+	return s.startupReady
 }
 
 func (s *sdServer) registerRoutes() {
@@ -385,7 +447,7 @@ func (s *sdServer) registerRoutes() {
 		fmt.Fprint(w, "promtool sd serve is Healthy.\n")
 	})
 	s.mux.HandleFunc("GET /-/ready", func(w http.ResponseWriter, _ *http.Request) {
-		if !s.isAllReady() {
+		if !s.isStartupReady() {
 			http.Error(w, "promtool sd serve is not Ready.", http.StatusServiceUnavailable)
 			return
 		}
@@ -490,7 +552,7 @@ func canonicalSDRequestPath(escapedPath string) string {
 	if err != nil {
 		return escapedPath
 	}
-	return jobsPrefix + url.PathEscape(jobName) + suffix
+	return jobsPrefix + escapeSDJobName(jobName) + suffix
 }
 
 func (s *sdServer) handleIndex(w http.ResponseWriter, _ *http.Request) {
@@ -532,9 +594,9 @@ func (s *sdServer) endpointPaths() []string {
 	return paths
 }
 
-func (s *sdServer) buildManagerConfig(endpoints []sdEndpoint) map[string]discovery.Configs {
+func (s *sdServer) buildManagerConfig(endpoints []sdEndpoint) (map[string]discovery.Configs, map[int]struct{}) {
 	if s.tracker == nil {
-		s.tracker = newSDReadinessTracker()
+		s.tracker = newSDReadinessTracker(s.initialSyncGrace)
 	}
 
 	cfg := make(map[string]discovery.Configs, len(endpoints))
@@ -578,73 +640,19 @@ func (s *sdServer) buildManagerConfig(endpoints []sdEndpoint) map[string]discove
 
 	s.prevWrapped = newGroups
 	s.tracker.prune(activeGroupIDs)
-	return cfg
+	return cfg, activeGroupIDs
 }
 
 func (s *sdServer) managerConfig() map[string]discovery.Configs {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.buildManagerConfig(s.endpoints)
-}
-
-func relabelConfigsEqual(a, b []*relabel.Config) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if (a[i] == nil) != (b[i] == nil) {
-			return false
-		}
-		if a[i] == nil {
-			continue
-		}
-		if !slices.Equal(a[i].SourceLabels, b[i].SourceLabels) ||
-			a[i].Separator != b[i].Separator ||
-			a[i].Regex.String() != b[i].Regex.String() ||
-			a[i].Modulus != b[i].Modulus ||
-			a[i].TargetLabel != b[i].TargetLabel ||
-			a[i].Replacement != b[i].Replacement ||
-			a[i].Action != b[i].Action ||
-			a[i].NameValidationScheme != b[i].NameValidationScheme {
-			return false
-		}
-	}
-	return true
-}
-
-func endpointRelabelConfigs(ep sdEndpoint) []*relabel.Config {
-	if ep.amConfig != nil {
-		return ep.amConfig.RelabelConfigs
-	}
-	if ep.scrapeConfig != nil {
-		return ep.scrapeConfig.RelabelConfigs
-	}
-	return nil
-}
-
-func viewEndpointsUnchanged(oldView, newView sdView, oldEndpoints, newEndpoints []sdEndpoint, checkRelabel bool) bool {
-	if len(oldView.endpoints) != len(newView.endpoints) {
-		return false
-	}
-	for i := range oldView.endpoints {
-		oldEP := oldEndpoints[oldView.endpoints[i]]
-		newEP := newEndpoints[newView.endpoints[i]]
-		if oldEP.groupID != newEP.groupID {
-			return false
-		}
-		if checkRelabel {
-			if (oldEP.amConfig != nil) != (newEP.amConfig != nil) ||
-				!maps.Equal(oldEP.defaults, newEP.defaults) ||
-				!relabelConfigsEqual(endpointRelabelConfigs(oldEP), endpointRelabelConfigs(newEP)) {
-				return false
-			}
-		}
-	}
-	return true
+	cfg, _ := s.buildManagerConfig(s.endpoints)
+	return cfg
 }
 
 // reload swaps the active endpoints and views for a new configuration while
-// preserving trackingConfig instances and cached payloads for unchanged views.
+// preserving trackingConfig instances and rebuilding ready views immediately
+// from cached target groups before releasing s.mu.
 func (s *sdServer) reload(snap sdConfigSnapshot) map[string]discovery.Configs {
 	newEndpoints, newViews := buildEndpointsAndViews(snap)
 
@@ -657,12 +665,14 @@ func (s *sdServer) reload(snap sdConfigSnapshot) map[string]discovery.Configs {
 			prevReadyByGroup[ep.groupID] = true
 		}
 	}
-	prevViewsByPath := make(map[string]sdView, len(s.views))
-	for _, v := range s.views {
-		prevViewsByPath[v.path] = v
-	}
 
-	mgrCfg := s.buildManagerConfig(newEndpoints)
+	mgrCfg, activeGroupIDs := s.buildManagerConfig(newEndpoints)
+
+	for id := range s.groupTargets {
+		if _, ok := activeGroupIDs[id]; !ok {
+			delete(s.groupTargets, id)
+		}
+	}
 
 	newEndpointReady := make([]bool, len(newEndpoints))
 	for i, ep := range newEndpoints {
@@ -671,59 +681,132 @@ func (s *sdServer) reload(snap sdConfigSnapshot) map[string]discovery.Configs {
 		}
 	}
 
-	emptyJSON := []byte("[]")
-	newPayloads := make(map[string][]byte, len(newViews))
-	newViewReady := make(map[string]bool, len(newViews))
-	for _, v := range newViews {
-		newPayloads[v.path] = emptyJSON
-		newViewReady[v.path] = false
-		if len(v.endpoints) == 0 {
-			newViewReady[v.path] = true
-			continue
-		}
-		// Preserve cached payloads for views whose backing providers (and relabel
-		// config when --relabel is enabled) did not change so unchanged endpoints
-		// do not flicker to 503 on reload.
-		if s.viewReady[v.path] {
-			if oldView, ok := prevViewsByPath[v.path]; ok && viewEndpointsUnchanged(oldView, v, s.endpoints, newEndpoints, s.relabel) {
-				newPayloads[v.path] = s.payloads[v.path]
-				newViewReady[v.path] = true
-			}
-		}
-	}
+	newPayloads, newViewReady := s.buildViews(newEndpoints, newViews, newEndpointReady, func(_ int, ep sdEndpoint) []*targetgroup.Group {
+		return s.groupTargets[ep.groupID]
+	})
 
 	s.endpoints = newEndpoints
 	s.views = newViews
 	s.endpointReady = newEndpointReady
 	s.payloads = newPayloads
 	s.viewReady = newViewReady
+	if s.viewReady[sdJobsPath] && s.viewReady[sdAlertmanagersPath] {
+		s.startupReady = true
+	}
 
 	return mgrCfg
 }
 
 func (s *sdServer) update(allGroups map[string][]*targetgroup.Group) {
-	lb := labels.NewBuilder(labels.EmptyLabels())
+	s.reconcile(allGroups, time.Now())
+}
 
+func (s *sdServer) flushGraceDeadlines() {
+	s.reconcile(nil, time.Now())
+}
+
+func (s *sdServer) nextGraceDelay(now time.Time) (time.Duration, bool) {
+	if s.tracker == nil {
+		return 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var (
+		earliest time.Time
+		found    bool
+	)
+	for i, ep := range s.endpoints {
+		if s.endpointReady[i] {
+			continue
+		}
+		deadline, ok := s.tracker.incrementalDeadline(ep.groupID)
+		if !ok {
+			continue
+		}
+		if !found || deadline.Before(earliest) {
+			earliest = deadline
+			found = true
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	return max(earliest.Sub(now), 0), true
+}
+
+func (s *sdServer) reconcile(allGroups map[string][]*targetgroup.Group, now time.Time) {
 	s.mu.RLock()
 	endpoints := slices.Clone(s.endpoints)
 	views := slices.Clone(s.views)
 	nextEndpointReady := slices.Clone(s.endpointReady)
+	groupTargets := maps.Clone(s.groupTargets)
 	s.mu.RUnlock()
 
-	epTargets := make([][]sdTarget, len(endpoints))
+	endpointTgs := make([][]*targetgroup.Group, len(endpoints))
 	for i, ep := range endpoints {
-		tgs, present := allGroups[ep.key]
+		var (
+			tgs     []*targetgroup.Group
+			present bool
+		)
+		if allGroups != nil {
+			tgs, present = allGroups[ep.key]
+			if ep.groupID >= 0 && present {
+				groupTargets[ep.groupID] = tgs
+			}
+		} else if ep.groupID >= 0 {
+			tgs = groupTargets[ep.groupID]
+		}
+		endpointTgs[i] = tgs
+
 		if !nextEndpointReady[i] {
-			switch {
-			case hasAnyTargets(tgs):
-				nextEndpointReady[i] = true
-			case s.tracker != nil:
-				nextEndpointReady[i] = s.tracker.isReportedEmpty(ep.groupID)
-			case present:
+			if s.tracker != nil {
+				if deadline, isInc := s.tracker.incrementalDeadline(ep.groupID); isInc {
+					if !now.Before(deadline) {
+						nextEndpointReady[i] = true
+						if !hasAnyTargets(tgs) {
+							s.logger.Warn("Incremental service discovery initial sync grace period elapsed with no targets", "endpoint", ep.path, "provider", ep.sdConfig.Name())
+						}
+					}
+				} else if hasAnyTargets(tgs) || s.tracker.isReportedEmpty(ep.groupID) {
+					nextEndpointReady[i] = true
+				}
+			} else if hasAnyTargets(tgs) || present {
 				nextEndpointReady[i] = true
 			}
 		}
+	}
 
+	newPayloads, newViewReady := s.buildViews(endpoints, views, nextEndpointReady, func(i int, _ sdEndpoint) []*targetgroup.Group {
+		return endpointTgs[i]
+	})
+
+	s.mu.Lock()
+	copy(s.endpointReady, nextEndpointReady)
+	if allGroups != nil {
+		maps.Copy(s.groupTargets, groupTargets)
+	}
+	maps.Copy(s.viewReady, newViewReady)
+	maps.Copy(s.payloads, newPayloads)
+	if s.viewReady[sdJobsPath] && s.viewReady[sdAlertmanagersPath] {
+		s.startupReady = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *sdServer) buildViews(
+	endpoints []sdEndpoint,
+	views []sdView,
+	endpointReady []bool,
+	tgsForEndpoint func(i int, ep sdEndpoint) []*targetgroup.Group,
+) (map[string][]byte, map[string]bool) {
+	lb := labels.NewBuilder(labels.EmptyLabels())
+	epTargets := make([][]sdTarget, len(endpoints))
+	for i, ep := range endpoints {
+		if !endpointReady[i] {
+			continue
+		}
+		tgs := tgsForEndpoint(i, ep)
 		if s.relabel {
 			epTargets[i] = s.collectRelabeledTargets(ep, tgs, lb)
 		} else {
@@ -731,18 +814,20 @@ func (s *sdServer) update(allGroups map[string][]*targetgroup.Group) {
 		}
 	}
 
+	emptyJSON := []byte("[]")
 	newPayloads := make(map[string][]byte, len(views))
 	newViewReady := make(map[string]bool, len(views))
 	for _, v := range views {
 		ready := true
 		for _, epIdx := range v.endpoints {
-			if !nextEndpointReady[epIdx] {
+			if !endpointReady[epIdx] {
 				ready = false
 				break
 			}
 		}
 		newViewReady[v.path] = ready
 		if !ready {
+			newPayloads[v.path] = emptyJSON
 			continue
 		}
 
@@ -755,16 +840,12 @@ func (s *sdServer) update(allGroups map[string][]*targetgroup.Group) {
 		data, err := json.Marshal(acc.groups())
 		if err != nil {
 			s.logger.Error("Failed to marshal HTTP-SD target groups", "endpoint", v.path, "err", err)
+			newPayloads[v.path] = emptyJSON
 			continue
 		}
 		newPayloads[v.path] = data
 	}
-
-	s.mu.Lock()
-	copy(s.endpointReady, nextEndpointReady)
-	maps.Copy(s.viewReady, newViewReady)
-	maps.Copy(s.payloads, newPayloads)
-	s.mu.Unlock()
+	return newPayloads, newViewReady
 }
 
 func hasAnyTargets(tgs []*targetgroup.Group) bool {
@@ -811,13 +892,23 @@ func collectRawTargets(tgs []*targetgroup.Group) []sdTarget {
 
 func hasRawNonEmptyLabel(target, groupLabels model.LabelSet, name string) bool {
 	ln := model.LabelName(name)
-	if v, ok := target[ln]; ok && v != "" {
-		return true
+	if v, ok := target[ln]; ok {
+		return v != ""
 	}
-	if v, ok := groupLabels[ln]; ok && v != "" {
-		return true
+	return groupLabels[ln] != ""
+}
+
+// hasRawAlertmanagerDefaultLabel reports whether an alertmanager default label
+// originated from groupLabels rather than amConfig. Because target[ln] is
+// overwritten by config defaults before groupLabels are merged (matching
+// notifier.AlertmanagerFromGroup), a raw value only survives when target omits
+// ln and groupLabels sets it to a non-empty value.
+func hasRawAlertmanagerDefaultLabel(target, groupLabels model.LabelSet, name string) bool {
+	ln := model.LabelName(name)
+	if _, ok := target[ln]; ok {
+		return false
 	}
-	return false
+	return groupLabels[ln] != ""
 }
 
 func (s *sdServer) collectRelabeledTargets(ep sdEndpoint, tgs []*targetgroup.Group, lb *labels.Builder) []sdTarget {
@@ -891,18 +982,32 @@ func (s *sdServer) collectRelabeledAlertmanagers(ep sdEndpoint, tgs []*targetgro
 			}
 
 			addr := lb.Get(model.AddressLabel)
+			if addr == "" {
+				s.logger.Warn("Skipping alertmanager target after relabeling", "endpoint", ep.path, "err", errors.New("no address"))
+				continue
+			}
 			if err := config.CheckTargetAddress(model.LabelValue(addr)); err != nil {
 				s.logger.Warn("Skipping alertmanager target after relabeling", "endpoint", ep.path, "err", err)
 				continue
 			}
 
 			res := lb.Labels()
+			if err := res.Validate(func(l labels.Label) error {
+				if !model.LabelValue(l.Value).IsValid() {
+					return fmt.Errorf("invalid label value for %q: %q", l.Name, l.Value)
+				}
+				return nil
+			}); err != nil {
+				s.logger.Warn("Skipping alertmanager target after relabeling", "endpoint", ep.path, "err", err)
+				continue
+			}
+
 			lbls := make(map[string]string, res.Len())
 			res.Range(func(l labels.Label) {
 				if l.Name == model.AddressLabel || strings.HasPrefix(l.Name, model.MetaLabelPrefix) {
 					return
 				}
-				if defVal, isDefault := ep.defaults[l.Name]; isDefault && l.Value == defVal && !hasRawNonEmptyLabel(target, tg.Labels, l.Name) {
+				if defVal, isDefault := ep.defaults[l.Name]; isDefault && l.Value == defVal && !hasRawAlertmanagerDefaultLabel(target, tg.Labels, l.Name) {
 					return
 				}
 				lbls[l.Name] = l.Value
@@ -1020,6 +1125,12 @@ func ServeSD(ctx context.Context, configFile, listenAddress, webConfigFile strin
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	reg := prometheus.NewRegistry()
+	if err := discovery.RegisterK8sClientMetricsWithPrometheus(reg); err != nil {
+		fmt.Fprintln(os.Stderr, "Cannot register Kubernetes discovery client metrics:", err)
+		return failureExitCode
+	}
+
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", listenAddress)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Cannot listen on address:", err)
@@ -1052,7 +1163,14 @@ func ServeSD(ctx context.Context, configFile, listenAddress, webConfigFile strin
 		return loadSDConfig(configFile, log)
 	}
 
-	if err := runSDServer(ctx, ln, snap, reloadCh, reloadFn, webConfigFile, enableLifecycle, applyRelabel, log); err != nil {
+	runCfg := sdRunConfig{
+		webConfigFile:    webConfigFile,
+		enableLifecycle:  enableLifecycle,
+		applyRelabel:     applyRelabel,
+		initialSyncGrace: defaultInitialSyncGrace,
+		registry:         reg,
+	}
+	if err := runSDServer(ctx, ln, snap, reloadCh, reloadFn, runCfg, log); err != nil {
 		fmt.Fprintln(os.Stderr, "HTTP-SD server failed:", err)
 		return failureExitCode
 	}
@@ -1070,22 +1188,32 @@ func (l *notifyListener) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
+type sdRunConfig struct {
+	webConfigFile    string
+	enableLifecycle  bool
+	applyRelabel     bool
+	initialSyncGrace time.Duration
+	registry         *prometheus.Registry
+	mgrOpts          []func(*discovery.Manager)
+}
+
 func runSDServer(
 	ctx context.Context,
 	ln net.Listener,
 	snap sdConfigSnapshot,
 	reloadCh <-chan struct{},
 	reloadFn func() (sdConfigSnapshot, error),
-	webConfigFile string,
-	enableLifecycle bool,
-	applyRelabel bool,
+	runCfg sdRunConfig,
 	log *slog.Logger,
-	mgrOpts ...func(*discovery.Manager),
 ) error {
-	reg := prometheus.NewRegistry()
+	defer ln.Close()
+
+	reg := runCfg.registry
+	if reg == nil {
+		reg = prometheus.NewRegistry()
+	}
 	sdMetrics, err := discovery.CreateAndRegisterSDMetrics(reg)
 	if err != nil {
-		ln.Close()
 		return fmt.Errorf("registering service discovery metrics: %w", err)
 	}
 
@@ -1095,24 +1223,25 @@ func runSDServer(
 	httpReloadCh := make(chan chan error)
 	quitCh := make(chan struct{})
 	lifecycle := &sdLifecycle{
-		enabled:  enableLifecycle,
+		enabled:  runCfg.enableLifecycle,
 		reloadCh: httpReloadCh,
 		quitCh:   quitCh,
 		doneCh:   mgrCtx.Done(),
 	}
 
 	metricsHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
-	srv := newSDServer(snap, applyRelabel, metricsHandler, lifecycle, log)
+	srv := newSDServer(snap, runCfg.applyRelabel, metricsHandler, lifecycle, log)
+	if runCfg.initialSyncGrace > 0 {
+		srv.initialSyncGrace = runCfg.initialSyncGrace
+	}
 
-	opts := append([]func(*discovery.Manager){discovery.Name("promtool_sd_serve")}, mgrOpts...)
+	opts := append([]func(*discovery.Manager){discovery.Name("promtool_sd_serve")}, runCfg.mgrOpts...)
 	mgr := discovery.NewManager(mgrCtx, log, reg, sdMetrics, opts...)
 	if mgr == nil {
-		ln.Close()
 		return errors.New("failed to create service discovery manager")
 	}
 
 	if err := mgr.ApplyConfig(srv.managerConfig()); err != nil {
-		ln.Close()
 		return fmt.Errorf("applying service discovery config: %w", err)
 	}
 
@@ -1145,6 +1274,34 @@ func runSDServer(
 		_ = mgr.Run()
 	})
 	wg.Go(func() {
+		var (
+			graceTimer *time.Timer
+			graceCh    <-chan time.Time
+		)
+		stopGraceTimer := func() {
+			if graceTimer == nil {
+				return
+			}
+			if !graceTimer.Stop() {
+				select {
+				case <-graceTimer.C:
+				default:
+				}
+			}
+			graceTimer = nil
+			graceCh = nil
+		}
+		defer stopGraceTimer()
+
+		resetGraceTimer := func() {
+			stopGraceTimer()
+			if delay, ok := srv.nextGraceDelay(time.Now()); ok {
+				graceTimer = time.NewTimer(delay)
+				graceCh = graceTimer.C
+			}
+		}
+
+		resetGraceTimer()
 		for {
 			select {
 			case <-mgrCtx.Done():
@@ -1154,10 +1311,18 @@ func runSDServer(
 					return
 				}
 				srv.update(allGroups)
+				resetGraceTimer()
+			case <-graceCh:
+				graceTimer = nil
+				graceCh = nil
+				srv.flushGraceDeadlines()
+				resetGraceTimer()
 			case <-reloadCh:
 				_ = performReload()
+				resetGraceTimer()
 			case rc := <-httpReloadCh:
 				rc <- performReload()
+				resetGraceTimer()
 			}
 		}
 	})
@@ -1171,13 +1336,14 @@ func runSDServer(
 	serveDoneCh := make(chan struct{})
 	wg.Go(func() {
 		defer close(serveDoneCh)
+		webConfigFile := runCfg.webConfigFile
 		err := web.Serve(nl, httpServer, &web.FlagConfig{WebConfigFile: &webConfigFile}, log)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			srvErrCh <- err
 		}
 	})
 
-	log.Info("Serving HTTP-SD endpoints", "address", ln.Addr().String(), "endpoints", srv.endpointPaths(), "metrics", sdMetricsPath, "relabel", applyRelabel, "enable_lifecycle", enableLifecycle)
+	log.Info("Serving HTTP-SD endpoints", "address", ln.Addr().String(), "endpoints", srv.endpointPaths(), "metrics", sdMetricsPath, "relabel", runCfg.applyRelabel, "enable_lifecycle", runCfg.enableLifecycle)
 
 	var serveErr error
 	waitServerReadyOrDone := func() {

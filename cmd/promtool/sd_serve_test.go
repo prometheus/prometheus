@@ -44,19 +44,30 @@ import (
 )
 
 type channelSDConfig struct {
-	name string
-	ch   <-chan []*targetgroup.Group
+	name        string
+	ch          <-chan []*targetgroup.Group
+	incremental bool
 }
 
 func (c *channelSDConfig) Name() string { return c.name }
 
 func (c *channelSDConfig) NewDiscoverer(discovery.DiscovererOptions) (discovery.Discoverer, error) {
-	return &channelDiscoverer{ch: c.ch}, nil
+	d := &channelDiscoverer{ch: c.ch}
+	if c.incremental {
+		return d, nil
+	}
+	return &fullSnapshotChannelDiscoverer{channelDiscoverer: d}, nil
 }
 
 func (*channelSDConfig) NewDiscovererMetrics(prometheus.Registerer, discovery.RefreshMetricsInstantiator) discovery.DiscovererMetrics {
 	return &discovery.NoopDiscovererMetrics{}
 }
+
+type fullSnapshotChannelDiscoverer struct {
+	*channelDiscoverer
+}
+
+func (*fullSnapshotChannelDiscoverer) UpdateSetName(string) {}
 
 type setNameDiscoverer struct {
 	setName string
@@ -455,6 +466,66 @@ func TestSDServerEndpointsAndResponses(t *testing.T) {
 		}
 	})
 
+	t.Run("dot and dotdot job names bypass ServeMux path cleaning", func(t *testing.T) {
+		t.Parallel()
+
+		dotSnap := sdConfigSnapshot{
+			scrapeConfigs: []*config.ScrapeConfig{
+				{
+					JobName: ".",
+					ServiceDiscoveryConfigs: discovery.Configs{
+						discovery.StaticConfig{{Source: "0", Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.10:9100"}}}},
+					},
+				},
+				{
+					JobName: "..",
+					ServiceDiscoveryConfigs: discovery.Configs{
+						discovery.StaticConfig{{Source: "0", Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.11:9100"}}}},
+					},
+				},
+			},
+		}
+
+		srv := newSDServer(dotSnap, false, nil, nil, promslog.NewNopLogger())
+		require.Equal(t, []string{
+			"/jobs/targets.json",
+			"/jobs/%2E/targets.json",
+			"/jobs/%2E%2E/targets.json",
+			"/alertmanagers/targets.json",
+		}, srv.endpointPaths())
+
+		srv.update(map[string][]*targetgroup.Group{
+			"job/./0":  {{Source: "0", Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.10:9100"}}}},
+			"job/../0": {{Source: "0", Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.11:9100"}}}},
+		})
+
+		ts := httptest.NewServer(srv.handler())
+		defer ts.Close()
+		client := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{path: "/jobs/%2E/targets.json", want: `[{"targets":["10.0.0.10:9100"]}]`},
+			{path: "/jobs/%2e/targets.json", want: `[{"targets":["10.0.0.10:9100"]}]`},
+			{path: "/jobs/%2E%2E/targets.json", want: `[{"targets":["10.0.0.11:9100"]}]`},
+			{path: "/jobs/targets.json", want: `[{"targets":["10.0.0.10:9100","10.0.0.11:9100"]}]`},
+		} {
+			resp, err := client.Get(ts.URL + tc.path)
+			require.NoError(t, err, tc.path)
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			require.NoError(t, err, tc.path)
+			require.Equal(t, http.StatusOK, resp.StatusCode, tc.path)
+			require.JSONEq(t, tc.want, string(body), tc.path)
+		}
+	})
+
 	t.Run("relabel strips all default labels injected by PopulateLabels on a bare target", func(t *testing.T) {
 		t.Parallel()
 
@@ -557,97 +628,324 @@ func TestSDServerEndpointsAndResponses(t *testing.T) {
 			},
 		}, gotAM)
 	})
+
+	t.Run("relabel handles empty target override, alertmanager default overwrite, empty address, and invalid label values", func(t *testing.T) {
+		t.Parallel()
+
+		clearAddrReg, err := relabel.NewRegexp("drop-addr")
+		require.NoError(t, err)
+		edgeSnap := sdConfigSnapshot{
+			scrapeConfigs: []*config.ScrapeConfig{
+				{
+					JobName:        "edge-job",
+					ScrapeInterval: model.Duration(time.Minute),
+					ScrapeTimeout:  model.Duration(10 * time.Second),
+					MetricsPath:    "/metrics",
+					Scheme:         "http",
+					ServiceDiscoveryConfigs: discovery.Configs{
+						discovery.StaticConfig{{Source: "0"}},
+					},
+				},
+			},
+			alertmanagerConfigs: config.AlertmanagerConfigs{
+				{
+					Scheme:     "http",
+					APIVersion: config.AlertmanagerAPIVersionV2,
+					ServiceDiscoveryConfigs: discovery.Configs{
+						discovery.StaticConfig{{Source: "0"}},
+					},
+					RelabelConfigs: []*relabel.Config{
+						{
+							SourceLabels:         model.LabelNames{"__meta_clear"},
+							Action:               relabel.Replace,
+							TargetLabel:          model.AddressLabel,
+							Regex:                clearAddrReg,
+							Replacement:          "",
+							NameValidationScheme: model.UTF8Validation,
+						},
+					},
+				},
+			},
+		}
+
+		srv := newSDServer(edgeSnap, true, nil, nil, promslog.NewNopLogger())
+		srv.update(map[string][]*targetgroup.Group{
+			"job/edge-job/0": {
+				{
+					Source: "0",
+					Labels: model.LabelSet{
+						model.JobLabel: "from-group",
+					},
+					Targets: []model.LabelSet{
+						{
+							model.AddressLabel: "10.0.0.1:9100",
+							// Empty target label shadows tg.Labels["job"], so PopulateDiscoveredLabels injects "edge-job".
+							model.JobLabel: "",
+						},
+					},
+				},
+			},
+			"alertmanager/0/0": {
+				{
+					Source: "0",
+					Targets: []model.LabelSet{
+						{
+							// Target __scheme__ and __alerts_path__ are overwritten by amConfig defaults, so defaults must be stripped.
+							model.AddressLabel:  "10.9.0.1:9093",
+							model.SchemeLabel:   "https",
+							alertmanagerPathLbl: "/custom",
+						},
+						{
+							// Relabel clears __address__ -> must be skipped, not emitted as {"targets":[""]}.
+							model.AddressLabel: "10.9.0.2:9093",
+							"__meta_clear":     "drop-addr",
+						},
+						{
+							// Invalid UTF-8 label value -> must be skipped.
+							model.AddressLabel: "10.9.0.3:9093",
+							"bad":              model.LabelValue("\xff"),
+						},
+					},
+				},
+				{
+					Source: "1",
+					Labels: model.LabelSet{
+						// Group __scheme__ survives when target omits it, so it should be preserved.
+						model.SchemeLabel: "http",
+					},
+					Targets: []model.LabelSet{
+						{
+							model.AddressLabel: "10.9.0.4:9093",
+						},
+					},
+				},
+			},
+		})
+
+		rec := httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/edge-job/targets.json", http.NoBody))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.JSONEq(t, `[{"targets":["10.0.0.1:9100"]}]`, rec.Body.String())
+
+		rec = httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/alertmanagers/0/targets.json", http.NoBody))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var gotAM []httpSDTargetGroup
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &gotAM))
+		require.ElementsMatch(t, []httpSDTargetGroup{
+			{Targets: []string{"10.9.0.1:9093"}},
+			{Targets: []string{"10.9.0.4:9093"}, Labels: map[string]string{model.SchemeLabel: "http"}},
+		}, gotAM)
+	})
 }
 
 func TestRunSDServerReadinessTransitions(t *testing.T) {
 	t.Parallel()
 
-	chA := make(chan []*targetgroup.Group, 2)
-	chB := make(chan []*targetgroup.Group, 2)
+	t.Run("full-snapshot providers stay 503 past grace window until they report", func(t *testing.T) {
+		t.Parallel()
 
-	snap := sdConfigSnapshot{
-		scrapeConfigs: []*config.ScrapeConfig{
-			{
-				JobName:        "job-a",
-				ScrapeInterval: model.Duration(1 * time.Minute),
-				ScrapeTimeout:  model.Duration(10 * time.Second),
-				ServiceDiscoveryConfigs: discovery.Configs{
-					&channelSDConfig{name: "alpha", ch: chA},
+		chA := make(chan []*targetgroup.Group, 2)
+		chB := make(chan []*targetgroup.Group, 2)
+
+		snap := sdConfigSnapshot{
+			scrapeConfigs: []*config.ScrapeConfig{
+				{
+					JobName:        "job-a",
+					ScrapeInterval: model.Duration(1 * time.Minute),
+					ScrapeTimeout:  model.Duration(10 * time.Second),
+					ServiceDiscoveryConfigs: discovery.Configs{
+						&channelSDConfig{name: "alpha", ch: chA},
+					},
+				},
+				{
+					JobName:        "job-b",
+					ScrapeInterval: model.Duration(1 * time.Minute),
+					ScrapeTimeout:  model.Duration(10 * time.Second),
+					ServiceDiscoveryConfigs: discovery.Configs{
+						&channelSDConfig{name: "beta", ch: chB},
+					},
 				},
 			},
-			{
-				JobName:        "job-b",
-				ScrapeInterval: model.Duration(1 * time.Minute),
-				ScrapeTimeout:  model.Duration(10 * time.Second),
-				ServiceDiscoveryConfigs: discovery.Configs{
-					&channelSDConfig{name: "beta", ch: chB},
+		}
+
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		baseURL := "http://" + ln.Addr().String()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runSDServer(ctx, ln, snap, nil, nil, sdRunConfig{
+				initialSyncGrace: 60 * time.Millisecond,
+				mgrOpts:          []func(*discovery.Manager){discovery.Updatert(10 * time.Millisecond)},
+			}, promslog.NewNopLogger())
+		}()
+		defer func() {
+			cancel()
+			require.NoError(t, <-errCh)
+		}()
+
+		getStatus := func(p string) (int, string, error) {
+			resp, err := http.Get(baseURL + p)
+			if err != nil {
+				return 0, "", err
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return 0, "", err
+			}
+			return resp.StatusCode, string(b), nil
+		}
+
+		require.Eventually(t, func() bool {
+			c, _, err := getStatus("/-/healthy")
+			return err == nil && c == http.StatusOK
+		}, 3*time.Second, 20*time.Millisecond)
+
+		// Wait past both initial ApplyConfig sync and initialSyncGrace: unreported full-snapshot providers must stay 503.
+		time.Sleep(150 * time.Millisecond)
+		code, _, err := getStatus("/jobs/targets.json")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusServiceUnavailable, code)
+		code, _, err = getStatus("/jobs/job-a/targets.json")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusServiceUnavailable, code)
+		code, _, err = getStatus("/jobs/job-b/targets.json")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusServiceUnavailable, code)
+
+		// /metrics is immediately available even before SD sync completes.
+		code, metricsBody, err := getStatus("/metrics")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, code)
+		require.Contains(t, metricsBody, "prometheus_sd_")
+
+		// Provider B reports genuinely empty target list -> /jobs/job-b/targets.json becomes 200 [], while /jobs/targets.json stays 503.
+		chB <- []*targetgroup.Group{}
+		require.Eventually(t, func() bool {
+			c, body, err := getStatus("/jobs/job-b/targets.json")
+			return err == nil && c == http.StatusOK && body == "[]"
+		}, 3*time.Second, 20*time.Millisecond)
+		code, _, err = getStatus("/jobs/targets.json")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusServiceUnavailable, code)
+
+		// Provider A reports a target -> /jobs/job-a/targets.json and /jobs/targets.json both become 200.
+		chA <- []*targetgroup.Group{{
+			Source:  "s1",
+			Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.1:9100"}},
+		}}
+		require.Eventually(t, func() bool {
+			c, _, err := getStatus("/jobs/targets.json")
+			return err == nil && c == http.StatusOK
+		}, 3*time.Second, 20*time.Millisecond)
+
+		// Provider A later drops all targets -> endpoints remain 200 [] (never revert to 503).
+		chA <- []*targetgroup.Group{{Source: "s1"}}
+		require.Eventually(t, func() bool {
+			c, body, err := getStatus("/jobs/targets.json")
+			return err == nil && c == http.StatusOK && body == "[]"
+		}, 3*time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("incremental providers use bounded grace window for empty globs and partial syncs", func(t *testing.T) {
+		t.Parallel()
+
+		chInc := make(chan []*targetgroup.Group, 4)
+		emptyGlob := filepath.Join(t.TempDir(), "does-not-match-*.json")
+
+		snap := sdConfigSnapshot{
+			scrapeConfigs: []*config.ScrapeConfig{
+				{
+					JobName:        "empty-file-glob",
+					ScrapeInterval: model.Duration(1 * time.Minute),
+					ScrapeTimeout:  model.Duration(10 * time.Second),
+					ServiceDiscoveryConfigs: discovery.Configs{
+						&file.SDConfig{
+							Files:           []string{emptyGlob},
+							RefreshInterval: model.Duration(5 * time.Minute),
+						},
+					},
+				},
+				{
+					JobName:        "streaming-job",
+					ScrapeInterval: model.Duration(1 * time.Minute),
+					ScrapeTimeout:  model.Duration(10 * time.Second),
+					ServiceDiscoveryConfigs: discovery.Configs{
+						&channelSDConfig{name: "streaming", ch: chInc, incremental: true},
+					},
 				},
 			},
-		},
-	}
+		}
 
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	baseURL := "http://" + ln.Addr().String()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- runSDServer(ctx, ln, snap, nil, nil, "", false, false, promslog.NewNopLogger(), discovery.Updatert(10*time.Millisecond))
-	}()
-	defer func() {
-		cancel()
-		require.NoError(t, <-errCh)
-	}()
-
-	getStatus := func(p string) (int, string) {
-		resp, err := http.Get(baseURL + p)
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 		require.NoError(t, err)
-		defer resp.Body.Close()
-		b, err := io.ReadAll(resp.Body)
+		baseURL := "http://" + ln.Addr().String()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runSDServer(ctx, ln, snap, nil, nil, sdRunConfig{
+				initialSyncGrace: 250 * time.Millisecond,
+				mgrOpts:          []func(*discovery.Manager){discovery.Updatert(10 * time.Millisecond)},
+			}, promslog.NewNopLogger())
+		}()
+		defer func() {
+			cancel()
+			require.NoError(t, <-errCh)
+		}()
+
+		getStatus := func(p string) (int, string, error) {
+			resp, err := http.Get(baseURL + p)
+			if err != nil {
+				return 0, "", err
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return 0, "", err
+			}
+			return resp.StatusCode, string(b), nil
+		}
+
+		require.Eventually(t, func() bool {
+			c, _, err := getStatus("/-/healthy")
+			return err == nil && c == http.StatusOK
+		}, 3*time.Second, 10*time.Millisecond)
+
+		// Emit a per-source empty group (like a Pending pod) and a first partial target well before grace expires.
+		chInc <- []*targetgroup.Group{{Source: "pending-pod"}}
+		chInc <- []*targetgroup.Group{{
+			Source:  "pod-1",
+			Targets: []model.LabelSet{{model.AddressLabel: "10.0.1.1:9100"}},
+		}}
+
+		// Allow Manager.sender() to flush the partial update, then verify endpoints remain 503 during grace window.
+		time.Sleep(60 * time.Millisecond)
+		code, _, err := getStatus("/jobs/streaming-job/targets.json")
 		require.NoError(t, err)
-		return resp.StatusCode, string(b)
-	}
+		require.Equal(t, http.StatusServiceUnavailable, code)
+		code, _, err = getStatus("/jobs/empty-file-glob/targets.json")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusServiceUnavailable, code)
 
-	// Wait past initial Manager.ApplyConfig sync: both providers have not reported yet, so all job endpoints stay 503.
-	time.Sleep(150 * time.Millisecond)
-	code, _ := getStatus("/jobs/targets.json")
-	require.Equal(t, http.StatusServiceUnavailable, code)
-	code, _ = getStatus("/jobs/job-a/targets.json")
-	require.Equal(t, http.StatusServiceUnavailable, code)
-	code, _ = getStatus("/jobs/job-b/targets.json")
-	require.Equal(t, http.StatusServiceUnavailable, code)
+		// Second target arrives before the grace window expires; both targets should be served once grace elapses.
+		chInc <- []*targetgroup.Group{{
+			Source:  "pod-2",
+			Targets: []model.LabelSet{{model.AddressLabel: "10.0.1.2:9100"}},
+		}}
 
-	// /metrics is immediately available even before SD sync completes.
-	code, metricsBody := getStatus("/metrics")
-	require.Equal(t, http.StatusOK, code)
-	require.Contains(t, metricsBody, "prometheus_sd_")
-
-	// Provider B reports genuinely empty target list -> /jobs/job-b/targets.json becomes 200 [], while /jobs/targets.json stays 503.
-	chB <- []*targetgroup.Group{}
-	require.Eventually(t, func() bool {
-		c, body := getStatus("/jobs/job-b/targets.json")
-		return c == http.StatusOK && body == "[]"
-	}, 3*time.Second, 20*time.Millisecond)
-	code, _ = getStatus("/jobs/targets.json")
-	require.Equal(t, http.StatusServiceUnavailable, code)
-
-	// Provider A reports a target -> /jobs/job-a/targets.json and /jobs/targets.json both become 200.
-	chA <- []*targetgroup.Group{{
-		Source:  "s1",
-		Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.1:9100"}},
-	}}
-	require.Eventually(t, func() bool {
-		c, _ := getStatus("/jobs/targets.json")
-		return c == http.StatusOK
-	}, 3*time.Second, 20*time.Millisecond)
-
-	// Provider A later drops all targets -> endpoints remain 200 [] (never revert to 503).
-	chA <- []*targetgroup.Group{{Source: "s1"}}
-	require.Eventually(t, func() bool {
-		c, body := getStatus("/jobs/targets.json")
-		return c == http.StatusOK && body == "[]"
-	}, 3*time.Second, 20*time.Millisecond)
+		require.Eventually(t, func() bool {
+			c1, b1, err1 := getStatus("/jobs/empty-file-glob/targets.json")
+			c2, b2, err2 := getStatus("/jobs/streaming-job/targets.json")
+			c3, _, err3 := getStatus("/-/ready")
+			return err1 == nil && c1 == http.StatusOK && b1 == "[]" &&
+				err2 == nil && c2 == http.StatusOK && b2 == `[{"targets":["10.0.1.1:9100","10.0.1.2:9100"]}]` &&
+				err3 == nil && c3 == http.StatusOK
+		}, 3*time.Second, 20*time.Millisecond)
+	})
 }
 
 func TestRunSDServerReload(t *testing.T) {
@@ -674,11 +972,11 @@ func TestRunSDServerReload(t *testing.T) {
 
 			// Build a fresh ScrapeConfig (with a freshly compiled regexp, matching config.LoadFile)
 			// on every call so carry-over does not rely on pointer identity.
-			makeKeepJob := func() *config.ScrapeConfig {
+			makeKeepJob := func(jobName, targetLabel string) *config.ScrapeConfig {
 				reg, err := relabel.NewRegexp("(.*)")
 				require.NoError(t, err)
 				return &config.ScrapeConfig{
-					JobName:        "job-keep",
+					JobName:        jobName,
 					ScrapeInterval: model.Duration(1 * time.Minute),
 					ScrapeTimeout:  model.Duration(10 * time.Second),
 					MetricsPath:    "/metrics",
@@ -696,7 +994,7 @@ func TestRunSDServerReload(t *testing.T) {
 						{
 							SourceLabels:         model.LabelNames{"__meta_env"},
 							Action:               relabel.Replace,
-							TargetLabel:          "env",
+							TargetLabel:          targetLabel,
 							Regex:                reg,
 							Replacement:          "$1",
 							NameValidationScheme: model.UTF8Validation,
@@ -705,32 +1003,58 @@ func TestRunSDServerReload(t *testing.T) {
 				}
 			}
 
-			makeInitialSnap := func() sdConfigSnapshot {
-				return sdConfigSnapshot{
-					scrapeConfigs: []*config.ScrapeConfig{
-						makeKeepJob(),
-						{
-							JobName:        "job-a",
-							ScrapeInterval: model.Duration(1 * time.Minute),
-							ScrapeTimeout:  model.Duration(10 * time.Second),
-							MetricsPath:    "/metrics",
-							Scheme:         "http",
-							ServiceDiscoveryConfigs: discovery.Configs{
-								discovery.StaticConfig{
-									{
-										Source:  "0",
-										Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.1:9100"}},
-									},
-								},
+			makeJobA := func() *config.ScrapeConfig {
+				return &config.ScrapeConfig{
+					JobName:        "job-a",
+					ScrapeInterval: model.Duration(1 * time.Minute),
+					ScrapeTimeout:  model.Duration(10 * time.Second),
+					MetricsPath:    "/metrics",
+					Scheme:         "http",
+					ServiceDiscoveryConfigs: discovery.Configs{
+						discovery.StaticConfig{
+							{
+								Source:  "0",
+								Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.1:9100"}},
 							},
 						},
 					},
 				}
 			}
 
+			makeInitialSnap := func() sdConfigSnapshot {
+				return sdConfigSnapshot{
+					scrapeConfigs: []*config.ScrapeConfig{
+						makeKeepJob("job-keep", "env"),
+						makeJobA(),
+					},
+				}
+			}
+
+			// Reorder scrape_configs, edit relabel_configs on job-keep (env -> environment),
+			// and rename job-a -> job-a-renamed while reusing already-synced SD providers.
+			reorderedRenamedRelabeledSnap := func() sdConfigSnapshot {
+				jobARenamed := makeJobA()
+				jobARenamed.JobName = "job-a-renamed"
+				return sdConfigSnapshot{
+					scrapeConfigs: []*config.ScrapeConfig{
+						jobARenamed,
+						makeKeepJob("job-keep", "environment"),
+					},
+				}
+			}
+
+			// Remove job-a-renamed while keeping job-keep: /jobs/targets.json must stay 200 immediately.
+			removedJobSnap := func() sdConfigSnapshot {
+				return sdConfigSnapshot{
+					scrapeConfigs: []*config.ScrapeConfig{
+						makeKeepJob("job-keep", "environment"),
+					},
+				}
+			}
+
 			reloadedSnap := sdConfigSnapshot{
 				scrapeConfigs: []*config.ScrapeConfig{
-					makeKeepJob(),
+					makeKeepJob("job-keep", "env"),
 					{
 						JobName:        "job-b",
 						ScrapeInterval: model.Duration(1 * time.Minute),
@@ -772,6 +1096,12 @@ func TestRunSDServerReload(t *testing.T) {
 				case 2:
 					// No-op reload with freshly constructed configs: every view and /-/ready must stay 200.
 					return makeInitialSnap(), nil
+				case 3:
+					// Reorder, rename, and edit relabel_configs on already-synced providers: rebuild immediately without 503.
+					return reorderedRenamedRelabeledSnap(), nil
+				case 4:
+					// Remove a job: consolidated /jobs/targets.json must rebuild immediately without 503.
+					return removedJobSnap(), nil
 				default:
 					return reloadedSnap, nil
 				}
@@ -784,31 +1114,49 @@ func TestRunSDServerReload(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- runSDServer(ctx, ln, makeInitialSnap(), reloadCh, reloadFn, "", false, tc.applyRelabel, promslog.NewNopLogger(), discovery.Updatert(200*time.Millisecond))
+				errCh <- runSDServer(ctx, ln, makeInitialSnap(), reloadCh, reloadFn, sdRunConfig{
+					enableLifecycle: true,
+					applyRelabel:    tc.applyRelabel,
+					mgrOpts:         []func(*discovery.Manager){discovery.Updatert(2 * time.Second)},
+				}, promslog.NewNopLogger())
 			}()
 			defer func() {
 				cancel()
 				require.NoError(t, <-errCh)
 			}()
 
-			getBody := func(p string) (int, string) {
+			getBody := func(p string) (int, string, error) {
 				resp, err := http.Get(baseURL + p)
-				require.NoError(t, err)
+				if err != nil {
+					return 0, "", err
+				}
 				defer resp.Body.Close()
 				b, err := io.ReadAll(resp.Body)
+				if err != nil {
+					return 0, "", err
+				}
+				return resp.StatusCode, string(b), nil
+			}
+
+			postReload := func() int {
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/-/reload", http.NoBody)
 				require.NoError(t, err)
-				return resp.StatusCode, string(b)
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				return resp.StatusCode
 			}
 
 			// Wait for initial sync of job-keep and job-a.
 			require.Eventually(t, func() bool {
-				c1, b1 := getBody("/jobs/job-keep/targets.json")
-				c2, b2 := getBody("/jobs/job-a/targets.json")
-				return c1 == http.StatusOK && b1 == tc.expectedKeep &&
-					c2 == http.StatusOK && b2 == `[{"targets":["10.0.0.1:9100"]}]`
+				c1, b1, err1 := getBody("/jobs/job-keep/targets.json")
+				c2, b2, err2 := getBody("/jobs/job-a/targets.json")
+				return err1 == nil && c1 == http.StatusOK && b1 == tc.expectedKeep &&
+					err2 == nil && c2 == http.StatusOK && b2 == `[{"targets":["10.0.0.1:9100"]}]`
 			}, 3*time.Second, 20*time.Millisecond)
 
-			// Poll the unchanged job continuously across all reloads to verify it never flickers to 503.
+			// Poll unchanged job-keep continuously across all reloads to verify it never flickers to 503.
 			pollCtx, pollCancel := context.WithCancel(context.Background())
 			var keepNon200 atomic.Int32
 			pollDone := make(chan struct{})
@@ -827,40 +1175,77 @@ func TestRunSDServerReload(t *testing.T) {
 					time.Sleep(5 * time.Millisecond)
 				}
 			}()
+			defer func() {
+				pollCancel()
+				<-pollDone
+			}()
 
 			// First reload fails: existing job-a config stays active and healthy.
-			reloadCh <- struct{}{}
-			require.Eventually(t, func() bool {
-				return reloadStep.Load() == 1
-			}, 3*time.Second, 10*time.Millisecond)
-			code, body := getBody("/jobs/job-a/targets.json")
+			require.Equal(t, http.StatusInternalServerError, postReload())
+			code, body, err := getBody("/jobs/job-a/targets.json")
+			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, code)
 			require.JSONEq(t, `[{"targets":["10.0.0.1:9100"]}]`, body)
 
-			// Second reload is a no-op with freshly built ScrapeConfigs: /-/ready and /jobs/targets.json stay 200.
-			reloadCh <- struct{}{}
-			require.Eventually(t, func() bool {
-				return reloadStep.Load() == 2
-			}, 3*time.Second, 10*time.Millisecond)
-			code, _ = getBody("/-/ready")
+			// Second reload is a no-op with freshly built ScrapeConfigs: /-/ready and /jobs/targets.json stay 200 immediately after reload finishes.
+			require.Equal(t, http.StatusOK, postReload())
+			code, _, err = getBody("/-/ready")
+			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, code)
-			code, _ = getBody("/jobs/targets.json")
+			code, _, err = getBody("/jobs/targets.json")
+			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, code)
 
-			// Third reload changes jobs: job-a disappears (404), job-b and alertmanagers appear.
-			reloadCh <- struct{}{}
-			require.Eventually(t, func() bool {
-				c, b := getBody("/jobs/job-b/targets.json")
-				return c == http.StatusOK && b == `[{"targets":["10.0.0.2:9100"]}]`
-			}, 3*time.Second, 20*time.Millisecond)
+			// Third reload reorders scrape_configs, renames job-a -> job-a-renamed, and edits relabel_configs on job-keep:
+			// all ready views must immediately return 200 (never 503) with updated labels, even before Manager.sender ticks.
+			require.Equal(t, http.StatusOK, postReload())
+			code, body, err = getBody("/jobs/job-a-renamed/targets.json")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, code)
+			require.JSONEq(t, `[{"targets":["10.0.0.1:9100"]}]`, body)
+			code, body, err = getBody("/jobs/job-keep/targets.json")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, code)
+			if tc.applyRelabel {
+				require.JSONEq(t, `[{"targets":["10.0.0.9:9100"],"labels":{"environment":"prod"}}]`, body)
+			} else {
+				require.JSONEq(t, tc.expectedKeep, body)
+			}
+			code, _, err = getBody("/jobs/targets.json")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, code)
+			code, _, err = getBody("/-/ready")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, code)
 
-			code, _ = getBody("/jobs/job-a/targets.json")
+			// Fourth reload removes job-a-renamed: /jobs/targets.json and /-/ready stay 200 immediately with only job-keep.
+			require.Equal(t, http.StatusOK, postReload())
+			code, _, err = getBody("/jobs/job-a-renamed/targets.json")
+			require.NoError(t, err)
 			require.Equal(t, http.StatusNotFound, code)
+			code, body, err = getBody("/jobs/targets.json")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, code)
+			if tc.applyRelabel {
+				require.JSONEq(t, `[{"targets":["10.0.0.9:9100"],"labels":{"environment":"prod"}}]`, body)
+			} else {
+				require.JSONEq(t, tc.expectedKeep, body)
+			}
+			code, _, err = getBody("/-/ready")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, code)
+
+			// Fifth reload (via SIGHUP channel) adds new job-b and alertmanagers.
+			reloadCh <- struct{}{}
+			require.Eventually(t, func() bool {
+				c, b, err := getBody("/jobs/job-b/targets.json")
+				return err == nil && c == http.StatusOK && b == `[{"targets":["10.0.0.2:9100"]}]`
+			}, 5*time.Second, 20*time.Millisecond)
 
 			require.Eventually(t, func() bool {
-				c, b := getBody("/alertmanagers/targets.json")
-				return c == http.StatusOK && b == `[{"targets":["10.9.0.1:9093"]}]`
-			}, 3*time.Second, 20*time.Millisecond)
+				c, b, err := getBody("/alertmanagers/targets.json")
+				return err == nil && c == http.StatusOK && b == `[{"targets":["10.9.0.1:9093"]}]`
+			}, 5*time.Second, 20*time.Millisecond)
 
 			pollCancel()
 			<-pollDone
@@ -933,7 +1318,10 @@ func TestRunSDServerWithHTTPSDClient(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runSDServer(ctx, ln, snap, nil, nil, "", false, false, promslog.NewNopLogger(), discovery.Updatert(10*time.Millisecond))
+		errCh <- runSDServer(ctx, ln, snap, nil, nil, sdRunConfig{
+			initialSyncGrace: 80 * time.Millisecond,
+			mgrOpts:          []func(*discovery.Manager){discovery.Updatert(10 * time.Millisecond)},
+		}, promslog.NewNopLogger())
 	}()
 	defer func() {
 		cancel()
@@ -1051,7 +1439,9 @@ basic_auth_users:
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runSDServer(ctx, ln, sdConfigSnapshot{}, nil, nil, webCfgPath, false, false, promslog.NewNopLogger())
+		errCh <- runSDServer(ctx, ln, sdConfigSnapshot{}, nil, nil, sdRunConfig{
+			webConfigFile: webCfgPath,
+		}, promslog.NewNopLogger())
 	}()
 	defer func() {
 		cancel()
@@ -1088,21 +1478,41 @@ basic_auth_users:
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.JSONEq(t, "[]", string(body))
+
+	t.Run("listener is closed when web.Serve fails before serving", func(t *testing.T) {
+		t.Parallel()
+
+		badLn, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		err = runSDServer(context.Background(), badLn, sdConfigSnapshot{}, nil, nil, sdRunConfig{
+			webConfigFile: filepath.Join(t.TempDir(), "nonexistent-web.yml"),
+		}, promslog.NewNopLogger())
+		require.Error(t, err)
+
+		// Accept must fail with net.ErrClosed rather than leaking the listener open.
+		_, acceptErr := badLn.Accept()
+		require.ErrorIs(t, acceptErr, net.ErrClosed)
+	})
 }
 
 func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 	t.Parallel()
 
-	doReq := func(t *testing.T, method, urlStr string) (int, string) {
-		t.Helper()
+	doReq := func(method, urlStr string) (int, string, error) {
 		req, err := http.NewRequestWithContext(context.Background(), method, urlStr, http.NoBody)
-		require.NoError(t, err)
+		if err != nil {
+			return 0, "", err
+		}
 		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
+		if err != nil {
+			return 0, "", err
+		}
 		defer resp.Body.Close()
 		b, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		return resp.StatusCode, string(b)
+		if err != nil {
+			return 0, "", err
+		}
+		return resp.StatusCode, string(b), nil
 	}
 
 	t.Run("lifecycle disabled returns 403 on POST/PUT and 405 on GET", func(t *testing.T) {
@@ -1129,7 +1539,9 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- runSDServer(ctx, ln, snap, nil, nil, "", false, false, promslog.NewNopLogger(), discovery.Updatert(10*time.Millisecond))
+			errCh <- runSDServer(ctx, ln, snap, nil, nil, sdRunConfig{
+				mgrOpts: []func(*discovery.Manager){discovery.Updatert(10 * time.Millisecond)},
+			}, promslog.NewNopLogger())
 		}()
 		defer func() {
 			cancel()
@@ -1138,13 +1550,15 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 
 		// /-/healthy is 200 immediately; /-/ready is 503 until initial sync finishes.
 		require.Eventually(t, func() bool {
-			code, _ := doReq(t, http.MethodGet, baseURL+"/-/healthy")
-			return code == http.StatusOK
+			code, _, err := doReq(http.MethodGet, baseURL+"/-/healthy")
+			return err == nil && code == http.StatusOK
 		}, 3*time.Second, 20*time.Millisecond)
-		code, _ := doReq(t, http.MethodHead, baseURL+"/-/healthy")
+		code, _, err := doReq(http.MethodHead, baseURL+"/-/healthy")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
 
-		code, _ = doReq(t, http.MethodGet, baseURL+"/-/ready")
+		code, _, err = doReq(http.MethodGet, baseURL+"/-/ready")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusServiceUnavailable, code)
 
 		ch <- []*targetgroup.Group{{
@@ -1152,19 +1566,22 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 			Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.1:9100"}},
 		}}
 		require.Eventually(t, func() bool {
-			c, _ := doReq(t, http.MethodGet, baseURL+"/-/ready")
-			return c == http.StatusOK
+			c, _, err := doReq(http.MethodGet, baseURL+"/-/ready")
+			return err == nil && c == http.StatusOK
 		}, 3*time.Second, 20*time.Millisecond)
-		code, _ = doReq(t, http.MethodHead, baseURL+"/-/ready")
+		code, _, err = doReq(http.MethodHead, baseURL+"/-/ready")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
 
 		for _, endpoint := range []string{"/-/reload", "/-/quit"} {
 			for _, method := range []string{http.MethodPost, http.MethodPut} {
-				code, body := doReq(t, method, baseURL+endpoint)
+				code, body, err := doReq(method, baseURL+endpoint)
+				require.NoError(t, err)
 				require.Equal(t, http.StatusForbidden, code, "%s %s", method, endpoint)
 				require.Contains(t, body, "Lifecycle API is not enabled.")
 			}
-			code, _ := doReq(t, http.MethodGet, baseURL+endpoint)
+			code, _, err := doReq(http.MethodGet, baseURL+endpoint)
+			require.NoError(t, err)
 			require.Equal(t, http.StatusMethodNotAllowed, code, "GET %s", endpoint)
 		}
 	})
@@ -1215,55 +1632,70 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- runSDServer(t.Context(), ln, initialSnap, nil, reloadFn, "", true, false, promslog.NewNopLogger(), discovery.Updatert(10*time.Millisecond))
+			errCh <- runSDServer(t.Context(), ln, initialSnap, nil, reloadFn, sdRunConfig{
+				enableLifecycle: true,
+				mgrOpts:         []func(*discovery.Manager){discovery.Updatert(10 * time.Millisecond)},
+			}, promslog.NewNopLogger())
 		}()
 
 		require.Eventually(t, func() bool {
-			c, _ := doReq(t, http.MethodGet, baseURL+"/-/ready")
-			return c == http.StatusOK
+			c, _, err := doReq(http.MethodGet, baseURL+"/-/ready")
+			return err == nil && c == http.StatusOK
 		}, 3*time.Second, 20*time.Millisecond)
 
 		// GET is still 405 even with lifecycle enabled.
-		code, _ := doReq(t, http.MethodGet, baseURL+"/-/reload")
+		code, _, err := doReq(http.MethodGet, baseURL+"/-/reload")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusMethodNotAllowed, code)
-		code, _ = doReq(t, http.MethodGet, baseURL+"/-/quit")
+		code, _, err = doReq(http.MethodGet, baseURL+"/-/quit")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusMethodNotAllowed, code)
 
 		// Failing POST /-/reload returns 500 and keeps job-v1 intact.
-		code, body := doReq(t, http.MethodPost, baseURL+"/-/reload")
+		code, body, err := doReq(http.MethodPost, baseURL+"/-/reload")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusInternalServerError, code)
 		require.Contains(t, body, "bad config")
-		code, body = doReq(t, http.MethodGet, baseURL+"/jobs/job-v1/targets.json")
+		code, body, err = doReq(http.MethodGet, baseURL+"/jobs/job-v1/targets.json")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
 		require.JSONEq(t, `[{"targets":["10.0.0.1:9100"]}]`, body)
 
 		// Succeeding PUT /-/reload returns 200: removed job-v1 returns 404,
-		// while newly added job-v2 and aggregate /jobs/targets.json return 503 (not 404) until synced.
-		code, _ = doReq(t, http.MethodPut, baseURL+"/-/reload")
+		// newly added job-v2 and aggregate /jobs/targets.json return 503 (not 404) until synced,
+		// while /-/ready stays latched at 200 so live pods are not removed from service endpoints on reload.
+		code, _, err = doReq(http.MethodPut, baseURL+"/-/reload")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
-		code, _ = doReq(t, http.MethodGet, baseURL+"/jobs/job-v1/targets.json")
+		code, _, err = doReq(http.MethodGet, baseURL+"/jobs/job-v1/targets.json")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusNotFound, code)
-		code, _ = doReq(t, http.MethodGet, baseURL+"/jobs/job-v2/targets.json")
+		code, _, err = doReq(http.MethodGet, baseURL+"/jobs/job-v2/targets.json")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusServiceUnavailable, code)
-		code, _ = doReq(t, http.MethodGet, baseURL+"/jobs/targets.json")
+		code, _, err = doReq(http.MethodGet, baseURL+"/jobs/targets.json")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusServiceUnavailable, code)
-		code, _ = doReq(t, http.MethodGet, baseURL+"/-/ready")
-		require.Equal(t, http.StatusServiceUnavailable, code)
+		code, _, err = doReq(http.MethodGet, baseURL+"/-/ready")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, code)
 
-		// Once job-v2 reports targets, all endpoints and /-/ready transition to 200.
+		// Once job-v2 reports targets, all endpoints transition to 200.
 		chV2 <- []*targetgroup.Group{{
 			Source:  "0",
 			Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.2:9100"}},
 		}}
 		require.Eventually(t, func() bool {
-			c, b := doReq(t, http.MethodGet, baseURL+"/jobs/job-v2/targets.json")
-			return c == http.StatusOK && b == `[{"targets":["10.0.0.2:9100"]}]`
+			c, b, err := doReq(http.MethodGet, baseURL+"/jobs/job-v2/targets.json")
+			return err == nil && c == http.StatusOK && b == `[{"targets":["10.0.0.2:9100"]}]`
 		}, 3*time.Second, 20*time.Millisecond)
-		code, _ = doReq(t, http.MethodGet, baseURL+"/-/ready")
+		code, _, err = doReq(http.MethodGet, baseURL+"/-/ready")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
 
 		// POST /-/quit triggers clean shutdown with nil error.
-		code, body = doReq(t, http.MethodPost, baseURL+"/-/quit")
+		code, body, err = doReq(http.MethodPost, baseURL+"/-/quit")
+		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
 		require.Contains(t, body, "Requesting termination")
 
@@ -1324,13 +1756,37 @@ scrape_configs:
       - targets: ['127.0.0.1:9090']
 `), 0o600))
 
+		// Reserve a free loopback port so we can wait for /-/healthy before canceling ctx.
+		tmpLn, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		listenAddr := tmpLn.Addr().String()
+		require.NoError(t, tmpLn.Close())
+
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan int, 1)
 		go func() {
-			done <- ServeSD(ctx, cfgPath, "127.0.0.1:0", "", false, false)
+			done <- ServeSD(ctx, cfgPath, listenAddr, "", false, false)
 		}()
 
-		time.Sleep(50 * time.Millisecond)
+		require.Eventually(t, func() bool {
+			resp, err := http.Get("http://" + listenAddr + "/-/healthy")
+			if err != nil {
+				return false
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return resp.StatusCode == http.StatusOK
+		}, 5*time.Second, 20*time.Millisecond)
+
+		// Verify k8s client-go metrics are registered alongside SD metrics on /metrics.
+		resp, err := http.Get("http://" + listenAddr + "/metrics")
+		require.NoError(t, err)
+		metricsBody, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Contains(t, string(metricsBody), "prometheus_sd_discovered_targets")
+
 		cancel()
 
 		select {
