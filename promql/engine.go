@@ -1462,8 +1462,8 @@ func FindMinMaxTime(s *parser.EvalStmt) (int64, int64) {
 			}
 		case *parser.VectorSelector:
 			if isInfoDataLabelSelector(n, path) {
-				// It isn't selected, and its window, at the evaluation time whatever the first argument's offset or @,
-				// would widen the range past the info series' own, included above.
+				// The data-label-selector of the info() function isn't a real vector selector.
+				// See https://prometheus.io/docs/prometheus/latest/querying/functions/#info
 				break
 			}
 			start, end := getTimeRangesForSelector(s, n, path, evalRange)
@@ -1567,7 +1567,8 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 		switch n := node.(type) {
 		case *parser.VectorSelector:
 			if isInfoDataLabelSelector(n, path) {
-				// Nothing reads its series, and it would select every series carrying its labels, whatever their name.
+				// The data-label-selector of the info() function isn't a real vector selector.
+				// See https://prometheus.io/docs/prometheus/latest/querying/functions/#info
 				break
 			}
 			start, end := getTimeRangesForSelector(s, n, path, evalRange)

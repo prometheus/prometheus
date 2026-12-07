@@ -814,7 +814,7 @@ func TestEngine_InfoDataLabelSelectorNotSelected(t *testing.T) {
 			other_metric{node="n1"} 1
 			target_info{instance="a", job="1", node="n1"} 1
 	`)
-	queryable := &matcherRecordingQueryable{Queryable: testStorage}
+	queryable := &selectRecordingQueryable{q: testStorage}
 	engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
 		MaxSamples: 1000,
 		Timeout:    10 * time.Second,
@@ -828,40 +828,16 @@ func TestEngine_InfoDataLabelSelectorNotSelected(t *testing.T) {
 	require.NoError(t, result.Err)
 
 	// Every select names a metric, the first argument's or the info series', which the data label selector doesn't.
-	require.True(t, slices.ContainsFunc(queryable.selects, func(sel string) bool {
-		return strings.Contains(sel, `__name__="metric"`)
-	}), "the first argument's select in %v", queryable.selects)
-	for _, sel := range queryable.selects {
-		require.Contains(t, sel, `__name__=`)
+	require.True(t, slices.ContainsFunc(queryable.matchers, func(ms []*labels.Matcher) bool {
+		return slices.ContainsFunc(ms, func(m *labels.Matcher) bool {
+			return m.Name == labels.MetricName && m.Type == labels.MatchEqual && m.Value == "metric"
+		})
+	}), "the first argument's select in %v", queryable.matchers)
+	for _, ms := range queryable.matchers {
+		require.True(t, slices.ContainsFunc(ms, func(m *labels.Matcher) bool {
+			return m.Name == labels.MetricName
+		}), "select %v without a metric name matcher", ms)
 	}
-}
-
-// matcherRecordingQueryable records the matchers of every Select made through its queriers.
-type matcherRecordingQueryable struct {
-	storage.Queryable
-	selects []string
-}
-
-func (q *matcherRecordingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
-	querier, err := q.Queryable.Querier(mint, maxt)
-	if err != nil {
-		return nil, err
-	}
-	return &matcherRecordingQuerier{Querier: querier, q: q}, nil
-}
-
-type matcherRecordingQuerier struct {
-	storage.Querier
-	q *matcherRecordingQueryable
-}
-
-func (q *matcherRecordingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
-	ms := make([]string, 0, len(matchers))
-	for _, m := range matchers {
-		ms = append(ms, m.String())
-	}
-	q.q.selects = append(q.q.selects, "{"+strings.Join(ms, ", ")+"}")
-	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
 }
 
 func TestEngineShutdown(t *testing.T) {
