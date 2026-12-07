@@ -595,6 +595,84 @@ func TestNewFastRegexMatcher(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("maxSetMatches boundary", func(t *testing.T) {
+		t.Parallel()
+		buildAlternates := func(n int, quoted bool) (pattern string, vals []string, nonMatch string) {
+			vals = make([]string, n)
+			var sb strings.Builder
+			for i := range n {
+				if quoted {
+					vals[i] = fmt.Sprintf("10.0.%d.%d:8080", i/256, i%256)
+				} else {
+					vals[i] = fmt.Sprintf("val-%d", i)
+				}
+				if i > 0 {
+					sb.WriteByte('|')
+				}
+				if quoted {
+					sb.WriteString(regexp.QuoteMeta(vals[i]))
+				} else {
+					sb.WriteString(vals[i])
+				}
+			}
+			if quoted {
+				return sb.String(), vals, "10x0x0x0:8080"
+			}
+			return sb.String(), vals, "val-other"
+		}
+
+		for _, tc := range []struct {
+			name    string
+			count   int
+			quoted  bool
+			wantSet bool
+		}{
+			{
+				name:    "plain at maxSetMatches",
+				count:   maxSetMatches,
+				quoted:  false,
+				wantSet: true,
+			},
+			{
+				name:    "plain above maxSetMatches",
+				count:   maxSetMatches + 1,
+				quoted:  false,
+				wantSet: false,
+			},
+			{
+				name:    "quoted at maxSetMatches",
+				count:   maxSetMatches,
+				quoted:  true,
+				wantSet: true,
+			},
+			{
+				name:    "quoted above maxSetMatches",
+				count:   maxSetMatches + 1,
+				quoted:  true,
+				wantSet: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pattern, vals, nonMatch := buildAlternates(tc.count, tc.quoted)
+				m, err := NewFastRegexMatcher(pattern)
+				require.NoError(t, err)
+				require.Nil(t, m.re, "expected optimizeAlternatingLiterals fast path without compiling m.re")
+				require.IsType(t, &equalMultiStringMapMatcher{}, m.stringMatcher)
+				if tc.wantSet {
+					require.True(t, m.HasSetMatches())
+					require.ElementsMatch(t, vals, m.SetMatches())
+				} else {
+					require.False(t, m.HasSetMatches())
+					require.Nil(t, m.SetMatches())
+				}
+				require.True(t, m.MatchString(vals[0]))
+				require.True(t, m.MatchString(vals[len(vals)-1]))
+				require.False(t, m.MatchString(nonMatch))
+			})
+		}
+	})
 }
 
 func TestStringMatcherFromRegexp_LiteralPrefix(t *testing.T) {

@@ -373,7 +373,7 @@ func isRegexMetaByte(b byte) bool {
 //
 // where each literal contains no unescaped regex metacharacters (backslash-escaped metacharacters from
 // regexp.QuoteMeta are unescaped in place). It returns an optimized StringMatcher or nil if the regex
-// cannot be optimized in this way, and a list of setMatches up to maxSetMatches.
+// cannot be optimized in this way, and a list of at most maxSetMatches setMatches.
 func optimizeAlternatingLiterals(s string) (StringMatcher, []string) {
 	if s == "" {
 		return emptyStringMatcher{}, nil
@@ -1003,7 +1003,7 @@ func (m *equalMultiStringMapMatcher) addPrefix(prefix string, prefixCaseSensitiv
 }
 
 func (m *equalMultiStringMapMatcher) setMatches() []string {
-	if len(m.values) >= maxSetMatches || len(m.prefixes) > 0 {
+	if len(m.values) > maxSetMatches || len(m.prefixes) > 0 {
 		return nil
 	}
 
