@@ -1026,9 +1026,9 @@ func (it *floatHistogramIterator) Next() ValueType {
 		it.pSpans, it.nSpans = posSpans, negSpans
 		it.customValues = customValues
 		numPBuckets, numNBuckets := countSpans(posSpans), countSpans(negSpans)
-		remBits := it.br.remainingBits()
-		// Each bucket consumes at least 1 bit when read back; check individually to avoid sum overflow.
-		if numPBuckets < 0 || numPBuckets > remBits || numNBuckets < 0 || numNBuckets > remBits-numPBuckets {
+		// On the first sample, each float histogram bucket is encoded as 64 raw bits.
+		maxBuckets := it.br.remainingBits() / 64
+		if numPBuckets < 0 || numNBuckets < 0 || uint64(numPBuckets)+uint64(numNBuckets) > maxBuckets {
 			it.err = io.ErrUnexpectedEOF
 			return ValNone
 		}
