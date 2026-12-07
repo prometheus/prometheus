@@ -468,7 +468,8 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 		}
 	}
 
-	// An expression can be checked between the last rule evaluation and the next one.
+	// Load any remaining input samples through the latest alert or expression test time.
+	// Rule groups are only evaluated at their scheduled times in the loop above.
 	if len(tg.PromqlExprTests) > 0 && maxt.Sub(mint)%evalInterval != 0 {
 		suite.WithSamplesTill(maxt, func(loadErr error) { err = loadErr })
 		if err != nil {
