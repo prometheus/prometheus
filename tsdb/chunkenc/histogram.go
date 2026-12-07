@@ -150,6 +150,9 @@ func (c *HistogramChunk) Appender() (Appender, error) {
 func countSpans(spans []histogram.Span) int {
 	var cnt int
 	for _, s := range spans {
+		if uint64(s.Length) > uint64(math.MaxInt-cnt) {
+			return -1
+		}
 		cnt += int(s.Length)
 	}
 	return cnt
@@ -1177,7 +1180,9 @@ func (it *histogramIterator) Next() ValueType {
 		it.pSpans, it.nSpans = posSpans, negSpans
 		it.customValues = customValues
 		numPBuckets, numNBuckets := countSpans(posSpans), countSpans(negSpans)
-		if numPBuckets < 0 || numNBuckets < 0 || numPBuckets+numNBuckets > it.br.remainingBits() {
+		remBits := it.br.remainingBits()
+		// Each bucket consumes at least 1 bit when read back; check individually to avoid sum overflow.
+		if numPBuckets < 0 || numPBuckets > remBits || numNBuckets < 0 || numNBuckets > remBits-numPBuckets {
 			it.err = io.ErrUnexpectedEOF
 			return ValNone
 		}

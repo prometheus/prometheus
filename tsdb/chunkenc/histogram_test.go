@@ -15,6 +15,7 @@ package chunkenc
 
 import (
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -1895,6 +1896,6 @@ func TestHistogramUntrustedSpanLength(t *testing.T) {
 
 		it := c.Iterator(nil)
 		require.Equal(t, ValNone, it.Next())
-		require.Error(t, it.Err())
+		require.ErrorIs(t, it.Err(), io.ErrUnexpectedEOF)
 	}
 }
