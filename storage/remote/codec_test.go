@@ -568,6 +568,8 @@ func TestConcreteSeriesIterator_NoopSeekBeforeTypeChange(t *testing.T) {
 		it := series.Iterator(nil)
 		require.Equal(t, tc.first, it.Next())
 		require.Equal(t, tc.first, it.Seek(1))
+		require.Equal(t, int64(1), it.AtT())
+		require.Equal(t, tc.first, it.Seek(1))
 		require.Equal(t, tc.second, it.Next())
 		require.Equal(t, int64(2), it.AtT())
 	}
