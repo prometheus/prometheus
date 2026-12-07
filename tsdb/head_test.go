@@ -841,123 +841,126 @@ func TestHead_HighConcurrencyReadAndWrite(t *testing.T) {
 func TestHead_ReadWAL(t *testing.T) {
 	for _, enableSTStorage := range []bool{false, true} {
 		for _, compress := range []compression.Type{compression.None, compression.Snappy, compression.Zstd} {
-			t.Run(fmt.Sprintf("compress=%s,stStorage=%v", compress, enableSTStorage), func(t *testing.T) {
-				entries := []any{
-					[]record.RefSeries{
-						{Ref: 10, Labels: labels.FromStrings("a", "1")},
-						{Ref: 11, Labels: labels.FromStrings("a", "2")},
-						{Ref: 100, Labels: labels.FromStrings("a", "3")},
-					},
-					[]record.RefSample{
-						{Ref: 0, T: 99, V: 1},
-						{Ref: 10, T: 100, V: 2},
-						{Ref: 100, T: 100, V: 3},
-					},
-					[]record.RefSeries{
-						{Ref: 50, Labels: labels.FromStrings("a", "4")},
-						// This series has two refs pointing to it.
-						{Ref: 101, Labels: labels.FromStrings("a", "3")},
-					},
-					[]record.RefSample{
-						{Ref: 10, T: 101, V: 5},
-						{Ref: 50, T: 101, V: 6},
-						// Sample for duplicate series record.
-						{Ref: 101, T: 101, V: 7},
-					},
-					[]tombstones.Stone{
-						{Ref: 0, Intervals: []tombstones.Interval{{Mint: 99, Maxt: 101}}},
-						// Tombstone for duplicate series record.
-						{Ref: 101, Intervals: []tombstones.Interval{{Mint: 0, Maxt: 100}}},
-					},
-					[]record.RefExemplar{
-						{Ref: 10, T: 100, V: 1, Labels: labels.FromStrings("trace_id", "asdf")},
-						// Exemplar for duplicate series record.
-						{Ref: 101, T: 101, V: 7, Labels: labels.FromStrings("trace_id", "zxcv")},
-					},
-					[]record.RefMetadata{
-						// Metadata for duplicate series record.
-						{Ref: 101, Type: uint8(record.Counter), Unit: "foo", Help: "total foo"},
-					},
-				}
-
-				head, w := newTestHead(t, 1000, compress, false)
-
-				populateTestWL(t, w, entries, nil, enableSTStorage)
-
-				require.NoError(t, head.Init(math.MinInt64))
-				require.Equal(t, uint64(101), head.lastSeriesID.Load())
-
-				s10 := head.series.getByID(10)
-				s11 := head.series.getByID(11)
-				s50 := head.series.getByID(50)
-				s100 := head.series.getByID(100)
-				s101 := head.series.getByID(101)
-
-				testutil.RequireEqual(t, labels.FromStrings("a", "1"), s10.lset)
-				require.Nil(t, s11) // Series without samples should be garbage collected at head.Init().
-				testutil.RequireEqual(t, labels.FromStrings("a", "4"), s50.lset)
-				testutil.RequireEqual(t, labels.FromStrings("a", "3"), s100.lset)
-
-				// Duplicate series record should not be written to the head.
-				require.Nil(t, s101)
-				// But it should have a WAL expiry set.
-				keepUntil, ok := head.getWALExpiry(101)
-				require.True(t, ok)
-				require.Equal(t, int64(101), keepUntil)
-				// Only the duplicate series record should have a WAL expiry set.
-				_, ok = head.getWALExpiry(50)
-				require.False(t, ok)
-
-				expandChunk := func(c chunkenc.Iterator) (x []sample) {
-					for c.Next() == chunkenc.ValFloat {
-						t, v := c.At()
-						x = append(x, sample{t: t, f: v})
+			for _, walLenientReader := range []bool{false, true} {
+				t.Run(fmt.Sprintf("compress=%s,stStorage=%v,walLenientReader=%t", compress, enableSTStorage, walLenientReader), func(t *testing.T) {
+					entries := []any{
+						[]record.RefSeries{
+							{Ref: 10, Labels: labels.FromStrings("a", "1")},
+							{Ref: 11, Labels: labels.FromStrings("a", "2")},
+							{Ref: 100, Labels: labels.FromStrings("a", "3")},
+						},
+						[]record.RefSample{
+							{Ref: 0, T: 99, V: 1},
+							{Ref: 10, T: 100, V: 2},
+							{Ref: 100, T: 100, V: 3},
+						},
+						[]record.RefSeries{
+							{Ref: 50, Labels: labels.FromStrings("a", "4")},
+							// This series has two refs pointing to it.
+							{Ref: 101, Labels: labels.FromStrings("a", "3")},
+						},
+						[]record.RefSample{
+							{Ref: 10, T: 101, V: 5},
+							{Ref: 50, T: 101, V: 6},
+							// Sample for duplicate series record.
+							{Ref: 101, T: 101, V: 7},
+						},
+						[]tombstones.Stone{
+							{Ref: 0, Intervals: []tombstones.Interval{{Mint: 99, Maxt: 101}}},
+							// Tombstone for duplicate series record.
+							{Ref: 101, Intervals: []tombstones.Interval{{Mint: 0, Maxt: 100}}},
+						},
+						[]record.RefExemplar{
+							{Ref: 10, T: 100, V: 1, Labels: labels.FromStrings("trace_id", "asdf")},
+							// Exemplar for duplicate series record.
+							{Ref: 101, T: 101, V: 7, Labels: labels.FromStrings("trace_id", "zxcv")},
+						},
+						[]record.RefMetadata{
+							// Metadata for duplicate series record.
+							{Ref: 101, Type: uint8(record.Counter), Unit: "foo", Help: "total foo"},
+						},
 					}
-					require.NoError(t, c.Err())
-					return x
-				}
 
-				// Verify samples and exemplar for series 10.
-				c, _, _, err := s10.chunk(0, head.chunkDiskMapper, &head.memChunkPool, nil)
-				require.NoError(t, err)
-				require.Equal(t, []sample{{0, 100, 2, nil, nil}, {0, 101, 5, nil, nil}}, expandChunk(c.chunk.Iterator(nil)))
+					head, w := newTestHead(t, 1000, compress, false)
+					head.opts.EnableWALLenientReader = walLenientReader
 
-				q, err := head.ExemplarQuerier(context.Background())
-				require.NoError(t, err)
-				e, err := q.Select(0, 1000, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "a", "1")})
-				require.NoError(t, err)
-				require.NotEmpty(t, e)
-				require.NotEmpty(t, e[0].Exemplars)
-				require.True(t, exemplar.Exemplar{Ts: 100, Value: 1, Labels: labels.FromStrings("trace_id", "asdf")}.Equals(e[0].Exemplars[0]))
+					populateTestWL(t, w, entries, nil, enableSTStorage)
 
-				// Verify samples for series 50
-				c, _, _, err = s50.chunk(0, head.chunkDiskMapper, &head.memChunkPool, nil)
-				require.NoError(t, err)
-				require.Equal(t, []sample{{0, 101, 6, nil, nil}}, expandChunk(c.chunk.Iterator(nil)))
+					require.NoError(t, head.Init(math.MinInt64))
+					require.Equal(t, uint64(101), head.lastSeriesID.Load())
 
-				// Verify records for series 100 and its duplicate, series 101.
-				// The samples before the new series record should be discarded since a duplicate record
-				// is only possible when old samples were compacted.
-				c, _, _, err = s100.chunk(0, head.chunkDiskMapper, &head.memChunkPool, nil)
-				require.NoError(t, err)
-				require.Equal(t, []sample{{0, 101, 7, nil, nil}}, expandChunk(c.chunk.Iterator(nil)))
+					s10 := head.series.getByID(10)
+					s11 := head.series.getByID(11)
+					s50 := head.series.getByID(50)
+					s100 := head.series.getByID(100)
+					s101 := head.series.getByID(101)
 
-				q, err = head.ExemplarQuerier(context.Background())
-				require.NoError(t, err)
-				e, err = q.Select(0, 1000, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "a", "3")})
-				require.NoError(t, err)
-				require.NotEmpty(t, e)
-				require.NotEmpty(t, e[0].Exemplars)
-				require.True(t, exemplar.Exemplar{Ts: 101, Value: 7, Labels: labels.FromStrings("trace_id", "zxcv")}.Equals(e[0].Exemplars[0]))
+					testutil.RequireEqual(t, labels.FromStrings("a", "1"), s10.lset)
+					require.Nil(t, s11) // Series without samples should be garbage collected at head.Init().
+					testutil.RequireEqual(t, labels.FromStrings("a", "4"), s50.lset)
+					testutil.RequireEqual(t, labels.FromStrings("a", "3"), s100.lset)
 
-				require.False(t, metadata.IsZeroHandle(s100.meta))
-				require.Equal(t, "foo", s100.meta.Value().Unit)
-				require.Equal(t, "total foo", s100.meta.Value().Help)
+					// Duplicate series record should not be written to the head.
+					require.Nil(t, s101)
+					// But it should have a WAL expiry set.
+					keepUntil, ok := head.getWALExpiry(101)
+					require.True(t, ok)
+					require.Equal(t, int64(101), keepUntil)
+					// Only the duplicate series record should have a WAL expiry set.
+					_, ok = head.getWALExpiry(50)
+					require.False(t, ok)
 
-				intervals, err := head.tombstones.Get(storage.SeriesRef(s100.ref))
-				require.NoError(t, err)
-				require.Equal(t, tombstones.Intervals{{Mint: 0, Maxt: 100}}, intervals)
-			})
+					expandChunk := func(c chunkenc.Iterator) (x []sample) {
+						for c.Next() == chunkenc.ValFloat {
+							t, v := c.At()
+							x = append(x, sample{t: t, f: v})
+						}
+						require.NoError(t, c.Err())
+						return x
+					}
+
+					// Verify samples and exemplar for series 10.
+					c, _, _, err := s10.chunk(0, head.chunkDiskMapper, &head.memChunkPool, nil)
+					require.NoError(t, err)
+					require.Equal(t, []sample{{0, 100, 2, nil, nil}, {0, 101, 5, nil, nil}}, expandChunk(c.chunk.Iterator(nil)))
+
+					q, err := head.ExemplarQuerier(context.Background())
+					require.NoError(t, err)
+					e, err := q.Select(0, 1000, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "a", "1")})
+					require.NoError(t, err)
+					require.NotEmpty(t, e)
+					require.NotEmpty(t, e[0].Exemplars)
+					require.True(t, exemplar.Exemplar{Ts: 100, Value: 1, Labels: labels.FromStrings("trace_id", "asdf")}.Equals(e[0].Exemplars[0]))
+
+					// Verify samples for series 50
+					c, _, _, err = s50.chunk(0, head.chunkDiskMapper, &head.memChunkPool, nil)
+					require.NoError(t, err)
+					require.Equal(t, []sample{{0, 101, 6, nil, nil}}, expandChunk(c.chunk.Iterator(nil)))
+
+					// Verify records for series 100 and its duplicate, series 101.
+					// The samples before the new series record should be discarded since a duplicate record
+					// is only possible when old samples were compacted.
+					c, _, _, err = s100.chunk(0, head.chunkDiskMapper, &head.memChunkPool, nil)
+					require.NoError(t, err)
+					require.Equal(t, []sample{{0, 101, 7, nil, nil}}, expandChunk(c.chunk.Iterator(nil)))
+
+					q, err = head.ExemplarQuerier(context.Background())
+					require.NoError(t, err)
+					e, err = q.Select(0, 1000, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "a", "3")})
+					require.NoError(t, err)
+					require.NotEmpty(t, e)
+					require.NotEmpty(t, e[0].Exemplars)
+					require.True(t, exemplar.Exemplar{Ts: 101, Value: 7, Labels: labels.FromStrings("trace_id", "zxcv")}.Equals(e[0].Exemplars[0]))
+
+					require.False(t, metadata.IsZeroHandle(s100.meta))
+					require.Equal(t, "foo", s100.meta.Value().Unit)
+					require.Equal(t, "total foo", s100.meta.Value().Help)
+
+					intervals, err := head.tombstones.Get(storage.SeriesRef(s100.ref))
+					require.NoError(t, err)
+					require.Equal(t, tombstones.Intervals{{Mint: 0, Maxt: 100}}, intervals)
+				})
+			}
 		}
 	}
 }
@@ -1442,9 +1445,14 @@ func TestHead_RaceBetweenExistingSeriesAppendAndGC(t *testing.T) {
 }
 
 func TestHead_UnknownWALRecord(t *testing.T) {
-	head, w := newTestHead(t, 1000, compression.None, false)
-	w.Log([]byte{255, 42})
-	require.NoError(t, head.Init(0))
+	for _, walLenientReader := range []bool{false, true} {
+		t.Run(fmt.Sprintf("walLenientReader=%t", walLenientReader), func(t *testing.T) {
+			head, w := newTestHead(t, 1000, compression.None, false)
+			head.opts.EnableWALLenientReader = walLenientReader
+			w.Log([]byte{255, 42})
+			require.NoError(t, head.Init(0))
+		})
+	}
 }
 
 // BenchmarkHead_Truncate is quite heavy, so consider running it with
@@ -2539,95 +2547,100 @@ func TestGCSeriesAccess(t *testing.T) {
 // when decoding a record.
 func TestWalRepair_DecodingError(t *testing.T) {
 	t.Parallel()
-	for _, enableSTStorage := range []bool{false, true} {
-		enc := record.Encoder{EnableSTStorage: enableSTStorage}
-		for name, test := range map[string]struct {
-			corrFunc  func(rec []byte) []byte // Func that applies the corruption to a record.
-			rec       []byte
-			totalRecs int
-			expRecs   int
-		}{
-			"decode_series": {
-				func(rec []byte) []byte {
-					return rec[:3]
+	for _, walLenientReader := range []bool{false, true} {
+		for _, enableSTStorage := range []bool{false, true} {
+			enc := record.Encoder{EnableSTStorage: enableSTStorage}
+			for name, test := range map[string]struct {
+				corrFunc  func(rec []byte) []byte // Func that applies the corruption to a record.
+				rec       []byte
+				totalRecs int
+				expRecs   int
+			}{
+				"decode_series": {
+					func(rec []byte) []byte {
+						return rec[:3]
+					},
+					enc.Series([]record.RefSeries{{Ref: 1, Labels: labels.FromStrings("a", "b")}}, []byte{}),
+					9,
+					5,
 				},
-				enc.Series([]record.RefSeries{{Ref: 1, Labels: labels.FromStrings("a", "b")}}, []byte{}),
-				9,
-				5,
-			},
-			"decode_samples": {
-				func(rec []byte) []byte {
-					return rec[:3]
+				"decode_samples": {
+					func(rec []byte) []byte {
+						return rec[:3]
+					},
+					enc.Samples([]record.RefSample{{Ref: 0, T: 99, V: 1}}, []byte{}),
+					9,
+					5,
 				},
-				enc.Samples([]record.RefSample{{Ref: 0, T: 99, V: 1}}, []byte{}),
-				9,
-				5,
-			},
-			"decode_tombstone": {
-				func(rec []byte) []byte {
-					return rec[:3]
+				"decode_tombstone": {
+					func(rec []byte) []byte {
+						return rec[:3]
+					},
+					enc.Tombstones([]tombstones.Stone{{Ref: 1, Intervals: tombstones.Intervals{}}}, []byte{}),
+					9,
+					5,
 				},
-				enc.Tombstones([]tombstones.Stone{{Ref: 1, Intervals: tombstones.Intervals{}}}, []byte{}),
-				9,
-				5,
-			},
-		} {
-			for _, compress := range []compression.Type{compression.None, compression.Snappy, compression.Zstd} {
-				t.Run(fmt.Sprintf("%s,compress=%s,stStorage=%v", name, compress, enableSTStorage), func(t *testing.T) {
-					dir := t.TempDir()
+			} {
+				for _, compress := range []compression.Type{compression.None, compression.Snappy, compression.Zstd} {
+					t.Run(fmt.Sprintf("%s,compress=%s,stStorage=%v", name, compress, enableSTStorage), func(t *testing.T) {
+						dir := t.TempDir()
 
-					// Fill the wal and corrupt it.
-					{
-						w, err := wlog.New(nil, nil, filepath.Join(dir, "wal"), compress)
-						require.NoError(t, err)
+						// Fill the wal and corrupt it.
+						{
+							w, err := wlog.New(nil, nil, filepath.Join(dir, "wal"), compress)
+							require.NoError(t, err)
 
-						for i := 1; i <= test.totalRecs; i++ {
-							// At this point insert a corrupted record.
-							if i-1 == test.expRecs {
-								require.NoError(t, w.Log(test.corrFunc(test.rec)))
-								continue
+							for i := 1; i <= test.totalRecs; i++ {
+								// At this point insert a corrupted record.
+								if i-1 == test.expRecs {
+									require.NoError(t, w.Log(test.corrFunc(test.rec)))
+									continue
+								}
+								require.NoError(t, w.Log(test.rec))
 							}
-							require.NoError(t, w.Log(test.rec))
+
+							opts := DefaultHeadOptions()
+							opts.ChunkRange = 1
+							opts.ChunkDirRoot = w.Dir()
+							opts.EnableWALLenientReader = walLenientReader
+							h, err := NewHead(nil, nil, w, nil, opts, nil)
+							require.NoError(t, err)
+							require.Equal(t, 0.0, prom_testutil.ToFloat64(h.metrics.walCorruptionsTotal))
+							initErr := h.Init(math.MinInt64)
+
+							var cerr *wlog.WLCorruptionErr
+							require.ErrorAs(t, initErr, &cerr, "reading the wal didn't return corruption error")
+							require.NoError(t, h.Close()) // Head will close the wal as well.
 						}
 
-						opts := DefaultHeadOptions()
-						opts.ChunkRange = 1
-						opts.ChunkDirRoot = w.Dir()
-						h, err := NewHead(nil, nil, w, nil, opts, nil)
-						require.NoError(t, err)
-						require.Equal(t, 0.0, prom_testutil.ToFloat64(h.metrics.walCorruptionsTotal))
-						initErr := h.Init(math.MinInt64)
-
-						var cerr *wlog.WLCorruptionErr
-						require.ErrorAs(t, initErr, &cerr, "reading the wal didn't return corruption error")
-						require.NoError(t, h.Close()) // Head will close the wal as well.
-					}
-
-					// Open the db to trigger a repair.
-					{
-						db, err := Open(dir, nil, nil, DefaultOptions(), nil)
-						require.NoError(t, err)
-						defer func() {
-							require.NoError(t, db.Close())
-						}()
-						require.Equal(t, 1.0, prom_testutil.ToFloat64(db.head.metrics.walCorruptionsTotal))
-					}
-
-					// Read the wal content after the repair.
-					{
-						sr, err := wlog.NewSegmentsReader(filepath.Join(dir, "wal"))
-						require.NoError(t, err)
-						defer sr.Close()
-						r := wlog.NewReader(sr)
-
-						var actRec int
-						for r.Next() {
-							actRec++
+						// Open the db to trigger a repair.
+						{
+							options := DefaultOptions()
+							options.EnableWALLenientReader = walLenientReader
+							db, err := Open(dir, nil, nil, options, nil)
+							require.NoError(t, err)
+							defer func() {
+								require.NoError(t, db.Close())
+							}()
+							require.Equal(t, 1.0, prom_testutil.ToFloat64(db.head.metrics.walCorruptionsTotal))
 						}
-						require.NoError(t, r.Err())
-						require.Equal(t, test.expRecs, actRec, "Wrong number of intact records")
-					}
-				})
+
+						// Read the wal content after the repair.
+						{
+							sr, err := wlog.NewSegmentsReader(filepath.Join(dir, "wal"))
+							require.NoError(t, err)
+							defer sr.Close()
+							r := wlog.NewReader(sr, wlog.Lenient(walLenientReader))
+
+							var actRec int
+							for r.Next() {
+								actRec++
+							}
+							require.NoError(t, r.Err())
+							require.Equal(t, test.expRecs, actRec, "Wrong number of intact records")
+						}
+					})
+				}
 			}
 		}
 	}
@@ -5657,28 +5670,31 @@ func TestHead_ReadWAL_TombstonesAdvanceLastSeriesID(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			entries := []any{
-				[]record.RefSeries{
-					{Ref: 10, Labels: labels.FromStrings("a", "1")},
-				},
-				[]record.RefSample{
-					{Ref: 10, T: 100, V: 1},
-				},
-				[]tombstones.Stone{tc.stone},
-			}
+		for _, walLenientReader := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/walLenientReader=%t", tc.name, walLenientReader), func(t *testing.T) {
+				entries := []any{
+					[]record.RefSeries{
+						{Ref: 10, Labels: labels.FromStrings("a", "1")},
+					},
+					[]record.RefSample{
+						{Ref: 10, T: 100, V: 1},
+					},
+					[]tombstones.Stone{tc.stone},
+				}
 
-			head, w := newTestHead(t, 1000, compression.None, false)
-			defer func() {
-				require.NoError(t, head.Close())
-			}()
+				head, w := newTestHead(t, 1000, compression.None, false)
+				head.opts.EnableWALLenientReader = walLenientReader
+				defer func() {
+					require.NoError(t, head.Close())
+				}()
 
-			populateTestWL(t, w, entries, nil, false)
+				populateTestWL(t, w, entries, nil, false)
 
-			require.NoError(t, head.Init(math.MinInt64))
+				require.NoError(t, head.Init(math.MinInt64))
 
-			require.Equal(t, uint64(42), head.lastSeriesID.Load())
-		})
+				require.Equal(t, uint64(42), head.lastSeriesID.Load())
+			})
+		}
 	}
 }
 
@@ -5728,15 +5744,19 @@ func TestHead_WALReplay_FullRangeTombstoneDeletesDuplicateRef(t *testing.T) {
 		},
 	}
 
-	head, w := newTestHead(t, 1000, compression.None, false)
-	defer func() {
-		require.NoError(t, head.Close())
-	}()
-	populateTestWL(t, w, entries, nil, false)
+	for _, walLenientReader := range []bool{false, true} {
+		t.Run(fmt.Sprintf("walLenientReader=%t", walLenientReader), func(t *testing.T) {
+			head, w := newTestHead(t, 1000, compression.None, false)
+			defer func() {
+				require.NoError(t, head.Close())
+			}()
+			populateTestWL(t, w, entries, nil, false)
 
-	require.NoError(t, head.Init(math.MinInt64))
+			require.NoError(t, head.Init(math.MinInt64))
 
-	require.Equal(t, uint64(0), head.NumSeries())
+			require.Equal(t, uint64(0), head.NumSeries())
+		})
+	}
 }
 
 // TestHead_WALCheckpoint_FullRangeTombstones verifies checkpointing of a series deleted

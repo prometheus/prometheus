@@ -393,6 +393,9 @@ func (c *flagConfig) setFeatureListOptions(logger *slog.Logger) error {
 			case "remote-write-savepoint":
 				c.enableRemoteWriteSavepoint = true
 				logger.Info("Experimental remote write savepoint enabled. WAL replay will resume from last known segment.")
+			case "wal-lenient-reader":
+				c.tsdb.EnableWALLenientReader = true
+				logger.Info("Experimental WAL lenient reader enabled.")
 			default:
 				logger.Warn("Unknown option for --enable-feature", "option", o)
 			}
@@ -696,7 +699,7 @@ func main() {
 	a.Flag("scrape.discovery-reload-interval", "Interval used by scrape manager to throttle target groups updates.").
 		Hidden().Default("5s").SetValue(&cfg.scrape.DiscoveryReloadInterval)
 
-	a.Flag("enable-feature", "Comma separated feature names to enable. Valid options: auto-recording-metadata, concurrent-rule-eval, created-timestamp-zero-ingestion, delayed-compaction, exemplar-storage, extra-scrape-metrics, histograms-st-encoding, index-v4, memory-snapshot-on-shutdown, metadata-default-time-range, metadata-relabeling, metadata-wal-records, old-ui, openmetrics2, otlp-deltatocumulative, otlp-native-delta-ingestion, otlp-openmetrics-float-labels, promql-binop-fill-modifiers, promql-delayed-name-removal, promql-experimental-functions, promql-native-histograms-as-classic, promql-per-step-stats, promql-unquoted-utf8-names, query-cost, remote-write-savepoint, search-api, st-storage, st-synthesis, type-and-unit-labels, use-start-timestamps, use-uncached-io, xor2-encoding, zstd-scrape. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details.").
+	a.Flag("enable-feature", "Comma separated feature names to enable. Valid options: auto-recording-metadata, concurrent-rule-eval, created-timestamp-zero-ingestion, delayed-compaction, exemplar-storage, extra-scrape-metrics, histograms-st-encoding, index-v4, memory-snapshot-on-shutdown, metadata-default-time-range, metadata-relabeling, metadata-wal-records, old-ui, openmetrics2, otlp-deltatocumulative, otlp-native-delta-ingestion, otlp-openmetrics-float-labels, promql-binop-fill-modifiers, promql-delayed-name-removal, promql-experimental-functions, promql-native-histograms-as-classic, promql-per-step-stats, promql-unquoted-utf8-names, query-cost, remote-write-savepoint, search-api, st-storage, st-synthesis, type-and-unit-labels, use-start-timestamps, use-uncached-io, wal-lenient-reader, xor2-encoding, zstd-scrape. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details.").
 		StringsVar(&cfg.featureList)
 
 	a.Flag("agent", "Run Prometheus in 'Agent mode'.").BoolVar(&agentMode)
@@ -2277,6 +2280,7 @@ type tsdbOptions struct {
 	EnableFastStartup              bool
 	FloatChunkEncoding             chunkenc.Encoding
 	EnableMetadataWALRecords       bool
+	EnableWALLenientReader         bool
 }
 
 func (opts tsdbOptions) ToTSDBOptions() tsdb.Options {
@@ -2312,6 +2316,7 @@ func (opts tsdbOptions) ToTSDBOptions() tsdb.Options {
 		EnableFastStartup:              opts.EnableFastStartup,
 		FloatChunkEncoding:             opts.FloatChunkEncoding,
 		EnableMetadataWALRecords:       opts.EnableMetadataWALRecords,
+		EnableWALLenientReader:         opts.EnableWALLenientReader,
 	}
 }
 
