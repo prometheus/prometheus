@@ -127,9 +127,17 @@ func parseAndPushMetrics(writeAPI *remoteapi.API, messageType remoteapi.WriteMes
 	}
 
 	// Use remoteapi.Write which handles marshaling and compression internally.
-	_, err = writeAPI.Write(context.Background(), messageType, remoteapi.WriteModeNone, msg)
+	stats, err := writeAPI.Write(context.Background(), messageType, remoteapi.WriteModeNone, msg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "  FAILED:", err)
+		return false
+	}
+	// remoteapi.Write does not know whether the payload was empty, so it accepts
+	// a 2xx response whose Remote Write 2.0 statistics report nothing written.
+	// Check that case the same way as storage/remote/queue_manager.go.
+	// https://prometheus.io/docs/specs/remote_write_spec_2_0/#required-written-response-headers
+	if messageType == remoteapi.WriteV2MessageType && len(metricsData.Timeseries) > 0 && !stats.Async && stats.NoDataWritten() {
+		fmt.Fprintf(os.Stderr, "  FAILED: sent %d series, but the receiver reported that no samples, histograms or exemplars were written\n", len(metricsData.Timeseries))
 		return false
 	}
 
