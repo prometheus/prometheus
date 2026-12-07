@@ -619,8 +619,10 @@ func PopulateDiscoveredLabels(lb *labels.Builder, cfg *config.ScrapeConfig, tLab
 
 	// Resolve the inherited timeout against the discovered interval before relabeling.
 	timeout := cfg.ScrapeTimeout
-	if interval, err := model.ParseDuration(lb.Get(model.ScrapeIntervalLabel)); err == nil && interval > 0 {
-		timeout = cfg.ScrapeTimeoutForInterval(interval)
+	if value := lb.Get(model.ScrapeIntervalLabel); value != "" {
+		if interval, err := model.ParseDuration(value); err == nil && interval > 0 {
+			timeout = cfg.ScrapeTimeoutForInterval(interval)
+		}
 	}
 
 	// Copy labels into the labelset for the target if they are not set already.
