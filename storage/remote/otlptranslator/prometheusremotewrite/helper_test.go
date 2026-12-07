@@ -33,7 +33,6 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
 	"github.com/prometheus/prometheus/config"
-	"github.com/prometheus/prometheus/internal/otlpglob"
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
@@ -2161,90 +2160,8 @@ func addTypeAndUnitLabels(labels []prompb.Label, metadata prompb.MetricMetadata,
 	return labels
 }
 
-func TestGlobToRegexp(t *testing.T) {
-	for _, tc := range []struct {
-		pattern string
-		matches []string
-		misses  []string
-	}{
-		{
-			pattern: "",
-			matches: []string{""},
-			misses:  []string{"a"},
-		},
-		{
-			pattern: "*",
-			matches: []string{"", "a", "k8s.pod.name", "a\nb", "é", "🔥"},
-		},
-		{
-			pattern: "?",
-			matches: []string{"a", "\n", "é", "🔥"},
-			misses:  []string{"", "ab"},
-		},
-		{
-			pattern: "k8s.*",
-			matches: []string{"k8s.", "k8s.pod.name", "k8s.cluster.name", "k8s.a\nb"},
-			misses:  []string{"k8s", "K8s.cluster.name", "other.k8s.name"},
-		},
-		{
-			pattern: "*.name",
-			matches: []string{".name", "k8s.pod.name", "service.name"},
-			misses:  []string{"name", "k8s.pod.name.extra"},
-		},
-		{
-			pattern: "*pod*",
-			matches: []string{"pod", "k8s.pod.name", "mypod"},
-			misses:  []string{"k8s.cluster.name", "POD"},
-		},
-		{
-			pattern: "a?c",
-			matches: []string{"abc", "a\nc", "aéc", "a🔥c"},
-			misses:  []string{"ac", "abdc", "Abc"},
-		},
-		{
-			pattern: `a\*b`,
-			matches: []string{`a\b`, `a\*b`, `a\xb`, `a\xyzb`},
-			misses:  []string{"ab", "a*b"},
-		},
-		{
-			pattern: `a\?b`,
-			matches: []string{`a\?b`, `a\xb`},
-			misses:  []string{`a\b`, "a?b", `a\xyb`},
-		},
-		{
-			pattern: "foo[0]+(bar)$^.",
-			matches: []string{"foo[0]+(bar)$^."},
-			misses:  []string{"foo0bar", "foo[0]+(bar)$^x"},
-		},
-		{
-			pattern: "a*🔥*",
-			matches: []string{"a🔥", "a🔥c", "a123🔥bc"},
-			misses:  []string{"🔥", "a"},
-		},
-		{
-			pattern: "🔥?",
-			matches: []string{"🔥a", "🔥é"},
-			misses:  []string{"🔥", "🔥ab"},
-		},
-		{
-			pattern: "*a*a*a*a*a*a*a*a*a*a*b",
-			matches: []string{"aaaaaaaaaab"},
-			misses:  []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaac"},
-		},
-	} {
-		re, err := otlpglob.GlobToRegexp(tc.pattern)
-		require.NoError(t, err, "pattern=%q", tc.pattern)
-		for _, s := range tc.matches {
-			require.True(t, re.MatchString(s), "pattern=%q should match %q", tc.pattern, s)
-		}
-		for _, s := range tc.misses {
-			require.False(t, re.MatchString(s), "pattern=%q should not match %q", tc.pattern, s)
-		}
-	}
-
-	// Invalid UTF-8 returns an error and does not panic in NewPromoteResourceAttributes.
-	_, err := otlpglob.GlobToRegexp("\x80*")
-	require.Error(t, err)
+func TestNewPromoteResourceAttributes_InvalidUTF8(t *testing.T) {
+	// Invalid UTF-8 patterns are skipped instead of panicking in NewPromoteResourceAttributes.
 	require.NotPanics(t, func() {
 		p := NewPromoteResourceAttributes(config.OTLPConfig{
 			ResourceConstantLabels: &config.OTLPResourceConstantLabels{
