@@ -178,11 +178,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				series := h.wlReplaySeriesPool.Get()[:0]
 				series, err = dec.Series(r.Record(), series)
 				if err != nil {
-					decodeErr = &wlog.WLCorruptionErr{
-						Err:     fmt.Errorf("decode series: %w", err),
-						Segment: r.Segment(),
-						Offset:  r.Offset(),
-					}
+					decodeErr = r.WrapCorruptionErr(fmt.Errorf("decode series: %w", err))
 					return
 				}
 				decoded <- series
@@ -190,11 +186,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				samples := h.wlReplaySamplesPool.Get()[:0]
 				samples, err = dec.Samples(r.Record(), samples)
 				if err != nil {
-					decodeErr = &wlog.WLCorruptionErr{
-						Err:     fmt.Errorf("decode samples: %w", err),
-						Segment: r.Segment(),
-						Offset:  r.Offset(),
-					}
+					decodeErr = r.WrapCorruptionErr(fmt.Errorf("decode samples: %w", err))
 					return
 				}
 				decoded <- samples
@@ -202,11 +194,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				tstones := h.wlReplaytStonesPool.Get()[:0]
 				tstones, err = dec.Tombstones(r.Record(), tstones)
 				if err != nil {
-					decodeErr = &wlog.WLCorruptionErr{
-						Err:     fmt.Errorf("decode tombstones: %w", err),
-						Segment: r.Segment(),
-						Offset:  r.Offset(),
-					}
+					decodeErr = r.WrapCorruptionErr(fmt.Errorf("decode tombstones: %w", err))
 					return
 				}
 				decoded <- tstones
@@ -214,11 +202,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				exemplars := h.wlReplayExemplarsPool.Get()[:0]
 				exemplars, err = dec.Exemplars(r.Record(), exemplars)
 				if err != nil {
-					decodeErr = &wlog.WLCorruptionErr{
-						Err:     fmt.Errorf("decode exemplars: %w", err),
-						Segment: r.Segment(),
-						Offset:  r.Offset(),
-					}
+					decodeErr = r.WrapCorruptionErr(fmt.Errorf("decode exemplars: %w", err))
 					return
 				}
 				decoded <- exemplars
@@ -226,11 +210,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayHistogramsPool.Get()[:0]
 				hists, err = dec.HistogramSamples(r.Record(), hists)
 				if err != nil {
-					decodeErr = &wlog.WLCorruptionErr{
-						Err:     fmt.Errorf("decode histograms: %w", err),
-						Segment: r.Segment(),
-						Offset:  r.Offset(),
-					}
+					decodeErr = r.WrapCorruptionErr(fmt.Errorf("decode histograms: %w", err))
 					return
 				}
 				decoded <- hists
@@ -238,11 +218,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayFloatHistogramsPool.Get()[:0]
 				hists, err = dec.FloatHistogramSamples(r.Record(), hists)
 				if err != nil {
-					decodeErr = &wlog.WLCorruptionErr{
-						Err:     fmt.Errorf("decode float histograms: %w", err),
-						Segment: r.Segment(),
-						Offset:  r.Offset(),
-					}
+					decodeErr = r.WrapCorruptionErr(fmt.Errorf("decode float histograms: %w", err))
 					return
 				}
 				decoded <- hists
@@ -250,11 +226,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				meta := h.wlReplayMetadataPool.Get()[:0]
 				meta, err := dec.Metadata(r.Record(), meta)
 				if err != nil {
-					decodeErr = &wlog.WLCorruptionErr{
-						Err:     fmt.Errorf("decode metadata: %w", err),
-						Segment: r.Segment(),
-						Offset:  r.Offset(),
-					}
+					decodeErr = r.WrapCorruptionErr(fmt.Errorf("decode metadata: %w", err))
 					return
 				}
 				decoded <- meta

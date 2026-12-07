@@ -301,6 +301,10 @@ type Options struct {
 
 	// EnableFastStartup enables scraping in parallel with WAL replay but with queries still disabled.
 	EnableFastStartup bool
+
+	// EnableWALLenientReader enables a WAL reader that
+	// skips corruptions instead of halting at the first one.
+	EnableWALLenientReader bool
 }
 
 type NewCompactorFunc func(ctx context.Context, r prometheus.Registerer, l *slog.Logger, ranges []int64, pool chunkenc.Pool, opts *Options) (Compactor, error)
@@ -1190,6 +1194,7 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 	headOpts.EnableHistogramSTEncoding.Store(opts.EnableHistogramSTEncoding)
 	headOpts.EnableMetadataWALRecords = opts.EnableMetadataWALRecords
 	headOpts.EnableFastStartup = opts.EnableFastStartup
+	headOpts.EnableWALLenientReader = opts.EnableWALLenientReader
 	if opts.WALReplayConcurrency > 0 {
 		headOpts.WALReplayConcurrency = opts.WALReplayConcurrency
 	}
@@ -1254,7 +1259,7 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 			db.logger.Info("Successfully repaired WBL")
 		} else {
 			db.logger.Warn("Encountered WAL read error, attempting repair", "err", initErr)
-			if err := wal.Repair(initErr); err != nil {
+			if err := wal.Repair(initErr, wlog.LenientReader(db.head.opts.EnableWALLenientReader)); err != nil {
 				return nil, fmt.Errorf("repair corrupted WAL: %w", err)
 			}
 			db.logger.Info("Successfully repaired WAL")

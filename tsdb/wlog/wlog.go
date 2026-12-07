@@ -101,7 +101,7 @@ func (s *Segment) Dir() string {
 	return s.dir
 }
 
-// WLCorruptionErr is an error that's returned when WL corruption is encountered.
+// WLCorruptionErr is an error that's returned when corruption is encountered.
 type WLCorruptionErr struct {
 	Dir     string
 	Segment int
@@ -395,14 +395,26 @@ Loop:
 	}
 }
 
+type RepairOption func(*repairOptions)
+
+type repairOptions struct {
+	lenientReader bool
+}
+
+func LenientReader(lenient bool) RepairOption {
+	return func(o *repairOptions) {
+		o.lenientReader = lenient
+	}
+}
+
 // Repair attempts to repair the WAL based on the error.
 // It discards all data after the corruption.
-func (w *WL) Repair(origErr error) error {
-	// We could probably have a mode that only discards torn records right around
-	// the corruption to preserve as data much as possible.
-	// But that's not generally applicable if the records have any kind of causality.
-	// Maybe as an extra mode in the future if mid-WAL corruptions become
-	// a frequent concern.
+func (w *WL) Repair(origErr error, opts ...RepairOption) error {
+	var o repairOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	var cerr *WLCorruptionErr
 	if !errors.As(origErr, &cerr) {
 		return fmt.Errorf("cannot handle error: %w", origErr)
@@ -413,7 +425,7 @@ func (w *WL) Repair(origErr error) error {
 	w.logger.Warn("Starting corruption repair",
 		"segment", cerr.Segment, "offset", cerr.Offset)
 
-	// All segments behind the corruption can no longer be used.
+	// All segments after the corruption can no longer be used.
 	segs, err := listSegments(w.Dir())
 	if err != nil {
 		return fmt.Errorf("list segments: %w", err)
@@ -463,7 +475,7 @@ func (w *WL) Repair(origErr error) error {
 	}
 	defer f.Close()
 
-	r := NewReader(bufio.NewReader(f))
+	r := NewReader(bufio.NewReader(f), Lenient(o.lenientReader))
 
 	for r.Next() {
 		// Add records only up to the where the error was.
@@ -955,7 +967,7 @@ func NewSegmentsRangeReader(sr ...SegmentRange) (io.ReadCloser, error) {
 
 // segmentBufReader is a buffered reader that reads in multiples of pages.
 // The main purpose is that we are able to track segment and offset for
-// corruption reporting.  We have to be careful not to increment curr too
+// corruption reporting.  We have to be careful not to increment cur too
 // early, as it is used by Reader.Err() to tell Repair which segment is corrupt.
 // As such we pad the end of non-page align segments with zeros.
 type segmentBufReader struct {
