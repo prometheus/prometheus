@@ -403,6 +403,122 @@ func TestIndexV4Corruption(t *testing.T) {
 		require.Error(t, err)
 		require.NoError(t, r.Close())
 	}
+
+	// Verify fused value/prefix/offset/delta/routing checks on a multi-page group
+	// with a non-empty common prefix ("v00").
+	r, err = NewReader(realByteSlice(data), DecodePostingsRaw)
+	require.NoError(t, err)
+	xPage := &r.paged.groups["x"].pages[1]
+	xOff, xSize, xCount := xPage.offset, uint64(xPage.size), xPage.count
+	require.NoError(t, r.Close())
+	xWidth := int(data[xOff+16])
+	startsOff := xOff + 20
+	deltasOff := startsOff + uint64(4*(xCount+1))
+	valuesOff := deltasOff + uint64(xWidth*xCount)
+	for _, tc := range []struct {
+		name    string
+		mutate  func(bad []byte)
+		wantErr string
+	}{
+		{
+			name: "last-start-mismatch",
+			mutate: func(bad []byte) {
+				binary.BigEndian.PutUint32(bad[startsOff+uint64(4*xCount):], binary.BigEndian.Uint32(bad[startsOff+uint64(4*xCount):])-1)
+			},
+			wantErr: "invalid postings value offsets",
+		},
+		{
+			name: "prefix-mismatch",
+			mutate: func(bad []byte) {
+				// Break the shared "v00" prefix on the second entry while keeping offsets valid.
+				second := binary.BigEndian.Uint32(bad[startsOff+4:])
+				bad[valuesOff+uint64(second)] = 'z'
+			},
+			wantErr: "unsorted postings values",
+		},
+		{
+			name: "duplicate-suffix",
+			mutate: func(bad []byte) {
+				// Copy the first entry's value bytes over the second entry so suffixes are equal.
+				first := binary.BigEndian.Uint32(bad[startsOff:])
+				second := binary.BigEndian.Uint32(bad[startsOff+4:])
+				third := binary.BigEndian.Uint32(bad[startsOff+8:])
+				copy(bad[valuesOff+uint64(second):valuesOff+uint64(third)], bad[valuesOff+uint64(first):valuesOff+uint64(second)])
+			},
+			wantErr: "unsorted postings values",
+		},
+		{
+			name: "delta-gap-too-small",
+			mutate: func(bad []byte) {
+				binary.BigEndian.PutUint16(bad[deltasOff+2:], 4)
+			},
+			wantErr: "postings offsets do not match page bounds",
+		},
+		{
+			name: "final-delta-exceeds-page-end",
+			mutate: func(bad []byte) {
+				binary.BigEndian.PutUint16(bad[deltasOff+uint64(2*(xCount-1)):], math.MaxUint16)
+			},
+			wantErr: "postings offset outside postings section",
+		},
+		{
+			name: "routing-fence-mismatch",
+			mutate: func(bad []byte) {
+				// Perturb the last byte of the final entry's suffix without breaking ordering.
+				lastEnd := binary.BigEndian.Uint32(bad[startsOff+uint64(4*xCount):])
+				bad[valuesOff+uint64(lastEnd)-1] = 'z'
+			},
+			wantErr: "postings page does not match routing",
+		},
+	} {
+		t.Run("prefixed-page/"+tc.name, func(t *testing.T) {
+			bad := slices.Clone(data)
+			tc.mutate(bad)
+			binary.BigEndian.PutUint32(bad[xOff+xSize-4:], crc32.Checksum(bad[xOff:xOff+xSize-4], castagnoliTable))
+			r, err := NewReader(realByteSlice(bad), DecodePostingsRaw)
+			require.NoError(t, err)
+			defer r.Close()
+			_, err = r.Postings(t.Context(), "x", "v00032")
+			require.EqualError(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestValidatePostingsDeltas(t *testing.T) {
+	encode := func(width int, vals ...uint64) []byte {
+		b := make([]byte, len(vals)*width)
+		for i, v := range vals {
+			for j := range width {
+				b[i*width+j] = byte(v >> ((width - 1 - j) * 8))
+			}
+		}
+		return b
+	}
+
+	for _, width := range []int{1, 2, 4, 8} {
+		for _, tc := range []struct {
+			name     string
+			vals     []uint64
+			maxDelta uint64
+			wantErr  string
+		}{
+			{name: "valid-single", vals: []uint64{0}, maxDelta: 0},
+			{name: "valid-multi", vals: []uint64{0, 8, 24}, maxDelta: 24},
+			{name: "nonzero-first", vals: []uint64{8, 16}, maxDelta: 32, wantErr: "postings offsets do not match page bounds"},
+			{name: "gap-below-8", vals: []uint64{0, 7}, maxDelta: 32, wantErr: "postings offsets do not match page bounds"},
+			{name: "decreasing", vals: []uint64{0, 16, 8}, maxDelta: 32, wantErr: "postings offsets do not match page bounds"},
+			{name: "exceeds-max-delta", vals: []uint64{0, 8, 25}, maxDelta: 24, wantErr: "postings offset outside postings section"},
+		} {
+			t.Run(fmt.Sprintf("width=%d/%s", width, tc.name), func(t *testing.T) {
+				err := validatePostingsDeltas(encode(width, tc.vals...), len(tc.vals), width, tc.maxDelta)
+				if tc.wantErr == "" {
+					require.NoError(t, err)
+				} else {
+					require.EqualError(t, err, tc.wantErr)
+				}
+			})
+		}
+	}
 }
 
 func TestIndexV4Compatibility(t *testing.T) {

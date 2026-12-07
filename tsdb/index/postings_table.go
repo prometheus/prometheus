@@ -361,65 +361,169 @@ func readPagedPostingsTable(bs ByteSlice, start, end, postingsStart uint64) (*pa
 
 func (r *pagedPostingsTable) load(g *postingsGroup, page int) (*postingsPage, error) {
 	p := &g.pages[page]
-	p.once.Do(func() {
-		b, err := checkedRange(r.bs, p.offset, uint64(p.size))
-		if err != nil {
-			p.err = err
+	p.once.Do(func() { r.loadPage(g, p, page) })
+	return p, p.err
+}
+
+func (r *pagedPostingsTable) loadPage(g *postingsGroup, p *postingsPage, page int) {
+	b, err := checkedRange(r.bs, p.offset, uint64(p.size))
+	if err != nil {
+		p.err = err
+		return
+	}
+	if crc32.Checksum(b[:len(b)-4], castagnoliTable) != binary.BigEndian.Uint32(b[len(b)-4:]) {
+		p.err = encoding.ErrInvalidChecksum
+		return
+	}
+	n, nb := uint64(binary.BigEndian.Uint32(b)), uint64(binary.BigEndian.Uint32(b[4:]))
+	width := uint64(b[16])
+	if n != uint64(p.count) || width != 1 && width != 2 && width != 4 && width != 8 || b[17] != 0 || b[18] != 0 || b[19] != 0 {
+		p.err = errors.New("invalid postings page header")
+		return
+	}
+	end := 20 + 4*(n+1) + width*n
+	if end+nb+4 != uint64(len(b)) {
+		p.err = encoding.ErrInvalidSize
+		return
+	}
+	p.base = binary.BigEndian.Uint64(b[8:])
+	p.width = int(width)
+	p.starts = b[20 : 20+4*(n+1)]
+	p.deltas = b[20+4*(n+1) : end]
+	p.data = b[end : end+nb]
+	starts, data := p.starts, p.data
+	nb32 := uint32(nb)
+	if binary.BigEndian.Uint32(starts) != 0 || binary.BigEndian.Uint32(starts[4*p.count:]) != nb32 {
+		p.err = errors.New("invalid postings value offsets")
+		return
+	}
+	// Validate offsets, common prefix, and strict value ordering in one pass
+	// so starts are decoded once and g.prefix is not re-compared across entries.
+	startOff := binary.BigEndian.Uint32(starts[4:])
+	if startOff > nb32 {
+		p.err = errors.New("invalid postings value offsets")
+		return
+	}
+	prefix := g.prefix
+	prefixLen := len(prefix)
+	firstSuffix := yoloString(data[:startOff])
+	if prefixLen > 0 {
+		if len(firstSuffix) < prefixLen || firstSuffix[:prefixLen] != prefix {
+			p.err = errors.New("unsorted postings values")
 			return
 		}
-		if crc32.Checksum(b[:len(b)-4], castagnoliTable) != binary.BigEndian.Uint32(b[len(b)-4:]) {
-			p.err = encoding.ErrInvalidChecksum
-			return
-		}
-		n, nb := uint64(binary.BigEndian.Uint32(b)), uint64(binary.BigEndian.Uint32(b[4:]))
-		width := uint64(b[16])
-		if n != uint64(p.count) || width != 1 && width != 2 && width != 4 && width != 8 || b[17] != 0 || b[18] != 0 || b[19] != 0 {
-			p.err = errors.New("invalid postings page header")
-			return
-		}
-		end := 20 + 4*(n+1) + width*n
-		if end+nb+4 != uint64(len(b)) {
-			p.err = encoding.ErrInvalidSize
-			return
-		}
-		p.base = binary.BigEndian.Uint64(b[8:])
-		p.width = int(width)
-		p.starts = b[20 : 20+4*(n+1)]
-		p.deltas = b[20+4*(n+1) : end]
-		p.data = b[end : end+nb]
-		prev := uint32(0)
-		for i := 0; i <= p.count; i++ {
-			next := binary.BigEndian.Uint32(p.starts[4*i:])
-			if uint64(next) > nb || next < prev || i == 0 && next != 0 || i == p.count && uint64(next) != nb {
+		firstSuffix = firstSuffix[prefixLen:]
+	}
+	prevSuffix := firstSuffix
+	if prefixLen > 0 {
+		for i := 1; i < p.count; i++ {
+			endOff := binary.BigEndian.Uint32(starts[4*(i+1):])
+			if endOff > nb32 || endOff < startOff {
 				p.err = errors.New("invalid postings value offsets")
 				return
 			}
-			prev = next
-		}
-		var previousDelta uint64
-		for i := range p.count {
-			value := p.value(i)
-			if i > 0 && value <= p.value(i-1) || !strings.HasPrefix(value, g.prefix) {
+			value := yoloString(data[startOff:endOff])
+			startOff = endOff
+			if len(value) < prefixLen || value[:prefixLen] != prefix {
 				p.err = errors.New("unsorted postings values")
 				return
 			}
-			delta := p.delta(i)
-			if i == 0 && (p.base != p.postingsStart || delta != 0) || i > 0 && (delta <= previousDelta || delta-previousDelta < 8) {
-				p.err = errors.New("postings offsets do not match page bounds")
+			suffix := value[prefixLen:]
+			if suffix <= prevSuffix {
+				p.err = errors.New("unsorted postings values")
 				return
 			}
-			if delta > math.MaxUint64-p.base || p.base+delta < p.postingsStart || p.base+delta > p.postingsEnd-8 {
-				p.err = errors.New("postings offset outside postings section")
+			prevSuffix = suffix
+		}
+	} else {
+		for i := 1; i < p.count; i++ {
+			endOff := binary.BigEndian.Uint32(starts[4*(i+1):])
+			if endOff > nb32 || endOff < startOff {
+				p.err = errors.New("invalid postings value offsets")
 				return
 			}
-			previousDelta = delta
+			value := yoloString(data[startOff:endOff])
+			startOff = endOff
+			if value <= prevSuffix {
+				p.err = errors.New("unsorted postings values")
+				return
+			}
+			prevSuffix = value
 		}
-		if len(g.pages) > 1 && (p.value(p.count - 1)[len(g.prefix):] != p.end || page > 0 && p.value(0)[len(g.prefix):] <= g.pages[page-1].end) {
-			p.err = errors.New("postings page does not match routing")
-			return
+	}
+	if p.base != p.postingsStart {
+		p.err = errors.New("postings offsets do not match page bounds")
+		return
+	}
+	if p.postingsEnd < p.base || p.postingsEnd-p.base < 8 {
+		p.err = errors.New("postings offset outside postings section")
+		return
+	}
+	if err := validatePostingsDeltas(p.deltas, p.count, p.width, p.postingsEnd-8-p.base); err != nil {
+		p.err = err
+		return
+	}
+	if len(g.pages) > 1 && (prevSuffix != p.end || page > 0 && firstSuffix <= g.pages[page-1].end) {
+		p.err = errors.New("postings page does not match routing")
+		return
+	}
+}
+
+// validatePostingsDeltas checks that deltas start at zero, advance by at least
+// 8 bytes per entry, and stay within maxDelta. Because deltas are strictly
+// increasing, checking the final delta against maxDelta bounds every entry.
+func validatePostingsDeltas(deltas []byte, count, width int, maxDelta uint64) error {
+	var prev uint64
+	switch width {
+	case 1:
+		if deltas[0] != 0 {
+			return errors.New("postings offsets do not match page bounds")
 		}
-	})
-	return p, p.err
+		for i := 1; i < count; i++ {
+			d := uint64(deltas[i])
+			if d <= prev || d-prev < 8 {
+				return errors.New("postings offsets do not match page bounds")
+			}
+			prev = d
+		}
+	case 2:
+		if binary.BigEndian.Uint16(deltas) != 0 {
+			return errors.New("postings offsets do not match page bounds")
+		}
+		for i := 1; i < count; i++ {
+			d := uint64(binary.BigEndian.Uint16(deltas[2*i:]))
+			if d <= prev || d-prev < 8 {
+				return errors.New("postings offsets do not match page bounds")
+			}
+			prev = d
+		}
+	case 4:
+		if binary.BigEndian.Uint32(deltas) != 0 {
+			return errors.New("postings offsets do not match page bounds")
+		}
+		for i := 1; i < count; i++ {
+			d := uint64(binary.BigEndian.Uint32(deltas[4*i:]))
+			if d <= prev || d-prev < 8 {
+				return errors.New("postings offsets do not match page bounds")
+			}
+			prev = d
+		}
+	default:
+		if binary.BigEndian.Uint64(deltas) != 0 {
+			return errors.New("postings offsets do not match page bounds")
+		}
+		for i := 1; i < count; i++ {
+			d := binary.BigEndian.Uint64(deltas[8*i:])
+			if d <= prev || d-prev < 8 {
+				return errors.New("postings offsets do not match page bounds")
+			}
+			prev = d
+		}
+	}
+	if prev > maxDelta {
+		return errors.New("postings offset outside postings section")
+	}
+	return nil
 }
 
 func (p *postingsPage) valueBytes(i int) []byte {
@@ -646,16 +750,27 @@ func (r *Reader) pagedLabelValues(ctx context.Context, name string, hints *stora
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		p, err := r.paged.load(g, pi)
-		if err != nil {
-			return nil, err
+		p := &g.pages[pi]
+		p.once.Do(func() { r.paged.loadPage(g, p, pi) })
+		if p.err != nil {
+			return nil, p.err
 		}
 		startIdx := 0
 		if startAfter != "" && pi == startPage {
 			startIdx = sort.Search(p.count, func(i int) bool { return p.value(i) > startAfter })
 		}
-		for i := startIdx; i < p.count && (limit <= 0 || len(values) < limit); i++ {
-			values = append(values, p.value(i))
+		endIdx := p.count
+		if limit > 0 {
+			endIdx = min(endIdx, startIdx+limit-len(values))
+		}
+		if startIdx < endIdx {
+			starts, data := p.starts, p.data
+			start := binary.BigEndian.Uint32(starts[4*startIdx:])
+			for i := startIdx; i < endIdx; i++ {
+				end := binary.BigEndian.Uint32(starts[4*(i+1):])
+				values = append(values, yoloString(data[start:end]))
+				start = end
+			}
 		}
 		if limit > 0 && len(values) == limit {
 			break
