@@ -66,7 +66,7 @@ require (
 	github.com/pb33f/libopenapi-validator v0.16.5
 	github.com/prometheus/alertmanager v0.35.1
 	github.com/prometheus/client_golang v1.25.0
-	github.com/prometheus/client_golang/exp v0.0.0-20261126113921-fa68a132eaca
+	github.com/prometheus/client_golang/exp v0.0.0-20261130133235-4d062752e5d6
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.74.0
 	github.com/prometheus/common/assets v0.2.0
