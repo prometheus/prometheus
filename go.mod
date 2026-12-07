@@ -62,7 +62,7 @@ require (
 	github.com/outscale/osc-sdk-go/v2 v2.36.0
 	github.com/ovh/go-ovh v1.10.0
 	github.com/pb33f/go-yaml v0.2.0
-	github.com/pb33f/libopenapi v0.44.0
+	github.com/pb33f/libopenapi v0.45.2
 	github.com/pb33f/libopenapi-validator v0.16.5
 	github.com/prometheus/alertmanager v0.35.1
 	github.com/prometheus/client_golang v1.25.0
