@@ -39,6 +39,7 @@ import (
 	"go.yaml.in/yaml/v2"
 
 	"github.com/prometheus/prometheus/discovery"
+	"github.com/prometheus/prometheus/internal/otlpglob"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/storage/remote/azuread"
@@ -126,7 +127,7 @@ func Load(s string, logger *slog.Logger) (*Config, error) {
 	}
 	if rcl := cfg.OTLPConfig.ResourceConstantLabels; rcl != nil &&
 		len(rcl.Included) == 0 && len(rcl.Excluded) > 0 &&
-		!slices.ContainsFunc(rcl.Excluded, IsMatchAllWildcard) {
+		!slices.ContainsFunc(rcl.Excluded, otlpglob.IsMatchAllWildcard) {
 		logger.Warn("otlp.resource_constant_labels configures 'excluded' without 'included', which promotes all non-excluded resource attributes to metric labels; set 'included: [\"*\"]' explicitly to silence this warning or specify an allowlist to avoid series churn")
 	}
 	cfg.loaded = true
@@ -1958,31 +1959,6 @@ func sanitizeAttributes(attributes []string, adjective string) error {
 	return err
 }
 
-// IsMatchAllWildcard reports whether pattern is non-empty and consists solely of '*',
-// meaning it matches every string.
-func IsMatchAllWildcard(pattern string) bool {
-	if pattern == "" {
-		return false
-	}
-	for i := range len(pattern) {
-		if pattern[i] != '*' {
-			return false
-		}
-	}
-	return true
-}
-
-// GlobToRegexp compiles an OpenTelemetry IncludeExclude wildcard pattern into a
-// case-sensitive RE2 regular expression, matching the OpenTelemetry Collector's
-// pkg/resourcetotelemetry implementation: '*' matches zero or more characters
-// (including newlines) and '?' matches any single Unicode character, with no
-// escape syntax for literal '*' or '?'.
-func GlobToRegexp(pattern string) (*regexp.Regexp, error) {
-	quoted := regexp.QuoteMeta(pattern)
-	regexStr := "(?s)^" + strings.ReplaceAll(strings.ReplaceAll(quoted, `\*`, `.*`), `\?`, `.`) + "$"
-	return regexp.Compile(regexStr)
-}
-
 func validateResourceConstantLabelPatterns(patterns []string, adjective string) error {
 	seen := make(map[string]struct{}, len(patterns))
 	var err error
@@ -2001,7 +1977,7 @@ func validateResourceConstantLabelPatterns(patterns []string, adjective string) 
 		}
 		seen[pattern] = struct{}{}
 		if strings.ContainsAny(pattern, "*?") {
-			if _, compileErr := GlobToRegexp(pattern); compileErr != nil {
+			if _, compileErr := otlpglob.GlobToRegexp(pattern); compileErr != nil {
 				err = errors.Join(err, fmt.Errorf("invalid %s OTel resource attribute pattern %q: %w", adjective, pattern, compileErr))
 			}
 		}

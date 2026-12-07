@@ -30,6 +30,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 
 	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/internal/otlpglob"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/storage"
@@ -450,14 +451,14 @@ func NewPromoteResourceAttributes(otlpCfg config.OTLPConfig) *PromoteResourceAtt
 			p.promoteAll = true
 		} else {
 			for _, pattern := range rcl.Included {
-				if config.IsMatchAllWildcard(pattern) {
+				if otlpglob.IsMatchAllWildcard(pattern) {
 					p.promoteAll = true
 					p.includedExact = nil
 					p.includedPatterns = nil
 					break
 				}
 				if strings.ContainsAny(pattern, "*?") {
-					if re, err := config.GlobToRegexp(pattern); err == nil {
+					if re, err := otlpglob.GlobToRegexp(pattern); err == nil {
 						p.includedPatterns = append(p.includedPatterns, re)
 					}
 				} else {
@@ -469,12 +470,12 @@ func NewPromoteResourceAttributes(otlpCfg config.OTLPConfig) *PromoteResourceAtt
 			}
 		}
 		for _, pattern := range rcl.Excluded {
-			if config.IsMatchAllWildcard(pattern) {
+			if otlpglob.IsMatchAllWildcard(pattern) {
 				// All attributes are excluded; promote nothing.
 				return &PromoteResourceAttributes{}
 			}
 			if strings.ContainsAny(pattern, "*?") {
-				if re, err := config.GlobToRegexp(pattern); err == nil {
+				if re, err := otlpglob.GlobToRegexp(pattern); err == nil {
 					p.excludedPatterns = append(p.excludedPatterns, re)
 				}
 			} else {

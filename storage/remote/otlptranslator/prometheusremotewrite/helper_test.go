@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
 	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/internal/otlpglob"
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
@@ -2231,7 +2232,7 @@ func TestGlobToRegexp(t *testing.T) {
 			misses:  []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaac"},
 		},
 	} {
-		re, err := config.GlobToRegexp(tc.pattern)
+		re, err := otlpglob.GlobToRegexp(tc.pattern)
 		require.NoError(t, err, "pattern=%q", tc.pattern)
 		for _, s := range tc.matches {
 			require.True(t, re.MatchString(s), "pattern=%q should match %q", tc.pattern, s)
@@ -2242,7 +2243,7 @@ func TestGlobToRegexp(t *testing.T) {
 	}
 
 	// Invalid UTF-8 returns an error and does not panic in NewPromoteResourceAttributes.
-	_, err := config.GlobToRegexp("\x80*")
+	_, err := otlpglob.GlobToRegexp("\x80*")
 	require.Error(t, err)
 	require.NotPanics(t, func() {
 		p := NewPromoteResourceAttributes(config.OTLPConfig{
