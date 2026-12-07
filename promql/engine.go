@@ -2819,6 +2819,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 			matrixArgIndex     int
 			matrixArg          bool
 			matrixFromSubquery bool
+			matrixFromBinop    bool
 			warnings           annotations.Annotations
 		)
 		for i := range e.Args {
@@ -2826,6 +2827,15 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 			if _, ok := a.(*parser.MatrixSelector); ok {
 				matrixArgIndex = i
 				matrixArg = true
+				break
+			}
+			// A binary expression between a range vector and a scalar can
+			// also be used in place of a matrix selector, e.g.
+			// avg_over_time(metric[5m] != 0).
+			if be, ok := a.(*parser.BinaryExpr); ok && be.Type() == parser.ValueTypeMatrix {
+				matrixArgIndex = i
+				matrixArg = true
+				matrixFromBinop = true
 				break
 			}
 			// parser.SubqueryExpr can be used in place of parser.MatrixSelector.
@@ -2893,7 +2903,26 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		}
 
 		arg := e.Args[matrixArgIndex]
-		sel := arg.(*parser.MatrixSelector)
+		var sel *parser.MatrixSelector
+		if matrixFromBinop {
+			// Materialize the range-vector binary expression into a
+			// synthetic matrix selector, like a subquery result, so the
+			// range function below can slice windows out of it.
+			binExpr := arg.(*parser.BinaryExpr)
+			binMat, binWs := ev.evalMatrixBinop(ctx, binExpr)
+			warnings.Merge(binWs)
+			sel = binopMatrixSelector(binExpr)
+			selVS := sel.VectorSelector.(*parser.VectorSelector)
+			// Non-nil even when the filtered matrix is empty, so the
+			// series-set expansion below sees the series as already set.
+			selVS.Series = make([]storage.Series, 0, len(binMat))
+			for _, s := range binMat {
+				selVS.Series = append(selVS.Series, NewStorageSeries(s))
+			}
+			matrixFromSubquery = true
+		} else {
+			sel = arg.(*parser.MatrixSelector)
+		}
 		selVS := sel.VectorSelector.(*parser.VectorSelector)
 
 		switch {
@@ -3252,6 +3281,14 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 				vec, err := ev.VectorscalarBinop(e.Op, v[1], Scalar{V: v[0][0].F}, true, e.ReturnBool, enh, e.PositionRange())
 				return vec, handleVectorBinopError(err, e)
 			}, e.LHS, e.RHS)
+
+		case lt == parser.ValueTypeMatrix && rt == parser.ValueTypeScalar:
+			mat, ws := ev.evalMatrixBinop(ctx, e)
+			return mat, ws
+
+		case lt == parser.ValueTypeScalar && rt == parser.ValueTypeMatrix:
+			mat, ws := ev.evalMatrixBinop(ctx, e)
+			return mat, ws
 		}
 
 	case *parser.NumberLiteral:
@@ -3327,6 +3364,12 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		case *parser.MatrixSelector, *parser.SubqueryExpr:
 			// We do not duplicate results for range selectors since result is a matrix
 			// with their unique timestamps which does not depend on the step.
+			return res, ws
+		}
+		if e.Expr.Type() == parser.ValueTypeMatrix {
+			// A range-vector result (e.g. a binary operation on a range
+			// vector) already carries its unique timestamps and does not
+			// depend on the step.
 			return res, ws
 		}
 
@@ -3767,6 +3810,294 @@ func putMatrixSelectorHPointSlice(p []HPoint) {
 }
 
 // matrixSelector evaluates a *parser.MatrixSelector expression.
+// evalMatrixBinop evaluates a binary operation between a range vector and a
+// scalar, returning the resulting range vector with every sample in the
+// query range filtered or mapped element-wise. Comparisons without the bool
+// modifier drop non-matching samples; comparisons with bool keep them as
+// 0/1; arithmetic operators map every sample. Only number literals are
+// supported as the scalar operand for now.
+func (ev *evaluator) evalMatrixBinop(ctx context.Context, e *parser.BinaryExpr) (Matrix, annotations.Annotations) {
+	var matExpr, scalarExpr parser.Expr
+	swap := false
+	switch lt, rt := e.LHS.Type(), e.RHS.Type(); {
+	case lt == parser.ValueTypeMatrix && rt == parser.ValueTypeScalar:
+		matExpr, scalarExpr = e.LHS, e.RHS
+	case lt == parser.ValueTypeScalar && rt == parser.ValueTypeMatrix:
+		matExpr, scalarExpr = e.RHS, e.LHS
+		swap = true
+	default:
+		// Unreachable: the parser only allows a matrix operand against a
+		// scalar one.
+		ev.errorf("binary expression with a matrix operand requires a scalar operand")
+	}
+
+	scalar, ok := scalarExpr.(*parser.NumberLiteral)
+	if !ok {
+		ev.errorf("scalar operand of a range-vector binary operation must be a number literal")
+	}
+
+	var mat Matrix
+	var ws annotations.Annotations
+	// Whether the matrix points are counted in this evaluator's
+	// currentSamples, so dropped samples can be subtracted after filtering.
+	counted := true
+	switch m := matExpr.(type) {
+	case *parser.MatrixSelector:
+		mat, ws = ev.materializeMatrixSelector(ctx, m)
+	case *parser.SubqueryExpr:
+		val, subWs := ev.eval(ctx, m)
+		ws.Merge(subWs)
+		mat = val.(Matrix)
+		// Subquery points are counted in the child evaluator, not here.
+		counted = false
+	case *parser.BinaryExpr:
+		var binWs annotations.Annotations
+		mat, binWs = ev.evalMatrixBinop(ctx, m)
+		ws.Merge(binWs)
+	default:
+		ev.errorf("unsupported range-vector operand in binary operation")
+	}
+
+	before := mat.TotalSamples()
+	filtered, filterWs := ev.applyMatrixScalarBinop(mat, e, scalar.Val, swap)
+	ws.Merge(filterWs)
+	if counted {
+		ev.currentSamples -= before - filtered.TotalSamples()
+	}
+	// Drop series left empty by filtering, like matrixSelector does.
+	nonEmpty := filtered[:0]
+	for _, s := range filtered {
+		if len(s.Floats)+totalHPointSize(s.Histograms) > 0 {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+	return nonEmpty, ws
+}
+
+// materializeMatrixSelector returns every sample of a matrix selector in
+// the query range [start-range, end], mirroring matrixSelector but over the
+// full range instead of a single evaluation timestamp. It is used to
+// evaluate binary operations on range vectors, where the whole window is
+// needed at once.
+func (ev *evaluator) materializeMatrixSelector(ctx context.Context, node *parser.MatrixSelector) (Matrix, annotations.Annotations) {
+	var (
+		vs = node.VectorSelector.(*parser.VectorSelector)
+
+		offset = durationMilliseconds(vs.Offset)
+		maxt   = ev.endTimestamp - offset
+		mint   = ev.startTimestamp - offset - durationMilliseconds(node.Range)
+		// matrixMint keeps the original mint for smoothed and anchored selectors.
+		matrixMint = mint
+		// matrixMaxt keeps the original maxt for smoothed and anchored selectors.
+		matrixMaxt  = maxt
+		matrix      = make(Matrix, 0, len(vs.Series))
+		bufferRange = durationMilliseconds(node.Range)
+
+		retrieveStartTimestamps = false
+	)
+	switch {
+	case vs.Anchored:
+		bufferRange += durationMilliseconds(ev.lookbackDelta)
+		mint -= durationMilliseconds(ev.lookbackDelta)
+		retrieveStartTimestamps = true
+	case vs.Smoothed:
+		bufferRange += 2 * durationMilliseconds(ev.lookbackDelta)
+		mint -= durationMilliseconds(ev.lookbackDelta)
+		maxt += durationMilliseconds(ev.lookbackDelta)
+		retrieveStartTimestamps = true
+	}
+	// The iterator buffers one window of samples ending at maxt; unlike
+	// matrixSelector, the window here spans the whole query range, so the
+	// buffer must cover [mint, maxt], not just the selector range.
+	bufferRange = maxt - mint
+	it := ev.newMatrixIterator(ctx, bufferRange)
+	ws, err := ev.checkAndExpandSeriesSet(ctx, node)
+	if err != nil {
+		ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), ws})
+	}
+
+	var chkIter chunkenc.Iterator
+	series := vs.Series
+	for i, s := range series {
+		if err := contextDone(ctx, "expression evaluation"); err != nil {
+			ev.error(err)
+		}
+		chkIter = s.Iterator(chkIter)
+		it.Reset(chkIter)
+		ss := Series{
+			Metric: series[i].Labels(),
+		}
+
+		var startTimestamps *StartTimestamps
+		if ev.useStartTimestamps && retrieveStartTimestamps {
+			startTimestamps = &StartTimestamps{}
+		}
+		var floatsWin floatWindow
+		ss.Floats, ss.Histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, &floatsWin, nil, startTimestamps, 0)
+		switch {
+		case vs.Anchored:
+			if ss.Histograms != nil {
+				ev.errorf("anchored modifier is not supported with histograms")
+			}
+			var sts []int64
+			if startTimestamps != nil {
+				sts = startTimestamps.Floats
+			}
+			ss.Floats = extendFloats(ss.Floats, sts, matrixMint, matrixMaxt, mint, false)
+		case vs.Smoothed:
+			if ss.Histograms != nil {
+				ev.errorf("smoothed modifier is not supported with histograms")
+			}
+			var sts []int64
+			if startTimestamps != nil {
+				sts = startTimestamps.Floats
+			}
+			ss.Floats = extendFloats(ss.Floats, sts, matrixMint, matrixMaxt, mint, true)
+		}
+		totalSize := int64(len(ss.Floats)) + int64(totalHPointSize(ss.Histograms))
+		ev.samplesStats.IncrementSamplesAtTimestamp(ev.startTimestamp, totalSize)
+		if ev.budget == nil {
+			ev.samplesStats.IncrementSamplesReadAtTimestamp(ev.startTimestamp, totalSize)
+		}
+
+		if totalSize > 0 {
+			matrix = append(matrix, ss)
+		} else {
+			putFPointSlice(ss.Floats)
+			putHPointSlice(ss.Histograms)
+		}
+	}
+	return matrix, ws
+}
+
+// applyMatrixScalarBinop applies a binary operation between every sample of
+// a range vector and a scalar, element-wise, compacting each series in
+// place. Comparisons without the bool modifier drop non-matching samples;
+// comparisons with bool keep them as 0/1; arithmetic operators map every
+// sample. For comparisons the vector sample's value is kept, matching
+// VectorscalarBinop, and the metric name is dropped when the operation
+// changes the metric schema or the bool modifier is used.
+func (ev *evaluator) applyMatrixScalarBinop(mat Matrix, e *parser.BinaryExpr, scalar float64, swap bool) (Matrix, annotations.Annotations) {
+	var ws annotations.Annotations
+	var lastErr error
+	dropName := changesMetricSchema(e.Op) || e.ReturnBool
+	for si := range mat {
+		if dropName {
+			if !ev.enableDelayedNameRemoval {
+				mat[si].Metric = mat[si].Metric.DropReserved(schema.IsMetadataLabel)
+			}
+			mat[si].DropName = true
+		}
+		keptFloats := mat[si].Floats[:0]
+		for _, p := range mat[si].Floats {
+			lf, rf := p.F, scalar
+			if swap {
+				lf, rf = rf, lf
+			}
+			res, _, keep, _, err := vectorElemBinop(e.Op, lf, rf, nil, nil, e.PositionRange())
+			if err != nil && !errors.Is(err, annotations.PromQLWarning) {
+				lastErr = err
+				continue
+			}
+			if e.Op.IsComparisonOperator() && swap {
+				res = rf
+			}
+			if e.ReturnBool {
+				if keep {
+					res = 1.0
+				} else {
+					res = 0.0
+				}
+				keep = true
+			}
+			if keep {
+				keptFloats = append(keptFloats, FPoint{F: res, T: p.T})
+			}
+		}
+		keptHistograms := mat[si].Histograms[:0]
+		for _, hp := range mat[si].Histograms {
+			var lh, rh *histogram.FloatHistogram
+			lh, rh = hp.H, nil
+			if swap {
+				lh, rh = rh, lh
+			}
+			_, resH, keep, _, err := vectorElemBinop(e.Op, 0, scalar, lh, rh, e.PositionRange())
+			if err != nil && !errors.Is(err, annotations.PromQLWarning) {
+				lastErr = err
+				continue
+			}
+			if e.ReturnBool {
+				// A bool comparison over a histogram sample has no float
+				// result to keep; like VectorscalarBinop, keep it as a
+				// 0/1 float sample.
+				if keep {
+					keptFloats = append(keptFloats, FPoint{F: 1.0, T: hp.T})
+				} else {
+					keptFloats = append(keptFloats, FPoint{F: 0.0, T: hp.T})
+				}
+				continue
+			}
+			if e.Op.IsComparisonOperator() && swap {
+				resH = rh
+			}
+			if keep {
+				keptHistograms = append(keptHistograms, HPoint{H: resH, T: hp.T})
+			}
+		}
+		// Assign after both loops: the histogram loop may append 0/1 float
+		// samples for bool comparisons to keptFloats.
+		mat[si].Floats = keptFloats
+		mat[si].Histograms = keptHistograms
+	}
+	ws.Merge(handleVectorBinopError(lastErr, e))
+	return mat, ws
+}
+
+// binopMatrixSelector returns a synthetic matrix selector shell for a
+// range-vector binary expression, copying the range and selector options
+// from the innermost matrix selector (or subquery). The caller fills in
+// Series from the materialized result of evalMatrixBinop.
+func binopMatrixSelector(e *parser.BinaryExpr) *parser.MatrixSelector {
+	matExpr := e.LHS
+	if matExpr.Type() != parser.ValueTypeMatrix {
+		matExpr = e.RHS
+	}
+	switch m := matExpr.(type) {
+	case *parser.MatrixSelector:
+		vs := m.VectorSelector.(*parser.VectorSelector)
+		return &parser.MatrixSelector{
+			Range: m.Range,
+			VectorSelector: &parser.VectorSelector{
+				Name:                 vs.Name,
+				OriginalOffset:       vs.OriginalOffset,
+				OriginalOffsetExpr:   vs.OriginalOffsetExpr,
+				Offset:               vs.Offset,
+				Timestamp:            vs.Timestamp,
+				SkipHistogramBuckets: vs.SkipHistogramBuckets,
+				StartOrEnd:           vs.StartOrEnd,
+				LabelMatchers:        vs.LabelMatchers,
+				Anchored:             vs.Anchored,
+				Smoothed:             vs.Smoothed,
+				PosRange:             vs.PosRange,
+			},
+		}
+	case *parser.SubqueryExpr:
+		return &parser.MatrixSelector{
+			Range: m.Range,
+			VectorSelector: &parser.VectorSelector{
+				OriginalOffset: m.OriginalOffset,
+				Offset:         m.Offset,
+				Timestamp:      m.Timestamp,
+			},
+		}
+	case *parser.BinaryExpr:
+		return binopMatrixSelector(m)
+	default:
+		// Unreachable: evalMatrixBinop already rejected other operands.
+		panic(fmt.Errorf("unsupported range-vector operand in binary operation"))
+	}
+}
+
 func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSelector) (Matrix, annotations.Annotations) {
 	var (
 		vs = node.VectorSelector.(*parser.VectorSelector)
