@@ -93,16 +93,7 @@ func Load(s string, logger *slog.Logger) (*Config, error) {
 
 	b := labels.NewScratchBuilder(0)
 	cfg.GlobalConfig.ExternalLabels.Range(func(v labels.Label) {
-		newV := os.Expand(v.Value, func(s string) string {
-			if s == "$" {
-				return "$"
-			}
-			if v := os.Getenv(s); v != "" {
-				return v
-			}
-			logger.Warn("Empty environment variable", "name", s)
-			return ""
-		})
+		newV := expandEnv(v.Value, logger)
 		if newV != v.Value {
 			logger.Debug("External label replaced", "label", v.Name, "input", v.Value, "output", newV)
 		}
@@ -125,6 +116,21 @@ func Load(s string, logger *slog.Logger) (*Config, error) {
 	}
 	cfg.loaded = true
 	return cfg, nil
+}
+
+// expandEnv expands environment variable references in value, warning about
+// empty or unset variables.
+func expandEnv(value string, logger *slog.Logger) string {
+	return os.Expand(value, func(s string) string {
+		if s == "$" {
+			return "$"
+		}
+		if v := os.Getenv(s); v != "" {
+			return v
+		}
+		logger.Warn("Empty environment variable", "name", s)
+		return ""
+	})
 }
 
 // LoadFile parses and validates the given YAML file into a read-only Config.
