@@ -259,8 +259,7 @@ If a reference is zero, it indicates the respective section does not exist and e
 Version 4 retains the existing series encoding, 16-byte series alignment,
 postings-list encoding, and six-offset TOC. V1, V2 and the V2-compatible V3
 reader paths are unchanged. V4 writing is opt-in; existing writer constructors
-continue to emit V2. See [the proposal](index-v4-proposal.md) for motivation and
-rollout requirements.
+continue to emit V2.
 
 All fixed-width integers below are unsigned and big-endian. CRCs use CRC32C
 (Castagnoli). File offsets are absolute. Zero padding may separate top-level
@@ -321,11 +320,6 @@ all symbols; readers decode unsampled symbols on demand. Symbol IDs and lookup
 sampling remain unchanged. The full symbol-payload checksum still requires
 reading all symbol bytes when opening a Prometheus index.
 
-This revises the experimental V4 prototype: readers requiring the sample
-directory reject earlier V4 files without it. Earlier V4 prototype readers can
-ignore the appended directory and read newly written files. V1, V2 and V3 are
-unchanged.
-
 ### V4 postings-offset table
 
 The TOC postings-table offset points to a 28-byte header:
@@ -360,8 +354,8 @@ starts are nondecreasing and the last equals the value byte length. Empty
 values are valid. Values must be strictly increasing. Each postings offset is
 the minimum plus the corresponding delta, without overflow, and must fall in
 the postings section. Page size must fit a uint32. Writers target 64 KiB with
-at most 32 entries; readers accept up to 128 entries for compatibility with
-earlier experimental writers. An oversized single value gets a dedicated page.
+at most 32 entries; readers accept up to 128 entries per page. An oversized
+single value gets a dedicated page.
 
 The directory is:
 
@@ -398,9 +392,6 @@ bytes may follow it before `PostingsTable`. These spans include list framing and
 padding. They allow conservative postings-byte estimates without loading value
 pages, and avoid loading a neighboring page to find the end of a boundary entry.
 They do not describe matcher selectivity or the bytes of the corresponding series.
-
-This experimental layout uses `PPOT0002`; readers reject the earlier
-`PPOT0001` layout rather than interpreting its descriptors as this format.
 
 Readers validate directory bounds, ordering and page spans at open. Page CRC,
 value boundaries, ordering, routing fences and postings offsets are validated

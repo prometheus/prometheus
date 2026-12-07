@@ -411,30 +411,37 @@ func (p *postingsPage) delta(i int) uint64 {
 	}
 }
 
-func (r *pagedPostingsTable) lookup(g *postingsGroup, value string) (uint64, bool, error) {
+func (p *postingsPage) postingsBound(i int) uint64 {
+	if i+1 < p.count {
+		return p.base + p.delta(i+1)
+	}
+	return p.postingsEnd
+}
+
+func (r *pagedPostingsTable) lookup(g *postingsGroup, value string) (uint64, uint64, bool, error) {
 	page := 0
 	if len(g.pages) > 1 {
 		if !strings.HasPrefix(value, g.prefix) {
-			return 0, false, nil
+			return 0, 0, false, nil
 		}
 		suffix := value[len(g.prefix):]
 		page = sort.Search(len(g.pages), func(i int) bool { return g.pages[i].end >= suffix })
 		if page == len(g.pages) {
-			return 0, false, nil
+			return 0, 0, false, nil
 		}
 	}
 	p, err := r.load(g, page)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	i := sort.Search(p.count, func(i int) bool { return p.value(i) >= value })
 	if i == p.count || p.value(i) != value {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
-	return p.base + p.delta(i), true, nil
+	return p.base + p.delta(i), p.postingsBound(i), true, nil
 }
 
-func (r *pagedPostingsTable) traverse(ctx context.Context, name string, f func(string, uint64, int) (bool, error)) error {
+func (r *pagedPostingsTable) traverse(ctx context.Context, name string, f func(string, uint64, uint64, int) (bool, error)) error {
 	g := r.groups[name]
 	if g == nil {
 		return ctx.Err()
@@ -452,8 +459,11 @@ func (r *pagedPostingsTable) traverse(ctx context.Context, name string, f func(s
 				return err
 			}
 			pos := p.offset + 20 + uint64(4*i) - r.start
-			ok, err := f(p.value(i), p.base+p.delta(i), int(pos))
+			ok, err := f(p.value(i), p.base+p.delta(i), p.postingsBound(i), int(pos))
 			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if !ok {
@@ -558,12 +568,41 @@ func (r *Reader) pagedLabelValues(ctx context.Context, name string, hints *stora
 	if g == nil {
 		return nil, nil
 	}
-	count := g.count
-	if hints != nil && hints.Limit > 0 {
-		count = min(count, hints.Limit)
+	startAfter := ""
+	limit := 0
+	if hints != nil {
+		startAfter = hints.StartAfter
+		limit = hints.Limit
+	}
+	startPage := 0
+	if startAfter != "" && len(g.pages) > 1 {
+		switch {
+		case strings.HasPrefix(startAfter, g.prefix):
+			suffix := startAfter[len(g.prefix):]
+			startPage = sort.Search(len(g.pages), func(i int) bool { return g.pages[i].end > suffix })
+			if startPage == len(g.pages) {
+				return nil, nil
+			}
+		case startAfter > g.prefix:
+			return nil, nil
+		default:
+			// Every value in this group starts with g.prefix and is greater than startAfter.
+			startAfter = ""
+		}
+	}
+	var count int
+	switch {
+	case limit > 0:
+		count = min(g.count, limit)
+	case startPage > 0:
+		for _, p := range g.pages[startPage:] {
+			count += p.count
+		}
+	default:
+		count = g.count
 	}
 	values := make([]string, 0, count)
-	for pi := range g.pages {
+	for pi := startPage; pi < len(g.pages); pi++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -571,32 +610,40 @@ func (r *Reader) pagedLabelValues(ctx context.Context, name string, hints *stora
 		if err != nil {
 			return nil, err
 		}
-		for i := 0; i < p.count && len(values) < count; i++ {
+		startIdx := 0
+		if startAfter != "" && pi == startPage {
+			startIdx = sort.Search(p.count, func(i int) bool { return p.value(i) > startAfter })
+		}
+		for i := startIdx; i < p.count && (limit <= 0 || len(values) < limit); i++ {
 			values = append(values, p.value(i))
 		}
-		if len(values) == count {
+		if limit > 0 && len(values) == limit {
 			break
 		}
 	}
 	return values, nil
 }
 
-func (r *Reader) pagedPostingsDecbuf(off uint64) encoding.Decbuf {
-	if off < r.toc.Postings || off > r.toc.PostingsTable || r.toc.PostingsTable-off < 8 {
+type pagedPostingsSpan struct {
+	off, end uint64
+}
+
+func (r *Reader) pagedPostingsDecbuf(off, end uint64) encoding.Decbuf {
+	if off < r.toc.Postings || off > end || end > r.toc.PostingsTable || end-off < 8 {
 		return encoding.Decbuf{E: encoding.ErrInvalidSize}
 	}
 	h, err := checkedRange(r.b, off, 4)
 	if err != nil {
 		return encoding.Decbuf{E: err}
 	}
-	if uint64(binary.BigEndian.Uint32(h)) > r.toc.PostingsTable-off-8 {
+	if uint64(binary.BigEndian.Uint32(h)) > end-off-8 {
 		return encoding.Decbuf{E: encoding.ErrInvalidSize}
 	}
 	return encoding.NewDecbufAt(r.b, int(off), castagnoliTable)
 }
 
-func (r *Reader) decodePagedPostings(off uint64) (Postings, error) {
-	d := r.pagedPostingsDecbuf(off)
+func (r *Reader) decodePagedPostings(off, end uint64) (Postings, error) {
+	d := r.pagedPostingsDecbuf(off, end)
 	if d.Err() != nil {
 		return nil, d.Err()
 	}
@@ -613,52 +660,123 @@ func (r *Reader) pagedPostings(ctx context.Context, name string, values ...strin
 		return EmptyPostings(), nil
 	}
 	if len(values) == 1 {
-		off, found, err := r.paged.lookup(g, values[0])
+		off, end, found, err := r.paged.lookup(g, values[0])
 		if err != nil {
 			return nil, err
 		}
 		if !found {
 			return EmptyPostings(), nil
 		}
-		return r.decodePagedPostings(off)
-	}
-	slices.Sort(values)
-	result := make([]Postings, 0, len(values))
-	for _, value := range values {
+		p, err := r.decodePagedPostings(off, end)
+		if err != nil {
+			return nil, err
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		off, found, err := r.paged.lookup(g, value)
+		return p, nil
+	}
+	slices.Sort(values)
+	result := make([]Postings, 0, len(values))
+	for i, value := range values {
+		if i > 0 && value == values[i-1] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		off, end, found, err := r.paged.lookup(g, value)
 		if err != nil {
 			return nil, err
 		}
 		if !found {
 			continue
 		}
-		p, err := r.decodePagedPostings(off)
+		p, err := r.decodePagedPostings(off, end)
 		if err != nil {
 			return nil, err
 		}
 		result = append(result, p)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return Merge(ctx, result...), nil
 }
 
 func (r *Reader) pagedPostingsMatching(ctx context.Context, name string, match func(string) bool) Postings {
-	var result []Postings
-	err := r.paged.traverse(ctx, name, func(value string, offset uint64, _ int) (bool, error) {
-		if match != nil && !match(value) {
+	g := r.paged.groups[name]
+	if g == nil {
+		if err := ctx.Err(); err != nil {
+			return ErrPostings(err)
+		}
+		return EmptyPostings()
+	}
+	if match == nil {
+		its := make([]Postings, 0, g.count)
+		err := r.paged.traverse(ctx, name, func(_ string, offset, end uint64, _ int) (bool, error) {
+			p, err := r.decodePagedPostings(offset, end)
+			if err != nil {
+				return false, err
+			}
+			its = append(its, p)
+			return true, nil
+		})
+		if err != nil {
+			return ErrPostings(err)
+		}
+		return Merge(ctx, its...)
+	}
+
+	var first [32]pagedPostingsSpan
+	nFirst := 0
+	var restBuf [16][]pagedPostingsSpan
+	rest := restBuf[:0]
+	err := r.paged.traverse(ctx, name, func(value string, offset, end uint64, _ int) (bool, error) {
+		if !match(value) {
 			return true, nil
 		}
-		p, err := r.decodePagedPostings(offset)
-		if err != nil {
-			return false, err
+		span := pagedPostingsSpan{off: offset, end: end}
+		if nFirst < len(first) {
+			first[nFirst] = span
+			nFirst++
+			return true, nil
 		}
-		result = append(result, p)
+		if len(rest) == 0 || len(rest[len(rest)-1]) == cap(rest[len(rest)-1]) {
+			rest = append(rest, make([]pagedPostingsSpan, 0, len(first)<<(len(rest)+1)))
+		}
+		rest[len(rest)-1] = append(rest[len(rest)-1], span)
 		return true, nil
 	})
 	if err != nil {
 		return ErrPostings(err)
 	}
-	return Merge(ctx, result...)
+	if err := ctx.Err(); err != nil {
+		return ErrPostings(err)
+	}
+	n := nFirst
+	for _, c := range rest {
+		n += len(c)
+	}
+	its := make([]Postings, 0, n)
+	for k := -1; k < len(rest); k++ {
+		spans := first[:nFirst]
+		if k >= 0 {
+			spans = rest[k]
+		}
+		for _, span := range spans {
+			if err := ctx.Err(); err != nil {
+				return ErrPostings(err)
+			}
+			p, err := r.decodePagedPostings(span.off, span.end)
+			if err != nil {
+				return ErrPostings(err)
+			}
+			its = append(its, p)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return ErrPostings(err)
+	}
+	return Merge(ctx, its...)
 }

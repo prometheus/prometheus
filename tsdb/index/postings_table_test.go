@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,6 +111,40 @@ func TestIndexV4(t *testing.T) {
 					got, err := r.LabelValues(ctx, name, &storage.LabelHints{Limit: limit})
 					require.NoError(t, err)
 					require.Equal(t, want[:min(limit, len(want))], got)
+				}
+				for _, tc := range []struct {
+					startAfter string
+					limit      int
+				}{
+					{"", 0},
+					{"!", 0},
+					{"prefix-", 5},
+					{want[0], 0},
+					{want[0], 3},
+					{want[len(want)/2], 0},
+					{want[len(want)/2], 2},
+					{want[len(want)-1], 0},
+					{want[len(want)-1] + "z", 3},
+					{"\xff", 3},
+				} {
+					idx := 0
+					if tc.startAfter != "" {
+						idx = sort.SearchStrings(want, tc.startAfter)
+						if idx < len(want) && want[idx] == tc.startAfter {
+							idx++
+						}
+					}
+					expected := want[idx:]
+					if tc.limit > 0 && len(expected) > tc.limit {
+						expected = expected[:tc.limit]
+					}
+					got, err := r.LabelValues(ctx, name, &storage.LabelHints{StartAfter: tc.startAfter, Limit: tc.limit})
+					require.NoError(t, err)
+					if len(expected) == 0 {
+						require.Empty(t, got)
+					} else {
+						require.Equal(t, expected, got)
+					}
 				}
 				for _, v := range want {
 					p, err := r.Postings(ctx, name, v)
@@ -265,7 +300,7 @@ func TestIndexV4Corruption(t *testing.T) {
 		require.EqualError(t, err, "postings offsets do not match page bounds")
 		require.NoError(t, r.Close())
 	})
-	t.Run("old-directory-format", func(t *testing.T) {
+	t.Run("invalid-directory-magic", func(t *testing.T) {
 		bad := slices.Clone(data)
 		copy(bad[toc.PostingsTable:], "PPOT0001")
 		binary.BigEndian.PutUint32(bad[toc.PostingsTable+24:], crc32.Checksum(bad[toc.PostingsTable:toc.PostingsTable+24], castagnoliTable))
@@ -639,6 +674,21 @@ func TestReader_V4TOCBoundsAndFinalPostings(t *testing.T) {
 		_, err = r.PostingsRanges()
 		require.ErrorIs(t, err, encoding.ErrInvalidSize)
 	})
+
+	t.Run("nonfinal list crosses page bound", func(t *testing.T) {
+		input := slices.Clone(data)
+		r, err := NewReader(realByteSlice(input), DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+		page := r.paged.groups[""].pages[0]
+		require.Less(t, page.postingsEnd, r.toc.PostingsTable)
+		frame := input[page.postingsStart:]
+		binary.BigEndian.PutUint32(frame, uint32(page.postingsEnd-page.postingsStart-8+1))
+		_, err = r.Postings(t.Context(), "", "")
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+		_, err = r.PostingsRanges()
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+	})
 }
 
 func TestWriter_V4SeriesAndPostingsMembership(t *testing.T) {
@@ -675,7 +725,7 @@ func TestWriter_V4SeriesAndPostingsMembership(t *testing.T) {
 	expected := map[labels.Label][]storage.SeriesRef{}
 	pos := r.toc.Series
 	for _, ls := range series {
-		start := (pos + seriesByteAlign - 1) &^ uint64(seriesByteAlign-1)
+		start := alignSeriesOffset(pos)
 		require.Less(t, start, r.toc.Postings)
 		require.Equal(t, make([]byte, start-pos), data[pos:start])
 		body, prefix := binary.Uvarint(data[start:r.toc.Postings])
@@ -737,7 +787,7 @@ func TestIndexV4PostingsPageLimit(t *testing.T) {
 
 		r, err := NewFileReader(path, DecodePostingsRaw)
 		require.NoError(t, err)
-		defer r.Close()
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
 
 		pages := r.paged.groups["pod"].pages
 		require.Len(t, pages, 3)
@@ -810,6 +860,98 @@ func TestIndexV4PostingsPageLimit(t *testing.T) {
 			require.NoError(t, w.AddSeries(0, labels.FromStrings("a", "b")))
 			wantErr := fmt.Sprintf("postings page limit %d outside [1, %d]", tc.limit, maxPostingsPageEntries)
 			require.ErrorContains(t, w.Close(), wantErr)
+		})
+	}
+}
+
+func TestIndexV4LabelValuesStartAfter(t *testing.T) {
+	ctx := t.Context()
+	const valueCount = 100
+	want := make([]string, valueCount)
+	series := make([]labels.Labels, valueCount)
+	for i := range valueCount {
+		want[i] = fmt.Sprintf("pod-%03d", i)
+		series[i] = labels.FromStrings("pod", want[i])
+	}
+	for _, version := range []int{FormatV2, FormatV4} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			path := writeFormatFixture(t, version, series)
+			r, err := NewFileReader(path, DecodePostingsRaw)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			if version == FormatV4 {
+				require.Equal(t, "pod-0", r.paged.groups["pod"].prefix)
+				require.Greater(t, len(r.paged.groups["pod"].pages), 1)
+			}
+			for _, tc := range []struct {
+				startAfter string
+				limit      int
+				want       []string
+			}{
+				{"", 0, want},
+				{"a", 0, want},
+				{"pod", 0, want},
+				{"pod-", 5, want[:5]},
+				{"pod-0", 3, want[:3]},
+				{"pod-000", 3, want[1:4]},
+				{"pod-031", 2, want[32:34]},
+				{"pod-031x", 2, want[32:34]},
+				{"pod-032", 2, want[33:35]},
+				{"pod-063", 0, want[64:]},
+				{"pod-097", 5, want[98:]},
+				{"pod-098", 0, want[99:]},
+				{"pod-099", 0, nil},
+				{"pod-999", 3, nil},
+				{"z", 3, nil},
+			} {
+				got, err := r.SortedLabelValues(ctx, "pod", &storage.LabelHints{StartAfter: tc.startAfter, Limit: tc.limit})
+				require.NoError(t, err)
+				if tc.want == nil {
+					require.Empty(t, got, "startAfter=%q limit=%d", tc.startAfter, tc.limit)
+					continue
+				}
+				require.Equal(t, tc.want, got, "startAfter=%q limit=%d", tc.startAfter, tc.limit)
+			}
+		})
+	}
+}
+
+func TestIndexV4PostingsCancellation(t *testing.T) {
+	for _, version := range []int{FormatV2, FormatV4} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			path := writeFormatFixture(t, version, []labels.Labels{labels.FromStrings("test", "match")})
+			for _, tc := range []struct {
+				name   string
+				values []string
+			}{
+				{"single", []string{"match"}},
+				{"batch", []string{"earlier", "match", "match"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					r, err := NewFileReader(path, func(d encoding.Decbuf) (int, Postings, error) {
+						cancel()
+						return DecodePostingsRaw(d)
+					})
+					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, r.Close()) })
+					_, err = r.Postings(ctx, "test", tc.values...)
+					require.ErrorIs(t, err, context.Canceled)
+				})
+			}
+			t.Run("matching", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				r, err := NewFileReader(path, DecodePostingsRaw)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, r.Close()) })
+				p := r.PostingsForLabelMatching(ctx, "test", func(string) bool {
+					cancel()
+					return true
+				})
+				require.ErrorIs(t, p.Err(), context.Canceled)
+			})
 		})
 	}
 }

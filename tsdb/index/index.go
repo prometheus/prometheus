@@ -1406,17 +1406,30 @@ type Range struct {
 // for all postings lists.
 func (r *Reader) PostingsRanges() (map[labels.Label]Range, error) {
 	m := map[labels.Label]Range{}
+	if r.paged != nil {
+		for name := range r.paged.groups {
+			if err := r.paged.traverse(context.Background(), name, func(value string, off, end uint64, _ int) (bool, error) {
+				d := r.pagedPostingsDecbuf(off, end)
+				if d.Err() != nil {
+					return false, d.Err()
+				}
+				m[labels.Label{Name: name, Value: value}] = Range{
+					Start: int64(off) + 4,
+					End:   int64(off) + 4 + int64(d.Len()),
+				}
+				return true, nil
+			}); err != nil {
+				return nil, fmt.Errorf("read postings table: %w", err)
+			}
+		}
+		return m, nil
+	}
 	if err := ReadPostingsOffsetTable(r.b, r.toc.PostingsTable, func(name, value []byte, off uint64, _ int) error {
 		postingsOff, err := checkedOffset(off)
 		if err != nil {
 			return err
 		}
-		var d encoding.Decbuf
-		if r.version == FormatV4 {
-			d = r.pagedPostingsDecbuf(off)
-		} else {
-			d = encoding.NewDecbufAt(r.b, postingsOff, castagnoliTable)
-		}
+		d := encoding.NewDecbufAt(r.b, postingsOff, castagnoliTable)
 		if d.Err() != nil {
 			return d.Err()
 		}
@@ -1630,7 +1643,7 @@ func ReadPostingsOffsetTableWithVersion(bs ByteSlice, off uint64, version int, f
 		}
 		slices.Sort(names)
 		for _, name := range names {
-			if err := table.traverse(context.Background(), name, func(value string, offset uint64, pos int) (bool, error) {
+			if err := table.traverse(context.Background(), name, func(value string, offset, _ uint64, pos int) (bool, error) {
 				return true, f([]byte(name), []byte(value), offset, pos)
 			}); err != nil {
 				return err
