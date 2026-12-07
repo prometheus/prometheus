@@ -542,6 +542,15 @@ func TestNewFastRegexMatcher(t *testing.T) {
 				nonMatches: []string{"10x0x0x1"},
 			},
 			{
+				// Multi-byte UTF-8 bytes (>= 0x80) must never collide with ASCII metacharacters.
+				name:       "multi-byte UTF-8 with escaped metacharacters",
+				pattern:    `café\.bar|日本語|🔥\|💧`,
+				wantFast:   true,
+				wantSet:    []string{"café.bar", "日本語", "🔥|💧"},
+				matches:    []string{"café.bar", "日本語", "🔥|💧"},
+				nonMatches: []string{"caféxbar", "🔥", "💧"},
+			},
+			{
 				// Non-metacharacter escape (\d) must fall back to RE2 parsing.
 				name:       "character class escape falls back",
 				pattern:    `\d|a`,
@@ -553,6 +562,12 @@ func TestNewFastRegexMatcher(t *testing.T) {
 				// Trailing dangling backslash must fall back so syntax.Parse reports the parse error.
 				name:    "dangling backslash errors",
 				pattern: `a\`,
+				wantErr: true,
+			},
+			{
+				// Backslash before a multi-byte UTF-8 rune must fall back so syntax.Parse rejects the invalid escape.
+				name:    "escaped multi-byte UTF-8 errors",
+				pattern: `\é`,
 				wantErr: true,
 			},
 		} {

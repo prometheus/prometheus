@@ -412,6 +412,8 @@ func optimizeAlternatingLiterals(s string) (StringMatcher, []string) {
 		multiMatcher.add(lit)
 	}
 
+	// Scanning bytes is safe for multi-byte UTF-8 because all regex metacharacters
+	// are ASCII (< 0x80), while multi-byte UTF-8 bytes all have the high bit set.
 	for i := 0; i < len(s); i++ {
 		b := s[i]
 		if !isRegexMetaByte(b) {
