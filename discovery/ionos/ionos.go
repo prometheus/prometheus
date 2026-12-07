@@ -15,6 +15,7 @@ package ionos
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -112,6 +113,9 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	err := unmarshal((*plain)(c))
 	if err != nil {
 		return err
+	}
+	if c.RefreshInterval <= 0 {
+		return fmt.Errorf("refresh_interval must be positive, got %s", c.RefreshInterval)
 	}
 
 	if c.DatacenterID == "" {

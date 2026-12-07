@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -67,6 +68,63 @@ import (
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/util/testutil"
 )
+
+func TestServiceDiscoveryRefreshIntervals(t *testing.T) {
+	cfg, err := LoadFile("testdata/conf.good.yml", false, promslog.NewNopLogger())
+	require.NoError(t, err)
+	for _, role := range []aws.Role{
+		aws.RoleEC2, aws.RoleECS, aws.RoleElasticache, aws.RoleLightsail,
+		aws.RoleMQ, aws.RoleMSK, aws.RoleRDS,
+	} {
+		sd := aws.DefaultSDConfig
+		sd.Role = role
+		cfg.ScrapeConfigs = append(cfg.ScrapeConfigs, &ScrapeConfig{
+			ServiceDiscoveryConfigs: discovery.Configs{&sd},
+		})
+	}
+	providers := make(map[string]bool)
+	for _, scrape := range cfg.ScrapeConfigs {
+		for _, sd := range scrape.ServiceDiscoveryConfigs {
+			value := reflect.ValueOf(sd)
+			if value.Kind() != reflect.Pointer || !value.Elem().FieldByName("RefreshInterval").IsValid() {
+				continue
+			}
+			providers[sd.Name()] = true
+			data, err := yaml.Marshal(sd)
+			require.NoError(t, err)
+			var fields map[string]any
+			require.NoError(t, yaml.Unmarshal(data, &fields))
+			if sd.Name() == "scaleway" {
+				// Secrets are redacted by YAML marshaling; restore a valid fixture key.
+				fields["secret_key"] = "11111111-1111-1111-1111-111111111111"
+			}
+			for _, interval := range []string{"", "1s", "0s", "-1s"} {
+				t.Run(sd.Name()+"/"+interval, func(t *testing.T) {
+					delete(fields, "refresh_interval")
+					if interval != "" {
+						fields["refresh_interval"] = interval
+					}
+					data, err := yaml.Marshal(map[string]any{
+						"scrape_configs": []map[string]any{{
+							"job_name":                "refresh-interval",
+							sd.Name() + "_sd_configs": []map[string]any{fields},
+						}},
+					})
+					require.NoError(t, err)
+					_, err = Load(string(data), promslog.NewNopLogger())
+					if interval == "0s" || interval == "-1s" {
+						require.Error(t, err)
+					} else {
+						require.NoError(t, err)
+					}
+				})
+			}
+		}
+	}
+	for _, name := range []string{"azure", "consul", "file", "http", "kuma"} {
+		require.Contains(t, providers, name)
+	}
+}
 
 func mustParseURL(u string) *config.URL {
 	parsed, err := url.Parse(u)

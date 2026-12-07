@@ -73,6 +73,12 @@ func (d *Discovery) UpdateSetName(setName string) {
 
 // Run implements the Discoverer interface.
 func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
+	// Reject invalid intervals before refresh functions can use them as timeouts.
+	if d.interval <= 0 {
+		d.logger.Error("Refresh interval must be positive; not scheduling further refreshes", "interval", d.interval)
+		return
+	}
+
 	// Get an initial set right away.
 	tgs, err := d.refresh(ctx)
 	if err != nil {
@@ -85,14 +91,6 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 		case <-ctx.Done():
 			return
 		}
-	}
-
-	// The time.NewTicker function panics when the interval is not positive.
-	// Several SD configs accept refresh_interval: 0s and then call this loop,
-	// which would crash the process. The initial refresh above has already run.
-	if d.interval <= 0 {
-		d.logger.Error("Refresh interval must be positive; not scheduling further refreshes", "mech", d.mech, "interval", d.interval)
-		return
 	}
 
 	ticker := time.NewTicker(d.interval)
