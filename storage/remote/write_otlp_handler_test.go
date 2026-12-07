@@ -552,51 +552,171 @@ func TestOTLPWriteHandler(t *testing.T) {
 	})
 
 	t.Run("promoteResourceAttributes caches across requests and rebuilds on config reload", func(t *testing.T) {
-		var mu sync.RWMutex
-		currentCfg := config.DefaultOTLPConfig
-		currentCfg.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
-			Included: []string{"k8s.*"},
-			Excluded: []string{"k8s.pod.uid"},
+		newRequest := func(sampleTS time.Time) pmetric.Metrics {
+			request := pmetricotlp.NewExportRequest()
+			rm := request.Metrics().ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", "checkout")
+			rm.Resource().Attributes().PutStr("k8s.cluster.name", "prod")
+			rm.Resource().Attributes().PutStr("k8s.pod.uid", "pod-123")
+			rm.Resource().Attributes().PutStr("host.name", "node-1")
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("requests_total")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.NewTimestampFromTime(sampleTS))
+			dp.SetIntValue(1)
+			return request.Metrics()
 		}
-		handler := NewOTLPWriteHandler(slog.New(slog.DiscardHandler), nil, discardAppendable{}, func() config.Config {
-			mu.RLock()
-			defer mu.RUnlock()
+
+		currentCfg := config.DefaultOTLPConfig
+		appendable := teststorage.NewAppendable()
+		handler := NewOTLPWriteHandler(slog.New(slog.DiscardHandler), nil, appendable, func() config.Config {
 			return config.Config{OTLPConfig: currentCfg}
 		}, OTLPOptions{})
 		ex := handler.(*otlpWriteHandler).defaultConsumer.(*rwExporter)
 
-		first := ex.promoteResourceAttributes(currentCfg)
-		second := ex.promoteResourceAttributes(currentCfg)
-		require.Same(t, first, second)
-
-		// Reloading with updated ResourceConstantLabels invalidates the cache.
-		updatedCfg := config.DefaultOTLPConfig
-		updatedCfg.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
-			Included: []string{"k8s.*", "host.*"},
-			Excluded: []string{"k8s.pod.uid"},
+		withCfg := func(fn func(*config.OTLPConfig)) config.OTLPConfig {
+			cfg := config.DefaultOTLPConfig
+			fn(&cfg)
+			return cfg
 		}
-		third := ex.promoteResourceAttributes(updatedCfg)
-		require.NotSame(t, first, third)
-		require.Same(t, third, ex.promoteResourceAttributes(updatedCfg))
 
-		// Switching back to nil ResourceConstantLabels invalidates the cache.
-		legacyCfg := config.DefaultOTLPConfig
-		legacyCfg.PromoteResourceAttributes = []string{"host.name"}
-		fourth := ex.promoteResourceAttributes(legacyCfg)
-		require.NotSame(t, third, fourth)
-		require.Same(t, fourth, ex.promoteResourceAttributes(legacyCfg))
+		steps := []struct {
+			name        string
+			cfg         config.OTLPConfig
+			wantCluster string
+			wantPodUID  string
+			wantHost    string
+		}{
+			{
+				name: "initial resource_constant_labels",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
+						Included: []string{"k8s.*"},
+						Excluded: []string{"k8s.pod.uid"},
+					}
+				}),
+				wantCluster: "prod",
+			},
+			{
+				name: "update Included",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
+						Included: []string{"k8s.*", "host.*"},
+						Excluded: []string{"k8s.pod.uid"},
+					}
+				}),
+				wantCluster: "prod",
+				wantHost:    "node-1",
+			},
+			{
+				name: "update Excluded only",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
+						Included: []string{"k8s.*", "host.*"},
+						Excluded: []string{"host.name"},
+					}
+				}),
+				wantCluster: "prod",
+				wantPodUID:  "pod-123",
+			},
+			{
+				name: "switch to legacy default",
+				cfg:  config.DefaultOTLPConfig,
+			},
+			{
+				name: "set PromoteResourceAttributes",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.PromoteResourceAttributes = []string{"host.name"}
+				}),
+				wantHost: "node-1",
+			},
+			{
+				name: "update PromoteResourceAttributes",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.PromoteResourceAttributes = []string{"k8s.cluster.name"}
+				}),
+				wantCluster: "prod",
+			},
+			{
+				name: "clear PromoteResourceAttributes",
+				cfg:  config.DefaultOTLPConfig,
+			},
+			{
+				name: "enable PromoteAllResourceAttributes",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.PromoteAllResourceAttributes = true
+				}),
+				wantCluster: "prod",
+				wantPodUID:  "pod-123",
+				wantHost:    "node-1",
+			},
+			{
+				name: "set IgnoreResourceAttributes",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.PromoteAllResourceAttributes = true
+					c.IgnoreResourceAttributes = []string{"k8s.pod.uid"}
+				}),
+				wantCluster: "prod",
+				wantHost:    "node-1",
+			},
+			{
+				name: "update IgnoreResourceAttributes",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.PromoteAllResourceAttributes = true
+					c.IgnoreResourceAttributes = []string{"host.name"}
+				}),
+				wantCluster: "prod",
+				wantPodUID:  "pod-123",
+			},
+			{
+				name: "switch from legacy back to resource_constant_labels",
+				cfg: withCfg(func(c *config.OTLPConfig) {
+					c.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
+						Included: []string{"host.*"},
+					}
+				}),
+				wantHost: "node-1",
+			},
+		}
+
+		var prev *cachedPromoteResourceAttributes
+		for i, step := range steps {
+			currentCfg = step.cfg
+			stepTS := ts.Add(time.Duration(i) * time.Second)
+			require.NoError(t, ex.ConsumeMetrics(t.Context(), newRequest(stepTS)), step.name)
+
+			cached := ex.promotedAttrs.Load()
+			require.NotNil(t, cached, step.name)
+			if prev != nil {
+				require.NotSame(t, prev.compiled, cached.compiled, "step %q should invalidate cached matcher", step.name)
+			}
+			require.Same(t, cached.compiled, ex.promoteResourceAttributes(step.cfg), "step %q should reuse cached matcher", step.name)
+			prev = cached
+
+			wantTS := timestamp.FromTime(stepTS)
+			var gotMetric *teststorage.Sample
+			for _, s := range appendable.ResultSamples() {
+				if s.L.Get(labels.MetricName) == "requests_total" && s.T == wantTS {
+					sample := s
+					gotMetric = &sample
+				}
+			}
+			require.NotNil(t, gotMetric, "missing sample for step %q", step.name)
+			require.Equal(t, step.wantCluster, gotMetric.L.Get("k8s_cluster_name"), step.name)
+			require.Equal(t, step.wantPodUID, gotMetric.L.Get("k8s_pod_uid"), step.name)
+			require.Equal(t, step.wantHost, gotMetric.L.Get("host_name"), step.name)
+		}
 
 		// Concurrent ConsumeMetrics calls and config swaps remain race-free.
-		request := pmetricotlp.NewExportRequest()
-		rm := request.Metrics().ResourceMetrics().AppendEmpty()
-		rm.Resource().Attributes().PutStr("service.name", "checkout")
-		rm.Resource().Attributes().PutStr("k8s.cluster.name", "prod")
-		rm.Resource().Attributes().PutStr("host.name", "node-1")
-		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
-		m.SetName("requests_total")
-		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
-		dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
-		dp.SetIntValue(1)
+		var mu sync.RWMutex
+		concurrentCfg := steps[1].cfg
+		concurrentHandler := NewOTLPWriteHandler(slog.New(slog.DiscardHandler), nil, discardAppendable{}, func() config.Config {
+			mu.RLock()
+			defer mu.RUnlock()
+			return config.Config{OTLPConfig: concurrentCfg}
+		}, OTLPOptions{})
+		concurrentEx := concurrentHandler.(*otlpWriteHandler).defaultConsumer.(*rwExporter)
+		concurrentMD := newRequest(ts)
 
 		var wg sync.WaitGroup
 		for i := range 8 {
@@ -607,13 +727,13 @@ func TestOTLPWriteHandler(t *testing.T) {
 					if id == 0 && j%5 == 0 {
 						mu.Lock()
 						if j%10 == 0 {
-							currentCfg = updatedCfg
+							concurrentCfg = steps[1].cfg
 						} else {
-							currentCfg = legacyCfg
+							concurrentCfg = steps[4].cfg
 						}
 						mu.Unlock()
 					}
-					if err := ex.ConsumeMetrics(t.Context(), request.Metrics()); err != nil {
+					if err := concurrentEx.ConsumeMetrics(t.Context(), concurrentMD); err != nil {
 						t.Errorf("ConsumeMetrics failed: %v", err)
 					}
 				}
