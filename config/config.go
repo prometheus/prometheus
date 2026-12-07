@@ -1098,7 +1098,7 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 // ScrapeTimeoutForInterval returns the timeout for a target interval.
 // An inherited global timeout is resolved against an interval overridden per target.
 func (c *ScrapeConfig) ScrapeTimeoutForInterval(interval model.Duration) model.Duration {
-	if c.globalScrapeTimeout != 0 {
+	if c.globalScrapeTimeout > 0 && interval > 0 {
 		return min(c.globalScrapeTimeout, interval)
 	}
 	return c.ScrapeTimeout

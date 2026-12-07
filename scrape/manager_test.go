@@ -625,14 +625,24 @@ func TestPopulateLabels(t *testing.T) {
 
 func TestInheritedGlobalScrapeTimeoutWithDiscoveredInterval(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		jobInterval    string
-		jobTimeout     string
-		targetInterval model.LabelValue
-		targetTimeout  model.LabelValue
-		wantTimeout    string
-		relabelTimeout bool
+		name                  string
+		jobInterval           string
+		jobTimeout            string
+		targetInterval        model.LabelValue
+		targetTimeout         model.LabelValue
+		wantTimeout           string
+		relabelTimeout        bool
+		groupInterval         bool
+		relabelInterval       string
+		wantDiscoveredTimeout string
+		wantErr               string
 	}{
+		{name: "group interval", jobInterval: "    scrape_interval: 40s\n", targetInterval: "30s", groupInterval: true, wantTimeout: "30s"},
+		{name: "zero interval", jobInterval: "    scrape_interval: 40s\n", targetInterval: "0s", wantDiscoveredTimeout: "40s", wantErr: "scrape interval cannot be 0"},
+		{name: "invalid interval", jobInterval: "    scrape_interval: 40s\n", targetInterval: "invalid", wantDiscoveredTimeout: "40s", wantErr: "error parsing scrape interval"},
+		{name: "relabel shorter interval", targetInterval: "5m", relabelInterval: "30s", wantDiscoveredTimeout: "1m", wantErr: "scrape timeout cannot be greater than scrape interval"},
+		{name: "relabel longer interval", targetInterval: "30s", relabelInterval: "5m", wantTimeout: "30s"},
+		{name: "explicit timeout exceeds discovered interval", jobInterval: "    scrape_interval: 40s\n", jobTimeout: "    scrape_timeout: 30s\n", targetInterval: "20s", wantDiscoveredTimeout: "30s", wantErr: "scrape timeout cannot be greater than scrape interval"},
 		{
 			name:           "global timeout applies to longer discovered interval",
 			jobInterval:    "    scrape_interval: 40s\n",
@@ -694,6 +704,9 @@ func TestInheritedGlobalScrapeTimeoutWithDiscoveredInterval(t *testing.T) {
 			if tc.relabelTimeout {
 				relabelConfig = "    relabel_configs:\n      - target_label: __scrape_timeout__\n        replacement: 40s\n"
 			}
+			if tc.relabelInterval != "" {
+				relabelConfig = "    relabel_configs:\n      - target_label: __scrape_interval__\n        replacement: " + tc.relabelInterval + "\n"
+			}
 			cfg := loadConfiguration(t, fmt.Sprintf(`
 global:
   scrape_interval: 1m
@@ -718,8 +731,26 @@ scrape_configs:
 			if tc.targetTimeout != "" {
 				targetLabels[model.ScrapeTimeoutLabel] = tc.targetTimeout
 			}
+			groupLabels := model.LabelSet{}
+			if tc.groupInterval {
+				groupLabels[model.ScrapeIntervalLabel] = targetLabels[model.ScrapeIntervalLabel]
+				delete(targetLabels, model.ScrapeIntervalLabel)
+			}
 			lb := labels.NewBuilder(labels.EmptyLabels())
-			got, err := PopulateLabels(lb, sc, targetLabels, nil)
+			PopulateDiscoveredLabels(lb, sc, targetLabels, groupLabels)
+			wantDiscovered := tc.wantDiscoveredTimeout
+			if wantDiscovered == "" {
+				wantDiscovered = tc.wantTimeout
+			}
+			if tc.relabelTimeout {
+				wantDiscovered = "1m"
+			}
+			require.Equal(t, wantDiscovered, lb.Get(model.ScrapeTimeoutLabel))
+			got, err := PopulateLabels(lb, sc, targetLabels, groupLabels)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, tc.wantTimeout, got.Get(model.ScrapeTimeoutLabel))
 		})
