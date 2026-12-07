@@ -17,7 +17,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -259,10 +258,6 @@ type Handler struct {
 func (h *Handler) ApplyConfig(conf *config.Config) error {
 	h.mtx.Lock()
 	defer h.mtx.Unlock()
-
-	if !h.options.EnableOTLPResourceConstantLabels && conf.OTLPConfig.ResourceConstantLabels != nil {
-		return errors.New("otlp.resource_constant_labels requires --enable-feature=otlp-resource-constant-labels")
-	}
 
 	h.config = conf
 	if conf.StorageConfig.TSDBConfig != nil && conf.StorageConfig.TSDBConfig.Retention != nil {
