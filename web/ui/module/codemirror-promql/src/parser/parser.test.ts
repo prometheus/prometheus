@@ -20,6 +20,106 @@ import { ValueType } from '../types';
 describe('promql operations', () => {
   const testCases = [
     {
+      expr: ':node_memory_MemAvailable_bytes',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'sum by (a:b) (:温度)',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'foo + on (a:b) group_left (:label) bar',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'foo{service.name="api"}',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'sum by (service.name, équipe) (rate(http.server.requests[5m]))',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: '温度{場所="東京"}',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: '𐐀{𐐀="x"}',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'requests_total + on (service.name) group_left (équipe) service_info',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'foo > bool.5',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'topK',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'Inf.total + Inf',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: '5 bitand 3',
+      expectedValueType: ValueType.scalar,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'status bitand 64',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'status bitand on(instance) group_left(model) mask',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: '5 bitor 3',
+      expectedValueType: ValueType.scalar,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'status bitor 64',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'status bitor on(instance) group_left(model) mask',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: '5 bitxor 3',
+      expectedValueType: ValueType.scalar,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'status bitxor 64',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'status bitxor on(instance) group_left(model) mask',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
       expr: '1',
       expectedValueType: ValueType.scalar,
       expectedDiag: [] as Diagnostic[],
@@ -83,6 +183,65 @@ describe('promql operations', () => {
     {
       expr: 'rate(metric_name[5m])[1h:] offset 1m',
       expectedValueType: ValueType.matrix,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'some_metric[1h:range()]',
+      expectedValueType: ValueType.matrix,
+      expectedDiag: [
+        {
+          from: 15,
+          to: 22,
+          message: 'range() is not meaningful as a subquery resolution step; consider a concrete duration',
+          severity: 'warning',
+        },
+      ] as Diagnostic[],
+    },
+    {
+      // Colon inside a label value must not be mistaken for the subquery colon.
+      expr: 'some_metric{job=~"a:b"}[1h:range()]',
+      expectedValueType: ValueType.matrix,
+      expectedDiag: [
+        {
+          // Warning span is the step `DurationExpr` (`range()`), i.e. doc[27:34] in this string.
+          from: 27,
+          to: 34,
+          message: 'range() is not meaningful as a subquery resolution step; consider a concrete duration',
+          severity: 'warning',
+        },
+      ] as Diagnostic[],
+    },
+    {
+      // Nested duration in the subquery step: two direct `DurationExpr` children; step is not `range()`.
+      expr: 'some_metric[1h:min_of(step(), 1m)]',
+      expectedValueType: ValueType.matrix,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      // range() nested inside min_of is a bounded operand, not the top-level step expression,
+      // so it must not trigger the resolution-step warning.
+      expr: 'some_metric[1h:min_of(range(), 5m)]',
+      expectedValueType: ValueType.matrix,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'foo offset step()',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'foo offset range()',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'foo offset (1h / 2)',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [] as Diagnostic[],
+    },
+    {
+      expr: 'foo offset ((2 ^ 3) * 1m)',
+      expectedValueType: ValueType.vector,
       expectedDiag: [] as Diagnostic[],
     },
     {
@@ -643,6 +802,41 @@ describe('promql operations', () => {
       expectedDiag: [],
     },
     {
+      expr: 'rate(some_metric[1h + 30m])',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'rate(some_metric[(5 + 2) * 1m])',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'rate(some_metric[4h % 3h])',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'rate(some_metric[step()])',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'rate(some_metric[min_of(5m, range())])',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'avg_over_time(metric[max_of(step(), 1m)])',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'some_metric[1h:step()]',
+      expectedValueType: ValueType.matrix,
+      expectedDiag: [],
+    },
+    {
       expr: 'round(some_metric)',
       expectedValueType: ValueType.vector,
       expectedDiag: [],
@@ -720,6 +914,69 @@ describe('promql operations', () => {
           from: 0,
           to: 17,
           message: 'expected 0 argument(s) in call to "time", got 1',
+          severity: 'error',
+        },
+      ],
+    },
+    {
+      expr: 'vector(pi())',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'histogram_quantile(pi() / 4, rate(some_metric[5m]))',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'sum(pi())',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [
+        {
+          from: 4,
+          to: 8,
+          message: 'expected type vector in aggregation expression, got scalar',
+          severity: 'error',
+        },
+      ],
+    },
+    {
+      expr: 'cosh(1)',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [
+        {
+          from: 5,
+          to: 6,
+          message: 'expected type vector in call to function "cosh", got scalar',
+          severity: 'error',
+        },
+      ],
+    },
+    {
+      expr: 'sinh(1)',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [
+        {
+          from: 5,
+          to: 6,
+          message: 'expected type vector in call to function "sinh", got scalar',
+          severity: 'error',
+        },
+      ],
+    },
+    {
+      expr: 'histogram_quantiles(some_metric, "quantile", 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.99)',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'histogram_quantiles(some_metric, "quantile", 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.99, 0.999)',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [
+        {
+          from: 0,
+          to: 102,
+          message: 'expected at most 12 argument(s) in call to "histogram_quantiles", got 13',
           severity: 'error',
         },
       ],
@@ -1007,6 +1264,30 @@ describe('promql operations', () => {
     it(value.expr, () => {
       expect(parser.checkAST(syntaxTree(state).topNode.firstChild)).toEqual(value.expectedValueType);
       expect(parser.getDiagnostics()).toEqual(value.expectedDiag);
+    });
+  });
+
+  describe('analyze()', () => {
+    it('does not duplicate invalid-offset diagnostics when the offset is not at EOF', () => {
+      const state = createEditorState('foo offset abc * 2');
+      const parser = new Parser(state);
+      parser.analyze();
+      const diags = parser.getDiagnostics();
+      expect(diags).toHaveLength(1);
+      expect(diags[0].message).toBe('offset requires a duration expression');
+      expect(diags[0].from).toBe(0);
+      expect(diags[0].to).toBe(15);
+    });
+
+    it('still reports a single targeted offset diagnostic with trailing document space (editor-like)', () => {
+      const state = createEditorState('foo offset abc   ');
+      const parser = new Parser(state);
+      parser.analyze();
+      const diags = parser.getDiagnostics();
+      expect(diags).toHaveLength(1);
+      expect(diags[0].message).toBe('offset requires a duration expression');
+      expect(diags[0].from).toBe(0);
+      expect(diags[0].to).toBe(17);
     });
   });
 });

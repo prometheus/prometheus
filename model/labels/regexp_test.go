@@ -47,6 +47,7 @@ var (
 		".*foo.*",
 		".+foo.+",
 		".*foo.*|",
+		"(?i).*foo.*",
 		".*foo.*|bar.*",
 		"foo.*|.*bar.*",
 		".*foo.*|.*bar.*",
@@ -66,7 +67,11 @@ var (
 		"(prometheus|api_prom)_api_v1_.+",
 		"10\\.0\\.(1|2)\\.+",
 		"10\\.0\\.(1|2).+",
+		`10\.0\.1\.20|10\.0\.2\.10`,
+		`\|foo\||report\.scheduled\.job_runscheduledreports`,
 		"((fo(bar))|.+foo)",
+		"(?i)report.scheduled.job_runscheduledreports",
+		"report.scheduled.job_runscheduledreports",
 		// A long case sensitive alternation.
 		"zQPbMkNO|NNSPdvMi|iWuuSoAl|qbvKMimS|IecrXtPa|seTckYqt|NxnyHkgB|fIDlOgKb|UhlWIygH|OtNoJxHG|cUTkFVIV|mTgFIHjr|jQkoIDtE|PPMKxRXl|AwMfwVkQ|CQyMrTQJ|BzrqxVSi|nTpcWuhF|PertdywG|ZZDgCtXN|WWdDPyyE|uVtNQsKk|BdeCHvPZ|wshRnFlH|aOUIitIp|RxZeCdXT|CFZMslCj|AVBZRDxl|IzIGCnhw|ythYuWiz|oztXVXhl|VbLkwqQx|qvaUgyVC|VawUjPWC|ecloYJuj|boCLTdSU|uPrKeAZx|hrMWLWBq|JOnUNHRM|rYnujkPq|dDEdZhIj|DRrfvugG|yEGfDxVV|YMYdJWuP|PHUQZNWM|AmKNrLis|zTxndVfn|FPsHoJnc|EIulZTua|KlAPhdzg|ScHJJCLt|NtTfMzME|eMCwuFdo|SEpJVJbR|cdhXZeCx|sAVtBwRh|kVFEVcMI|jzJrxraA|tGLHTell|NNWoeSaw|DcOKSetX|UXZAJyka|THpMphDP|rizheevl|kDCBRidd|pCZZRqyu|pSygkitl|SwZGkAaW|wILOrfNX|QkwVOerj|kHOMxPDr|EwOVycJv|AJvtzQFS|yEOjKYYB|LizIINLL|JBRSsfcG|YPiUqqNl|IsdEbvee|MjEpGcBm|OxXZVgEQ|xClXGuxa|UzRCGFEb|buJbvfvA|IPZQxRet|oFYShsMc|oBHffuHO|bzzKrcBR|KAjzrGCl|IPUsAVls|OGMUMbIU|gyDccHuR|bjlalnDd|ZLWjeMna|fdsuIlxQ|dVXtiomV|XxedTjNg|XWMHlNoA|nnyqArQX|opfkWGhb|wYtnhdYb",
 		// An extremely long case sensitive alternation. This is a special
@@ -103,20 +108,43 @@ var (
 		"((.*))(?i:f)((.*))o((.*))o((.*))",
 		"((.*))f((.*))(?i:o)((.*))o((.*))",
 		"(.*0.*)",
+		// Capturing groups directly adjacent to a literal, with no
+		// intervening wildcard (regression test for a false-positive match
+		// against RE2, see #18896).
+		`.*\|(foo)\|.*`,
+		".*-(ab)-.*",
+		// Case-insensitive literal prefixes and suffixes containing runes
+		// whose case folding changes their encoded length: 'k' folds with
+		// 'K' (Kelvin sign, U+212A) and 's' folds with 'ſ' (long s, U+017F).
+		"(?i)k.*",
+		"(?i)k-(a|b)",
+		"(?i)(ka.+|kb.+)",
+		".*(?i:k)",
+		"a.*(?i:sk)",
+		"(?i:some)-pattern.*",
 	}
 	values = []string{
 		"foo", " foo bar", "bar", "buzz\nbar", "bar foo", "bfoo", "\n", "\nfoo", "foo\n", "hello foo world", "hello foo\n world", "",
 		"FOO", "Foo", "fOo", "foO", "OO", "Oo", "\nfoo\n", strings.Repeat("f", 20), "prometheus", "prometheus_api_v1", "prometheus_api_v1_foo",
 		"10.0.1.20", "10.0.2.10", "10.0.3.30", "10.0.4.40",
+		"report.scheduled.job_runscheduledreports", "Report.Scheduled.JobRunScheduledReports", "Report.Scheduled.Job_RunScheduledReports",
 		"foofoo0", "foofoo", "😀foo0", "ſſs", "ſſS", "AAAAAAAAAAAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBBBBBBBBBB", "cccccccccccccccccccccccC", "ſſſſſſſſſſſſſſſſſſſſſſſſS", "SSSSSSSSSSSSSSSSSSSSSSSSſ",
 		"a-b-c-d-e",
 		"aaaaaa-bbbbbb-cccccc-dddddd-eeeeee",
 		"aaaaaa----eeeeee",
 		"----",
 		"-a-a-a-",
+		"|foo|",
+		"|foo-bar|",
+		"x-ab-y",
+		"x-abc-y",
 
 		// Values matching / not matching the test regexps on long alternations.
 		"zQPbMkNO", "zQPbMkNo", "jyyfj00j0061", "jyyfj00j006", "jyyfj00j00612", "NNSPdvMi", "NNSPdvMiXXX", "NNSPdvMixxx", "nnSPdvMi", "nnSPdvMiXXX",
+
+		// Values with runes whose case folding changes their encoded length.
+		"\u212a", "\u212aa", "\u212ab", "\u212a-a", "\u212a-abc", "\u212aelvin", "abc\u212a", "a\u212a", "axſk", "axs\u212a",
+		"ſome-pattern", "SOME-pattern", "ſk", "kſ",
 
 		// Invalid utf8
 		"\xfefoo",
@@ -154,10 +182,11 @@ func readable(s string) string {
 
 func TestOptimizeConcatRegex(t *testing.T) {
 	cases := []struct {
-		regex    string
-		prefix   string
-		suffix   string
-		contains []string
+		regex                   string
+		prefix                  string
+		isCaseInsensitivePrefix bool
+		suffix                  string
+		contains                []string
 	}{
 		{regex: "foo(hello|bar)", prefix: "foo", suffix: "", contains: nil},
 		{regex: "foo(hello|bar)world", prefix: "foo", suffix: "world", contains: nil},
@@ -171,12 +200,12 @@ func TestOptimizeConcatRegex(t *testing.T) {
 		{regex: ".*[abc].*", prefix: "", suffix: "", contains: nil},
 		{regex: ".*((?i)abc).*", prefix: "", suffix: "", contains: nil},
 		{regex: ".*(?i:abc).*", prefix: "", suffix: "", contains: nil},
-		{regex: "(?i:abc).*", prefix: "", suffix: "", contains: nil},
+		{regex: "(?i:abc).*", prefix: "ABC", isCaseInsensitivePrefix: true, suffix: "", contains: nil},
 		{regex: ".*(?i:abc)", prefix: "", suffix: "", contains: nil},
 		{regex: ".*(?i:abc)def.*", prefix: "", suffix: "", contains: []string{"def"}},
 		{regex: "(?i).*(?-i:abc)def", prefix: "", suffix: "", contains: []string{"abc"}},
 		{regex: ".*(?msU:abc).*", prefix: "", suffix: "", contains: []string{"abc"}},
-		{regex: "[aA]bc.*", prefix: "", suffix: "", contains: []string{"bc"}},
+		{regex: "[aA]bc.*", prefix: "A", isCaseInsensitivePrefix: true, suffix: "", contains: []string{"bc"}},
 		{regex: "^5..$", prefix: "5", suffix: "", contains: nil},
 		{regex: "^release.*", prefix: "release", suffix: "", contains: nil},
 		{regex: "^env-[0-9]+laio[1]?[^0-9].*", prefix: "env-", suffix: "", contains: []string{"laio"}},
@@ -184,13 +213,16 @@ func TestOptimizeConcatRegex(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		parsed, err := syntax.Parse(c.regex, syntax.Perl|syntax.DotNL)
-		require.NoError(t, err)
+		t.Run(c.regex, func(t *testing.T) {
+			parsed, err := syntax.Parse(c.regex, syntax.Perl|syntax.DotNL)
+			require.NoError(t, err)
 
-		prefix, suffix, contains := optimizeConcatRegex(parsed)
-		require.Equal(t, c.prefix, prefix)
-		require.Equal(t, c.suffix, suffix)
-		require.Equal(t, c.contains, contains)
+			caseInsensitivePrefix, prefix, suffix, contains := optimizeConcatRegex(parsed)
+			require.Equal(t, c.prefix, prefix)
+			require.Equal(t, c.isCaseInsensitivePrefix, caseInsensitivePrefix)
+			require.Equal(t, c.suffix, suffix)
+			require.Equal(t, c.contains, contains)
+		})
 	}
 }
 
@@ -379,10 +411,10 @@ func TestNewFastRegexMatcher(t *testing.T) {
 		{"^foo$", &equalStringMatcher{s: "foo", caseSensitive: true}},
 		{"^(?i:foo)$", &equalStringMatcher{s: "FOO", caseSensitive: false}},
 		{"^((?i:foo)|(bar))$", orStringMatcher([]StringMatcher{&equalStringMatcher{s: "FOO", caseSensitive: false}, &equalStringMatcher{s: "bar", caseSensitive: true}})},
-		{`(?i:((foo|bar)))`, orStringMatcher([]StringMatcher{&equalStringMatcher{s: "FOO", caseSensitive: false}, &equalStringMatcher{s: "BAR", caseSensitive: false}})},
-		{`(?i:((foo1|foo2|bar)))`, orStringMatcher([]StringMatcher{orStringMatcher([]StringMatcher{&equalStringMatcher{s: "FOO1", caseSensitive: false}, &equalStringMatcher{s: "FOO2", caseSensitive: false}}), &equalStringMatcher{s: "BAR", caseSensitive: false}})},
+		{`(?i:((foo|bar)))`, &equalMultiStringSliceMatcher{values: []string{"FOO", "BAR"}, lengthsMask: 0b1000, caseSensitive: false}},
+		{`(?i:((foo1|foo2|bar)))`, &equalMultiStringSliceMatcher{values: []string{"FOO1", "FOO2", "BAR"}, lengthsMask: 0b11000, caseSensitive: false}},
 		{"^((?i:foo|oo)|(bar))$", orStringMatcher([]StringMatcher{&equalStringMatcher{s: "FOO", caseSensitive: false}, &equalStringMatcher{s: "OO", caseSensitive: false}, &equalStringMatcher{s: "bar", caseSensitive: true}})},
-		{"(?i:(foo1|foo2|bar))", orStringMatcher([]StringMatcher{orStringMatcher([]StringMatcher{&equalStringMatcher{s: "FOO1", caseSensitive: false}, &equalStringMatcher{s: "FOO2", caseSensitive: false}}), &equalStringMatcher{s: "BAR", caseSensitive: false}})},
+		{"(?i:(foo1|foo2|bar))", &equalMultiStringSliceMatcher{values: []string{"FOO1", "FOO2", "BAR"}, lengthsMask: 0b11000, caseSensitive: false}},
 		{".*foo.*", trueMatcher{}},     // The containsInOrder check done in the function returned by compileMatchStringFunction is sufficient.
 		{"(.*)foo.*", trueMatcher{}},   // The containsInOrder check done in the function returned by compileMatchStringFunction is sufficient.
 		{"(.*)foo(.*)", trueMatcher{}}, // The containsInOrder check done in the function returned by compileMatchStringFunction is sufficient.
@@ -406,7 +438,7 @@ func TestNewFastRegexMatcher(t *testing.T) {
 		{"^(.*)((?i)foo|foobar)(.*)$", nil},
 		{"(api|rpc)_(v1|prom)_((?i)push|query)", nil},
 		{"[a-z][a-z]", nil},
-		{"[1^3]", nil},
+		{"[1^3]", &equalMultiStringSliceMatcher{values: []string{"1", "3", "^"}, lengthsMask: 0b10, caseSensitive: true}},
 		{".*foo.*bar.*", trueMatcher{}}, // The containsInOrder check done in the function returned by compileMatchStringFunction is sufficient.
 		{`\d*`, nil},
 		{".", nil},
@@ -432,6 +464,8 @@ func TestNewFastRegexMatcher(t *testing.T) {
 		{"foo.?", &literalPrefixSensitiveStringMatcher{prefix: "foo", right: &zeroOrOneCharacterStringMatcher{matchNL: true}}},
 		{"f.?o", nil},
 		{".*foo.*|.*bar.*|.*baz.*", &containsStringMatcher{left: trueMatcher{}, substrings: []string{"foo", "bar", "baz"}, right: trueMatcher{}}},
+		{"(?i)report.scheduled.job_runscheduledreports", nil},
+		{"report.scheduled.job_runscheduledreports", nil},
 	} {
 		t.Run(c.pattern, func(t *testing.T) {
 			t.Parallel()
@@ -440,6 +474,237 @@ func TestNewFastRegexMatcher(t *testing.T) {
 			require.Equal(t, c.exp, matcher.stringMatcher)
 		})
 	}
+
+	t.Run("escaped alternating literals", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			pattern    string
+			wantFast   bool // Expects optimizeAlternatingLiterals to succeed without compiling m.re.
+			wantErr    bool
+			wantSet    []string
+			matches    []string
+			nonMatches []string
+		}{
+			{
+				name:       "single escaped IPv4 literal",
+				pattern:    `10\.0\.0\.1:8080`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1:8080"},
+				matches:    []string{"10.0.0.1:8080"},
+				nonMatches: []string{"10x0x0x1:8080", "10.0.0.2:8080"},
+			},
+			{
+				name:       "alternating escaped IPv4 literals",
+				pattern:    `10\.0\.0\.1:8080|10\.0\.0\.2:8080`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1:8080", "10.0.0.2:8080"},
+				matches:    []string{"10.0.0.1:8080", "10.0.0.2:8080"},
+				nonMatches: []string{"10x0x0x1:8080", "10.0.0.3:8080"},
+			},
+			{
+				name:       "alternating escaped IPv6 literals",
+				pattern:    `\[::1\]:9100|\[2001:db8::1\]:9100`,
+				wantFast:   true,
+				wantSet:    []string{"[::1]:9100", "[2001:db8::1]:9100"},
+				matches:    []string{"[::1]:9100", "[2001:db8::1]:9100"},
+				nonMatches: []string{"::1:9100", "[::2]:9100"},
+			},
+			{
+				// Escaped pipe must stay part of a single literal rather than splitting into alternates.
+				name:       "single literal with escaped pipe",
+				pattern:    `a\|b`,
+				wantFast:   true,
+				wantSet:    []string{"a|b"},
+				matches:    []string{"a|b"},
+				nonMatches: []string{"a", "b"},
+			},
+			{
+				name:       "escaped backslash before pipe",
+				pattern:    `a\\|b`,
+				wantFast:   true,
+				wantSet:    []string{`a\`, "b"},
+				matches:    []string{`a\`, "b"},
+				nonMatches: []string{"a|b", `a\\`},
+			},
+			{
+				// Consecutive escapes: an escaped backslash immediately followed by an escaped pipe.
+				name:       "consecutive escapes",
+				pattern:    `a\\\|b`,
+				wantFast:   true,
+				wantSet:    []string{`a\|b`},
+				matches:    []string{`a\|b`},
+				nonMatches: []string{"a|b", `a\\|b`},
+			},
+			{
+				name:       "all QuoteMeta metacharacters",
+				pattern:    regexp.QuoteMeta(`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`) + `|` + regexp.QuoteMeta(`x.y`),
+				wantFast:   true,
+				wantSet:    []string{`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`, `x.y`},
+				matches:    []string{`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`, `x.y`},
+				nonMatches: []string{"xay"},
+			},
+			{
+				name:       "escaped literal with empty alternate",
+				pattern:    `10\.0\.0\.1|`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1", ""},
+				matches:    []string{"10.0.0.1", ""},
+				nonMatches: []string{"10x0x0x1"},
+			},
+			{
+				// An empty alternate between escaped literals must yield an empty set match.
+				name:       "middle empty alternate",
+				pattern:    `10\.0\.0\.1||10\.0\.0\.2`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1", "", "10.0.0.2"},
+				matches:    []string{"10.0.0.1", "", "10.0.0.2"},
+				nonMatches: []string{"10x0x0x1", "10.0.0.3"},
+			},
+			{
+				// Multi-byte UTF-8 bytes (>= 0x80) must never collide with ASCII metacharacters.
+				name:       "multi-byte UTF-8 with escaped metacharacters",
+				pattern:    `café\.bar|日本語|🔥\|💧`,
+				wantFast:   true,
+				wantSet:    []string{"café.bar", "日本語", "🔥|💧"},
+				matches:    []string{"café.bar", "日本語", "🔥|💧"},
+				nonMatches: []string{"caféxbar", "🔥", "💧"},
+			},
+			{
+				// Non-metacharacter escape (\d) must fall back to RE2 parsing.
+				name:       "character class escape falls back",
+				pattern:    `\d|a`,
+				wantFast:   false,
+				matches:    []string{"5", "a"},
+				nonMatches: []string{"d", "55"},
+			},
+			{
+				// A metacharacter in a later alternate must fall back after multiMatcher is allocated.
+				name:       "late fallback",
+				pattern:    `a\.b|c\.d|e+f`,
+				wantFast:   false,
+				matches:    []string{"a.b", "c.d", "ef", "eef"},
+				nonMatches: []string{"e+f", "aXb"},
+			},
+			{
+				// Trailing dangling backslash must fall back so syntax.Parse reports the parse error.
+				name:    "dangling backslash errors",
+				pattern: `a\`,
+				wantErr: true,
+			},
+			{
+				// Backslash before a multi-byte UTF-8 rune must fall back so syntax.Parse rejects the invalid escape.
+				name:    "escaped multi-byte UTF-8 errors",
+				pattern: `\é`,
+				wantErr: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				m, err := NewFastRegexMatcher(tc.pattern)
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				if tc.wantFast {
+					require.Nil(t, m.re, "expected optimizeAlternatingLiterals fast path without compiling m.re")
+					require.True(t, m.HasSetMatches())
+					require.Equal(t, tc.wantSet, m.SetMatches())
+				} else {
+					require.NotNil(t, m.re)
+				}
+				// Cross-check against the RE2 engine, like the other matcher tests in this file.
+				re := regexp.MustCompile("^(?s:" + tc.pattern + ")$")
+				for _, s := range tc.matches {
+					require.True(t, m.MatchString(s), "expected %q to match %q", tc.pattern, s)
+					require.True(t, re.MatchString(s), "expected %q to match %q", tc.pattern, s)
+				}
+				for _, s := range tc.nonMatches {
+					require.False(t, m.MatchString(s), "expected %q not to match %q", tc.pattern, s)
+					require.False(t, re.MatchString(s), "expected %q not to match %q", tc.pattern, s)
+				}
+			})
+		}
+	})
+
+	t.Run("maxSetMatches boundary", func(t *testing.T) {
+		t.Parallel()
+		buildAlternates := func(n int, quoted bool) (pattern string, vals []string, nonMatch string) {
+			vals = make([]string, n)
+			var sb strings.Builder
+			for i := range n {
+				if quoted {
+					vals[i] = fmt.Sprintf("10.0.%d.%d:8080", i/256, i%256)
+				} else {
+					vals[i] = fmt.Sprintf("val-%d", i)
+				}
+				if i > 0 {
+					sb.WriteByte('|')
+				}
+				if quoted {
+					sb.WriteString(regexp.QuoteMeta(vals[i]))
+				} else {
+					sb.WriteString(vals[i])
+				}
+			}
+			if quoted {
+				return sb.String(), vals, "10x0x0x0:8080"
+			}
+			return sb.String(), vals, "val-other"
+		}
+
+		for _, tc := range []struct {
+			name    string
+			count   int
+			quoted  bool
+			wantSet bool
+		}{
+			{
+				name:    "plain at maxSetMatches",
+				count:   maxSetMatches,
+				quoted:  false,
+				wantSet: true,
+			},
+			{
+				name:    "plain above maxSetMatches",
+				count:   maxSetMatches + 1,
+				quoted:  false,
+				wantSet: false,
+			},
+			{
+				name:    "quoted at maxSetMatches",
+				count:   maxSetMatches,
+				quoted:  true,
+				wantSet: true,
+			},
+			{
+				name:    "quoted above maxSetMatches",
+				count:   maxSetMatches + 1,
+				quoted:  true,
+				wantSet: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pattern, vals, nonMatch := buildAlternates(tc.count, tc.quoted)
+				m, err := NewFastRegexMatcher(pattern)
+				require.NoError(t, err)
+				require.Nil(t, m.re, "expected optimizeAlternatingLiterals fast path without compiling m.re")
+				require.IsType(t, &equalMultiStringMapMatcher{}, m.stringMatcher)
+				if tc.wantSet {
+					require.True(t, m.HasSetMatches())
+					require.ElementsMatch(t, vals, m.SetMatches())
+				} else {
+					require.False(t, m.HasSetMatches())
+					require.Nil(t, m.SetMatches())
+				}
+				require.True(t, m.MatchString(vals[0]))
+				require.True(t, m.MatchString(vals[len(vals)-1]))
+				require.False(t, m.MatchString(nonMatch))
+			})
+		}
+	})
 }
 
 func TestStringMatcherFromRegexp_LiteralPrefix(t *testing.T) {
@@ -1270,6 +1535,16 @@ func TestLiteralPrefixInsensitiveStringMatcher(t *testing.T) {
 	require.False(t, m.Matches("marco"))
 	require.False(t, m.Matches("ma"))
 	require.True(t, m.Matches("mAr"))
+
+	// The prefix of the matched string can have a different length than the
+	// literal prefix due to Unicode simple case folding ('k' folds with the
+	// Kelvin sign 'K', U+212A).
+	m = &literalPrefixInsensitiveStringMatcher{prefix: "kar", right: &equalStringMatcher{s: "co", caseSensitive: false}}
+	require.True(t, m.Matches("karco"))
+	require.True(t, m.Matches("\u212aarco"))
+	require.True(t, m.Matches("\u212aarCO"))
+	require.False(t, m.Matches("\u212aar"))
+	require.False(t, m.Matches("\u212aarcopracucci"))
 }
 
 func TestLiteralSuffixStringMatcher(t *testing.T) {
@@ -1298,6 +1573,16 @@ func TestLiteralSuffixStringMatcher(t *testing.T) {
 	require.True(t, m.Matches("marCO"))
 	require.False(t, m.Matches("mar"))
 	require.False(t, m.Matches("marcopracucci"))
+
+	// The suffix of the matched string can have a different length than the
+	// literal suffix due to Unicode simple case folding ('k' folds with the
+	// Kelvin sign 'K', U+212A).
+	m = &literalSuffixStringMatcher{left: &equalStringMatcher{s: "mar", caseSensitive: false}, suffix: "ck", suffixCaseSensitive: false}
+	require.True(t, m.Matches("marck"))
+	require.True(t, m.Matches("marc\u212a"))
+	require.True(t, m.Matches("MARc\u212a"))
+	require.False(t, m.Matches("marc"))
+	require.False(t, m.Matches("c\u212a"))
 }
 
 func TestHasPrefixCaseInsensitive(t *testing.T) {
@@ -1309,14 +1594,82 @@ func TestHasPrefixCaseInsensitive(t *testing.T) {
 
 	require.False(t, hasPrefixCaseInsensitive("marco", "a"))
 	require.False(t, hasPrefixCaseInsensitive("marco", "abcdefghi"))
+
+	// Case folding can change the encoded length of a rune, e.g. 'k' folds
+	// with 'K' (Kelvin sign, U+212A) and 's' folds with 'ſ' (long s, U+017F).
+	require.True(t, hasPrefixCaseInsensitive("\u212aelvin", "k"))
+	require.True(t, hasPrefixCaseInsensitive("\u212aelvin", "kel"))
+	require.True(t, hasPrefixCaseInsensitive("kelvin", "\u212a"))
+	require.True(t, hasPrefixCaseInsensitive("ſtreet", "st"))
+	require.False(t, hasPrefixCaseInsensitive("\u212aelvin", "s"))
 }
 
-func TestHasSuffixCaseInsensitive(t *testing.T) {
-	require.True(t, hasSuffixCaseInsensitive("marco", "rco"))
-	require.True(t, hasSuffixCaseInsensitive("marco", "RcO"))
-	require.True(t, hasSuffixCaseInsensitive("marco", "marco"))
-	require.False(t, hasSuffixCaseInsensitive("marco", "a"))
-	require.False(t, hasSuffixCaseInsensitive("marco", "abcdefghi"))
+func TestPrefixCaseInsensitiveMatchLen(t *testing.T) {
+	for _, c := range []struct {
+		s, prefix   string
+		expectedLen int
+		expectedOK  bool
+	}{
+		{"marco", "mar", 3, true},
+		{"mArco", "MaR", 3, true},
+		{"marco", "marco", 5, true},
+		{"mar", "marco", 0, false},
+		{"marco", "x", 0, false},
+		{"", "", 0, true},
+		{"marco", "", 0, true},
+		// The matched prefix of s can have a different length than the
+		// searched prefix due to Unicode simple case folding.
+		{"\u212aelvin", "k", 3, true},
+		{"\u212aelvin", "kel", 5, true},
+		{"kelvin", "\u212a", 1, true},
+		{"ſtreet", "st", 3, true},
+		{"streets", "ſt", 2, true},
+		{"ſſs", "sss", 5, true},
+		{"ſtreet", "str", 4, true},
+		{"\u212aelvin", "s", 0, false},
+		{"ſtreet", "sx", 0, false},
+		// Invalid UTF-8 is decoded to U+FFFD, which folds only with itself.
+		{"\xff", "\xff", 1, true},
+		{"\xffabc", "\xffab", 3, true},
+		{"\u212aelvin", "\xff", 0, false},
+	} {
+		n, ok := prefixCaseInsensitiveMatchLen(c.s, c.prefix)
+		require.Equal(t, c.expectedOK, ok, "s=%q prefix=%q", c.s, c.prefix)
+		require.Equal(t, c.expectedLen, n, "s=%q prefix=%q", c.s, c.prefix)
+	}
+}
+
+func TestSuffixCaseInsensitiveMatchLen(t *testing.T) {
+	for _, c := range []struct {
+		s, suffix   string
+		expectedLen int
+		expectedOK  bool
+	}{
+		{"marco", "rco", 3, true},
+		{"marco", "RcO", 3, true},
+		{"marco", "marco", 5, true},
+		{"rco", "marco", 0, false},
+		{"marco", "x", 0, false},
+		{"", "", 0, true},
+		{"marco", "", 0, true},
+		// The matched suffix of s can have a different length than the
+		// searched suffix due to Unicode simple case folding.
+		{"a\u212a", "k", 3, true},
+		{"drin\u212a", "ink", 5, true},
+		{"drink", "in\u212a", 3, true},
+		{"streetſ", "ts", 3, true},
+		{"ſſs", "sss", 5, true},
+		{"a\u212a", "s", 0, false},
+		{"streetſ", "tſt", 0, false},
+		// Invalid UTF-8 is decoded to U+FFFD, which folds only with itself.
+		{"\xff", "\xff", 1, true},
+		{"abc\xff", "bc\xff", 3, true},
+		{"a\u212a", "\xff", 0, false},
+	} {
+		n, ok := suffixCaseInsensitiveMatchLen(c.s, c.suffix)
+		require.Equal(t, c.expectedOK, ok, "s=%q suffix=%q", c.s, c.suffix)
+		require.Equal(t, c.expectedLen, n, "s=%q suffix=%q", c.s, c.suffix)
+	}
 }
 
 func TestContainsInOrder(t *testing.T) {
@@ -1417,6 +1770,8 @@ func TestIsSimpleConcatenationPattern(t *testing.T) {
 		".*-.*-.*-.*-":   false,
 		"-":              false,
 		".*":             false,
+		`.*\|foo\|.*`:    true,
+		`.*\|(foo)\|.*`:  false,
 	}
 
 	for testCase, expected := range testCases {

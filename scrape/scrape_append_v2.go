@@ -14,25 +14,29 @@
 package scrape
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"slices"
+	"strings"
 	"time"
+	"unique"
 
 	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/textparse"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 )
 
-// appenderWithLimits returns an appender with additional validation.
+// appenderV2WithLimits returns an appender with additional validation.
 func appenderV2WithLimits(app storage.AppenderV2, sampleLimit, bucketLimit int, maxSchema int32) storage.AppenderV2 {
 	app = &timeLimitAppenderV2{
 		AppenderV2: app,
@@ -103,6 +107,7 @@ func (sl *scrapeLoopAppenderV2) append(b []byte, contentType string, ts time.Tim
 		ConvertClassicHistogramsToNHCB:          sl.convertClassicHistToNHCB,
 		KeepClassicOnClassicAndNativeHistograms: sl.alwaysScrapeClassicHist,
 		OpenMetricsSkipSTSeries:                 sl.parseST,
+		EnableOpenMetrics2:                      sl.enableOpenMetrics2,
 		FallbackContentType:                     sl.fallbackScrapeProtocol,
 	})
 	if p == nil {
@@ -123,19 +128,44 @@ func (sl *scrapeLoopAppenderV2) append(b []byte, contentType string, ts time.Tim
 		)
 	}
 	var (
-		appErrs        = appendErrors{}
-		sampleLimitErr error
-		bucketLimitErr error
-		lset           labels.Labels     // Escapes to heap so hoisted out of loop.
-		e              exemplar.Exemplar // Escapes to heap so hoisted out of loop.
-		lastMeta       *metaEntry
-		lastMFName     []byte
+		appErrs          = appendErrors{}
+		sampleLimitErr   error
+		bucketLimitErr   error
+		lset             labels.Labels     // Escapes to heap so hoisted out of loop.
+		e                exemplar.Exemplar // Escapes to heap so hoisted out of loop.
+		lastMeta         *metaEntry
+		lastMetaMD       metadata.Metadata
+		lastMetaFlushed  bool
+		lastMFName       []byte
+		parsedMeta       metadata.Metadata
+		parsedMFName     []byte
+		parsedHelp       []byte
+		parsedUnit       []byte
+		hasParsedMeta    bool
+		parsedMetaDirty  bool
+		origMetaHandle   unique.Handle[metadata.Metadata]
+		origMFNameHandle unique.Handle[string]
+		lastSetMFName    unique.Handle[string]
+		lastSetMeta      unique.Handle[metadata.Metadata]
 	)
+
+	// Metadata relabeling also sanitizes reserved labels when there are no rules.
+	needsSeriesMetadata := len(sl.mrc) > 0 || sl.sampleMutatorWithMetadata != nil
 
 	exemplars := make([]exemplar.Exemplar, 0, 1)
 
 	// Take an appender with limits.
 	app := appenderV2WithLimits(sl.AppenderV2, sl.sampleLimit, sl.bucketLimit, sl.maxSchema)
+
+	// Until a scrape of the target succeeds, for example after a restart, the
+	// storage may already hold the target's series while the cache does not.
+	// Take their labels from the storage, so that the cache does not keep a
+	// second copy. After that, a miss is usually a series new to the storage,
+	// and GetRef would only add a hash and a lookup.
+	var getRef storage.GetRef
+	if sl.cache.successfulCount == 0 {
+		getRef = storageGetRef(sl.AppenderV2)
+	}
 
 	defer func() {
 		if err != nil {
@@ -150,11 +180,14 @@ loop:
 		var (
 			et                       textparse.Entry
 			sampleAdded, isHistogram bool
+			st                       int64
 			met                      []byte
 			parsedTimestamp          *int64
 			val                      float64
 			h                        *histogram.Histogram
 			fh                       *histogram.FloatHistogram
+			skipAppend               bool
+			stCache                  *stCache
 		)
 		if et, err = p.Next(); err != nil {
 			if errors.Is(err, io.EOF) {
@@ -168,13 +201,34 @@ loop:
 		case textparse.EntryType:
 			// TODO(bwplotka): Build meta entry directly instead of locking and updating the map. This will
 			// allow to properly update metadata when e.g unit was added, then removed;
-			lastMFName, lastMeta = sl.cache.setType(p.Type())
+			if !needsSeriesMetadata {
+				lastMFName, lastMeta = sl.cache.setType(p.Type())
+				lastMetaFlushed = false
+				continue
+			}
+			mfName, typ := p.Type()
+			setParsedType(mfName, typ, &parsedMFName, &parsedMeta, &hasParsedMeta)
+			parsedMetaDirty = true
 			continue
 		case textparse.EntryHelp:
-			lastMFName, lastMeta = sl.cache.setHelp(p.Help())
+			if !needsSeriesMetadata {
+				lastMFName, lastMeta = sl.cache.setHelp(p.Help())
+				lastMetaFlushed = false
+				continue
+			}
+			mfName, help := p.Help()
+			setParsedHelp(mfName, help, &parsedMFName, &parsedHelp, &parsedMeta, &hasParsedMeta)
+			parsedMetaDirty = true
 			continue
 		case textparse.EntryUnit:
-			lastMFName, lastMeta = sl.cache.setUnit(p.Unit())
+			if !needsSeriesMetadata {
+				lastMFName, lastMeta = sl.cache.setUnit(p.Unit())
+				lastMetaFlushed = false
+				continue
+			}
+			mfName, unit := p.Unit()
+			setParsedUnit(mfName, unit, &parsedMFName, &parsedUnit, &parsedMeta, &hasParsedMeta)
+			parsedMetaDirty = true
 			continue
 		case textparse.EntryComment:
 			continue
@@ -197,46 +251,146 @@ loop:
 			t = *parsedTimestamp
 		}
 
-		if sl.cache.getDropped(met) {
-			continue
-		}
-		ce, seriesCached, seriesAlreadyScraped := sl.cache.get(met)
 		var (
-			ref  storage.SeriesRef
-			hash uint64
+			ref                storage.SeriesRef
+			sampleMeta         metadata.Metadata
+			sampleMFName       string
+			sampleMetaHandle   unique.Handle[metadata.Metadata]
+			sampleMFNameHandle unique.Handle[string]
 		)
 
-		if seriesCached {
-			ref = ce.ref
-			lset = ce.lset
-			hash = ce.hash
+		metHash, ce, seriesCached, seriesAlreadyScraped := sl.cache.get(met)
+
+		if !needsSeriesMetadata {
+			if !seriesCached && sl.cache.getDropped(metHash) {
+				continue
+			}
+			if seriesCached {
+				ref = ce.ref
+				lset = ce.lset
+			} else {
+				p.Labels(&lset)
+
+				// Add target labels and apply relabeling before storing the final label set.
+				lset = sl.sampleMutator(lset)
+
+				// The label set may be set to empty to indicate dropping.
+				if lset.IsEmpty() {
+					sl.cache.addDropped(metHash)
+					continue
+				}
+
+				if !lset.Has(model.MetricNameLabel) {
+					err = errNameLabelMandatory
+					break loop
+				}
+				if !lset.IsValid(sl.validationScheme) {
+					err = fmt.Errorf("invalid metric name or label names: %s", lset.String())
+					break loop
+				}
+
+				// If any label limits is exceeded the scrape should fail.
+				if err = verifyLabelLimits(lset, sl.labelLimits); err != nil {
+					sl.metrics.targetScrapePoolExceededLabelLimits.Inc()
+					break loop
+				}
+			}
 		} else {
-			p.Labels(&lset)
-			hash = lset.Hash()
-
-			// Hash label set as it is seen local to the target. Then add target labels
-			// and relabeling and store the final label set.
-			lset = sl.sampleMutator(lset)
-
-			// The label set may be set to empty to indicate dropping.
-			if lset.IsEmpty() {
-				sl.cache.addDropped(met)
+			var (
+				sm            seriesMetaEntry
+				hasCachedMeta bool
+			)
+			if seriesCached {
+				if sl.cache.seriesMeta != nil {
+					sm, hasCachedMeta = sl.cache.seriesMeta[metHash]
+				}
+			} else if sl.cache.droppedSeriesMeta != nil {
+				sm, hasCachedMeta = sl.cache.droppedSeriesMeta[metHash]
+			}
+			// Intern the current family's parsed metadata and name once for all series in the family.
+			// On warm scrapes where the series already has cached handles matching parsedMeta and parsedMFName,
+			// reuse those handles directly to avoid calling unique.Make.
+			if parsedMetaDirty {
+				if hasCachedMeta && stringValue(sm.origMFName) == yoloString(parsedMFName) && metadataValue(sm.origMeta).Equals(parsedMeta) {
+					origMFNameHandle = sm.origMFName
+					origMetaHandle = sm.origMeta
+				} else {
+					origMetaHandle = unique.Make(parsedMeta)
+					origMFNameHandle = internBytes(parsedMFName)
+				}
+				parsedMetaDirty = false
+			}
+			if !seriesCached && sl.cache.getDroppedWithMeta(metHash, origMFNameHandle, origMetaHandle) {
 				continue
 			}
 
-			if !lset.Has(model.MetricNameLabel) {
-				err = errNameLabelMandatory
-				break loop
-			}
-			if !lset.IsValid(sl.validationScheme) {
-				err = fmt.Errorf("invalid metric name or label names: %s", lset.String())
-				break loop
-			}
+			if seriesCached && hasCachedMeta && sm.origMFName == origMFNameHandle && sm.origMeta == origMetaHandle {
+				ref = ce.ref
+				lset = ce.lset
+				sampleMetaHandle = sm.meta
+				sampleMFNameHandle = sm.mfName
+				sampleMeta = metadataValue(sampleMetaHandle)
+				sampleMFName = stringValue(sampleMFNameHandle)
+				if sampleMFName != "" && (sampleMFNameHandle != lastSetMFName || sampleMetaHandle != lastSetMeta) {
+					sl.cache.setMetadata(sampleMFNameHandle, sampleMetaHandle)
+					lastSetMFName = sampleMFNameHandle
+					lastSetMeta = sampleMetaHandle
+				}
+			} else {
+				p.Labels(&lset)
 
-			// If any label limits is exceeded the scrape should fail.
-			if err = verifyLabelLimits(lset, sl.labelLimits); err != nil {
-				sl.metrics.targetScrapePoolExceededLabelLimits.Inc()
-				break loop
+				// Add target labels and apply relabeling before storing the final label set and metadata.
+				lset, sampleMetaHandle, sampleMFNameHandle = sl.mutateSample(lset, origMetaHandle, origMFNameHandle)
+				sampleMeta = metadataValue(sampleMetaHandle)
+				sampleMFName = stringValue(sampleMFNameHandle)
+
+				// The label set may be set to empty to indicate dropping.
+				if lset.IsEmpty() {
+					if seriesCached {
+						sl.cache.deleteSeries(metHash, seriesAlreadyScraped)
+					}
+					sl.cache.addDroppedWithMeta(metHash, origMFNameHandle, origMetaHandle)
+					continue
+				}
+
+				if !lset.Has(model.MetricNameLabel) {
+					err = errNameLabelMandatory
+					break loop
+				}
+				if !lset.IsValid(sl.validationScheme) {
+					err = fmt.Errorf("invalid metric name or label names: %s", lset.String())
+					break loop
+				}
+
+				// If any label limits is exceeded the scrape should fail.
+				if err = verifyLabelLimits(lset, sl.labelLimits); err != nil {
+					sl.metrics.targetScrapePoolExceededLabelLimits.Inc()
+					break loop
+				}
+
+				if sampleMFName != "" && (sampleMFNameHandle != lastSetMFName || sampleMetaHandle != lastSetMeta) {
+					sl.cache.setMetadata(sampleMFNameHandle, sampleMetaHandle)
+					lastSetMFName = sampleMFNameHandle
+					lastSetMeta = sampleMetaHandle
+				}
+				if seriesCached {
+					if ce.lset.Hash() == lset.Hash() && labels.Equal(ce.lset, lset) {
+						ref = ce.ref
+						sl.cache.setSeriesMeta(metHash, origMetaHandle, sampleMetaHandle, origMFNameHandle, sampleMFNameHandle)
+					} else {
+						sl.cache.deleteSeries(metHash, seriesAlreadyScraped)
+						ce = cacheEntry{}
+						seriesCached = false
+					}
+				}
+			}
+		}
+
+		if !seriesCached && getRef != nil {
+			// Parsers and relabeling build new labels on every call, so the next
+			// iteration does not modify the storage's labels held in lset.
+			if r, l := getRef.GetRef(lset, lset.Hash()); r != 0 {
+				ref, lset = r, l
 			}
 		}
 
@@ -253,10 +407,30 @@ loop:
 				break loop
 			}
 
-			st := int64(0)
 			if sl.parseST {
 				// p.StartTimestamp() tend to be expensive (e.g. OM1). Do it only if we care.
 				st = p.StartTimestamp()
+			}
+
+			// Prepare append call.
+			appOpts := storage.AOptions{}
+
+			// TODO(ridwanmsharif): Consider injecting a 0 value with the st == t here, instead of skipping an append.
+			if sl.synthesizeST && st == 0 {
+				if !needsSeriesMetadata {
+					var stType model.MetricType
+					if lastMeta != nil {
+						if !lastMetaFlushed {
+							lastMetaMD = sl.cache.metadataOf(lastMeta)
+							lastMetaFlushed = true
+						}
+						stType = lastMetaMD.Type
+					}
+					st, val, h, fh, skipAppend, stCache = sl.checkAndSynthesizeStartTime(st, lset, ce.st, yoloString(lastMFName), stType, val, h, fh, t)
+				} else {
+					st, val, h, fh, skipAppend, stCache = sl.checkAndSynthesizeStartTime(st, lset, ce.st, sampleMFName, sampleMeta.Type, val, h, fh, t)
+				}
+				appOpts.RejectOutOfOrder = true
 			}
 
 			for hasExemplar := p.Exemplar(&e); hasExemplar; hasExemplar = p.Exemplar(&e) {
@@ -278,15 +452,13 @@ loop:
 				e = exemplar.Exemplar{} // Reset for the next fetch.
 			}
 
-			// Prepare append call.
-			appOpts := storage.AOptions{}
 			if len(exemplars) > 0 {
 				// Sort so that checking for duplicates / out of order is more efficient during validation.
 				slices.SortFunc(exemplars, exemplar.Compare)
 				appOpts.Exemplars = exemplars
 			}
 
-			// Metadata path mimicks the scrape appender V1 flow. Once we remove v2
+			// Metadata path mimics the scrape appender V1 flow. Once we remove v2
 			// flow we should rename "appendMetadataToWAL" flag to "passMetadata" because for v2 flow
 			// the metadata storage detail is behind the appendableV2 contract. V2 also means we always pass the metadata,
 			// we don't check if it changed (that code can be removed).
@@ -298,21 +470,41 @@ loop:
 			//
 			// TODO(https://github.com/prometheus/prometheus/issues/17900): Optimize this, notably move this check to parsers that require this (ensuring parser
 			// interface always yields correct metadata), deliver OpenMetrics 2.0 that removes suffixes.
-			if sl.appendMetadataToWAL && lastMeta != nil {
-				// In majority cases we can trust that the current series/histogram is matching the lastMeta and lastMFName.
-				// However, optional TYPE, etc metadata and broken OM text can break this, detect those cases here.
-				if !isSeriesPartOfFamily(lset.Get(model.MetricNameLabel), lastMFName, lastMeta.Type) {
-					lastMeta = nil // Don't pass knowingly broken metadata, now, nor on the next line.
-				}
-				if lastMeta != nil {
-					// Metric family name has the same source as metadata.
-					appOpts.MetricFamilyName = yoloString(lastMFName)
-					appOpts.Metadata = lastMeta.Metadata
+			if sl.appendMetadataToWAL {
+				if !needsSeriesMetadata {
+					if lastMeta != nil {
+						if !lastMetaFlushed {
+							lastMetaMD = sl.cache.metadataOf(lastMeta)
+							lastMetaFlushed = true
+						}
+						// In majority cases we can trust that the current series/histogram is matching the lastMeta and lastMFName.
+						// However, optional TYPE, etc metadata and broken OM text can break this, detect those cases here.
+						if !isSeriesPartOfFamily(lset.Get(model.MetricNameLabel), lastMFName, lastMetaMD.Type) {
+							lastMeta = nil // Don't pass knowingly broken metadata, now, nor on the next line.
+						} else {
+							// Metric family name has the same source as metadata.
+							appOpts.MetricFamilyName = yoloString(lastMFName)
+							appOpts.Metadata = lastMetaMD
+						}
+					}
+				} else if sampleMFName != "" {
+					appOpts.MetricFamilyName = sampleMFName
+					appOpts.Metadata = sampleMeta
 				}
 			}
 
-			// Append sample to the storage.
-			ref, err = app.Append(ref, lset, st, t, val, h, fh, appOpts)
+			// Note that even if append is skipped, we may still add to the cache to make sure we save stCache.
+			if !skipAppend {
+				// Append sample to the storage.
+				ref, err = app.Append(ref, lset, st, t, val, h, fh, appOpts)
+				if err == nil && seriesCached && ref != 0 {
+					sl.cache.updateRef(metHash, &ce, ref)
+				}
+			} else if !seriesCached {
+				// Keep ce.ref zero while only anchoring start time so staleness is not
+				// tracked before this scrape loop appends a sample.
+				ref = 0
+			}
 		}
 		sampleAdded, err = sl.checkAddError(met, exemplars, err, &sampleLimitErr, &bucketLimitErr, &appErrs)
 		if err != nil {
@@ -321,24 +513,46 @@ loop:
 			}
 			break loop
 		}
-		if (parsedTimestamp == nil || sl.trackTimestampsStaleness) && ce != nil {
-			sl.cache.trackStaleness(ce.ref, ce)
-		}
 
 		// If series wasn't cached (is new, not seen on previous scrape) we need to add it to the scrape cache.
 		// But we only do this for series that were appended to TSDB without errors.
 		// If a series was new, but we didn't append it due to sample_limit or other errors then we don't need
 		// it in the scrape cache because we don't need to emit StaleNaNs for it when it disappears.
-		if !seriesCached && sampleAdded {
-			ce = sl.cache.addRef(met, ref, lset, hash)
-			if ce != nil && (parsedTimestamp == nil || sl.trackTimestampsStaleness) {
-				// Bypass staleness logic if there is an explicit timestamp.
-				// But make sure we only do this if we have a cache entry (ce) for our series.
-				sl.cache.trackStaleness(ref, ce)
+		hasCE := seriesCached
+		if !seriesCached {
+			if sampleAdded {
+				ce = sl.cache.addRef(metHash, ref, lset, stCache)
+				hasCE = true
+				if needsSeriesMetadata {
+					sl.cache.setSeriesMeta(metHash, origMetaHandle, sampleMetaHandle, origMFNameHandle, sampleMFNameHandle)
+				}
+
+				if sampleLimitErr == nil && bucketLimitErr == nil {
+					seriesAdded++
+				}
 			}
-			if sampleLimitErr == nil && bucketLimitErr == nil {
-				seriesAdded++
+		} else if sl.synthesizeST {
+			if sampleAdded {
+				if ce.st != stCache {
+					ce.st = stCache // Set it, even if it's nil (explicit reset).
+					sl.cache.series[metHash] = ce
+				}
+			} else if ce.st != nil {
+				ce.st = nil // Clear state on failure for existing series.
+				sl.cache.series[metHash] = ce
 			}
+		}
+
+		// We track staleness for a series to ensure that if it disappears in a future scrape,
+		// we can emit a StaleNaN marker to terminate the series (which also helps in eventually cleaning up stCache).
+		// We only track it if there are no errors and we have a valid storage reference (ce.ref != 0).
+		// We track it if:
+		// - There is no explicit timestamp in the scrape (parsedTimestamp == nil).
+		// - Or we explicitly track staleness for timestamps (sl.trackTimestampsStaleness).
+		// - Or we are synthesizing start times (stCache != nil), so we can clear stCache if it goes stale.
+		shouldTrackStaleness := parsedTimestamp == nil || sl.trackTimestampsStaleness || stCache != nil
+		if hasCE && ce.ref != 0 && shouldTrackStaleness && sampleAdded {
+			sl.cache.trackStaleness(metHash)
 		}
 
 		// Increment added even if there's an error so we correctly report the
@@ -380,7 +594,7 @@ loop:
 }
 
 func (sl *scrapeLoopAppenderV2) addReportSample(s reportSample, t int64, v float64, b *labels.Builder, rejectOOO bool) (err error) {
-	ce, ok, _ := sl.cache.get(s.name)
+	metHash, ce, ok, _ := sl.cache.get(s.name)
 	var ref storage.SeriesRef
 	var lset labels.Labels
 	if ok {
@@ -403,7 +617,7 @@ func (sl *scrapeLoopAppenderV2) addReportSample(s reportSample, t int64, v float
 	switch {
 	case err == nil:
 		if !ok {
-			sl.cache.addRef(s.name, ref, lset, lset.Hash())
+			sl.cache.addRef(metHash, ref, lset, nil)
 		}
 		return nil
 	case errors.Is(err, storage.ErrOutOfOrderSample), errors.Is(err, storage.ErrDuplicateSampleForTimestamp):
@@ -413,4 +627,199 @@ func (sl *scrapeLoopAppenderV2) addReportSample(s reportSample, t int64, v float
 	default:
 		return err
 	}
+}
+
+func (*scrapeLoop) checkAndSynthesizeStartTime(
+	st int64,
+	lset labels.Labels,
+	prevST *stCache,
+	sampleMFName string,
+	sampleType model.MetricType,
+	val float64,
+	h *histogram.Histogram,
+	fh *histogram.FloatHistogram,
+	t int64,
+) (int64, float64, *histogram.Histogram, *histogram.FloatHistogram, bool, *stCache) {
+	var skipAppend bool
+	c := prevST
+
+	// TODO(https://github.com/prometheus/prometheus/issues/1790): Move isSeriesPartOfFamily inside parsers.
+	if c == nil {
+		var mName string
+		switch sampleType {
+		case model.MetricTypeCounter, model.MetricTypeHistogram:
+			mName = lset.Get(model.MetricNameLabel)
+		case model.MetricTypeSummary:
+			mName = lset.Get(model.MetricNameLabel)
+			if !strings.HasSuffix(mName, "_count") && !strings.HasSuffix(mName, "_sum") {
+				return st, val, h, fh, skipAppend, c
+			}
+		default:
+			return st, val, h, fh, skipAppend, c
+		}
+		if !isSeriesPartOfFamilyStr(mName, sampleMFName, sampleType) {
+			return st, val, h, fh, skipAppend, c
+		}
+		c = &stCache{}
+	}
+
+	switch {
+	case fh != nil:
+		fh, st, skipAppend = c.synthesizeFloatHistogram(fh, t)
+	case h != nil:
+		h, st, skipAppend = c.synthesizeHistogram(h, t)
+	default:
+		val, st, skipAppend = c.synthesizeFloat(val, t)
+	}
+
+	return st, val, h, fh, skipAppend, c
+}
+
+// metricFamilyName computes the post-relabel metric family name from the pre-relabel
+// metric name, pre-relabel metric family name, post-relabel metric name, and post-relabel type.
+func metricFamilyName(preName, preMFStr, postName string, postType model.MetricType) string {
+	if preName == preMFStr {
+		return postName
+	}
+	if preMFStr != "" && preName == postName {
+		return preMFStr
+	}
+	if preMFStr != "" && strings.HasPrefix(preName, preMFStr) {
+		suffix := preName[len(preMFStr):]
+		if suffix != "" {
+			if cut, ok := strings.CutSuffix(postName, suffix); ok {
+				return cut
+			}
+		}
+	}
+	switch postType {
+	case model.MetricTypeHistogram:
+		for _, s := range []string{"_bucket", "_sum", "_count"} {
+			if cut, ok := strings.CutSuffix(postName, s); ok {
+				return cut
+			}
+		}
+	case model.MetricTypeGaugeHistogram:
+		for _, s := range []string{"_bucket", "_gsum", "_gcount"} {
+			if cut, ok := strings.CutSuffix(postName, s); ok {
+				return cut
+			}
+		}
+	case model.MetricTypeSummary:
+		for _, s := range []string{"_sum", "_count"} {
+			if cut, ok := strings.CutSuffix(postName, s); ok {
+				return cut
+			}
+		}
+	}
+	return postName
+}
+
+func setParsedType(mfName []byte, t model.MetricType, parsedMFName *[]byte, parsedMeta *metadata.Metadata, hasParsedMeta *bool) {
+	if !*hasParsedMeta || !bytes.Equal(*parsedMFName, mfName) {
+		*parsedMFName = append((*parsedMFName)[:0], mfName...)
+		*parsedMeta = metadata.Metadata{Type: model.MetricTypeUnknown}
+		*hasParsedMeta = true
+	}
+	parsedMeta.Type = t
+}
+
+func setParsedHelp(mfName, help []byte, parsedMFName, parsedHelp *[]byte, parsedMeta *metadata.Metadata, hasParsedMeta *bool) {
+	if !*hasParsedMeta || !bytes.Equal(*parsedMFName, mfName) {
+		*parsedMFName = append((*parsedMFName)[:0], mfName...)
+		*parsedMeta = metadata.Metadata{Type: model.MetricTypeUnknown}
+		*hasParsedMeta = true
+	}
+	*parsedHelp = append((*parsedHelp)[:0], help...)
+	parsedMeta.Help = yoloString(*parsedHelp)
+}
+
+func setParsedUnit(mfName, unit []byte, parsedMFName, parsedUnit *[]byte, parsedMeta *metadata.Metadata, hasParsedMeta *bool) {
+	if !*hasParsedMeta || !bytes.Equal(*parsedMFName, mfName) {
+		*parsedMFName = append((*parsedMFName)[:0], mfName...)
+		*parsedMeta = metadata.Metadata{Type: model.MetricTypeUnknown}
+		*hasParsedMeta = true
+	}
+	*parsedUnit = append((*parsedUnit)[:0], unit...)
+	parsedMeta.Unit = yoloString(*parsedUnit)
+}
+
+// hasTypeSuffixForFamily reports whether mName equals mfStr followed by a type-specific
+// series suffix (_total, _bucket, _sum, _count, _gsum, _gcount, or _info).
+func hasTypeSuffixForFamily(mName, mfStr string) bool {
+	if mfStr == "" || !strings.HasPrefix(mName, mfStr) {
+		return false
+	}
+	switch mName[len(mfStr):] {
+	case "_total", "_bucket", "_sum", "_count", "_gsum", "_gcount", "_info":
+		return true
+	default:
+		return false
+	}
+}
+
+func (sl *scrapeLoop) mutateSample(
+	lset labels.Labels,
+	origMeta unique.Handle[metadata.Metadata],
+	origMFName unique.Handle[string],
+) (labels.Labels, unique.Handle[metadata.Metadata], unique.Handle[string]) {
+	preName := lset.Get(model.MetricNameLabel)
+	origMD := metadataValue(origMeta)
+	origMFStr := stringValue(origMFName)
+	hasFamilyMeta := !metadata.IsZeroHandle(origMeta) && isSeriesPartOfFamilyStr(preName, origMFStr, origMD.Type)
+	var sampleMeta metadata.Metadata
+	if hasFamilyMeta {
+		sampleMeta = origMD
+	} else {
+		sampleMeta = metadata.Metadata{Type: model.MetricTypeUnknown}
+	}
+
+	if sl.sampleMutatorWithMetadata != nil {
+		// A series like foo_total does not match a pre-relabel family named foo when the family
+		// has unknown type (since _total suffix stripping only applies to counters). Run relabeling
+		// with origMD's help and unit first so rules can read, transform, or clear them if
+		// relabeling sets a type that makes the series belong to origMFStr; otherwise fall back to
+		// empty metadata so unrelated series do not inherit origMD.
+		if !hasFamilyMeta && !metadata.IsZeroHandle(origMeta) && origMD.Type == model.MetricTypeUnknown && hasTypeSuffixForFamily(preName, origMFStr) {
+			candLset, candMeta := sl.sampleMutatorWithMetadata(lset, origMD)
+			switch {
+			case !candLset.IsEmpty() && isSeriesPartOfFamilyStr(preName, origMFStr, candMeta.Type):
+				hasFamilyMeta = true
+				lset, sampleMeta = candLset, candMeta
+			case origMD.Help == "" && origMD.Unit == "":
+				lset, sampleMeta = candLset, candMeta
+			default:
+				lset, sampleMeta = sl.sampleMutatorWithMetadata(lset, metadata.Metadata{Type: model.MetricTypeUnknown})
+				if candLset.IsEmpty() && !lset.IsEmpty() && isSeriesPartOfFamilyStr(preName, origMFStr, sampleMeta.Type) {
+					lset, sampleMeta = candLset, candMeta
+				}
+			}
+		} else {
+			lset, sampleMeta = sl.sampleMutatorWithMetadata(lset, sampleMeta)
+		}
+	} else if sl.sampleMutator != nil {
+		lset = sl.sampleMutator(lset)
+	}
+	if lset.IsEmpty() || (!hasFamilyMeta && sampleMeta.IsEmpty()) {
+		return lset, unique.Handle[metadata.Metadata]{}, unique.Handle[string]{}
+	}
+
+	var preMFStr string
+	if hasFamilyMeta {
+		preMFStr = origMFStr
+	}
+	postMFName := metricFamilyName(preName, preMFStr, lset.Get(model.MetricNameLabel), sampleMeta.Type)
+	var sampleMetaHandle unique.Handle[metadata.Metadata]
+	if hasFamilyMeta && sampleMeta.Equals(origMD) {
+		sampleMetaHandle = origMeta
+	} else {
+		sampleMetaHandle = unique.Make(sampleMeta)
+	}
+	if postMFName == "" {
+		return lset, sampleMetaHandle, unique.Handle[string]{}
+	}
+	if postMFName == origMFStr {
+		return lset, sampleMetaHandle, origMFName
+	}
+	return lset, sampleMetaHandle, unique.Make(postMFName)
 }

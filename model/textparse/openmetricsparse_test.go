@@ -16,6 +16,7 @@ package textparse
 import (
 	"fmt"
 	"io"
+	"math"
 	"testing"
 
 	"github.com/prometheus/common/model"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 )
 
 func int64p(x int64) *int64 { return &x }
@@ -113,10 +115,19 @@ foobar_count 21
 foobar_created 1520430004
 foobar_sum 324789.6
 foobar{quantile="0.95"} 123.8
-foobar{quantile="0.99"} 150.1`
+foobar{quantile="0.99"} 150.1
+# HELP nansum Summary with NaN value
+# TYPE nansum summary
+nansum_count 0
+nansum_sum 0.0
+nansum{quantile="0.95"} nan
+nansum{quantile="0.99"} NaN`
 
 	input += "\n# HELP metric foo\x00bar"
 	input += "\nnull_byte_metric{a=\"abc\x00\"} 1"
+	input += "\n# TYPE esc_ex counter"
+	input += "\nesc_ex_total 3 # {trace_id=\"a\\nb\\\"c\\\\d\",\"trace\\\"_id\"=\"a\"} 1.5 1699999999.0"
+	input += "\nesc_ex_created 1699999900.0"
 	input += "\n# EOF\n"
 
 	for _, typeAndUnitEnabled := range []bool{false, true} {
@@ -632,12 +643,63 @@ foobar{quantile="0.99"} 150.1`
 					),
 					st: 1520430004000,
 				}, {
+					m:    "nansum",
+					help: "Summary with NaN value",
+				}, {
+					m:   "nansum",
+					typ: model.MetricTypeSummary,
+				}, {
+					m: "nansum_count",
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "nansum_count", "__type__", string(model.MetricTypeSummary)),
+						labels.FromStrings("__name__", "nansum_count"),
+					),
+				}, {
+					m: "nansum_sum",
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "nansum_sum", "__type__", string(model.MetricTypeSummary)),
+						labels.FromStrings("__name__", "nansum_sum"),
+					),
+				}, {
+					m: `nansum{quantile="0.95"}`,
+					v: math.Float64frombits(value.NormalNaN),
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "nansum", "__type__", string(model.MetricTypeSummary), "quantile", "0.95"),
+						labels.FromStrings("__name__", "nansum", "quantile", "0.95"),
+					),
+				}, {
+					m: `nansum{quantile="0.99"}`,
+					v: math.Float64frombits(value.NormalNaN),
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "nansum", "__type__", string(model.MetricTypeSummary), "quantile", "0.99"),
+						labels.FromStrings("__name__", "nansum", "quantile", "0.99"),
+					),
+				}, {
 					m:    "metric",
 					help: "foo\x00bar",
 				}, {
 					m:    "null_byte_metric{a=\"abc\x00\"}",
 					v:    1,
 					lset: todoDetectFamilySwitch(typeAndUnitEnabled, labels.FromStrings("__name__", "null_byte_metric", "a", "abc\x00"), model.MetricTypeSummary),
+				}, {
+					m:   "esc_ex",
+					typ: model.MetricTypeCounter,
+				}, {
+					m: "esc_ex_total",
+					v: 3,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "esc_ex_total", "__type__", string(model.MetricTypeCounter)),
+						labels.FromStrings("__name__", "esc_ex_total"),
+					),
+					es: []exemplar.Exemplar{
+						{Labels: labels.FromStrings("trace\"_id", "a", "trace_id", "a\nb\"c\\d"), Value: 1.5, HasTs: true, Ts: 1699999999000},
+					},
+					st: 1699999900000,
 				},
 			}
 			opts := []OpenMetricsOption{WithOMParserSTSeriesSkipped()}
@@ -666,6 +728,7 @@ func TestOpenMetricsParse_UTF8(t *testing.T) {
 {"Heizölrückstoßabdämpfung 10€ metric with \"interesting\" {character\nchoices}","strange©™\n'quoted' \"name\""="6"} 10.0
 quotedexemplar_count 1 # {"id.thing"="histogram-count-test"} 4
 quotedexemplar2_count 1 # {"id.thing"="histogram-count-test",other="hello"} 4
+escapedexemplar_count 1 # {"id\"thing"="a\nb\"c\\d"} 4
 `
 
 	input += "# EOF\n"
@@ -728,6 +791,13 @@ choices}`, "strange©™\n'quoted' \"name\"", "6"),
 			lset: labels.FromStrings("__name__", "quotedexemplar2_count"),
 			es: []exemplar.Exemplar{
 				{Labels: labels.FromStrings("id.thing", "histogram-count-test", "other", "hello"), Value: 4},
+			},
+		}, {
+			m:    `escapedexemplar_count`,
+			v:    1,
+			lset: labels.FromStrings("__name__", "escapedexemplar_count"),
+			es: []exemplar.Exemplar{
+				{Labels: labels.FromStrings("id\"thing", "a\nb\"c\\d"), Value: 4},
 			},
 		},
 	}

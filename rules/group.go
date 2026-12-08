@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unique"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
@@ -33,13 +34,20 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
+
+type trackedSeries struct {
+	labels   labels.Labels
+	metadata unique.Handle[metadata.Metadata]
+}
 
 // Group is a set of rules that have a logical relation.
 type Group struct {
@@ -49,8 +57,8 @@ type Group struct {
 	queryOffset           *time.Duration
 	limit                 int
 	rules                 []Rule
-	seriesInPreviousEval  []map[string]labels.Labels // One per Rule.
-	staleSeries           []labels.Labels
+	seriesInPreviousEval  []map[string]trackedSeries // One per Rule.
+	staleSeries           []trackedSeries
 	opts                  *ManagerOptions
 	mtx                   sync.Mutex
 	evaluationTime        time.Duration // Time it took to evaluate the group.
@@ -73,7 +81,7 @@ type Group struct {
 	// defaults to DefaultEvalIterationFunc.
 	evalIterationFunc GroupEvalIterationFunc
 
-	appOpts *storage.AppendOptions
+	appOpts storage.AOptions
 }
 
 // GroupEvalIterationFunc is used to implement and extend rule group
@@ -136,14 +144,14 @@ func NewGroup(o GroupOptions) *Group {
 		rules:                o.Rules,
 		shouldRestore:        o.ShouldRestore,
 		opts:                 opts,
-		seriesInPreviousEval: make([]map[string]labels.Labels, len(o.Rules)),
+		seriesInPreviousEval: make([]map[string]trackedSeries, len(o.Rules)),
 		done:                 make(chan struct{}),
 		managerDone:          o.done,
 		terminated:           make(chan struct{}),
 		logger:               opts.Logger.With("file", o.File, "group", o.Name),
 		metrics:              metrics,
 		evalIterationFunc:    evalIterationFunc,
-		appOpts:              &storage.AppendOptions{DiscardOutOfOrder: true},
+		appOpts:              storage.AOptions{RejectOutOfOrder: true},
 	}
 }
 
@@ -513,7 +521,12 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 
 		logger := g.logger.With("name", rule.Name(), "index", i)
 		ctx, sp := otel.Tracer("").Start(ctx, "rule")
-		sp.SetAttributes(attribute.String("name", rule.Name()))
+		sp.SetAttributes(
+			attribute.String("group", g.Name()),
+			attribute.String("name", rule.Name()),
+			attribute.Stringer("query_offset", ruleQueryOffset),
+			attribute.Int("index", i),
+		)
 		defer func(t time.Time) {
 			sp.End()
 
@@ -530,7 +543,29 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 
 		g.metrics.EvalTotal.WithLabelValues(GroupKey(g.File(), g.Name())).Inc()
 
-		vector, err := rule.Eval(ctx, ruleQueryOffset, ts, g.opts.QueryFunc, g.opts.ExternalURL, g.Limit())
+		var (
+			vector        promql.Vector
+			metas         []metadata.Metadata
+			ruleMeta      metadata.Metadata
+			hasPerSampleM bool
+			err           error
+		)
+		if rm, ok := rule.(ruleWithMetadata); ok && g.opts.AutoRecordingMetadata {
+			hasPerSampleM = true
+			vector, metas, err = rm.evalWithMetadata(
+				ctx,
+				ruleQueryOffset,
+				ts,
+				g.opts.QueryFunc,
+				g.opts.ExternalURL,
+				g.Limit(),
+				g.opts.AppendMetadata,
+				g.opts.EnableTypeAndUnitLabels,
+			)
+		} else {
+			vector, err = rule.Eval(ctx, ruleQueryOffset, ts, g.opts.QueryFunc, g.opts.ExternalURL, g.Limit())
+			ruleMeta = rule.Metadata()
+		}
 		if err != nil {
 			rule.SetHealth(HealthBad)
 			rule.SetLastError(err)
@@ -539,15 +574,27 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 
 			// Canceled queries are intentional termination of queries. This normally
 			// happens on shutdown and thus we skip logging of any errors here.
-			var eqc promql.ErrQueryCanceled
-			if !errors.As(err, &eqc) {
+			if _, ok := errors.AsType[promql.ErrQueryCanceled](err); !ok {
 				logger.Warn("Evaluating rule failed", "rule", rule, "err", err)
 			}
 			return
 		}
+		if !hasPerSampleM && g.opts.EnableTypeAndUnitLabels && len(vector) > 0 {
+			sm := schema.Metadata{Type: ruleMeta.Type, Unit: ruleMeta.Unit}
+			if !sm.IsTypeEmpty() || sm.Unit != "" {
+				lb := labels.NewBuilder(labels.EmptyLabels())
+				for idx := range vector {
+					lb.Reset(vector[idx].Metric)
+					sm.Name = vector[idx].Metric.Get(labels.MetricName)
+					sm.SetToLabels(lb)
+					vector[idx].Metric = lb.Labels()
+				}
+			}
+		}
 		rule.SetHealth(HealthGood)
 		rule.SetLastError(nil)
 		samplesTotal.Add(float64(len(vector)))
+		sp.SetAttributes(attribute.Int("num_series", len(vector)))
 
 		if ar, ok := rule.(*AlertingRule); ok {
 			ar.sendAlerts(ctx, ts, g.opts.ResendDelay, g.interval, g.opts.NotifyFunc)
@@ -558,10 +605,22 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 			numDuplicates = 0
 		)
 
-		app := g.opts.Appendable.Appender(ctx)
-		seriesReturned := make(map[string]labels.Labels, len(g.seriesInPreviousEval[i]))
+		// The appender can block on storage and for simple queries it can
+		// be the majority of trace duration. Trace it using dedicated span
+		// so it's clear from the trace where did all the duration go.
+		_, appenderSp := otel.Tracer("").Start(ctx, "newAppender")
+		app := g.opts.AppendableV2.AppenderV2(ctx)
+		appenderSp.End()
+		seriesReturned := make(map[string]trackedSeries, len(g.seriesInPreviousEval[i]))
 		defer func() {
-			if err := app.Commit(); err != nil {
+			_, commitSp := otel.Tracer("").Start(ctx, "ruleCommit")
+			err := app.Commit()
+			if err != nil {
+				commitSp.RecordError(err)
+				commitSp.SetStatus(codes.Error, err.Error())
+			}
+			commitSp.End()
+			if err != nil {
 				rule.SetHealth(HealthBad)
 				rule.SetLastError(err)
 				sp.SetStatus(codes.Error, err.Error())
@@ -573,13 +632,36 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 			g.seriesInPreviousEval[i] = seriesReturned
 		}()
 
-		for _, s := range vector {
-			if s.H != nil {
-				_, err = app.AppendHistogram(0, s.Metric, s.T, nil, s.H)
-			} else {
-				app.SetOptions(g.appOpts)
-				_, err = app.Append(0, s.Metric, s.T, s.F)
+		// Trace the time to write the evaluation result samples into the
+		// appender. This span ends before the commit span starts.
+		_, appendSp := otel.Tracer("").Start(ctx, "ruleAppendResults")
+		defer appendSp.End()
+
+		var (
+			ruleMetaHandle unique.Handle[metadata.Metadata]
+			lastMeta       metadata.Metadata
+			lastMetaHandle unique.Handle[metadata.Metadata]
+		)
+		if !hasPerSampleM && g.opts.AppendMetadata && !ruleMeta.IsEmpty() {
+			ruleMetaHandle = unique.Make(ruleMeta)
+		}
+
+		for idx, s := range vector {
+			appOpts := g.appOpts
+			metaHandle := ruleMetaHandle
+			if idx < len(metas) && !metas[idx].IsEmpty() {
+				appOpts.Metadata = metas[idx]
+				// Reuse the previous handle when consecutive samples share deduced metadata
+				// to avoid hitting the global unique map on every sample.
+				if metadata.IsZeroHandle(lastMetaHandle) || metas[idx] != lastMeta {
+					lastMeta = metas[idx]
+					lastMetaHandle = unique.Make(lastMeta)
+				}
+				metaHandle = lastMetaHandle
+			} else if !metadata.IsZeroHandle(metaHandle) {
+				appOpts.Metadata = metaHandle.Value()
 			}
+			_, err = app.Append(0, s.Metric, 0, s.T, s.F, nil, s.H, appOpts)
 
 			if err != nil {
 				rule.SetHealth(HealthBad)
@@ -604,7 +686,10 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 				}
 			} else {
 				buf := [1024]byte{}
-				seriesReturned[string(s.Metric.Bytes(buf[:]))] = s.Metric
+				seriesReturned[string(s.Metric.Bytes(buf[:]))] = trackedSeries{
+					labels:   s.Metric,
+					metadata: metaHandle,
+				}
 			}
 		}
 		if numOutOfOrder > 0 {
@@ -617,24 +702,29 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 			logger.Warn("Error on ingesting results from rule evaluation with different value but same timestamp", "num_dropped", numDuplicates)
 		}
 
-		for metric, lset := range g.seriesInPreviousEval[i] {
-			if _, ok := seriesReturned[metric]; !ok {
-				// Series no longer exposed, mark it stale.
-				_, err = app.Append(0, lset, timestamp.FromTime(ts.Add(-ruleQueryOffset)), math.Float64frombits(value.StaleNaN))
-				unwrappedErr := errors.Unwrap(err)
-				if unwrappedErr == nil {
-					unwrappedErr = err
-				}
-				switch {
-				case unwrappedErr == nil:
-				case errors.Is(unwrappedErr, storage.ErrOutOfOrderSample),
-					errors.Is(unwrappedErr, storage.ErrTooOldSample),
-					errors.Is(unwrappedErr, storage.ErrDuplicateSampleForTimestamp):
-					// Do not count these in logging, as this is expected if series
-					// is exposed from a different rule.
-				default:
-					logger.Warn("Adding stale sample failed", "sample", lset.String(), "err", err)
-				}
+		for metric, prev := range g.seriesInPreviousEval[i] {
+			if _, ok := seriesReturned[metric]; ok {
+				continue
+			}
+			// Series no longer exposed, mark it stale.
+			appOpts := g.appOpts
+			if !metadata.IsZeroHandle(prev.metadata) {
+				appOpts.Metadata = prev.metadata.Value()
+			}
+			_, err = app.Append(0, prev.labels, 0, timestamp.FromTime(ts.Add(-ruleQueryOffset)), math.Float64frombits(value.StaleNaN), nil, nil, appOpts)
+			unwrappedErr := errors.Unwrap(err)
+			if unwrappedErr == nil {
+				unwrappedErr = err
+			}
+			switch {
+			case unwrappedErr == nil:
+			case errors.Is(unwrappedErr, storage.ErrOutOfOrderSample),
+				errors.Is(unwrappedErr, storage.ErrTooOldSample),
+				errors.Is(unwrappedErr, storage.ErrDuplicateSampleForTimestamp):
+				// Do not count these in logging, as this is expected if series
+				// is exposed from a different rule.
+			default:
+				logger.Warn("Adding stale sample failed", "sample", prev.labels.String(), "err", err)
 			}
 		}
 	}
@@ -706,12 +796,15 @@ func (g *Group) cleanupStaleSeries(ctx context.Context, ts time.Time) {
 	if len(g.staleSeries) == 0 {
 		return
 	}
-	app := g.opts.Appendable.Appender(ctx)
-	app.SetOptions(g.appOpts)
+	app := g.opts.AppendableV2.AppenderV2(ctx)
 	queryOffset := g.QueryOffset()
 	for _, s := range g.staleSeries {
 		// Rule that produced series no longer configured, mark it stale.
-		_, err := app.Append(0, s, timestamp.FromTime(ts.Add(-queryOffset)), math.Float64frombits(value.StaleNaN))
+		appOpts := g.appOpts
+		if !metadata.IsZeroHandle(s.metadata) {
+			appOpts.Metadata = s.metadata.Value()
+		}
+		_, err := app.Append(0, s.labels, 0, timestamp.FromTime(ts.Add(-queryOffset)), math.Float64frombits(value.StaleNaN), nil, nil, appOpts)
 		unwrappedErr := errors.Unwrap(err)
 		if unwrappedErr == nil {
 			unwrappedErr = err
@@ -724,7 +817,7 @@ func (g *Group) cleanupStaleSeries(ctx context.Context, ts time.Time) {
 			// Do not count these in logging, as this is expected if series
 			// is exposed from a different rule.
 		default:
-			g.logger.Warn("Adding stale sample for previous configuration failed", "sample", s, "err", err)
+			g.logger.Warn("Adding stale sample for previous configuration failed", "sample", s.labels, "err", err)
 		}
 	}
 	if err := app.Commit(); err != nil {
@@ -765,13 +858,6 @@ func (g *Group) RestoreForState(ts time.Time) {
 		}
 
 		alertHoldDuration := alertRule.HoldDuration()
-		if alertHoldDuration < g.opts.ForGracePeriod {
-			// If alertHoldDuration is already less than grace period, we would not
-			// like to make it wait for `g.opts.ForGracePeriod` time before firing.
-			// Hence we skip restoration, which will make it wait for alertHoldDuration.
-			alertRule.SetRestored(true)
-			continue
-		}
 
 		sset, err := alertRule.QueryForStateSeries(g.opts.Context, q)
 		if err != nil {
@@ -787,10 +873,22 @@ func (g *Group) RestoreForState(ts time.Time) {
 			continue
 		}
 
-		// While not technically the same number of series we expect, it's as good of an approximation as any.
-		seriesByLabels := make(map[string]storage.Series, alertRule.ActiveAlertsCount())
+		// Multiple ALERTS_FOR_STATE series can map to the same alert labels within
+		// OutageTolerance across schema-label transitions (e.g. toggling type-and-unit-labels).
+		seriesByLabels := make(map[string][]storage.Series, alertRule.ActiveAlertsCount())
 		for sset.Next() {
-			seriesByLabels[sset.At().Labels().DropReserved(func(n string) bool { return n == labels.MetricName }).String()] = sset.At()
+			key := sset.At().Labels().DropReserved(schema.IsMetadataLabel).String()
+			seriesByLabels[key] = append(seriesByLabels[key], sset.At())
+		}
+		if err := sset.Err(); err != nil {
+			g.logger.Error(
+				"Failed to restore 'for' state",
+				labels.AlertName, alertRule.Name(),
+				"stage", "SeriesSet",
+				"err", err,
+			)
+			alertRule.SetRestored(true)
+			continue
 		}
 
 		// No results for this alert rule.
@@ -801,25 +899,39 @@ func (g *Group) RestoreForState(ts time.Time) {
 		}
 
 		alertRule.ForEachActiveAlert(func(a *Alert) {
-			var s storage.Series
-
-			s, ok := seriesByLabels[a.Labels.String()]
+			seriesList, ok := seriesByLabels[a.Labels.String()]
 			if !ok {
 				return
 			}
-			// Series found for the 'for' state.
-			var t int64
-			var v float64
-			it := s.Iterator(nil)
-			for it.Next() == chunkenc.ValFloat {
-				t, v = it.At()
+			// Pick the most recent sample across all matching ALERTS_FOR_STATE series.
+			var (
+				t     int64
+				v     float64
+				found bool
+				it    chunkenc.Iterator
+			)
+			for _, s := range seriesList {
+				it = s.Iterator(it)
+				var seriesT int64
+				var seriesV float64
+				var seriesFound bool
+				for it.Next() == chunkenc.ValFloat {
+					seriesT, seriesV = it.At()
+					seriesFound = true
+				}
+				if it.Err() != nil {
+					g.logger.Error("Failed to restore 'for' state",
+						labels.AlertName, alertRule.Name(), "stage", "Iterator", "err", it.Err())
+					return
+				}
+				// Prefer a non-stale sample on exact timestamp ties, which happen when an old
+				// series is marked stale on the same eval timestamp a replacement starts.
+				if seriesFound && (!found || seriesT > t || (seriesT == t && value.IsStaleNaN(v) && !value.IsStaleNaN(seriesV))) {
+					t, v = seriesT, seriesV
+					found = true
+				}
 			}
-			if it.Err() != nil {
-				g.logger.Error("Failed to restore 'for' state",
-					labels.AlertName, alertRule.Name(), "stage", "Iterator", "err", it.Err())
-				return
-			}
-			if value.IsStaleNaN(v) { // Alert was not active.
+			if !found || value.IsStaleNaN(v) { // Alert was not active.
 				return
 			}
 
@@ -830,10 +942,12 @@ func (g *Group) RestoreForState(ts time.Time) {
 
 			switch {
 			case timeRemainingPending <= 0:
-				// It means that alert was firing when prometheus went down.
-				// In the next Eval, the state of this alert will be set back to
-				// firing again if it's still firing in that Eval.
-				// Nothing to be done in this case.
+				// The alert was firing before the outage. Retain ActiveAt so the
+				// next Eval can transition it to firing with its evaluation timestamp.
+			case alertHoldDuration < g.opts.ForGracePeriod:
+				// Pending alerts with a hold duration shorter than the grace period
+				// should restart their hold duration rather than wait for the grace period.
+				return
 			case timeRemainingPending < g.opts.ForGracePeriod:
 				// (new) restoredActiveAt = (ts + m.opts.ForGracePeriod) - alertHoldDuration
 				//                            /* new firing time */      /* moving back by hold duration */
@@ -938,7 +1052,8 @@ func NewGroupMetrics(reg prometheus.Registerer) *Metrics {
 				Name:       "rule_evaluation_duration_seconds",
 				Help:       "The duration for a rule to execute.",
 				Objectives: map[float64]float64{0.5: 0.05, 0.9: 0.01, 0.99: 0.001},
-			}),
+			},
+		),
 		EvalDurationHistogram: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Namespace:                       namespace,
 			Name:                            "rule_evaluation_duration_histogram_seconds",

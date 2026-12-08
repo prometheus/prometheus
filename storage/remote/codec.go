@@ -67,6 +67,14 @@ func DecodeReadRequest(r *http.Request) (*prompb.ReadRequest, error) {
 		return nil, err
 	}
 
+	decodedLen, err := snappy.DecodedLen(compressed)
+	if err != nil {
+		return nil, err
+	}
+	if decodedLen > decodeReadLimit {
+		return nil, fmt.Errorf("snappy: decoded length %d exceeds limit %d", decodedLen, decodeReadLimit)
+	}
+
 	reqBuf, err := snappy.Decode(nil, compressed)
 	if err != nil {
 		return nil, err
@@ -226,15 +234,24 @@ func StreamChunkedReadResponses(
 	marshalPool *sync.Pool,
 ) (annotations.Annotations, error) {
 	var (
-		chks []prompb.Chunk
+		chks       []prompb.Chunk
+		seriesLbls []prompb.Label
+		iter       chunks.Iterator
+
+		// lbls is reused across series, so every frame referencing it
+		// must be marshalled before the next iteration.
 		lbls []prompb.Label
-		iter chunks.Iterator
 	)
 
 	for ss.Next() {
 		series := ss.At()
 		iter = series.Iterator(iter)
-		lbls = MergeLabels(prompb.FromLabels(series.Labels(), lbls), sortedExternalLabels)
+		if len(sortedExternalLabels) > 0 {
+			seriesLbls = prompb.FromLabels(series.Labels(), seriesLbls)
+			lbls = mergedLabelsInto(lbls, seriesLbls, sortedExternalLabels)
+		} else {
+			lbls = prompb.FromLabels(series.Labels(), lbls)
+		}
 
 		maxDataLength := maxBytesInFrame
 		for _, lbl := range lbls {
@@ -283,7 +300,7 @@ func StreamChunkedReadResponses(
 				return ss.Warnings(), fmt.Errorf("write to stream: %w", err)
 			}
 
-			// We immediately flush the Write() so it is safe to return to the pool.
+			// The Write() has consumed b, so it is safe to return to the pool.
 			marshalPool.Put(&b)
 			chks = chks[:0]
 			frameBytesLeft = maxDataLength
@@ -298,7 +315,13 @@ func StreamChunkedReadResponses(
 // MergeLabels merges two sets of sorted proto labels, preferring those in
 // primary to those in secondary when there is an overlap.
 func MergeLabels(primary, secondary []prompb.Label) []prompb.Label {
-	result := make([]prompb.Label, 0, len(primary)+len(secondary))
+	return mergedLabelsInto(make([]prompb.Label, 0, len(primary)+len(secondary)), primary, secondary)
+}
+
+// mergedLabelsInto is like MergeLabels but appends the result to dst[:0],
+// reusing its array. dst must not alias primary or secondary.
+func mergedLabelsInto(dst, primary, secondary []prompb.Label) []prompb.Label {
+	result := slices.Grow(dst[:0], len(primary)+len(secondary))
 	i, j := 0, 0
 	for i < len(primary) && j < len(secondary) {
 		switch {
@@ -564,7 +587,7 @@ func (c *concreteSeriesIterator) AtT() int64 {
 	return c.series.floats[c.floatsCur].Timestamp
 }
 
-// TODO(krajorama): implement AtST. Maybe. concreteSeriesIterator is used
+// TODO(krajorama,ywwg): implement AtST. Maybe. concreteSeriesIterator is used
 // for turning query results into an iterable, but query results do not have ST.
 func (*concreteSeriesIterator) AtST() int64 {
 	return 0
@@ -654,6 +677,9 @@ func (s *chunkedSeriesSet) Next() bool {
 	res := &prompb.ChunkedReadResponse{}
 
 	err := s.chunkedReader.NextProto(res)
+	if err == nil && len(res.ChunkedSeries) == 0 {
+		err = errors.New("remote read response contains no chunked series")
+	}
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			s.err = err
@@ -838,7 +864,7 @@ func (it *chunkedSeriesIterator) AtT() int64 {
 	return it.cur.AtT()
 }
 
-// TODO(krajorama): test AtST once we have a chunk format that provides ST.
+// TODO(krajorama,ywwg): test AtST once we have a chunk format that provides ST.
 func (it *chunkedSeriesIterator) AtST() int64 {
 	return it.cur.AtST()
 }

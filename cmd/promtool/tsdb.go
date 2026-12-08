@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/alecthomas/units"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"go.uber.org/atomic"
 
@@ -195,7 +196,7 @@ func (b *writeBenchmark) ingestScrapesShard(lbls []labels.Labels, scrapeCount in
 	total := uint64(0)
 
 	for range scrapeCount {
-		app := b.storage.Appender(context.TODO())
+		app := b.storage.AppenderV2(context.TODO())
 		ts += timeDelta
 
 		for _, s := range scrape {
@@ -206,7 +207,7 @@ func (b *writeBenchmark) ingestScrapesShard(lbls []labels.Labels, scrapeCount in
 				ref = *s.ref
 			}
 
-			ref, err := app.Append(ref, s.labels, ts, float64(s.value))
+			ref, err := app.Append(ref, s.labels, 0, ts, float64(s.value), nil, nil, storage.AOptions{})
 			if err != nil {
 				panic(err)
 			}
@@ -525,7 +526,7 @@ func analyzeBlock(ctx context.Context, path, blockID string, limit int, runExten
 		postingInfos = append(postingInfos, postingInfo{k, uint64(float64(m) / float64(meta.MaxTime-meta.MinTime))})
 	}
 
-	fmt.Printf("\nLabel pairs most involved in churning:\n")
+	fmt.Print("\nLabel pairs most involved in churning:\n")
 	printInfo(postingInfos)
 
 	postingInfos = postingInfos[:0]
@@ -533,7 +534,7 @@ func analyzeBlock(ctx context.Context, path, blockID string, limit int, runExten
 		postingInfos = append(postingInfos, postingInfo{k, uint64(float64(m) / float64(meta.MaxTime-meta.MinTime))})
 	}
 
-	fmt.Printf("\nLabel names most involved in churning:\n")
+	fmt.Print("\nLabel names most involved in churning:\n")
 	printInfo(postingInfos)
 
 	postingInfos = postingInfos[:0]
@@ -541,7 +542,7 @@ func analyzeBlock(ctx context.Context, path, blockID string, limit int, runExten
 		postingInfos = append(postingInfos, postingInfo{k, m})
 	}
 
-	fmt.Printf("\nMost common label pairs:\n")
+	fmt.Print("\nMost common label pairs:\n")
 	printInfo(postingInfos)
 
 	postingInfos = postingInfos[:0]
@@ -557,7 +558,7 @@ func analyzeBlock(ctx context.Context, path, blockID string, limit int, runExten
 		postingInfos = append(postingInfos, postingInfo{n, cumulativeLength})
 	}
 
-	fmt.Printf("\nLabel names with highest cumulative label value length:\n")
+	fmt.Print("\nLabel names with highest cumulative label value length:\n")
 	printInfo(postingInfos)
 
 	postingInfos = postingInfos[:0]
@@ -568,7 +569,7 @@ func analyzeBlock(ctx context.Context, path, blockID string, limit int, runExten
 		}
 		postingInfos = append(postingInfos, postingInfo{n, uint64(len(lv))})
 	}
-	fmt.Printf("\nHighest cardinality labels:\n")
+	fmt.Print("\nHighest cardinality labels:\n")
 	printInfo(postingInfos)
 
 	postingInfos = postingInfos[:0]
@@ -594,17 +595,17 @@ func analyzeBlock(ctx context.Context, path, blockID string, limit int, runExten
 		}
 		postingInfos = append(postingInfos, postingInfo{n, uint64(count)})
 	}
-	fmt.Printf("\nHighest cardinality metric names:\n")
+	fmt.Print("\nHighest cardinality metric names:\n")
 	printInfo(postingInfos)
 
 	if runExtended {
-		return analyzeCompaction(ctx, block, ir, selectors)
+		return analyzeCompaction(ctx, block, ir, selectors, limit)
 	}
 
 	return nil
 }
 
-func analyzeCompaction(ctx context.Context, block tsdb.BlockReader, indexr tsdb.IndexReader, matchers []*labels.Matcher) (err error) {
+func analyzeCompaction(ctx context.Context, block tsdb.BlockReader, indexr tsdb.IndexReader, matchers []*labels.Matcher, limit int) (err error) {
 	var postingsr index.Postings
 	if len(matchers) > 0 {
 		postingsr, err = tsdb.PostingsForMatchers(ctx, indexr, matchers...)
@@ -630,12 +631,16 @@ func analyzeCompaction(ctx context.Context, block tsdb.BlockReader, indexr tsdb.
 	histogramChunkSamplesCount := make([]int, 0)
 	histogramChunkSize := make([]int, 0)
 	histogramChunkBucketsCount := make([]int, 0)
+	varintBuffer := make([]byte, chunks.MaxChunkLengthFieldSize)
+	diskUsageInBytesPerMetric := map[string]uint64{}
+	diskUsageInBytesTotal := uint64(0)
 	var builder labels.ScratchBuilder
 	for postingsr.Next() {
 		var chks []chunks.Meta
 		if err := indexr.Series(postingsr.At(), &builder, &chks); err != nil {
 			return err
 		}
+		metricName := builder.Labels().Get(labels.MetricName)
 
 		for _, chk := range chks {
 			// Load the actual data of the chunk.
@@ -649,17 +654,18 @@ func analyzeCompaction(ctx context.Context, block tsdb.BlockReader, indexr tsdb.
 				return errors.New("ChunkOrIterable should not return an iterable when reading a block")
 			}
 			switch chk.Encoding() {
-			case chunkenc.EncXOR:
+			case chunkenc.EncXOR, chunkenc.EncXOR2:
 				floatChunkSamplesCount = append(floatChunkSamplesCount, chk.NumSamples())
 				floatChunkSize = append(floatChunkSize, len(chk.Bytes()))
-			case chunkenc.EncFloatHistogram:
+			case chunkenc.EncFloatHistogram, chunkenc.EncFloatHistogramST:
 				histogramChunkSamplesCount = append(histogramChunkSamplesCount, chk.NumSamples())
 				histogramChunkSize = append(histogramChunkSize, len(chk.Bytes()))
-				fhchk, ok := chk.(*chunkenc.FloatHistogramChunk)
-				if !ok {
-					return errors.New("chunk is not FloatHistogramChunk")
+				if _, ok := chk.(*chunkenc.FloatHistogramChunk); !ok {
+					if _, ok := chk.(*chunkenc.FloatHistogramSTChunk); !ok {
+						return errors.New("chunk is not FloatHistogramChunk or FloatHistogramSTChunk")
+					}
 				}
-				it := fhchk.Iterator(nil)
+				it := chk.Iterator(nil)
 				bucketCount := 0
 				for it.Next() == chunkenc.ValFloatHistogram {
 					_, f := it.AtFloatHistogram(nil)
@@ -667,14 +673,15 @@ func analyzeCompaction(ctx context.Context, block tsdb.BlockReader, indexr tsdb.
 					bucketCount += len(f.NegativeBuckets)
 				}
 				histogramChunkBucketsCount = append(histogramChunkBucketsCount, bucketCount)
-			case chunkenc.EncHistogram:
+			case chunkenc.EncHistogram, chunkenc.EncHistogramST:
 				histogramChunkSamplesCount = append(histogramChunkSamplesCount, chk.NumSamples())
 				histogramChunkSize = append(histogramChunkSize, len(chk.Bytes()))
-				hchk, ok := chk.(*chunkenc.HistogramChunk)
-				if !ok {
-					return errors.New("chunk is not HistogramChunk")
+				if _, ok := chk.(*chunkenc.HistogramChunk); !ok {
+					if _, ok := chk.(*chunkenc.HistogramSTChunk); !ok {
+						return errors.New("chunk is not HistogramChunk or HistogramSTChunk")
+					}
 				}
-				it := hchk.Iterator(nil)
+				it := chk.Iterator(nil)
 				bucketCount := 0
 				for it.Next() == chunkenc.ValHistogram {
 					_, f := it.AtHistogram(nil)
@@ -684,10 +691,13 @@ func analyzeCompaction(ctx context.Context, block tsdb.BlockReader, indexr tsdb.
 				histogramChunkBucketsCount = append(histogramChunkBucketsCount, bucketCount)
 			}
 			totalChunks++
+			encodedSizeInBytes := uint64(chunks.EncodedSizeInBytes(chk, varintBuffer))
+			diskUsageInBytesPerMetric[metricName] += encodedSizeInBytes
+			diskUsageInBytesTotal += encodedSizeInBytes
 		}
 	}
 
-	fmt.Printf("\nCompaction analysis:\n")
+	fmt.Print("\nCompaction analysis:\n")
 	fmt.Println()
 	displayHistogram("samples per float chunk", floatChunkSamplesCount, totalChunks)
 
@@ -698,6 +708,9 @@ func analyzeCompaction(ctx context.Context, block tsdb.BlockReader, indexr tsdb.
 	displayHistogram("bytes per histogram chunk", histogramChunkSize, totalChunks)
 
 	displayHistogram("buckets per histogram chunk", histogramChunkBucketsCount, totalChunks)
+
+	displayDiskUsageInBytesPerMetric(diskUsageInBytesPerMetric, diskUsageInBytesTotal, limit)
+
 	return nil
 }
 
@@ -753,38 +766,64 @@ func formatSeriesSet(ss storage.SeriesSet) error {
 		series := ss.At()
 		lbs := series.Labels()
 		it := series.Iterator(nil)
-		for it.Next() == chunkenc.ValFloat {
-			ts, val := it.At()
-			fmt.Printf("%s %g %d\n", lbs, val, ts)
-		}
-		for it.Next() == chunkenc.ValFloatHistogram {
-			ts, fh := it.AtFloatHistogram(nil)
-			fmt.Printf("%s %s %d\n", lbs, fh.String(), ts)
-		}
-		for it.Next() == chunkenc.ValHistogram {
-			ts, h := it.AtHistogram(nil)
-			fmt.Printf("%s %s %d\n", lbs, h.String(), ts)
+		for valType := it.Next(); valType != chunkenc.ValNone; valType = it.Next() {
+			switch valType {
+			case chunkenc.ValFloat:
+				ts, val := it.At()
+				fmt.Printf("%s %g %d\n", lbs, val, ts)
+			case chunkenc.ValFloatHistogram:
+				ts, fh := it.AtFloatHistogram(nil)
+				fmt.Printf("%s %s %d\n", lbs, fh.String(), ts)
+			case chunkenc.ValHistogram:
+				ts, h := it.AtHistogram(nil)
+				fmt.Printf("%s %s %d\n", lbs, h.String(), ts)
+			default:
+				return fmt.Errorf("unknown sample type %s", valType.String())
+			}
 		}
 		if it.Err() != nil {
-			return ss.Err()
+			return it.Err()
 		}
 	}
 	return nil
 }
 
-// CondensedString is labels.Labels.String() without spaces after the commas.
-func CondensedString(ls labels.Labels) string {
+// openMetricsEscaper escapes a label value or a quoted name as required by the
+// OpenMetrics text format, which only knows the \\, \" and \n escape sequences.
+var openMetricsEscaper = strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`)
+
+// CondensedString returns the series identified by metricName and ls in the
+// OpenMetrics text format, without spaces after the commas. Names that are not
+// valid legacy names are quoted, and a quoted metric name goes inside the braces.
+func CondensedString(metricName string, ls labels.Labels) string {
 	var b bytes.Buffer
 
-	b.WriteByte('{')
+	writeQuoted := func(s string) {
+		b.WriteByte('"')
+		b.WriteString(openMetricsEscaper.Replace(s))
+		b.WriteByte('"')
+	}
+
 	i := 0
+	if metricName != "" && !model.LegacyValidation.IsValidMetricName(metricName) {
+		b.WriteByte('{')
+		writeQuoted(metricName)
+		i++
+	} else {
+		b.WriteString(metricName)
+		b.WriteByte('{')
+	}
 	ls.Range(func(l labels.Label) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(l.Name)
+		if model.LegacyValidation.IsValidLabelName(l.Name) {
+			b.WriteString(l.Name)
+		} else {
+			writeQuoted(l.Name)
+		}
 		b.WriteByte('=')
-		b.WriteString(strconv.Quote(l.Value))
+		writeQuoted(l.Value)
 		i++
 	})
 	b.WriteByte('}')
@@ -824,10 +863,10 @@ func formatSeriesSetOpenMetrics(ss storage.SeriesSet) error {
 		it := series.Iterator(nil)
 		for it.Next() == chunkenc.ValFloat {
 			ts, val := it.At()
-			fmt.Printf("%s%s %g %.3f\n", metricName, CondensedString(lbs), val, float64(ts)/1000)
+			fmt.Printf("%s %g %.3f\n", CondensedString(metricName, lbs), val, float64(ts)/1000)
 		}
 		if it.Err() != nil {
-			return ss.Err()
+			return it.Err()
 		}
 	}
 	fmt.Println("# EOF")
@@ -842,7 +881,7 @@ func checkErr(err error) int {
 	return 0
 }
 
-func backfillOpenMetrics(path, outputDir string, humanReadable, quiet bool, maxBlockDuration time.Duration, customLabels map[string]string) int {
+func backfillOpenMetrics(path, outputDir string, humanReadable, quiet bool, blockDuration time.Duration, customLabels map[string]string) int {
 	var buf []byte
 	info, err := os.Stat(path)
 	if err != nil {
@@ -867,7 +906,7 @@ func backfillOpenMetrics(path, outputDir string, humanReadable, quiet bool, maxB
 		return checkErr(fmt.Errorf("create output dir: %w", err))
 	}
 
-	return checkErr(backfill(5000, buf, outputDir, humanReadable, quiet, maxBlockDuration, customLabels))
+	return checkErr(backfill(5000, buf, outputDir, humanReadable, quiet, blockDuration, customLabels))
 }
 
 func displayHistogram(dataType string, datas []int, total int) {
@@ -911,4 +950,50 @@ func generateBucket(minVal, maxVal int) (start, end, step int) {
 	end = maxVal - maxVal%step + step
 
 	return start, end, step
+}
+
+func displayDiskUsageInBytesPerMetric(usagePerMetric map[string]uint64, totalUsage uint64, limit int) {
+	type metricDiskUsage struct {
+		metricName string
+		diskUsage  uint64
+	}
+
+	numberOfMetrics := len(usagePerMetric)
+	sorted := make([]metricDiskUsage, 0, numberOfMetrics)
+	for k, v := range usagePerMetric {
+		sorted = append(sorted, metricDiskUsage{k, v})
+	}
+
+	// Sort descending by value, then by metric name ascending.
+	slices.SortFunc(sorted, func(a, b metricDiskUsage) int {
+		switch {
+		case a.diskUsage < b.diskUsage:
+			return 1
+		case a.diskUsage > b.diskUsage:
+			return -1
+		default:
+			return strings.Compare(a.metricName, b.metricName)
+		}
+	})
+
+	topMetricsToShow := min(max(0, limit), numberOfMetrics)
+	fmt.Printf("Top %d metric names by disk usage:\n", topMetricsToShow)
+
+	var sum uint64
+	for i := range sorted[:topMetricsToShow] {
+		sum += sorted[i].diskUsage
+		var percent float64
+		if totalUsage > 0 {
+			percent = float64(sorted[i].diskUsage) / float64(totalUsage) * 100
+		}
+		fmt.Printf("%12d bytes (%6.2f%%) %s\n", sorted[i].diskUsage, percent, sorted[i].metricName)
+	}
+
+	var topPercent float64
+	if totalUsage > 0 {
+		topPercent = float64(sum) / float64(totalUsage) * 100
+	}
+
+	fmt.Printf("  total (top %8d): %12d bytes (%.2f%%)\n", topMetricsToShow, sum, topPercent)
+	fmt.Printf("  total (all %8d): %12d bytes\n", numberOfMetrics, totalUsage)
 }

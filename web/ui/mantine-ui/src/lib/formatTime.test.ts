@@ -1,4 +1,30 @@
-import { humanizeDuration, formatPrometheusDuration } from "./formatTime";
+import {
+  humanizeDuration,
+  formatPrometheusDuration,
+  parsePrometheusDuration,
+} from "./formatTime";
+
+describe("parsePrometheusDuration", () => {
+  test("parses Prometheus duration strings", () => {
+    expect(parsePrometheusDuration("0")).toBe(0);
+    expect(parsePrometheusDuration("5m")).toBe(5 * 60 * 1000);
+    expect(parsePrometheusDuration("1h30m")).toBe(90 * 60 * 1000);
+    expect(parsePrometheusDuration("2d3h4m5s6ms")).toBe(
+      2 * 24 * 60 * 60 * 1000 +
+        3 * 60 * 60 * 1000 +
+        4 * 60 * 1000 +
+        5 * 1000 +
+        6
+    );
+  });
+
+  test("returns null for empty or invalid durations", () => {
+    expect(parsePrometheusDuration("")).toBeNull();
+    expect(parsePrometheusDuration("1.5h")).toBeNull();
+    expect(parsePrometheusDuration("5m1h")).toBeNull();
+    expect(parsePrometheusDuration("10q")).toBeNull();
+  });
+});
 
 describe("formatPrometheusDuration", () => {
   test('returns "0s" for 0 milliseconds', () => {
@@ -20,6 +46,14 @@ describe("formatPrometheusDuration", () => {
     expect(formatPrometheusDuration(60000)).toBe("1m");
     expect(formatPrometheusDuration(120000)).toBe("2m");
     expect(formatPrometheusDuration(3599999)).toBe("59m59s999ms");
+  });
+
+  test("carries over fractional milliseconds that round up to the next unit", () => {
+    expect(humanizeDuration(59999.6)).toBe("1m");
+    expect(humanizeDuration(119999.7)).toBe("2m");
+    expect(humanizeDuration(3599999.8)).toBe("1h");
+    expect(humanizeDuration(1999.9996)).toBe("2s");
+    expect(humanizeDuration(1500.4)).toBe("1.5s");
   });
 
   test("formats hours correctly", () => {

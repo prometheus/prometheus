@@ -443,7 +443,10 @@ foobar{quantile="0.99"} 150.1`
 		},
 	}
 
-	p, err := New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{ConvertClassicHistogramsToNHCB: true})
+	p, err := New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{
+		ConvertClassicHistogramsToNHCB: true,
+		OpenMetricsSkipSTSeries:        true,
+	})
 	require.NoError(t, err)
 	require.NotNil(t, p)
 	got := testParse(t, p)
@@ -514,6 +517,263 @@ something_bucket{a="b",le="+Inf"} 9 # {id="something-test"} 2e100 123.000
 	require.NotNil(t, p)
 	got := testParse(t, p)
 	requireEntries(t, exp, got)
+}
+
+// TestNHCBParserClassicHistogramTimestamps verifies that each converted NHCB
+// carries the timestamp of the first classic histogram series it was built
+// from, and no timestamp if that series had none, even when the parser has
+// already read the first series of the following label set when the converted
+// histogram is emitted. See https://github.com/prometheus/prometheus/issues/20711
+func TestNHCBParserClassicHistogramTimestamps(t *testing.T) {
+	histAB := &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           2,
+		Sum:             42.0,
+		PositiveSpans:   []histogram.Span{{Length: 2}},
+		PositiveBuckets: []int64{1, 0}, // 1, 1 (one sample in le=1.0, one in +Inf).
+		CustomValues:    []float64{1.0},
+	}
+	histCD := &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           3,
+		Sum:             7.0,
+		PositiveSpans:   []histogram.Span{{Length: 2}},
+		PositiveBuckets: []int64{2, -1}, // 2, 1 (two samples in le=1.0, one in +Inf).
+		CustomValues:    []float64{1.0},
+	}
+
+	tests := []struct {
+		name  string
+		input string
+		// Expected timestamps of the first (a="b") and second (c="d")
+		// converted NHCB in milliseconds; nil if the corresponding classic
+		// series had no timestamp.
+		tsAB, tsCD *int64
+	}{
+		{
+			name: "consecutive label sets with distinct explicit timestamps",
+			input: `# TYPE hist histogram
+hist_count{a="b"} 2 1000
+hist_sum{a="b"} 42.0 1000
+hist_bucket{a="b",le="1.0"} 1 1000
+hist_count{c="d"} 3 2000
+hist_sum{c="d"} 7.0 2000
+hist_bucket{c="d",le="1.0"} 2 2000
+# EOF
+`,
+			tsAB: int64p(1000),
+			tsCD: int64p(2000),
+		},
+		{
+			name: "first label set has a timestamp, second does not",
+			input: `# TYPE hist histogram
+hist_count{a="b"} 2 1000
+hist_sum{a="b"} 42.0 1000
+hist_bucket{a="b",le="1.0"} 1 1000
+hist_count{c="d"} 3
+hist_sum{c="d"} 7.0
+hist_bucket{c="d",le="1.0"} 2
+# EOF
+`,
+			tsAB: int64p(1000),
+		},
+		{
+			name: "first label set has no timestamp, second does",
+			input: `# TYPE hist histogram
+hist_count{a="b"} 2
+hist_sum{a="b"} 42.0
+hist_bucket{a="b",le="1.0"} 1
+hist_count{c="d"} 3 2000
+hist_sum{c="d"} 7.0 2000
+hist_bucket{c="d",le="1.0"} 2 2000
+# EOF
+`,
+			tsCD: int64p(2000),
+		},
+	}
+
+	// The OpenMetrics parser interprets series timestamps as seconds, the
+	// Prometheus text parser as milliseconds.
+	for _, ct := range []struct {
+		name        string
+		contentType string
+		tsScale     int64
+		// The Prometheus text parser returns the "# EOF" line as a comment.
+		expEOFComment bool
+	}{
+		{name: "OpenMetrics", contentType: "application/openmetrics-text", tsScale: 1000},
+		{name: "PrometheusText", contentType: "text/plain", tsScale: 1, expEOFComment: true},
+	} {
+		t.Run(ct.name, func(t *testing.T) {
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					// The converted NHCB carries the timestamp of the first
+					// classic series (nil if it had none). The classic series
+					// passed through with keepClassic carry their own
+					// original timestamps, which are the same values.
+					nhcbAB := parsedEntry{
+						m:    `hist{a="b"}`,
+						lset: labels.FromStrings("__name__", "hist", "a", "b"),
+						shs:  histAB,
+					}
+					if tc.tsAB != nil {
+						nhcbAB.t = int64p(*tc.tsAB * ct.tsScale)
+					}
+					nhcbCD := parsedEntry{
+						m:    `hist{c="d"}`,
+						lset: labels.FromStrings("__name__", "hist", "c", "d"),
+						shs:  histCD,
+					}
+					if tc.tsCD != nil {
+						nhcbCD.t = int64p(*tc.tsCD * ct.tsScale)
+					}
+
+					// keepClassic mirrors the always_scrape_classic_histograms
+					// option (KeepClassicOnClassicAndNativeHistograms): the
+					// classic series are also passed through, interleaved
+					// with the converted NHCBs.
+					for _, keepClassic := range []bool{false, true} {
+						t.Run("keepClassic="+strconv.FormatBool(keepClassic), func(t *testing.T) {
+							exp := []parsedEntry{
+								{m: "hist", typ: model.MetricTypeHistogram},
+							}
+							if keepClassic {
+								exp = append(exp,
+									parsedEntry{
+										m:    `hist_count{a="b"}`,
+										lset: labels.FromStrings("__name__", "hist_count", "a", "b"),
+										v:    2,
+										t:    nhcbAB.t,
+									}, parsedEntry{
+										m:    `hist_sum{a="b"}`,
+										lset: labels.FromStrings("__name__", "hist_sum", "a", "b"),
+										v:    42.0,
+										t:    nhcbAB.t,
+									}, parsedEntry{
+										m:    `hist_bucket{a="b",le="1.0"}`,
+										lset: labels.FromStrings("__name__", "hist_bucket", "a", "b", "le", "1.0"),
+										v:    1,
+										t:    nhcbAB.t,
+									},
+								)
+							}
+							exp = append(exp, nhcbAB)
+							if keepClassic {
+								exp = append(exp,
+									parsedEntry{
+										m:    `hist_count{c="d"}`,
+										lset: labels.FromStrings("__name__", "hist_count", "c", "d"),
+										v:    3,
+										t:    nhcbCD.t,
+									}, parsedEntry{
+										m:    `hist_sum{c="d"}`,
+										lset: labels.FromStrings("__name__", "hist_sum", "c", "d"),
+										v:    7.0,
+										t:    nhcbCD.t,
+									}, parsedEntry{
+										m:    `hist_bucket{c="d",le="1.0"}`,
+										lset: labels.FromStrings("__name__", "hist_bucket", "c", "d", "le", "1.0"),
+										v:    2,
+										t:    nhcbCD.t,
+									},
+								)
+							}
+							exp = append(exp, nhcbCD)
+							if ct.expEOFComment {
+								exp = append(exp, parsedEntry{comment: "# EOF"})
+							}
+
+							p, err := New([]byte(tc.input), ct.contentType, labels.NewSymbolTable(), ParserOptions{
+								ConvertClassicHistogramsToNHCB:          true,
+								KeepClassicOnClassicAndNativeHistograms: keepClassic,
+							})
+							require.NoError(t, err)
+							got := testParse(t, p)
+							requireEntries(t, exp, got)
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestNHCBParser_DoesNotConvertSumOnlyHistogram(t *testing.T) {
+	tests := []struct {
+		name        string
+		input       string
+		keepClassic bool
+		expected    []parsedEntry
+	}{
+		{
+			name: "drop classic histogram",
+			input: `# TYPE sum_only histogram
+sum_only_sum 123.5
+`,
+			expected: []parsedEntry{
+				{
+					m:   "sum_only",
+					typ: model.MetricTypeHistogram,
+				},
+			},
+		},
+		{
+			name: "keep classic histogram",
+			input: `# TYPE sum_only histogram
+sum_only_sum 123.5
+`,
+			keepClassic: true,
+			expected: []parsedEntry{
+				{
+					m:   "sum_only",
+					typ: model.MetricTypeHistogram,
+				},
+				{
+					m:    "sum_only_sum",
+					v:    123.5,
+					lset: labels.FromStrings("__name__", "sum_only_sum"),
+				},
+			},
+		},
+		{
+			name: "convert histogram with count and sum",
+			input: `# TYPE bucketless histogram
+bucketless_sum 123.5
+bucketless_count 42
+`,
+			expected: []parsedEntry{
+				{
+					m:   "bucketless",
+					typ: model.MetricTypeHistogram,
+				},
+				{
+					m: "bucketless",
+					shs: &histogram.Histogram{
+						Schema:          histogram.CustomBucketsSchema,
+						Count:           42,
+						Sum:             123.5,
+						PositiveSpans:   []histogram.Span{{Length: 1}},
+						PositiveBuckets: []int64{42},
+					},
+					lset: labels.FromStrings("__name__", "bucketless"),
+				},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p, err := New([]byte(test.input), "text/plain", labels.NewSymbolTable(), ParserOptions{
+				ConvertClassicHistogramsToNHCB:          true,
+				KeepClassicOnClassicAndNativeHistograms: test.keepClassic,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, p)
+
+			got := testParse(t, p)
+			requireEntries(t, test.expected, got)
+		})
+	}
 }
 
 // Verify the requirement tables from
@@ -603,7 +863,11 @@ func TestNHCBParser_NoNHCBWhenExponential(t *testing.T) {
 		func() (string, parserFactory, []int, parserOptions) {
 			factory := func(keepClassic, nhcb bool) (Parser, error) {
 				input := createTestOpenMetricsHistogram()
-				return New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{KeepClassicOnClassicAndNativeHistograms: keepClassic, ConvertClassicHistogramsToNHCB: nhcb})
+				return New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{
+					KeepClassicOnClassicAndNativeHistograms: keepClassic,
+					ConvertClassicHistogramsToNHCB:          nhcb,
+					OpenMetricsSkipSTSeries:                 true,
+				})
 			}
 			return "OpenMetrics", factory, []int{1}, parserOptions{hasStartTimestamp: true}
 		},
@@ -956,7 +1220,10 @@ something_bucket{a="b",le="+Inf"} 9
 		},
 	}
 
-	p, err := New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{ConvertClassicHistogramsToNHCB: true})
+	p, err := New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{
+		ConvertClassicHistogramsToNHCB: true,
+		OpenMetricsSkipSTSeries:        true,
+	})
 	require.NoError(t, err)
 	require.NotNil(t, p)
 	got := testParse(t, p)
@@ -1087,7 +1354,10 @@ metric: <
 		},
 	}
 
-	p, err := New(buf.Bytes(), "application/vnd.google.protobuf", labels.NewSymbolTable(), ParserOptions{ConvertClassicHistogramsToNHCB: true})
+	p, err := New(buf.Bytes(), "application/vnd.google.protobuf", labels.NewSymbolTable(), ParserOptions{
+		ConvertClassicHistogramsToNHCB: true,
+		OpenMetricsSkipSTSeries:        true,
+	})
 	require.NoError(t, err)
 	require.NotNil(t, p)
 	got := testParse(t, p)
@@ -1174,6 +1444,198 @@ metric: <
 			_, _, h, _ := p.Histogram()
 			require.NotNil(t, h)
 			require.Equal(t, "test_histogram_seconds", string(lastMFName))
+		})
+	}
+}
+
+// TestNHCBUngroupedHistogramSeries documents a known limitation: NHCBParser is streaming and
+// expects all classic histogram series (_bucket, _count, _sum) of one label set to be contiguous,
+// so ungrouped (e.g. alphabetically sorted) input yields incomplete NHCB histograms.
+// See <https://github.com/prometheus/prometheus/pull/19050> for details.
+func TestNHCBUngroupedHistogramSeries(t *testing.T) {
+	input := `# TYPE test_histogram histogram
+test_histogram_bucket{a="1",le="1"} 1
+test_histogram_bucket{a="1",le="+Inf"} 1
+test_histogram_bucket{a="2",le="1"} 1
+test_histogram_bucket{a="2",le="+Inf"} 2
+test_histogram_count{a="1"} 1
+test_histogram_count{a="2"} 2
+test_histogram_sum{a="1"} 1.5
+test_histogram_sum{a="2"} 2.5
+`
+	p, err := New([]byte(input), "text/plain", labels.NewSymbolTable(), ParserOptions{ConvertClassicHistogramsToNHCB: true})
+	require.NoError(t, err)
+	require.NotNil(t, p)
+
+	got := testParse(t, p)
+	// Ideally, this input represents 2 complete histograms:
+	// - test_histogram{a="1"} with Count: 1, Sum: 1.5, CustomValues: [1], PositiveBuckets: [1]
+	// - test_histogram{a="2"} with Count: 2, Sum: 2.5, CustomValues: [1], PositiveBuckets: [1, 0]
+	// Instead, NHCBParser emits 4 incomplete duplicate-labelset histograms and drops the sums:
+	exp := []parsedEntry{
+		{
+			m:   "test_histogram",
+			typ: model.MetricTypeHistogram,
+		},
+		// Discrepancy 1: Emitted prematurely from _bucket lines only; Count is inferred from +Inf,
+		// but Sum is 0 (expected 1.5 and 2.5 respectively).
+		{
+			m: `test_histogram{a="1"}`,
+			shs: &histogram.Histogram{
+				Schema:          histogram.CustomBucketsSchema,
+				Count:           1,
+				Sum:             0,
+				PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+				PositiveBuckets: []int64{1},
+				CustomValues:    []float64{1},
+			},
+			lset: labels.FromStrings("__name__", "test_histogram", "a", "1"),
+		},
+		{
+			m: `test_histogram{a="2"}`,
+			shs: &histogram.Histogram{
+				Schema:          histogram.CustomBucketsSchema,
+				Count:           2,
+				Sum:             0,
+				PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+				PositiveBuckets: []int64{1, 0},
+				CustomValues:    []float64{1},
+			},
+			lset: labels.FromStrings("__name__", "test_histogram", "a", "2"),
+		},
+		// Discrepancy 2: Duplicate series emitted from _count lines only; CustomValues is empty
+		// (all observations placed in +Inf) and Sum is 0.
+		{
+			m: `test_histogram{a="1"}`,
+			shs: &histogram.Histogram{
+				Schema:          histogram.CustomBucketsSchema,
+				Count:           1,
+				Sum:             0,
+				PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+				PositiveBuckets: []int64{1},
+				CustomValues:    []float64{},
+			},
+			lset: labels.FromStrings("__name__", "test_histogram", "a", "1"),
+		},
+		{
+			m: `test_histogram{a="2"}`,
+			shs: &histogram.Histogram{
+				Schema:          histogram.CustomBucketsSchema,
+				Count:           2,
+				Sum:             0,
+				PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+				PositiveBuckets: []int64{2},
+				CustomValues:    []float64{},
+			},
+			lset: labels.FromStrings("__name__", "test_histogram", "a", "2"),
+		},
+		// Discrepancy 3: The trailing _sum lines (1.5 and 2.5) are flushing as sum-only histograms
+		// without count or buckets, which TempHistogram.Convert rejects and drops completely.
+	}
+	requireEntries(t, exp, got)
+}
+
+func TestNHCBParserBytesAndLabelsFormatting(t *testing.T) {
+	oneInfHist := &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           1,
+		Sum:             0,
+		PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+		PositiveBuckets: []int64{1},
+	}
+
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		eof         string
+	}{
+		{
+			name:        "prometheus text",
+			contentType: "text/plain; version=1.0.0; escaping=allow-utf-8",
+		},
+		{
+			name:        "openmetrics text",
+			contentType: "application/openmetrics-text; version=1.0.0; escaping=allow-utf-8",
+			eof:         "# EOF\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `# TYPE escaped histogram
+escaped_bucket{a="x\"y\\z\nw",b="plain",le="+Inf"} 1
+# TYPE labelless histogram
+labelless_bucket{le="+Inf"} 1
+# TYPE "utf8.hist" histogram
+{"utf8.hist_bucket","utf8.label"="val",a="1",le="+Inf"} 1
+# TYPE emptyval histogram
+emptyval_bucket{empty="",a="b",le="+Inf"} 1
+# TYPE onlyempty histogram
+onlyempty_bucket{empty="",le="+Inf"} 1
+# TYPE "" histogram
+{"_bucket",a="b",le="+Inf"} 1
+` + tc.eof
+
+			p, err := New([]byte(input), tc.contentType, labels.NewSymbolTable(), ParserOptions{ConvertClassicHistogramsToNHCB: true})
+			require.NoError(t, err)
+			require.NotNil(t, p)
+
+			got := testParse(t, p)
+			exp := []parsedEntry{
+				{
+					m:   "escaped",
+					typ: model.MetricTypeHistogram,
+				},
+				{
+					m:    `escaped{a="x\"y\\z\nw",b="plain"}`,
+					shs:  oneInfHist,
+					lset: labels.FromStrings("__name__", "escaped", "a", "x\"y\\z\nw", "b", "plain"),
+				},
+				{
+					m:   "labelless",
+					typ: model.MetricTypeHistogram,
+				},
+				{
+					m:    "labelless",
+					shs:  oneInfHist,
+					lset: labels.FromStrings("__name__", "labelless"),
+				},
+				{
+					m:   "utf8.hist",
+					typ: model.MetricTypeHistogram,
+				},
+				{
+					m:    `utf8.hist{a="1","utf8.label"="val"}`,
+					shs:  oneInfHist,
+					lset: labels.FromStrings("__name__", "utf8.hist", "a", "1", "utf8.label", "val"),
+				},
+				{
+					m:   "emptyval",
+					typ: model.MetricTypeHistogram,
+				},
+				{
+					m:    `emptyval{a="b"}`,
+					shs:  oneInfHist,
+					lset: labels.FromStrings("__name__", "emptyval", "a", "b"),
+				},
+				{
+					m:   "onlyempty",
+					typ: model.MetricTypeHistogram,
+				},
+				{
+					m:    "onlyempty",
+					shs:  oneInfHist,
+					lset: labels.FromStrings("__name__", "onlyempty"),
+				},
+				{
+					m:   "",
+					typ: model.MetricTypeHistogram,
+				},
+				{
+					m:    `{a="b"}`,
+					shs:  oneInfHist,
+					lset: labels.FromStrings("a", "b"),
+				},
+			}
+			requireEntries(t, exp, got)
 		})
 	}
 }
