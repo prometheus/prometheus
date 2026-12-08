@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -694,8 +695,33 @@ func BenchmarkInfoFunctionPromotedDataLabels(b *testing.B) {
 }
 
 type infoBenchmarkCase struct {
-	name  string
-	query string
+	name       string
+	query      string
+	wantSeries int
+}
+
+// BenchmarkInfoFunctionAllTargets compares info() against an equivalent group_left join across all targets in a
+// multi-node dataset with OTel-style target_info series and mid-range target replacement.
+func BenchmarkInfoFunctionAllTargets(b *testing.B) {
+	benchmarkInfoFunctionQueries(b, generateInfoAllTargetsSeries, []infoBenchmarkCase{
+		{
+			// Attaches only k8s_node_name, matching the group_left case apples-to-apples.
+			name:       "filtered info",
+			query:      `info(rate(http_server_request_duration_seconds_count[2m]), {k8s_node_name=~".+"})`,
+			wantSeries: 11000,
+		},
+		{
+			// Attaches every data label on target_info without filtering to a single label.
+			name:       "unfiltered info",
+			query:      `info(rate(http_server_request_duration_seconds_count[2m]))`,
+			wantSeries: 11000,
+		},
+		{
+			name:       "group_left",
+			query:      `rate(http_server_request_duration_seconds_count[2m]) * on (job, instance) group_left (k8s_node_name) target_info{k8s_node_name=~".+"}`,
+			wantSeries: 11000,
+		},
+	})
 }
 
 // benchmarkInfoFunctionQueries runs each case's query as a range query over the 2h of series generate appends, both
@@ -737,14 +763,20 @@ func benchmarkInfoFunctionQueries(b *testing.B, generate func(tb testing.TB, sto
 			for _, tc := range cases {
 				b.Run(tc.name, func(b *testing.B) {
 					headSortedSelect.Store(false)
-					runQuery := func() {
+					runQuery := func() *promql.Result {
 						qry, err := engine.NewRangeQuery(b.Context(), testStorage, nil, tc.query, timestamp.Time(start), timestamp.Time(end), step)
 						require.NoError(b, err)
 						result := qry.Exec(b.Context())
 						require.NoError(b, result.Err)
 						qry.Close()
+						return result
 					}
-					runQuery()
+					warmup := runQuery()
+					if tc.wantSeries > 0 {
+						mat, err := warmup.Matrix()
+						require.NoError(b, err)
+						require.Len(b, mat, tc.wantSeries)
+					}
 					require.Equal(b, merged, headSortedSelect.Load(), "whether the head was asked for sorted series")
 
 					b.ReportAllocs()
@@ -824,6 +856,105 @@ func generatePromotedDataLabelSeries(tb testing.TB, stor *teststorage.TestStorag
 	for ts := start; ts <= end; ts += interval {
 		app := stor.AppenderV2(tb.Context())
 		for _, t := range targets {
+			for j, lset := range t.series {
+				v := float64(ts / interval)
+				if j == 0 {
+					v = 1
+				}
+				ref, err := app.Append(t.refs[j], lset, 0, ts, v, nil, nil, storage.AOptions{})
+				require.NoError(tb, err)
+				t.refs[j] = ref
+			}
+		}
+		require.NoError(tb, app.Commit())
+	}
+	stor.ForceHeadMMap()
+}
+
+// generateInfoAllTargetsSeries appends 1000 targets across 10 nodes, each with an OTel-style target_info series and 10
+// counter series, scraped every 30s over [start, end]. The first 100 targets are replaced halfway through by 100 new
+// targets with distinct instance labels so group_left joins succeed without duplicate target_info conflicts. Series
+// are created in shuffled order so merged-querier head sorting reflects realistic creation order.
+func generateInfoAllTargetsSeries(tb testing.TB, stor *teststorage.TestStorage, start, end int64) {
+	tb.Helper()
+
+	const (
+		numNodes    = 10
+		numTargets  = 1000
+		numReplaced = 100
+		interval    = 30 * 1000
+	)
+	routes := []string{"/", "/api", "/health", "/login", "/metrics"}
+	statusCodes := []string{"200", "500"}
+
+	type target struct {
+		index  int
+		series []labels.Labels
+		refs   []storage.SeriesRef
+	}
+	newTarget := func(i int) *target {
+		node := "node-" + strconv.Itoa(i%numNodes)
+		instance := "pod-" + strconv.Itoa(i) + ":8080"
+		job := "namespace-" + strconv.Itoa(i%20) + "/service-" + strconv.Itoa(i%100)
+		t := &target{index: i, series: []labels.Labels{labels.FromStrings(
+			"__name__", "target_info",
+			"cloud_account_id", "123456789012",
+			"cloud_availability_zone", "zone-"+strconv.Itoa(i%numNodes%3),
+			"cloud_platform", "kubernetes",
+			"cloud_provider", "cloud",
+			"cloud_region", "region-1",
+			"container_id", fmt.Sprintf("%064x", i),
+			"deployment_environment", "prod",
+			"host_arch", "amd64",
+			"host_name", node,
+			"instance", instance,
+			"job", job,
+			"k8s_cluster_name", "cluster-1",
+			"k8s_namespace_name", "namespace-"+strconv.Itoa(i%20),
+			"k8s_node_name", node,
+			"k8s_pod_name", "pod-"+strconv.Itoa(i),
+			"os_type", "linux",
+			"service_name", "service-"+strconv.Itoa(i%100),
+			"service_version", "1.0.0",
+			"telemetry_sdk_language", "go",
+		)}}
+		for _, route := range routes {
+			for _, code := range statusCodes {
+				t.series = append(t.series, labels.FromStrings(
+					"__name__", "http_server_request_duration_seconds_count",
+					"instance", instance,
+					"job", job,
+					"http_route", route,
+					"http_status_code", code,
+				))
+			}
+		}
+		t.refs = make([]storage.SeriesRef, len(t.series))
+		return t
+	}
+
+	rng := rand.New(rand.NewSource(1))
+	shuffled := func(from, to int) []*target {
+		targets := make([]*target, 0, to-from)
+		for i := from; i < to; i++ {
+			targets = append(targets, newTarget(i))
+		}
+		rng.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
+		return targets
+	}
+	original := shuffled(0, numTargets)
+	// After mid, the first numReplaced targets stop and their replacements start.
+	afterMid := append(slices.DeleteFunc(slices.Clone(original), func(t *target) bool { return t.index < numReplaced }),
+		shuffled(numTargets, numTargets+numReplaced)...)
+
+	mid := start + (end-start)/2
+	for ts := start; ts <= end; ts += interval {
+		app := stor.AppenderV2(tb.Context())
+		live := original
+		if ts >= mid {
+			live = afterMid
+		}
+		for _, t := range live {
 			for j, lset := range t.series {
 				v := float64(ts / interval)
 				if j == 0 {
