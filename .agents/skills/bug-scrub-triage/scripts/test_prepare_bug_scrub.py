@@ -795,6 +795,63 @@ Maintainers for specific parts of the codebase:
         self.assertEqual(res_unmatched["recommended_action"], "NEEDS_ISSUE_TRIAGE")
         self.assertIsNone(res_unmatched["draft_comment"])
 
+    def test_fetch_recently_active_users_spans_full_window_and_latest_reviews(self):
+        # Simulate 6 pages so pagination must go past the old 4-page cap until crossing cutoff.
+        def page(cursor, has_next, updated_at, merged_at, author, reviewer, review_ts):
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+                            "nodes": [
+                                {
+                                    "updatedAt": updated_at,
+                                    "mergedAt": merged_at,
+                                    "author": {"login": author},
+                                    "reviews": {
+                                        "nodes": [{"author": {"login": reviewer}, "submittedAt": review_ts}]
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                }
+            }
+
+        responses = [
+            page("c1", True, "2026-11-10T00:00:00Z", "2026-11-10T00:00:00Z", "u1", "r1", "2026-11-10T00:00:00Z"),
+            page("c2", True, "2026-10-25T00:00:00Z", "2026-10-25T00:00:00Z", "u2", "r2", "2026-10-25T00:00:00Z"),
+            page("c3", True, "2026-10-10T00:00:00Z", "2026-10-10T00:00:00Z", "u3", "r3", "2026-10-10T00:00:00Z"),
+            page("c4", True, "2026-09-25T00:00:00Z", "2026-09-25T00:00:00Z", "u4", "r4", "2026-09-25T00:00:00Z"),
+            page("c5", True, "2026-09-01T00:00:00Z", "2026-09-01T00:00:00Z", "u5", "r5", "2026-09-01T00:00:00Z"),
+            # Page 6 crosses the 90d cutoff (2026-08-17); loop must stop before page 7.
+            page("c6", True, "2026-08-10T00:00:00Z", "2026-08-10T00:00:00Z", "old_u", "old_r", "2026-08-10T00:00:00Z"),
+            page("c7", False, "2026-07-01T00:00:00Z", "2026-07-01T00:00:00Z", "never", "never", "2026-07-01T00:00:00Z"),
+        ]
+        seen_queries = []
+        seen_cursors = []
+
+        def fake_run_graphql(query, variables):
+            seen_queries.append(query)
+            seen_cursors.append(variables["after"])
+            return responses[len(seen_cursors) - 1]
+
+        with mock.patch.object(pbs, "run_graphql", side_effect=fake_run_graphql):
+            active = pbs.fetch_recently_active_users("prometheus", "prometheus", self.now, days=90)
+
+        self.assertEqual(len(seen_cursors), 6)
+        self.assertEqual(seen_cursors, [None, "c1", "c2", "c3", "c4", "c5"])
+        self.assertIn("reviews(last: 10)", seen_queries[0])
+        self.assertNotIn("reviews(first: 10)", seen_queries[0])
+        self.assertEqual(active, {"u1", "r1", "u2", "r2", "u3", "r3", "u4", "r4", "u5", "r5"})
+
+        # Explicit max_pages still bounds pagination when requested.
+        seen_cursors.clear()
+        with mock.patch.object(pbs, "run_graphql", side_effect=fake_run_graphql):
+            bounded = pbs.fetch_recently_active_users("prometheus", "prometheus", self.now, days=90, max_pages=2)
+        self.assertEqual(len(seen_cursors), 2)
+        self.assertEqual(bounded, {"u1", "r1", "u2", "r2"})
+
 
 if __name__ == "__main__":
     unittest.main()

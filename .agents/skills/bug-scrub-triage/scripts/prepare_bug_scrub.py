@@ -377,7 +377,7 @@ def match_path(file_path, pattern):
     return fnmatch.fnmatch(file_path, pattern)
 
 
-def fetch_recently_active_users(owner, name, now, days=90, max_pages=4):
+def fetch_recently_active_users(owner, name, now, days=90, max_pages=None):
     """Return lowercased logins active in merged PRs/reviews over the last N days, or None on error."""
     query = """
     query($owner: String!, $name: String!, $after: String) {
@@ -388,7 +388,7 @@ def fetch_recently_active_users(owner, name, now, days=90, max_pages=4):
             updatedAt
             mergedAt
             author { login }
-            reviews(first: 10) {
+            reviews(last: 10) {
               nodes {
                 author { login }
                 submittedAt
@@ -402,7 +402,9 @@ def fetch_recently_active_users(owner, name, now, days=90, max_pages=4):
     cutoff = (now - datetime.timedelta(days=days)).isoformat().replace("+00:00", "Z")
     active = set()
     cursor = None
-    for _ in range(max_pages):
+    pages = 0
+    while max_pages is None or pages < max_pages:
+        pages += 1
         res = run_graphql(query, {"owner": owner, "name": name, "after": cursor})
         if not res:
             return active if active else None
@@ -410,6 +412,8 @@ def fetch_recently_active_users(owner, name, now, days=90, max_pages=4):
         if not conn:
             return active if active else None
         nodes = conn.get("nodes") or []
+        if not nodes:
+            break
         min_updated = ""
         for p in nodes:
             u = p.get("updatedAt") or ""
@@ -424,9 +428,16 @@ def fetch_recently_active_users(owner, name, now, days=90, max_pages=4):
                     login = (r.get("author") or {}).get("login")
                     if login and not is_bot(login):
                         active.add(login.lower())
-        if not conn.get("pageInfo", {}).get("hasNextPage") or (min_updated and min_updated < cutoff):
+        page_info = conn.get("pageInfo") or {}
+        next_cursor = page_info.get("endCursor")
+        if (
+            not page_info.get("hasNextPage")
+            or not next_cursor
+            or next_cursor == cursor
+            or (min_updated and min_updated < cutoff)
+        ):
             break
-        cursor = conn["pageInfo"]["endCursor"]
+        cursor = next_cursor
     return active
 
 
