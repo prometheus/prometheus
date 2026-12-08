@@ -380,6 +380,28 @@ func TestCheckConfigSyntax(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+	for _, tc := range []struct {
+		name, config string
+	}{
+		{"scrape TLS CA", "scrape_configs:\n- job_name: example\n  scheme: https\n  tls_config:\n    ca_file: ca.pem\n  static_configs:\n  - targets: ['localhost:9090']\n"},
+		{"Kubernetes SD TLS CA", "scrape_configs:\n- job_name: example\n  kubernetes_sd_configs:\n  - role: pod\n    api_server: https://localhost:6443\n    tls_config:\n      ca_file: ca.pem\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			filename := filepath.Join(dir, "prometheus.yml")
+			caPath := filepath.Join(dir, "ca.pem")
+			require.NoError(t, os.WriteFile(filename, []byte(tc.config), 0o600))
+			_, _, err := checkConfig(false, filename, true)
+			require.NoError(t, err)
+			_, _, err = checkConfig(false, filename, false)
+			require.ErrorContains(t, err, fmt.Sprintf("error checking CA file %q", caPath))
+			require.ErrorIs(t, err, os.ErrNotExist)
+			require.NoError(t, os.WriteFile(caPath, nil, 0o600))
+			_, _, err = checkConfig(false, filename, false)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestAuthorizationConfig(t *testing.T) {
@@ -863,26 +885,4 @@ http_requests_total{code="200"} 2 1624528800.000
 			require.Len(t, blocks, tc.expectedBlocks)
 		})
 	}
-}
-
-func TestCheckConfigCAFile(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	filename := filepath.Join(dir, "prometheus.yml")
-	require.NoError(t, os.WriteFile(filename, []byte(`scrape_configs:
-- job_name: example
-  scheme: https
-  tls_config:
-    ca_file: ca.pem
-  static_configs:
-  - targets: ['localhost:9090']
-`), 0o600))
-
-	_, _, err := checkConfig(false, filename, true)
-	require.NoError(t, err)
-	_, _, err = checkConfig(false, filename, false)
-	require.ErrorContains(t, err, "error checking CA file")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "ca.pem"), nil, 0o600))
-	_, _, err = checkConfig(false, filename, false)
-	require.NoError(t, err)
 }
