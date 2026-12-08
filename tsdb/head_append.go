@@ -769,6 +769,13 @@ func (s *memSeries) appendable(t int64, v float64, headMaxt, minValidTime, oooTi
 				// This only checks against the latest in-order sample.
 				// The OOO headchunk has its own method to detect these duplicates.
 				if lastHistogramValue != nil || lastFloatHistogramValue != nil {
+					// A float staleness marker on top of a histogram staleness marker is
+					// an exact duplicate, which commit converts and drops.
+					if value.IsStaleNaN(v) &&
+						((lastHistogramValue != nil && value.IsStaleNaN(lastHistogramValue.Sum)) ||
+							(lastFloatHistogramValue != nil && value.IsStaleNaN(lastFloatHistogramValue.Sum))) {
+						return false, 0, nil
+					}
 					return false, 0, storage.NewDuplicateHistogramToFloatErr(t, v)
 				}
 				if math.Float64bits(lastValue) != math.Float64bits(v) {
