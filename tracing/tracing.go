@@ -172,7 +172,13 @@ func buildTracerProvider(ctx context.Context, tracingCfg config.TracingConfig) (
 func buildResource(ctx context.Context, tracingCfg config.TracingConfig) (*resource.Resource, error) {
 	attrs := make([]attribute.KeyValue, 0, len(tracingCfg.ResourceAttributes))
 	for _, k := range slices.Sorted(maps.Keys(tracingCfg.ResourceAttributes)) {
-		attrs = append(attrs, attribute.String(k, tracingCfg.ResourceAttributes[k]))
+		v := tracingCfg.ResourceAttributes[k]
+		// An empty service.name (e.g. from expanding an unset environment
+		// variable) would override the built-in default, so keep the default.
+		if k == string(semconv.ServiceNameKey) && v == "" {
+			continue
+		}
+		attrs = append(attrs, attribute.String(k, v))
 	}
 	return resource.New(
 		ctx,

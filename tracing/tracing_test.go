@@ -117,6 +117,20 @@ func TestBuildResource(t *testing.T) {
 		// Built-in attributes not overridden are preserved.
 		require.Contains(t, got, "telemetry.sdk.name")
 	})
+
+	t.Run("empty service.name keeps the built-in default", func(t *testing.T) {
+		res, err := buildResource(context.Background(), config.TracingConfig{
+			ResourceAttributes: map[string]string{
+				// E.g. the result of expanding an unset environment variable.
+				"service.name":        "",
+				"service.instance.id": "replica-1",
+			},
+		})
+		require.NoError(t, err)
+		got := attrMap(res)
+		require.Equal(t, "prometheus", got["service.name"])
+		require.Equal(t, "replica-1", got["service.instance.id"])
+	})
 }
 
 func TestReinstallingTracerProviderWithTLS(t *testing.T) {
