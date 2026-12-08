@@ -822,6 +822,9 @@ func checkTLSConfig(tlsConfig promconfig.TLSConfig, checkSyntaxOnly bool) error 
 		return nil
 	}
 
+	if err := checkFileExists(tlsConfig.CAFile); err != nil {
+		return fmt.Errorf("error checking CA file %q: %w", tlsConfig.CAFile, err)
+	}
 	if err := checkFileExists(tlsConfig.CertFile); err != nil {
 		return fmt.Errorf("error checking client cert file %q: %w", tlsConfig.CertFile, err)
 	}
