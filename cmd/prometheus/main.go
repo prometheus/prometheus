@@ -600,7 +600,7 @@ func main() {
 
 	agentOnlyFlag(a, "storage.agent.wal-truncate-frequency",
 		"The frequency at which to truncate the WAL and remove old data.").
-		Hidden().PlaceHolder("<duration>").SetValue(&cfg.agent.TruncateFrequency)
+		Default("2h").PlaceHolder("<duration>").SetValue(&cfg.agent.TruncateFrequency)
 
 	// Dynamically calculate the format strings from the tsdb/agent constants
 	agentDefaultMinWALTime := model.Duration(agent.DefaultMinWALTime * int64(time.Millisecond)).String()
