@@ -15,14 +15,16 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
-// secondaryQuerier must implement the Searcher interface.
 var _ Searcher = (*secondaryQuerier)(nil)
+
+var errSecondarySearchUnsupported = errors.New("search is not supported by a secondary storage backend; results may be incomplete")
 
 // secondaryQuerier is a wrapper that allows a querier to be treated in a best effort manner.
 // This means that an error on any method returned by Querier except Close will be returned as a warning,
@@ -32,7 +34,11 @@ var _ Searcher = (*secondaryQuerier)(nil)
 // All other SeriesSet will be return no response as well. This ensures consistent partial response strategy, where you
 // have either full results or none from each secondary Querier.
 // NOTE: This works well only for implementations that only fail during first Next() (e.g fetch from network). If implementation fails
-// during further iterations, set will panic. If Select is invoked after first Next of any returned SeriesSet, querier will panic.
+// during further iterations, set will panic.
+//
+// A Select invoked after the first Next of any returned SeriesSet, as the info function does for its info series, can't
+// join that check, which has already run. Its SeriesSet returns nothing if the check found a failure, and otherwise
+// reports its own failure on its first Next as a warning, without series.
 //
 // Not go-routine safe.
 // NOTE: Prometheus treats all remote storages as secondary / best effort.
@@ -41,6 +47,7 @@ type secondaryQuerier struct {
 
 	once      sync.Once
 	done      bool
+	failed    bool // Whether a set failed on the first Next, emptying the others.
 	asyncSets []genericSeriesSet
 }
 
@@ -68,27 +75,27 @@ func (s *secondaryQuerier) LabelNames(ctx context.Context, hints *LabelHints, ma
 	return names, w, nil
 }
 
-// SearchLabelNames returns search results from the wrapped querier and converts errors into warnings.
+// SearchLabelNames returns search results, reporting errors and unsupported search as warnings.
 func (s *secondaryQuerier) SearchLabelNames(ctx context.Context, hints *SearchHints, matchers ...*labels.Matcher) SearchResultSet {
 	searcher, ok := searcherFromGenericQuerier(s.genericQuerier)
 	if !ok {
-		return EmptySearchResultSet()
+		return NewSearchResultSetFromSlice(nil, annotations.New().Add(errSecondarySearchUnsupported))
 	}
 	return warningsOnErrorSearchResultSet(searcher.SearchLabelNames(ctx, hints, matchers...))
 }
 
-// SearchLabelValues returns search results from the wrapped querier and converts errors into warnings.
+// SearchLabelValues returns search results, reporting errors and unsupported search as warnings.
 func (s *secondaryQuerier) SearchLabelValues(ctx context.Context, name string, hints *SearchHints, matchers ...*labels.Matcher) SearchResultSet {
 	searcher, ok := searcherFromGenericQuerier(s.genericQuerier)
 	if !ok {
-		return EmptySearchResultSet()
+		return NewSearchResultSetFromSlice(nil, annotations.New().Add(errSecondarySearchUnsupported))
 	}
 	return warningsOnErrorSearchResultSet(searcher.SearchLabelValues(ctx, name, hints, matchers...))
 }
 
 func (s *secondaryQuerier) Select(ctx context.Context, sortSeries bool, hints *SelectHints, matchers ...*labels.Matcher) genericSeriesSet {
 	if s.done {
-		panic("secondaryQuerier: Select invoked after first Next of any returned SeriesSet was done")
+		return s.selectAfterFirstNext(ctx, sortSeries, hints, matchers...)
 	}
 
 	s.asyncSets = append(s.asyncSets, s.genericQuerier.Select(ctx, sortSeries, hints, matchers...))
@@ -112,6 +119,7 @@ func (s *secondaryQuerier) Select(ctx context.Context, sortSeries bool, hints *S
 						}
 						s.asyncSets[i] = noopGenericSeriesSet{}
 					}
+					s.failed = true
 					break
 				}
 				// Exhausted set.
@@ -126,6 +134,25 @@ func (s *secondaryQuerier) Select(ctx context.Context, sortSeries bool, hints *S
 		default:
 			return s.asyncSets[curr], true
 		}
+	}}
+}
+
+// selectAfterFirstNext selects once the first Next of a set has run the check of the sets selected before it.
+func (s *secondaryQuerier) selectAfterFirstNext(ctx context.Context, sortSeries bool, hints *SelectHints, matchers ...*labels.Matcher) genericSeriesSet {
+	if s.failed {
+		// The other sets return nothing, so this one doesn't either, and needn't be selected.
+		return noopGenericSeriesSet{}
+	}
+	set := s.genericQuerier.Select(ctx, sortSeries, hints, matchers...)
+	return &lazyGenericSeriesSet{init: func() (genericSeriesSet, bool) {
+		if set.Next() {
+			return set, true
+		}
+		ws := set.Warnings()
+		if err := set.Err(); err != nil {
+			return warningsOnlySeriesSet(ws.Add(err)), false
+		}
+		return warningsOnlySeriesSet(ws), false
 	}}
 }
 

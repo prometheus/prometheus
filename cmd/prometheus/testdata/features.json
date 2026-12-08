@@ -4,18 +4,26 @@
     "exclude_alerts": true,
     "label_values_match": true,
     "lifecycle": false,
+    "metadata_default_time_range": false,
     "openapi_3.1": true,
     "openapi_3.2": true,
     "otlp_write_receiver": false,
+    "query_cost": false,
     "query_stats": true,
     "query_warnings": true,
     "remote_write_receiver": false,
+    "search": false,
+    "search_fuzz_alg_jarowinkler": true,
+    "search_fuzz_alg_subsequence": true,
+    "search_fuzz_alg_substring": true,
+    "search_fuzz_alg_substring_left": true,
     "time_range_labels": true,
     "time_range_series": true
   },
   "otlp_receiver": {
     "delta_conversion": false,
-    "native_delta_ingestion": false
+    "native_delta_ingestion": false,
+    "openmetrics_float_labels": false
   },
   "prometheus": {
     "agent_mode": false,
@@ -24,7 +32,7 @@
     "stringlabels": true
   },
   "promql": {
-    "anchored": false,
+    "anchored": true,
     "at_modifier": true,
     "bool": true,
     "by": true,
@@ -41,9 +49,10 @@
     "on": true,
     "per_query_lookback_delta": true,
     "per_step_stats": false,
-    "smoothed": false,
+    "smoothed": true,
     "subqueries": true,
     "type_and_unit_labels": false,
+    "unquoted_utf8_names": true,
     "without": true
   },
   "promql_functions": {
@@ -75,7 +84,7 @@
     "double_exponential_smoothing": false,
     "end": false,
     "exp": true,
-    "first_over_time": false,
+    "first_over_time": true,
     "floor": true,
     "histogram_avg": true,
     "histogram_count": true,
@@ -89,6 +98,7 @@
     "idelta": true,
     "increase": true,
     "info": false,
+    "integral": false,
     "irate": true,
     "label_join": true,
     "label_replace": true,
@@ -97,7 +107,9 @@
     "log10": true,
     "log2": true,
     "mad_over_time": false,
+    "max_of": false,
     "max_over_time": true,
+    "min_of": false,
     "min_over_time": true,
     "minute": true,
     "month": true,
@@ -120,6 +132,7 @@
     "sort_desc": true,
     "sqrt": true,
     "start": false,
+    "start_timestamp": false,
     "stddev_over_time": true,
     "stdvar_over_time": true,
     "step": false,
@@ -156,6 +169,9 @@
     "and": true,
     "atan2": true,
     "avg": true,
+    "bitand": true,
+    "bitor": true,
+    "bitxor": true,
     "bottomk": true,
     "count": true,
     "count_values": true,
@@ -173,12 +189,17 @@
     "unless": true
   },
   "rules": {
+    "auto_recording_metadata": false,
     "concurrent_rule_eval": false,
     "keep_firing_for": true,
-    "query_offset": true
+    "query_offset": true,
+    "recording_rule_metadata": true,
+    "type_and_unit_labels": false
   },
   "scrape": {
     "extra_scrape_metrics": true,
+    "metadata_relabeling": false,
+    "openmetrics2": false,
     "start_timestamp_zero_ingestion": false,
     "type_and_unit_labels": false
   },
@@ -204,9 +225,11 @@
     "lightsail": true,
     "linode": true,
     "marathon": true,
+    "mq": true,
     "msk": true,
     "nerve": true,
     "nomad": true,
+    "oci": true,
     "openstack": true,
     "outscale": true,
     "ovhcloud": true,
@@ -254,11 +277,12 @@
   "tsdb": {
     "delayed_compaction": false,
     "exemplar_storage": false,
+    "histograms_st_encoding": false,
     "isolation": true,
     "native_histograms": true,
     "st_storage": false,
-    "xor2_encoding": false,
-    "use_uncached_io": false
+    "use_uncached_io": false,
+    "xor2_encoding": true
   },
   "ui": {
     "ui_v2": false,

@@ -64,10 +64,14 @@ type IndexReader interface {
 	// beyond the lifetime of the index reader.
 	Symbols() index.StringIter
 
-	// SortedLabelValues returns sorted possible label values.
+	// SortedLabelValues returns sorted possible label values. An
+	// implementation that applies hints.Limit must also apply
+	// hints.StartAfter, because the search API pages with both.
 	SortedLabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error)
 
-	// LabelValues returns possible label values which may not be sorted.
+	// LabelValues returns possible label values which may not be sorted. An
+	// implementation that applies hints.Limit must also apply
+	// hints.StartAfter, because the search API pages with both.
 	LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error)
 
 	// Postings returns the postings list iterator for the label pairs.
@@ -86,12 +90,12 @@ type IndexReader interface {
 
 	// SortedPostings returns a postings list that is reordered to be sorted
 	// by the label set of the underlying series.
-	SortedPostings(index.Postings) index.Postings
+	SortedPostings(ctx context.Context, p index.Postings) index.Postings
 
 	// ShardedPostings returns a postings list filtered by the provided shardIndex
 	// out of shardCount. For a given posting, its shard MUST be computed hashing
 	// the series labels mod shardCount, using a hash function which is consistent over time.
-	ShardedPostings(p index.Postings, shardIndex, shardCount uint64) index.Postings
+	ShardedPostings(ctx context.Context, p index.Postings, shardIndex, shardCount uint64) index.Postings
 
 	// Series populates the given builder and chunk metas for the series identified
 	// by the reference.
@@ -239,6 +243,18 @@ func (bm *BlockMetaCompaction) FromStaleSeries() bool {
 	return slices.Contains(bm.Hints, CompactionHintFromStaleSeries)
 }
 
+func (bm *BlockMetaCompaction) SetSelectedSeries() {
+	if bm.FromSelectedSeries() {
+		return
+	}
+	bm.Hints = append(bm.Hints, CompactionHintFromSelectedSeries)
+	slices.Sort(bm.Hints)
+}
+
+func (bm *BlockMetaCompaction) FromSelectedSeries() bool {
+	return slices.Contains(bm.Hints, CompactionHintFromSelectedSeries)
+}
+
 const (
 	indexFilename = "index"
 	metaFilename  = "meta.json"
@@ -251,6 +267,10 @@ const (
 	// CompactionHintFromStaleSeries is a hint noting that the block
 	// was created from stale series.
 	CompactionHintFromStaleSeries = "from-stale-series"
+
+	// CompactionHintFromSelectedSeries is a hint noting that the block
+	// was created from an explicit, caller-supplied list of series refs.
+	CompactionHintFromSelectedSeries = "from-selected-series"
 )
 
 func chunkDir(dir string) string { return filepath.Join(dir, "chunks") }
@@ -404,6 +424,14 @@ func (pb *Block) Close() error {
 	)
 }
 
+// LogValue returns the block's representation for logging.
+func (pb *Block) LogValue() slog.Value {
+	if pb == nil {
+		return slog.AnyValue(nil)
+	}
+	return slog.StringValue(pb.String())
+}
+
 func (pb *Block) String() string {
 	return pb.meta.ULID.String()
 }
@@ -541,12 +569,12 @@ func (r blockIndexReader) PostingsForAllLabelValues(ctx context.Context, name st
 	return r.ir.PostingsForAllLabelValues(ctx, name)
 }
 
-func (r blockIndexReader) SortedPostings(p index.Postings) index.Postings {
-	return r.ir.SortedPostings(p)
+func (r blockIndexReader) SortedPostings(ctx context.Context, p index.Postings) index.Postings {
+	return r.ir.SortedPostings(ctx, p)
 }
 
-func (r blockIndexReader) ShardedPostings(p index.Postings, shardIndex, shardCount uint64) index.Postings {
-	return r.ir.ShardedPostings(p, shardIndex, shardCount)
+func (r blockIndexReader) ShardedPostings(ctx context.Context, p index.Postings, shardIndex, shardCount uint64) index.Postings {
+	return r.ir.ShardedPostings(ctx, p, shardIndex, shardCount)
 }
 
 func (r blockIndexReader) Series(ref storage.SeriesRef, builder *labels.ScratchBuilder, chks *[]chunks.Meta) error {

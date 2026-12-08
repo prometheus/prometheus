@@ -3,6 +3,8 @@ import {
   getNonParenNodeType,
   containsPlaceholders,
   nodeValueType,
+  maybeQuoteLabelName,
+  escapeString,
 } from "./utils";
 import { nodeType, valueType, binaryOperatorType } from "./ast";
 
@@ -116,6 +118,7 @@ describe("nodeValueType", () => {
           name: "metric_name",
           matchers: [],
           offset: 0,
+          offsetExpr: null,
           timestamp: null,
           startOrEnd: null,
           anchored: false,
@@ -138,6 +141,7 @@ describe("nodeValueType", () => {
           name: "metric_name",
           matchers: [],
           offset: 0,
+          offsetExpr: null,
           timestamp: null,
           startOrEnd: null,
           anchored: false,
@@ -148,6 +152,7 @@ describe("nodeValueType", () => {
           name: "metric_name",
           matchers: [],
           offset: 0,
+          offsetExpr: null,
           timestamp: null,
           startOrEnd: null,
           anchored: false,
@@ -157,5 +162,33 @@ describe("nodeValueType", () => {
         bool: false,
       })
     ).toBe(valueType.vector);
+  });
+});
+
+describe("maybeQuoteLabelName", () => {
+  it("does not quote valid PromQL label names", () => {
+    expect(maybeQuoteLabelName("job")).toBe("job");
+    expect(maybeQuoteLabelName("status_code")).toBe("status_code");
+  });
+
+  it("quotes and escapes label names with extended characters", () => {
+    expect(maybeQuoteLabelName("service.version")).toBe('"service.version"');
+    expect(maybeQuoteLabelName("team/name")).toBe('"team/name"');
+    expect(maybeQuoteLabelName('team"name')).toBe('"team\\"name"');
+  });
+});
+
+describe("escapeString", () => {
+  it("escapes backslashes and double quotes", () => {
+    expect(escapeString('a\\b"c')).toBe('a\\\\b\\"c');
+  });
+
+  it("escapes line breaks, which PromQL does not allow in double-quoted strings", () => {
+    expect(escapeString("line1\nline2")).toBe("line1\\nline2");
+    expect(escapeString("line1\r\nline2")).toBe("line1\\r\\nline2");
+  });
+
+  it("leaves other characters unchanged", () => {
+    expect(escapeString("tab\there ünïcödé")).toBe("tab\there ünïcödé");
   });
 });

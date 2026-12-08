@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
@@ -194,8 +195,11 @@ const (
 	servicePortProtocolLabel = metaLabelPrefix + "service_port_protocol"
 	serviceClusterIPLabel    = metaLabelPrefix + "service_cluster_ip"
 	serviceLoadBalancerIP    = metaLabelPrefix + "service_loadbalancer_ip"
+	serviceLoadBalancerIPs   = metaLabelPrefix + "service_loadbalancer_ips"
 	serviceExternalNameLabel = metaLabelPrefix + "service_external_name"
 	serviceType              = metaLabelPrefix + "service_type"
+
+	serviceLabelSeparator = ","
 )
 
 func serviceLabels(svc *apiv1.Service) model.LabelSet {
@@ -235,10 +239,24 @@ func (s *Service) buildService(svc *apiv1.Service) *targetgroup.Group {
 
 		if svc.Spec.Type == apiv1.ServiceTypeLoadBalancer {
 			labelSet[serviceLoadBalancerIP] = lv(svc.Spec.LoadBalancerIP)
+			labelSet[serviceLoadBalancerIPs] = lv(loadBalancerIngressIPs(svc))
 		}
 
 		tg.Targets = append(tg.Targets, labelSet)
 	}
 
 	return tg
+}
+
+func loadBalancerIngressIPs(svc *apiv1.Service) string {
+	var ips []string
+	for _, ing := range svc.Status.LoadBalancer.Ingress {
+		if ing.IP != "" {
+			ips = append(ips, ing.IP)
+		}
+	}
+	if len(ips) == 0 {
+		return ""
+	}
+	return serviceLabelSeparator + strings.Join(ips, serviceLabelSeparator) + serviceLabelSeparator
 }
