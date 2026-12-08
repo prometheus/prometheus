@@ -2807,6 +2807,15 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		// e.Param is the number k for topk/bottomk, or q for quantile.
 		fp, ws := newFParams(ctx, ev, e.Param)
 		warnings.Merge(ws)
+
+		if infoCall := fusedAggInfoCall(e); infoCall != nil {
+			result, ws := ev.evalAggInfo(ctx, e, sortedGrouping, fp, infoCall)
+			warnings.Merge(ws)
+			ev.currentSamples = originalNumSamples + result.TotalSamples()
+			ev.samplesStats.UpdatePeak(ev.currentSamples)
+			return result, warnings
+		}
+
 		// Now fetch the data to be aggregated.
 		val, ws := ev.eval(ctx, e.Expr)
 		warnings.Merge(ws)

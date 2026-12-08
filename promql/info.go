@@ -19,12 +19,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/grafana/regexp"
 	"github.com/prometheus/common/model"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
@@ -32,6 +36,8 @@ import (
 	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/annotations"
+	"github.com/prometheus/prometheus/util/kahansum"
+	"github.com/prometheus/prometheus/util/stats"
 )
 
 const targetInfo = "target_info"
@@ -1070,4 +1076,622 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 	ev.currentSamples = originalNumSamples + numSamples
 	ev.samplesStats.UpdatePeak(ev.currentSamples)
 	return output, nil
+}
+
+var errLabelMismatch = errors.New("label mismatch")
+
+// fusedAggInfoCall returns the inner info() call when e is a grouping aggregation whose
+// direct expression (ignoring enclosing parentheses) is an info() call that can be fused
+// without materializing an intermediate enriched matrix.
+func fusedAggInfoCall(e *parser.AggregateExpr) *parser.Call {
+	switch e.Op {
+	case parser.SUM, parser.AVG, parser.MIN, parser.MAX, parser.COUNT, parser.GROUP, parser.STDVAR, parser.STDDEV, parser.QUANTILE:
+	default:
+		return nil
+	}
+	inner := e.Expr
+	unwrapParenExpr(&inner)
+	call, ok := inner.(*parser.Call)
+	if !ok || call.Func.Name != "info" {
+		return nil
+	}
+	return call
+}
+
+// mergeLabelsInto writes the sorted union of base and disjoint sorted added into dst.
+func mergeLabelsInto(dst []labels.Label, base labels.Labels, added []labels.Label) []labels.Label {
+	dst = dst[:0]
+	ai := 0
+	base.Range(func(l labels.Label) {
+		for ai < len(added) && added[ai].Name < l.Name {
+			dst = append(dst, added[ai])
+			ai++
+		}
+		dst = append(dst, l)
+	})
+	for ai < len(added) {
+		dst = append(dst, added[ai])
+		ai++
+	}
+	return dst
+}
+
+// hashLabelSlice hashes a sorted label slice with 0xff delimiters, reusing hashBuf.
+func hashLabelSlice(hashBuf []byte, ls []labels.Label) (uint64, []byte) {
+	hashBuf = hashBuf[:0]
+	for _, l := range ls {
+		hashBuf = append(hashBuf, l.Name...)
+		hashBuf = append(hashBuf, 0xff)
+		hashBuf = append(hashBuf, l.Value...)
+		hashBuf = append(hashBuf, 0xff)
+	}
+	return xxhash.Sum64(hashBuf), hashBuf
+}
+
+// extractGroupingLabels filters sorted, unique fullLabels according to without and
+// sorted grouping into dst. Iterating over unique fullLabels tolerates duplicate
+// entries in grouping (for example by (a, a) or without (a, a)) without mutating it.
+func extractGroupingLabels(dst, fullLabels []labels.Label, grouping []string, without bool) []labels.Label {
+	dst = dst[:0]
+	if without {
+		// grouping is sorted and already includes __name__, __type__, __unit__.
+		gi := 0
+		for _, l := range fullLabels {
+			for gi < len(grouping) && grouping[gi] < l.Name {
+				gi++
+			}
+			if gi < len(grouping) && grouping[gi] == l.Name {
+				gi++
+				continue
+			}
+			dst = append(dst, l)
+		}
+		return dst
+	}
+	if len(grouping) == 0 {
+		return dst
+	}
+	gi := 0
+	for _, l := range fullLabels {
+		for gi < len(grouping) && grouping[gi] < l.Name {
+			gi++
+		}
+		if gi >= len(grouping) {
+			break
+		}
+		if grouping[gi] == l.Name {
+			dst = append(dst, l)
+			gi++
+		}
+	}
+	return dst
+}
+
+// labelsEqualSlice reports whether m contains the exact sorted, unique labels in want
+// without allocating a labels.Labels value.
+func labelsEqualSlice(m labels.Labels, want []labels.Label) bool {
+	i := 0
+	err := m.Validate(func(l labels.Label) error {
+		if i >= len(want) || l.Name != want[i].Name || l.Value != want[i].Value {
+			return errLabelMismatch
+		}
+		i++
+		return nil
+	})
+	return err == nil && i == len(want)
+}
+
+// buildLabelsFromSlice builds a labels.Labels from an already-sorted, unique label slice.
+func buildLabelsFromSlice(sb *labels.ScratchBuilder, ls []labels.Label) labels.Labels {
+	if len(ls) == 0 {
+		return labels.EmptyLabels()
+	}
+	sb.Reset()
+	for _, l := range ls {
+		sb.Add(l.Name, l.Value)
+	}
+	return sb.Labels()
+}
+
+// aggCacheEntry represents a distinct enriched labelset resolved during evalAggInfo.
+// Each entry maps to an output group and tracks whether another distinct base series
+// has ever resolved to the same enriched labelset (dupSlot >= 0).
+type aggCacheEntry struct {
+	groupIdx int32
+	dupSlot  int32 // -1 until another distinct base series collides on this enriched labelset.
+	bi       int32
+	infoOff  int32 // Inline info index when infoLen == 1; offset into entryInfoIdxs when infoLen > 1.
+	infoLen  int32 // 0 when no labels were added; 1 for single info match; >1 for multi-info match.
+}
+
+// evalAggInfo evaluates a grouping aggregation directly over an info() call in a single
+// streaming pass without materializing intermediate enriched series or labels.Labels.
+// sortedGrouping must be sorted (and include __name__, __type__, __unit__ when
+// aggExpr.Without is true).
+func (ev *evaluator) evalAggInfo(ctx context.Context, aggExpr *parser.AggregateExpr, sortedGrouping []string, fp *fParams, infoCall *parser.Call) (Matrix, annotations.Annotations) {
+	// Emit a child span matching evaluator.eval's *parser.Call span for tracing parity.
+	ctx, span := otel.Tracer("").Start(ctx, stats.InnerEvalTime.SpanOperation()+" eval *parser.Call")
+	defer span.End()
+	span.SetAttributes(attribute.String("operation", infoCall.ShortString()))
+
+	in := ev.prepareInfoInputs(ctx, infoCall.Args)
+	mat := in.mat
+	infoMat := in.infoMat
+	ignored := in.ignored
+	annos := in.annots
+
+	// Keep copies of the original point slices so they are always returned to the pool,
+	// even if evaluation aborts via ev.error.
+	origMat := slices.Clone(mat)
+	origInfoMat := slices.Clone(infoMat)
+	defer func() {
+		for _, s := range origMat {
+			putFPointSlice(s.Floats)
+			putHPointSlice(s.Histograms)
+		}
+		for _, s := range origInfoMat {
+			putFPointSlice(s.Floats)
+			putHPointSlice(s.Histograms)
+		}
+	}()
+
+	idx := buildInfoJoinIndex(mat, infoMat, ignored, in.dataLabelMatchers)
+	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
+	tempNumSamples := ev.currentSamples
+	activeInfo := make([]activeInfoEntry, idx.numSlots)
+
+	var (
+		result  Matrix
+		groups  []groupedAggregation
+		sb      = labels.NewScratchBuilder(0)
+		hashBuf = make([]byte, 0, 256)
+	)
+	// Output group cardinality is typically much smaller than len(mat), so keep the
+	// group index small while sizing fullHashTable for distinct enriched series.
+	groupToResultIndex := newHashIndex(0)
+	fullHashTable := newHashIndex(len(mat))
+	entries := make([]aggCacheEntry, 0, len(mat))
+	var (
+		entryInfoIdxs []int32
+		dupLastStep   []uint64
+	)
+
+	// Separate retroactive collision tracking (lastStep, lastRunEntryIdx) from cache
+	// fields (fallbackEntryIdx, cachedInfoIdx, cachedEntryIdx) so unmatched steps never
+	// desync the matched cache and lastRunEntryIdx is never read as a cache hit.
+	type aggBaseCache struct {
+		lastStep         uint64
+		lastRunEntryIdx  int32
+		fallbackEntryIdx int32
+		cachedInfoIdx    int32
+		cachedEntryIdx   int32
+	}
+	baseCache := make([]aggBaseCache, len(mat))
+	for i := range baseCache {
+		baseCache[i] = aggBaseCache{
+			lastRunEntryIdx:  -1,
+			fallbackEntryIdx: -1,
+			cachedInfoIdx:    -2,
+			cachedEntryIdx:   -1,
+		}
+	}
+
+	var (
+		candAdded       []labels.Label
+		candFullLabels  []labels.Label
+		candGroupLabels []labels.Label
+		otherAdded      []labels.Label
+		otherFullLabels []labels.Label
+	)
+
+	reconstructEntryFullLabels := func(e aggCacheEntry) []labels.Label {
+		baseMetric := mat[e.bi].Metric
+		otherAdded = otherAdded[:0]
+		switch e.infoLen {
+		case 0:
+		case 1:
+			for _, l := range idx.infoDataLabels[e.infoOff] {
+				if !baseMetric.Has(l.Name) {
+					otherAdded = append(otherAdded, l)
+				}
+			}
+		default:
+			// Existing entries already passed conflict checking on insertion.
+			otherAdded, _ = mergeMultiInfoLabels(otherAdded[:0], baseMetric, entryInfoIdxs[e.infoOff:e.infoOff+e.infoLen], idx.infoDataLabels)
+		}
+		otherFullLabels = mergeLabelsInto(otherFullLabels, baseMetric, otherAdded)
+		return otherFullLabels
+	}
+
+	// resolveEntry resolves a base series plus its sorted, disjoint added labels to a
+	// canonical aggCacheEntry index. It checks fullHashTable before groupToResultIndex so
+	// duplicate enriched labelsets across distinct base series share a dupSlot and can
+	// retroactively detect same-step collisions.
+	resolveEntry := func(bi int32, baseMetric labels.Labels, added []labels.Label, matchedCount int, singleII int32, curTuple []int32, stepNum uint64) int32 {
+		candFullLabels = mergeLabelsInto(candFullLabels, baseMetric, added)
+		var fullHash uint64
+		fullHash, hashBuf = hashLabelSlice(hashBuf, candFullLabels)
+
+		if e0Idx, ok := fullHashTable.find(fullHash, func(i int32) bool {
+			return slices.Equal(candFullLabels, reconstructEntryFullLabels(entries[i]))
+		}); ok {
+			if entries[e0Idx].bi == bi {
+				// Same base series resolved to the exact same enriched labelset (for
+				// example after an unselected info label churned). Reuse e0Idx directly
+				// so lastRunEntryIdx stays equal to e0Idx if another base series collides.
+				return e0Idx
+			}
+			// Distinct base series resolved to the same enriched labelset.
+			if entries[e0Idx].dupSlot < 0 {
+				slot := int32(len(dupLastStep))
+				dupLastStep = append(dupLastStep, 0)
+				entries[e0Idx].dupSlot = slot
+				e0BI := entries[e0Idx].bi
+				if baseCache[e0BI].lastStep == stepNum && baseCache[e0BI].lastRunEntryIdx == e0Idx {
+					ev.errorf("vector cannot contain metrics with the same labelset")
+				}
+			}
+			return e0Idx
+		}
+
+		candGroupLabels = extractGroupingLabels(candGroupLabels, candFullLabels, sortedGrouping, aggExpr.Without)
+		var groupingKey uint64
+		if len(candGroupLabels) > 0 {
+			groupingKey, hashBuf = hashLabelSlice(hashBuf, candGroupLabels)
+		}
+
+		groupIdx, ok := groupToResultIndex.find(groupingKey, func(i int32) bool {
+			return labelsEqualSlice(result[i].Metric, candGroupLabels)
+		})
+		if !ok {
+			groupIdx = int32(len(result))
+			result = append(result, Series{Metric: buildLabelsFromSlice(&sb, candGroupLabels)})
+			groups = append(groups, groupedAggregation{})
+			groupToResultIndex.insert(groupingKey, groupIdx)
+		}
+
+		var infoOff, infoLen int32
+		if len(added) > 0 {
+			if matchedCount == 1 {
+				infoOff = singleII
+				infoLen = 1
+			} else {
+				infoOff = int32(len(entryInfoIdxs))
+				for _, ii := range curTuple {
+					if ii >= 0 {
+						entryInfoIdxs = append(entryInfoIdxs, ii)
+					}
+				}
+				infoLen = int32(matchedCount)
+			}
+		}
+
+		entryIdx := int32(len(entries))
+		entries = append(entries, aggCacheEntry{
+			groupIdx: groupIdx,
+			dupSlot:  -1,
+			bi:       bi,
+			infoOff:  infoOff,
+			infoLen:  infoLen,
+		})
+		fullHashTable.insert(fullHash, entryIdx)
+		return entryIdx
+	}
+
+	resolveFallback := func(bi int32, stepNum uint64) int32 {
+		bc := &baseCache[bi]
+		if bc.fallbackEntryIdx < 0 {
+			candAdded = candAdded[:0]
+			bc.fallbackEntryIdx = resolveEntry(bi, mat[bi].Metric, candAdded, 0, -1, nil, stepNum)
+		}
+		return bc.fallbackEntryIdx
+	}
+
+	var (
+		flapMap      map[[2]int32]int32
+		baseTupleOff []int32
+		lastTuples   []int32
+		curTuple     []int32
+		tupleKeyBuf  []byte
+		tupleFlap    = infoTupleFlapCache{maxBytes: maxInfoTupleFlapBytes}
+	)
+	if idx.numInfoNames > 1 {
+		baseTupleOff = make([]int32, len(mat))
+		totalTupleLen := int32(0)
+		maxK := int32(0)
+		for bi := range mat {
+			tOrd := idx.baseTargetOrd[bi]
+			if tOrd < 0 {
+				baseTupleOff[bi] = -1
+				continue
+			}
+			baseTupleOff[bi] = totalTupleLen
+			k := idx.targetSlotOffsets[tOrd+1] - idx.targetSlotOffsets[tOrd]
+			totalTupleLen += k
+			if k > maxK {
+				maxK = k
+			}
+		}
+		lastTuples = make([]int32, totalTupleLen)
+		for i := range lastTuples {
+			lastTuples[i] = -2
+		}
+		curTuple = make([]int32, 0, maxK)
+		tupleKeyBuf = make([]byte, 0, 4*(maxK+1))
+	}
+
+	op := aggExpr.Op
+	var stepNum uint64
+	for ts := ev.startTimestamp; ts <= ev.endTimestamp; ts += ev.interval {
+		if err := contextDone(ctx, "expression evaluation"); err != nil {
+			ev.error(err)
+		}
+		// Always advance fp at every step before any empty-base continue so dynamic
+		// quantile parameters stay aligned with timestamps.
+		fParam := fp.Next()
+		stepNum++
+
+		// Reset number of samples in memory after each timestamp.
+		ev.currentSamples = tempNumSamples
+
+		anyBase := false
+		for bi := range mat {
+			s := &mat[bi]
+			if (len(s.Floats) > 0 && s.Floats[0].T == ts) || (len(s.Histograms) > 0 && s.Histograms[0].T == ts) {
+				anyBase = true
+				break
+			}
+		}
+		if !anyBase {
+			// Advance infoMat so later steps stay aligned while preserving the empty-base
+			// short-circuit that skips duplicate info-series checks.
+			for ii := range infoMat {
+				_, _, _ = ev.nextValues(ts, &infoMat[ii])
+			}
+			continue
+		}
+
+		for ii := range infoMat {
+			f, h, ok := ev.nextValues(ts, &infoMat[ii])
+			if !ok {
+				continue
+			}
+			if h != nil {
+				ev.error(errors.New("info sample should be float"))
+			}
+			// Original info sample timestamps are encoded in the float value.
+			ev.populateActiveInfoEntry(activeInfo, infoMat, idx.infoSlot[ii], int32(ii), int64(f), infoMat[ii].Metric, stepNum)
+		}
+
+		for i := range groups {
+			groups[i].seen = false
+		}
+
+		for bi := range mat {
+			f, h, ok := ev.nextValues(ts, &mat[bi])
+			if !ok {
+				continue
+			}
+			bi32 := int32(bi)
+
+			var entryIdx int32
+			switch {
+			case len(ignored) > 0 && ignored[bi]:
+				entryIdx = resolveFallback(bi32, stepNum)
+
+			case idx.numInfoNames == 0 || idx.baseTargetOrd[bi] < 0:
+				if !idx.allMatchersMatchEmpty {
+					continue
+				}
+				entryIdx = resolveFallback(bi32, stepNum)
+
+			case idx.numInfoNames == 1:
+				slot := idx.baseTargetOrd[bi]
+				if activeInfo[slot].lastStep != stepNum {
+					if !idx.allMatchersMatchEmpty {
+						continue
+					}
+					entryIdx = resolveFallback(bi32, stepNum)
+					break
+				}
+				ii := activeInfo[slot].seriesIdx
+				bc := &baseCache[bi]
+				if bc.cachedInfoIdx == ii {
+					entryIdx = bc.cachedEntryIdx
+					break
+				}
+				if bc.cachedInfoIdx >= 0 && len(flapMap) < maxInfoFlapEntries {
+					if flapMap == nil {
+						flapMap = make(map[[2]int32]int32)
+					}
+					flapMap[[2]int32{bi32, bc.cachedInfoIdx}] = bc.cachedEntryIdx
+				}
+				if existing, ok := flapMap[[2]int32{bi32, ii}]; ok {
+					entryIdx = existing
+				} else {
+					baseMetric := mat[bi].Metric
+					candAdded = candAdded[:0]
+					for _, l := range idx.infoDataLabels[ii] {
+						if !baseMetric.Has(l.Name) {
+							candAdded = append(candAdded, l)
+						}
+					}
+					entryIdx = resolveEntry(bi32, baseMetric, candAdded, 1, ii, nil, stepNum)
+					if flapMap != nil && len(flapMap) < maxInfoFlapEntries {
+						flapMap[[2]int32{bi32, ii}] = entryIdx
+					}
+				}
+				bc.cachedInfoIdx = ii
+				bc.cachedEntryIdx = entryIdx
+
+			default:
+				tOrd := idx.baseTargetOrd[bi]
+				sStart, sEnd := idx.targetSlotOffsets[tOrd], idx.targetSlotOffsets[tOrd+1]
+				curTuple = curTuple[:0]
+				matchedCount := 0
+				lastActiveII := int32(-1)
+				for s := sStart; s < sEnd; s++ {
+					if activeInfo[s].lastStep == stepNum {
+						ii := activeInfo[s].seriesIdx
+						curTuple = append(curTuple, ii)
+						matchedCount++
+						lastActiveII = ii
+					} else {
+						curTuple = append(curTuple, -1)
+					}
+				}
+				if matchedCount == 0 {
+					if !idx.allMatchersMatchEmpty {
+						continue
+					}
+					entryIdx = resolveFallback(bi32, stepNum)
+					break
+				}
+				bc := &baseCache[bi]
+				off := baseTupleOff[bi]
+				prev := lastTuples[off : off+int32(len(curTuple))]
+				if slices.Equal(prev, curTuple) {
+					entryIdx = bc.cachedEntryIdx
+					break
+				}
+				if prev[0] != -2 {
+					tupleKeyBuf = encodeTupleKey(tupleKeyBuf, bi32, prev)
+					tupleFlap.put(tupleKeyBuf, bc.cachedEntryIdx)
+				}
+				tupleKeyBuf = encodeTupleKey(tupleKeyBuf, bi32, curTuple)
+				if existing, ok := tupleFlap.get(tupleKeyBuf); ok {
+					entryIdx = existing
+				} else {
+					baseMetric := mat[bi].Metric
+					var err error
+					candAdded, err = mergeMultiInfoLabels(candAdded[:0], baseMetric, curTuple, idx.infoDataLabels)
+					if err != nil {
+						ev.error(err)
+					}
+					entryIdx = resolveEntry(bi32, baseMetric, candAdded, matchedCount, lastActiveII, curTuple, stepNum)
+					if tupleFlap.entries != nil {
+						tupleFlap.put(tupleKeyBuf, entryIdx)
+					}
+				}
+				copy(prev, curTuple)
+				bc.cachedEntryIdx = entryIdx
+			}
+
+			bc := &baseCache[bi]
+			bc.lastStep = stepNum
+			bc.lastRunEntryIdx = entryIdx
+
+			entry := &entries[entryIdx]
+			if entry.dupSlot >= 0 {
+				if dupLastStep[entry.dupSlot] == stepNum {
+					ev.errorf("vector cannot contain metrics with the same labelset")
+				}
+				dupLastStep[entry.dupSlot] = stepNum
+			}
+
+			// Take &groups[entry.groupIdx] only after resolveEntry has completed any append.
+			group := &groups[entry.groupIdx]
+			if h == nil {
+				switch op {
+				case parser.SUM:
+					if !group.seen {
+						*group = groupedAggregation{
+							seen:       true,
+							floatValue: f,
+							floatMean:  f,
+							hasFloat:   true,
+							groupCount: 1,
+							dropName:   mat[bi].DropName,
+						}
+						continue
+					}
+					if !group.incompatibleHistograms {
+						if mat[bi].DropName {
+							group.dropName = true
+						}
+						group.hasFloat = true
+						group.floatValue, group.floatKahanC = kahansum.Inc(f, group.floatValue, group.floatKahanC)
+					}
+					continue
+				case parser.AVG:
+					if !group.seen {
+						*group = groupedAggregation{
+							seen:       true,
+							floatValue: f,
+							floatMean:  f,
+							hasFloat:   true,
+							groupCount: 1,
+							dropName:   mat[bi].DropName,
+						}
+						continue
+					}
+					if group.incompatibleHistograms {
+						continue
+					}
+					if !group.floatIncrementalMean {
+						newV, newC := kahansum.Inc(f, group.floatValue, group.floatKahanC)
+						if !math.IsInf(newV, 0) {
+							if mat[bi].DropName {
+								group.dropName = true
+							}
+							group.groupCount++
+							group.hasFloat = true
+							group.floatValue, group.floatKahanC = newV, newC
+							continue
+						}
+					}
+				case parser.COUNT:
+					if !group.seen {
+						*group = groupedAggregation{
+							seen:       true,
+							floatValue: f,
+							floatMean:  f,
+							groupCount: 1,
+							dropName:   mat[bi].DropName,
+						}
+						continue
+					}
+					if !group.incompatibleHistograms {
+						if mat[bi].DropName {
+							group.dropName = true
+						}
+						group.groupCount++
+					}
+					continue
+				}
+			}
+			accumulateGroupSample(aggExpr, group, f, h, &mat[bi], &annos)
+		}
+
+		emitted := finalizeAggGroups(aggExpr, fParam, ts, numSteps, groups, result, &annos)
+		tempNumSamples += emitted
+		ev.currentSamples = tempNumSamples
+		ev.samplesStats.UpdatePeak(ev.currentSamples)
+		if ev.currentSamples > ev.maxSamples {
+			ev.error(ErrTooManySamples(env))
+		}
+	}
+
+	if aggExpr.Op == parser.QUANTILE {
+		if fp.HasAnyNaN() {
+			annos.Add(annotations.NewInvalidQuantileWarning(math.NaN(), aggExpr.Param.PositionRange()))
+		}
+		if fp.Max() > 1 {
+			annos.Add(annotations.NewInvalidQuantileWarning(fp.Max(), aggExpr.Param.PositionRange()))
+		}
+		if fp.Min() < 0 {
+			annos.Add(annotations.NewInvalidQuantileWarning(fp.Min(), aggExpr.Param.PositionRange()))
+		}
+	}
+
+	// Remove empty result rows (for example histogram-only groups under min/max/stddev/stdvar/quantile).
+	dst := 0
+	for _, series := range result {
+		if len(series.Floats) > 0 || len(series.Histograms) > 0 {
+			result[dst] = series
+			dst++
+		}
+	}
+	result = result[:dst]
+	return result, annos
 }

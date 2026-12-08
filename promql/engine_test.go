@@ -938,6 +938,103 @@ func TestEngine_InfoDropNameAndMaxSamples(t *testing.T) {
 	})
 }
 
+func TestEngine_AggInfoFused(t *testing.T) {
+	t.Run("DropName with by (__name__, node)", func(t *testing.T) {
+		testStorage := promqltest.LoadedStorage(t, `
+			load 1m
+				metric{instance="a", job="1"} 10 20
+				target_info{instance="a", job="1", node="n1"} 1 1
+		`)
+		for _, delayedNameRemoval := range []bool{false, true} {
+			t.Run(fmt.Sprintf("delayedNameRemoval=%v", delayedNameRemoval), func(t *testing.T) {
+				engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+					MaxSamples:               promqltest.DefaultMaxSamplesPerQuery,
+					Timeout:                  10 * time.Second,
+					EnableDelayedNameRemoval: delayedNameRemoval,
+					Parser:                   parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+				})
+				q, err := engine.NewRangeQuery(t.Context(), testStorage, nil, `sum by (__name__, node) (info(floor(metric)))`, time.Unix(0, 0), time.Unix(60, 0), time.Minute)
+				require.NoError(t, err)
+				t.Cleanup(q.Close)
+
+				res := q.Exec(t.Context())
+				require.NoError(t, res.Err)
+				mat, err := res.Matrix()
+				require.NoError(t, err)
+				require.Len(t, mat, 1)
+				require.True(t, labels.Equal(labels.FromStrings("node", "n1"), mat[0].Metric), "got %s", mat[0].Metric)
+				require.Equal(t, []promql.FPoint{{T: 0, F: 10}, {T: 60000, F: 20}}, mat[0].Floats)
+			})
+		}
+	})
+
+	t.Run("quantile NaN warning on empty base matrix", func(t *testing.T) {
+		testStorage := promqltest.LoadedStorage(t, `
+			load 1m
+				other{instance="a", job="1"} 1
+		`)
+		engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+			MaxSamples: promqltest.DefaultMaxSamplesPerQuery,
+			Timeout:    10 * time.Second,
+			Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+		})
+		q, err := engine.NewInstantQuery(t.Context(), testStorage, nil, `quantile(NaN, info(empty_metric))`, time.Unix(0, 0))
+		require.NoError(t, err)
+		t.Cleanup(q.Close)
+
+		res := q.Exec(t.Context())
+		require.NoError(t, res.Err)
+		vec, err := res.Vector()
+		require.NoError(t, err)
+		require.Empty(t, vec)
+		warns, _ := res.Warnings.AsStrings(`quantile(NaN, info(empty_metric))`, 0, 0)
+		require.NotEmpty(t, warns)
+		require.Contains(t, warns[0], "quantile value should be between 0 and 1")
+	})
+
+	t.Run("PeakSamples gates MaxSamples for floats and native histograms", func(t *testing.T) {
+		testStorage := promqltest.LoadedStorage(t, `
+			load 1m
+				metric{instance="a", job="1", route="r1"} 1 2
+				metric{instance="b", job="1", route="r2"} 3 4
+				hist{instance="a", job="1", route="r1"} {{schema:1 sum:3 count:22 buckets:[5 10 7]}} {{schema:1 sum:6 count:44 buckets:[10 20 14]}}
+				hist{instance="b", job="1", route="r2"} {{schema:1 sum:1 count:10 buckets:[2 5 3]}} {{schema:1 sum:2 count:20 buckets:[4 10 6]}}
+				target_info{instance="a", job="1", node="n1"} 1 1
+				target_info{instance="b", job="1", node="n2"} 1 1
+		`)
+		for _, tc := range []struct {
+			name string
+			expr string
+		}{
+			{name: "floats", expr: `sum by (node, route) (info(metric))`},
+			{name: "native histograms", expr: `sum by (node, route) (info(hist))`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				run := func(maxSamples int) (*promql.Result, *stats.QuerySamples) {
+					engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+						MaxSamples: maxSamples,
+						Timeout:    10 * time.Second,
+						Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+					})
+					q, err := engine.NewRangeQuery(t.Context(), testStorage, nil, tc.expr, time.Unix(0, 0), time.Unix(60, 0), time.Minute)
+					require.NoError(t, err)
+					t.Cleanup(q.Close)
+					return q.Exec(t.Context()), q.Stats().Samples
+				}
+				res, sampleStats := run(promqltest.DefaultMaxSamplesPerQuery)
+				require.NoError(t, res.Err)
+				require.Positive(t, sampleStats.PeakSamples)
+
+				resAtPeak, _ := run(sampleStats.PeakSamples)
+				require.NoError(t, resAtPeak.Err)
+
+				resBelowPeak, _ := run(sampleStats.PeakSamples - 1)
+				require.ErrorIs(t, resBelowPeak.Err, promql.ErrTooManySamples("query execution"))
+			})
+		}
+	})
+}
+
 func TestEngineShutdown(t *testing.T) {
 	opts := promql.EngineOpts{
 		Logger:     nil,
@@ -7364,6 +7461,14 @@ func TestTypeAndUnitMetadataLabelsInFunctionsAndMatching(t *testing.T) {
 				{
 					expr:     `info(sum by (job, instance) (lhs_metric))`,
 					expected: `{env="prod", instance="0", job="api"} => 10 @[0]`,
+				},
+				{
+					expr:     `sum without (instance) (info(lhs_metric))`,
+					expected: `{env="prod", job="api"} => 10 @[0]`,
+				},
+				{
+					expr:     `sum by (env, __type__, __unit__) (info(lhs_metric))`,
+					expected: `{__type__="counter", __unit__="requests", env="prod"} => 10 @[0]`,
 				},
 			} {
 				q, err := engine.NewInstantQuery(context.Background(), storage, nil, tc.expr, time.Unix(0, 0))

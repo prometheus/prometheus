@@ -583,3 +583,271 @@ eval range from 0m to 1m step 1m info(metric)
 
 eval range from 0m to 1m step 1m info(metric or other)
 	expect fail regex: found duplicate series for info metric
+
+clear
+
+# Fused grouping aggregations over info() across all 9 supported operators, including
+# churning target_info that creates a new group mid-range and overlapping base labels
+# that must take precedence over info labels.
+load 1m
+	metric{instance="a", job="1", route="r1"} 2 2 2
+	metric{instance="a", job="1", route="r2"} 6 6 6
+	metric{instance="b", job="1", route="r1"} 2 10 10
+	metric{instance="b", job="1", route="r2"} 6 14 14
+	target_info{instance="a", job="1", node="n1", route="from_info"} 1 1 1
+	target_info{instance="b", job="1", node="n1"} 1 stale _
+	target_info{instance="b", job="1", node="n2"} _ 1 1
+
+eval range from 0m to 2m step 1m sum by (node, route) (info(metric))
+	{node="n1", route="r1"} 4 2 2
+	{node="n1", route="r2"} 12 6 6
+	{node="n2", route="r1"} _ 10 10
+	{node="n2", route="r2"} _ 14 14
+
+eval range from 0m to 2m step 1m sum without (instance, job) (info(metric))
+	{node="n1", route="r1"} 4 2 2
+	{node="n1", route="r2"} 12 6 6
+	{node="n2", route="r1"} _ 10 10
+	{node="n2", route="r2"} _ 14 14
+
+eval range from 0m to 2m step 1m sum(info(metric))
+	{} 16 32 32
+
+eval range from 0m to 2m step 1m avg by (node) (info(metric))
+	{node="n1"} 4 4 4
+	{node="n2"} _ 12 12
+
+eval range from 0m to 2m step 1m min by (node) (info(metric))
+	{node="n1"} 2 2 2
+	{node="n2"} _ 10 10
+
+eval range from 0m to 2m step 1m max by (node) (info(metric))
+	{node="n1"} 6 6 6
+	{node="n2"} _ 14 14
+
+eval range from 0m to 2m step 1m count by (node) (info(metric))
+	{node="n1"} 4 2 2
+	{node="n2"} _ 2 2
+
+eval range from 0m to 2m step 1m group by (node) (info(metric))
+	{node="n1"} 1 1 1
+	{node="n2"} _ 1 1
+
+eval range from 0m to 2m step 1m stddev by (node) (info(metric))
+	{node="n1"} 2 2 2
+	{node="n2"} _ 2 2
+
+eval range from 0m to 2m step 1m stdvar by (node) (info(metric))
+	{node="n1"} 4 4 4
+	{node="n2"} _ 4 4
+
+eval range from 0m to 2m step 1m quantile by (node) (0.5, info(metric))
+	{node="n1"} 4 4 4
+	{node="n2"} _ 12 12
+
+# Duplicate grouping labels, parenthesized info(), and @ step-invariant info() must fuse cleanly.
+eval range from 0m to 2m step 1m sum by (node, node) (info(metric))
+	{node="n1"} 16 8 8
+	{node="n2"} _ 24 24
+
+eval range from 0m to 2m step 1m sum without (instance, instance, job) (info(metric))
+	{node="n1", route="r1"} 4 2 2
+	{node="n1", route="r2"} 12 6 6
+	{node="n2", route="r1"} _ 10 10
+	{node="n2", route="r2"} _ 14 14
+
+eval range from 0m to 2m step 1m sum by (node) ((info(metric)))
+	{node="n1"} 16 8 8
+	{node="n2"} _ 24 24
+
+eval range from 0m to 2m step 1m sum by (node) (info(metric @ 60))
+	{node="n1"} 8 8 8
+	{node="n2"} 24 24 24
+
+# Excluded operators remain unfused and keep their full enriched or value labels.
+eval instant at 1m topk by (node) (1, info(metric))
+	metric{instance="a", job="1", node="n1", route="r2"} 6
+	metric{instance="b", job="1", node="n2", route="r2"} 14
+
+eval instant at 1m bottomk by (node) (1, info(metric))
+	metric{instance="a", job="1", node="n1", route="r1"} 2
+	metric{instance="b", job="1", node="n2", route="r1"} 10
+
+eval instant at 1m count(limitk by (node) (1, info(metric)))
+	{} 2
+
+eval instant at 1m count(limit_ratio by (node) (1.0, info(metric)))
+	{} 4
+
+eval instant at 1m count_values("val", info(metric))
+	{val="2"} 1
+	{val="6"} 1
+	{val="10"} 1
+	{val="14"} 1
+
+clear
+
+# Fused fallback ({node=~".*"}) and ignored info series pass-through under sum by.
+load 1m
+	metric{instance="a", job="1"} 10 20 30
+	target_info{instance="a", job="1", node="n1"} 1 stale 1
+
+eval range from 0m to 2m step 1m sum by (node) (info(metric, {node=~".*"}))
+	{node="n1"} 10 _ 30
+	{} _ 20 _
+
+# Ignored target_info series pass through unenriched even when !allMatchersMatchEmpty,
+# summing cleanly with enriched metric series.
+eval range from 0m to 2m step 1m sum by (job) (info(target_info or metric, {node=~".+"}))
+	{job="1"} 11 _ 31
+
+eval range from 0m to 2m step 1m sum by (job) (info(floor(target_info) or floor(metric)))
+	{job="1"} 11 20 31
+
+clear
+
+# Fused multi-info error preservation and CSR fallback transitions.
+load 1m
+	conflict_m{instance="a", job="1"} 1 2
+	ok_m{instance="a", job="1", x="base"} 4 5
+	target_info{instance="a", job="1", node="n1", x="from_target", shared="same"} 1 1
+	build_info{instance="a", job="1", node="n1", x="from_build", shared="same"} 1 1
+
+# Even when the conflicting label x is dropped by the outer aggregation, info() must still error.
+eval range from 0m to 1m step 1m sum by (node) (info(conflict_m, {__name__=~".+_info"}))
+	expect fail regex: conflicting label
+
+# When base owns x, identical overlapping info labels deduplicate cleanly in both by and without.
+eval range from 0m to 1m step 1m sum by (node, shared) (info(ok_m, {__name__=~".+_info"}))
+	{node="n1", shared="same"} 4 5
+
+eval range from 0m to 1m step 1m sum without (instance, job) (info(ok_m, {__name__=~".+_info"}))
+	{node="n1", shared="same", x="base"} 4 5
+
+clear
+
+# Multi-info matched -> matchedCount == 0 (allMatchersMatchEmpty) -> matched transition
+# must not desync lastTuples and cachedEntryIdx.
+load 1m
+	metric{instance="a", job="1"} 1 2 3
+	target_info{instance="a", job="1", t="ta"} 1 stale 1
+	build_info{instance="a", job="1", b="ba"} 1 stale 1
+
+eval range from 0m to 2m step 1m sum by (t, b) (info(metric, {__name__=~".+_info"}))
+	{t="ta", b="ba"} 1 _ 3
+	{} _ 2 _
+
+clear
+
+# Duplicate enriched labelsets under fused sum by:
+# - Forward delayed overlap (bi=0 runs at t=0,1; bi=1 appears at t=1) tests retroactive dupSlot check.
+# - Reverse delayed overlap (bi=1 runs at t=0,1; bi=0 appears at t=1) tests dupSlot propagation.
+# - 3-way same-bi churn + collision (bi=0 churns unselected extra label at t=1 while bi=1 collides)
+#   tests same-bi entry reuse keeping lastRunEntryIdx equal to e0Idx.
+# - Multi-info (M > 1) duplicate enriched labelset tests entryInfoIdxs arena reconstruction.
+# - Disjoint steps sum cleanly into one group.
+load 1m
+	fwd{instance="a", job="1"} 1 3
+	fwd{instance="a", job="1", env="prod"} _ 4
+	rev{instance="a", job="1"} _ 3
+	rev{instance="a", job="1", env="prod"} 1 4
+	disjoint{instance="a", job="1"} 1 stale
+	disjoint{instance="a", job="1", env="prod"} _ 2
+	target_info{instance="a", job="1", env="prod", node="n1"} 1 1
+
+eval range from 0m to 1m step 1m sum by (node) (info(fwd))
+	expect fail msg: vector cannot contain metrics with the same labelset
+
+eval range from 0m to 1m step 1m sum by (node) (info(rev))
+	expect fail msg: vector cannot contain metrics with the same labelset
+
+eval range from 0m to 1m step 1m sum by (node) (info(disjoint))
+	{node="n1"} 1 2
+
+clear
+
+load 1m
+	churn3{instance="a", job="1"} 1 3
+	churn3{instance="a", job="1", env="prod"} _ 4
+	target_info{instance="a", job="1", env="prod", extra="v1"} 1 stale
+	target_info{instance="a", job="1", env="prod", extra="v2"} _ 1
+
+eval range from 0m to 1m step 1m sum by (env) (info(churn3, {env=~".+"}))
+	expect fail msg: vector cannot contain metrics with the same labelset
+
+clear
+
+load 1m
+	mdup{instance="a", job="1"} 1 3
+	mdup{instance="a", job="1", t="t1", b="b1"} _ 4
+	target_info{instance="a", job="1", t="t1"} 1 1
+	build_info{instance="a", job="1", b="b1"} 1 1
+
+eval range from 0m to 1m step 1m sum by (t) (info(mdup, {__name__=~".+_info"}))
+	expect fail msg: vector cannot contain metrics with the same labelset
+
+clear
+
+# Empty-base step skips duplicate target_info check; non-empty step still enforces it.
+load 1m
+	metric{instance="a", job="1"} _ 10
+	target_info{instance="a", job="1", d="ok"} 1 1
+	target_info{instance="a", job="1", d="dup"} 1 stale
+	other{instance="b", job="1"} 1 1
+	target_info{instance="b", job="1", d="x"} _ 1
+	target_info{instance="b", job="1", d="y"} _ 1
+
+eval range from 0m to 1m step 1m sum by (d) (info(metric))
+	{d="ok"} _ 10
+
+eval range from 0m to 1m step 1m sum by (d) (info(metric or other))
+	expect fail regex: found duplicate series for info metric
+
+clear
+
+# Dynamic quantile parameter must still advance across empty-base steps.
+load 1m
+	q_param 0.0 1.0
+	metric{instance="a", job="1"} _ 10
+	metric{instance="b", job="1"} _ 20
+	target_info{instance="a", job="1", node="n1"} 1 1
+	target_info{instance="b", job="1", node="n1"} 1 1
+
+eval range from 0m to 1m step 1m quantile by (node) (scalar(q_param), info(metric))
+	{node="n1"} _ 20
+
+clear
+
+# Native histograms under fused aggregations: sum/avg aggregate histograms and warn on mixed
+# float+histogram groups; min/max/stddev/stdvar/quantile ignore histograms and compact empty rows.
+load 1m
+	hist{instance="a", job="1"} {{schema:1 sum:3 count:10 buckets:[4 6]}}
+	hist{instance="b", job="1"} {{schema:1 sum:7 count:20 buckets:[8 12]}}
+	mixed{instance="a", job="1"} {{schema:1 sum:3 count:10 buckets:[4 6]}}
+	mixed{instance="b", job="1"} 5
+	target_info{instance="a", job="1", node="n1"} 1
+	target_info{instance="b", job="1", node="n1"} 1
+
+eval instant at 0m sum by (node) (info(hist))
+	{node="n1"} {{schema:1 sum:10 count:30 buckets:[12 18]}}
+
+eval instant at 0m avg by (node) (info(hist))
+	{node="n1"} {{schema:1 sum:5 count:15 buckets:[6 9]}}
+
+eval instant at 0m sum by (node) (info(mixed))
+	expect warn
+
+eval instant at 0m min by (node) (info(hist))
+	expect info
+
+eval instant at 0m max by (node) (info(hist))
+	expect info
+
+eval instant at 0m stddev by (node) (info(hist))
+	expect info
+
+eval instant at 0m stdvar by (node) (info(hist))
+	expect info
+
+eval instant at 0m quantile by (node) (0.5, info(hist))
+	expect info
