@@ -721,6 +721,26 @@ func BenchmarkInfoFunctionAllTargets(b *testing.B) {
 			query:      `rate(http_server_request_duration_seconds_count[2m]) * on (job, instance) group_left (k8s_node_name) target_info{k8s_node_name=~".+"}`,
 			wantSeries: 11000,
 		},
+		{
+			name:       "sum by filtered info",
+			query:      `sum by (k8s_node_name, http_status_code) (info(rate(http_server_request_duration_seconds_count[2m]), {k8s_node_name=~".+"}))`,
+			wantSeries: 20,
+		},
+		{
+			name:       "sum by unfiltered info",
+			query:      `sum by (k8s_node_name, http_status_code) (info(rate(http_server_request_duration_seconds_count[2m])))`,
+			wantSeries: 20,
+		},
+		{
+			name:       "sum by group_left",
+			query:      `sum by (k8s_node_name, http_status_code) (rate(http_server_request_duration_seconds_count[2m]) * on (job, instance) group_left (k8s_node_name) target_info{k8s_node_name=~".+"})`,
+			wantSeries: 20,
+		},
+		{
+			name:       "sum by pre-aggregated group_left",
+			query:      `sum by (k8s_node_name, http_status_code) (sum by (job, instance, http_status_code) (rate(http_server_request_duration_seconds_count[2m])) * on (job, instance) group_left (k8s_node_name) target_info{k8s_node_name=~".+"})`,
+			wantSeries: 20,
+		},
 	})
 }
 
