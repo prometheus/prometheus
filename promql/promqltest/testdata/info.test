@@ -490,8 +490,96 @@ clear
 # Conflicting labels across different info metrics should error.
 load 1m
 	metric{instance="a", job="1"} 1 2 3
-	target_info{instance="a", job="1", x="from_target"} 1 1 1
-	build_info{instance="a", job="1", x="from_build"} 1 1 1
+	metric{instance="a", job="1", x="from_base"} 4 5 6
+	target_info{instance="a", job="1", x="from_target", shared="same"} 1 1 1
+	build_info{instance="a", job="1", x="from_build", shared="same"} 1 1 1
+
+eval range from 0m to 2m step 1m info(metric{x=""}, {__name__=~".+_info"})
+	expect fail regex: conflicting label
+
+# When the base series already owns the conflicting label, both info metrics skip it
+# without erroring, and identical overlapping info labels deduplicate cleanly.
+eval range from 0m to 2m step 1m info(metric{x="from_base"}, {__name__=~".+_info"})
+	metric{instance="a", job="1", x="from_base", shared="same"} 4 5 6
+
+clear
+
+# Duplicate enriched labelsets error at overlapping timestamps (including ts=0) and
+# merge cleanly into one series when active at disjoint timestamps.
+load 1m
+	dup_t0{instance="a", job="1"} 1
+	dup_t0{instance="a", job="1", env="prod"} 2
+	dup_t1{instance="a", job="1"} 1 3
+	dup_t1{instance="a", job="1", env="prod"} _ 4
+	disjoint{instance="a", job="1"} 1 stale
+	disjoint{instance="a", job="1", env="prod"} _ 2
+	target_info{instance="a", job="1", env="prod"} 1 1
+
+eval range from 0m to 0m step 1m info(dup_t0)
+	expect fail msg: vector cannot contain metrics with the same labelset
+
+eval range from 0m to 1m step 1m info(dup_t1)
+	expect fail msg: vector cannot contain metrics with the same labelset
+
+eval range from 0m to 1m step 1m info(disjoint)
+	disjoint{instance="a", job="1", env="prod"} 1 2
+
+clear
+
+# Single-info flapping (v1 -> v2 -> v1) and unenriched fallback (v1 -> stale -> v1)
+# must not serve stale cached output series.
+load 1m
+	metric{instance="a", job="1"} 10 20 30
+	target_info{instance="a", job="1", ver="v1"} 1 _ 1
+	target_info{instance="a", job="1", ver="v2"} _ 1 _
+	fallback_m{instance="b", job="1"} 1 2 3
+	target_info{instance="b", job="1", data="on"} 1 stale 1
+
+eval range from 0m to 2m step 1m info(metric)
+	metric{instance="a", job="1", ver="v1"} 10 _ 30
+	metric{instance="a", job="1", ver="v2"} _ 20 _
+
+eval range from 0m to 2m step 1m info(fallback_m, {data=~".*"})
+	fallback_m{instance="b", job="1", data="on"} 1 _ 3
+	fallback_m{instance="b", job="1"} _ 2 _
+
+clear
+
+# Sparse multi-info transitions across distinct *_info metric names:
+# - Target a transitions [target_info, -1] -> [target_info, build_info] -> [target_info, -1].
+# - Target b transitions [target_info, build_info] -> unmatched fallback -> [target_info, build_info].
+# - Target c only has runtime_info (sparse CSR target with 1 of 3 info names).
+load 1m
+	metric{instance="a", job="1"} 1 2 3
+	metric{instance="b", job="1"} 4 5 6
+	metric{instance="c", job="1"} 7 8 9
+	target_info{instance="a", job="1", t="ta"} 1 1 1
+	build_info{instance="a", job="1", b="ba"} _ 1 stale
+	target_info{instance="b", job="1", t="tb"} 1 stale 1
+	build_info{instance="b", job="1", b="bb"} 1 stale 1
+	runtime_info{instance="c", job="1", r="rc"} 1 1 1
 
 eval range from 0m to 2m step 1m info(metric, {__name__=~".+_info"})
-	expect fail regex: conflicting label
+	metric{instance="a", job="1", t="ta"} 1 _ 3
+	metric{instance="a", job="1", t="ta", b="ba"} _ 2 _
+	metric{instance="b", job="1", t="tb", b="bb"} 4 _ 6
+	metric{instance="b", job="1"} _ 5 _
+	metric{instance="c", job="1", r="rc"} 7 8 9
+
+clear
+
+# Empty-base steps skip the duplicate info-series check, while non-empty base steps still
+# check all selected info series (even those on targets not present in the base vector).
+load 1m
+	metric{instance="a", job="1"} _ 10
+	target_info{instance="a", job="1", d="ok"} 1 1
+	target_info{instance="a", job="1", d="dup"} 1 stale
+	other{instance="b", job="1"} 1 1
+	target_info{instance="b", job="1", d="x"} _ 1
+	target_info{instance="b", job="1", d="y"} _ 1
+
+eval range from 0m to 1m step 1m info(metric)
+	metric{instance="a", job="1", d="ok"} _ 10
+
+eval range from 0m to 1m step 1m info(metric or other)
+	expect fail regex: found duplicate series for info metric

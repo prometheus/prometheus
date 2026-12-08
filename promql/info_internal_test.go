@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -61,4 +63,39 @@ func BenchmarkInfoIdentifyingMatcherSets(b *testing.B) {
 			runtime.KeepAlive(matcherSets)
 		})
 	}
+}
+
+func TestInfoTupleFlapCache_BoundsMemory(t *testing.T) {
+	// Size the budget for exactly two 12-byte keys (bi + 2 slots) plus map overhead.
+	keyA := encodeTupleKey(nil, 0, []int32{1, 2})
+	keyB := encodeTupleKey(nil, 0, []int32{1, 3})
+	keyC := encodeTupleKey(nil, 0, []int32{2, 3})
+	entryCost := len(keyA) + tupleFlapEntryBytes
+
+	// An oversized entry must not allocate the backing map.
+	tiny := infoTupleFlapCache{maxBytes: entryCost - 1}
+	tiny.put(keyA, 10)
+	require.Nil(t, tiny.entries)
+	require.Zero(t, tiny.bytes)
+
+	cache := infoTupleFlapCache{maxBytes: 2 * entryCost}
+	cache.put(keyA, 10)
+	cache.put(keyB, 20)
+	require.Equal(t, 2*entryCost, cache.bytes)
+
+	// Re-putting an existing key must be a no-op so repeated A->B->A flaps do not consume budget.
+	cache.put(keyA, 99)
+	require.Equal(t, 2*entryCost, cache.bytes)
+	v, ok := cache.get(keyA)
+	require.True(t, ok)
+	require.Equal(t, int32(10), v)
+
+	// Once the budget is full, new keys are skipped while previously cached keys still hit.
+	cache.put(keyC, 30)
+	require.Equal(t, 2*entryCost, cache.bytes)
+	_, ok = cache.get(keyC)
+	require.False(t, ok)
+	v, ok = cache.get(keyB)
+	require.True(t, ok)
+	require.Equal(t, int32(20), v)
 }
