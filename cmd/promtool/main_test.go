@@ -16,6 +16,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -863,4 +864,65 @@ http_requests_total{code="200"} 2 1624528800.000
 			require.Len(t, blocks, tc.expectedBlocks)
 		})
 	}
+}
+
+func TestCheckRulesJSONReport(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+		in   string
+		code int
+	}{
+		{name: "valid", args: []string{"testdata/rules.yml"}, code: successExitCode},
+		{name: "mixed", args: []string{"testdata/rules.yml", "testdata/rules-bad.yml"}, code: failureExitCode},
+		{name: "lint warning", args: []string{"testdata/prometheus-rules.lint.yml"}, code: successExitCode},
+		{name: "lint fatal", args: []string{"--lint-fatal", "testdata/prometheus-rules.lint.yml"}, code: lintErrExitCode},
+		{name: "stdin", in: "groups: []\n", code: successExitCode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := append([]string{"-test.main", "check", "rules", "--output=json"}, tc.args...)
+			cmd := exec.Command(promtoolPath, args...)
+			cmd.Stdin = strings.NewReader(tc.in)
+			out, err := cmd.Output()
+			if tc.code == 0 {
+				require.NoError(t, err)
+			} else {
+				var exit *exec.ExitError
+				require.ErrorAs(t, err, &exit)
+				require.Equal(t, tc.code, exit.ExitCode())
+			}
+			var report checkReport
+			require.NoError(t, json.Unmarshal(out, &report))
+			require.Equal(t, 1, report.Version)
+			require.Equal(t, tc.code, report.ExitCode)
+			require.NotEmpty(t, report.Inputs)
+			if tc.name == "lint warning" || tc.name == "lint fatal" {
+				require.NotEmpty(t, report.Inputs[0].Diagnostics)
+				require.Equal(t, "lint", report.Inputs[0].Diagnostics[0].Category)
+			}
+		})
+	}
+}
+
+func TestCheckConfigJSONReport(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	good := filepath.Join(dir, "valid.yml")
+	bad := filepath.Join(dir, "invalid.yml")
+	require.NoError(t, os.WriteFile(good, []byte("global: {}\n"), 0o600))
+	require.NoError(t, os.WriteFile(bad, []byte("invalid_field: private-test-value\n"), 0o600))
+	cmd := exec.Command(promtoolPath, "-test.main", "check", "config", "--output=json", good, bad)
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	require.Equal(t, failureExitCode, exit.ExitCode())
+	var report checkReport
+	require.NoError(t, json.Unmarshal(out, &report))
+	require.Equal(t, failureExitCode, report.ExitCode)
+	require.Len(t, report.Inputs, 2)
+	require.Empty(t, report.Inputs[0].Diagnostics)
+	require.Equal(t, "config_validation", report.Inputs[1].Diagnostics[0].Category)
+	require.NotContains(t, string(out), "private-test-value")
 }
