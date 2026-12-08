@@ -864,3 +864,29 @@ http_requests_total{code="200"} 2 1624528800.000
 		})
 	}
 }
+
+func TestCheckConfigAlertmanagerTLSFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	filename := filepath.Join(dir, "prometheus.yml")
+	require.NoError(t, os.WriteFile(filename, []byte(`alerting:
+  alertmanagers:
+  - scheme: https
+    tls_config:
+      cert_file: cert.pem
+      key_file: key.pem
+    static_configs:
+    - targets: ['localhost:9093']
+`), 0o600))
+
+	_, _, err := checkConfig(false, filename, true)
+	require.NoError(t, err)
+	_, _, err = checkConfig(false, filename, false)
+	require.ErrorContains(t, err, "error checking client cert file")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cert.pem"), nil, 0o600))
+	_, _, err = checkConfig(false, filename, false)
+	require.ErrorContains(t, err, "error checking client key file")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "key.pem"), nil, 0o600))
+	_, _, err = checkConfig(false, filename, false)
+	require.NoError(t, err)
+}
