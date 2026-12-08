@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -683,6 +684,23 @@ func checkFileExists(fn string) error {
 	return err
 }
 
+// hasRuleGlob reports whether a rule path contains an unescaped glob wildcard.
+// Like filepath.Match, it treats backslashes as escapes only on non-Windows systems.
+func hasRuleGlob(path string) bool {
+	path = path[len(filepath.VolumeName(path)):]
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '*', '?', '[':
+			return true
+		case '\\':
+			if runtime.GOOS != "windows" {
+				i++
+			}
+		}
+	}
+	return false
+}
+
 func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]string, []*config.ScrapeConfig, error) {
 	fmt.Println("Checking", filename)
 
@@ -699,7 +717,7 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 				return nil, nil, err
 			}
 			// If an explicit file was given, error if it is not accessible.
-			if !strings.Contains(rf, "*") {
+			if !hasRuleGlob(rf) {
 				if len(rfs) == 0 {
 					return nil, nil, fmt.Errorf("%q does not point to an existing file", rf)
 				}
