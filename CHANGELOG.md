@@ -2,6 +2,9 @@
 
 ## main / unreleased
 
+## 3.17.0-rc.1 / 2026-12-08
+- [FEATURE] Remote Write: Add experimental `queue_config.shard_by_labels` to shard remote-write queues by configured label values. #20714
+
 ## 3.17.0-rc.0 / 2026-11-30
 - [SECURITY] Build: Bump Go to 1.26.10 (CVE-2026-111943). #20156
 - [SECURITY] Dependencies: Bump `golang.org/x/net` to v0.62.0 (CVE-2026-78661 / GO-2026-6860, CVE-2026-97045 / GO-2026-6866). #20211
