@@ -864,3 +864,25 @@ http_requests_total{code="200"} 2 1624528800.000
 		})
 	}
 }
+
+func TestCheckConfigCAFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	filename := filepath.Join(dir, "prometheus.yml")
+	require.NoError(t, os.WriteFile(filename, []byte(`scrape_configs:
+- job_name: example
+  scheme: https
+  tls_config:
+    ca_file: ca.pem
+  static_configs:
+  - targets: ['localhost:9090']
+`), 0o600))
+
+	_, _, err := checkConfig(false, filename, true)
+	require.NoError(t, err)
+	_, _, err = checkConfig(false, filename, false)
+	require.ErrorContains(t, err, "error checking CA file")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ca.pem"), nil, 0o600))
+	_, _, err = checkConfig(false, filename, false)
+	require.NoError(t, err)
+}
