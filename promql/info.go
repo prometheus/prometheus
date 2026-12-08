@@ -14,9 +14,12 @@
 package promql
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -24,6 +27,7 @@ import (
 	"github.com/grafana/regexp"
 	"github.com/prometheus/common/model"
 
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/schema"
@@ -37,8 +41,19 @@ const targetInfo = "target_info"
 // Currently hard coded, so we don't need knowledge of individual info metrics.
 var identifyingLabels = [...]string{"instance", "job"}
 
-// evalInfo implements the info PromQL function.
-func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
+// infoInputs holds the evaluated base matrix, matched info matrix, ignored-series flags,
+// and cleaned data-label matchers produced by prepareInfoInputs.
+type infoInputs struct {
+	mat               Matrix
+	infoMat           Matrix
+	ignored           []bool
+	dataLabelMatchers map[string][]*labels.Matcher
+	annots            annotations.Annotations
+}
+
+// prepareInfoInputs evaluates an info() call's first argument, identifies base series that
+// should pass through unenriched, and fetches the corresponding info series.
+func (ev *evaluator) prepareInfoInputs(ctx context.Context, args parser.Expressions) infoInputs {
 	// Extract modifiers before evaluating the first argument: evaluating a subquery replaces it
 	// with a materialized matrix selector that no longer carries the modifiers inside it.
 	nodeTimestamp, offset := infoSeriesSelectTimestampAndOffset(args[0])
@@ -61,10 +76,10 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 		infoNameMatchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, targetInfo)}
 	}
 
-	// Don't try to enrich info series.
+	// Don't try to enrich info series. Allocate ignored lazily since most queries have none.
 	effectiveNameMatchers := effectiveInfoNameMatchers(infoNameMatchers)
-	ignoreSeries := map[uint64]struct{}{}
-	for _, s := range mat {
+	var ignored []bool
+	for bi, s := range mat {
 		name := s.Metric.Get(model.MetricNameLabel)
 		matchesAllMatchers := true
 		for _, m := range effectiveNameMatchers {
@@ -74,20 +89,35 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 			}
 		}
 		if matchesAllMatchers {
-			ignoreSeries[s.Metric.Hash()] = struct{}{}
+			if ignored == nil {
+				ignored = make([]bool, len(mat))
+			}
+			ignored[bi] = true
 		}
 	}
 
 	selectHints := ev.infoSelectHints(nodeTimestamp, offset)
-	infoSeries, ws, err := ev.fetchInfoSeries(ctx, mat, ignoreSeries, dataLabelMatchers, selectHints, nodeTimestamp, offset)
+	infoSeries, ws, err := ev.fetchInfoSeries(ctx, mat, ignored, dataLabelMatchers, selectHints, nodeTimestamp, offset)
 	if err != nil {
 		ev.error(err)
 	}
 	annots.Merge(ws)
 
-	res, ws := ev.combineWithInfoSeries(ctx, mat, infoSeries, ignoreSeries, dataLabelMatchers)
-	annots.Merge(ws)
-	return res, annots
+	return infoInputs{
+		mat:               mat,
+		infoMat:           infoSeries,
+		ignored:           ignored,
+		dataLabelMatchers: dataLabelMatchers,
+		annots:            annots,
+	}
+}
+
+// evalInfo implements the info PromQL function.
+func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
+	in := ev.prepareInfoInputs(ctx, args)
+	res, ws := ev.combineWithInfoSeries(ctx, in.mat, in.infoMat, in.ignored, in.dataLabelMatchers)
+	in.annots.Merge(ws)
+	return res, in.annots
 }
 
 // effectiveInfoNameMatchers returns the set of __name__ matchers that will
@@ -230,9 +260,9 @@ func (ev *evaluator) infoSelectHints(nodeTimestamp *int64, offset time.Duration)
 }
 
 // fetchInfoSeries fetches info series given matching identifying labels in mat.
-// Series in ignoreSeries are not fetched.
+// Series marked in ignored are not fetched.
 // dataLabelMatchers may be mutated.
-func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeries map[uint64]struct{}, dataLabelMatchers map[string][]*labels.Matcher, selectHints storage.SelectHints, atTimestamp *int64, offset time.Duration) (Matrix, annotations.Annotations, error) {
+func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignored []bool, dataLabelMatchers map[string][]*labels.Matcher, selectHints storage.SelectHints, atTimestamp *int64, offset time.Duration) (Matrix, annotations.Annotations, error) {
 	removeNameFromDataLabelMatchers := func() {
 		for name, ms := range dataLabelMatchers {
 			ms = slices.DeleteFunc(ms, func(m *labels.Matcher) bool {
@@ -246,7 +276,7 @@ func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeri
 		}
 	}
 
-	identifyingMatcherSets := infoIdentifyingMatcherSets(mat, ignoreSeries)
+	identifyingMatcherSets := infoIdentifyingMatcherSets(mat, ignored)
 	if len(identifyingMatcherSets) == 0 {
 		// Even when returning early, we need to remove __name__ from dataLabelMatchers
 		// since it's not a data label selector (it's used to select which info metrics
@@ -298,7 +328,7 @@ func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeri
 // infoIdentifyingMatcherSets returns one disjoint storage matcher set per
 // non-empty identifying-label presence pattern among non-ignored series in mat.
 // Present labels match observed values; absent labels match the empty string.
-func infoIdentifyingMatcherSets(mat Matrix, ignoreSeries map[uint64]struct{}) [][]*labels.Matcher {
+func infoIdentifyingMatcherSets(mat Matrix, ignored []bool) [][]*labels.Matcher {
 	const (
 		instanceLabelIndex = iota
 		jobLabelIndex
@@ -316,8 +346,8 @@ func infoIdentifyingMatcherSets(mat Matrix, ignoreSeries map[uint64]struct{}) []
 	type group [len(identifyingLabels)]map[string]struct{}
 	groups := map[identifyingLabelPresence]*group{}
 
-	for _, s := range mat {
-		if _, exists := ignoreSeries[s.Metric.Hash()]; exists {
+	for bi, s := range mat {
+		if len(ignored) > 0 && ignored[bi] {
 			continue
 		}
 
@@ -388,94 +418,747 @@ func infoIdentifyingMatcherSets(mat Matrix, ignoreSeries map[uint64]struct{}) []
 	return matcherSets
 }
 
-// combineWithInfoSeries combines mat with select data labels from infoMat.
-func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Matrix, ignoreSeries map[uint64]struct{}, dataLabelMatchers map[string][]*labels.Matcher) (Matrix, annotations.Annotations) {
-	buf := make([]byte, 0, 1024)
-	lb := labels.NewScratchBuilder(0)
-	sigFunction := func(name string) func(labels.Labels) string {
-		return func(lset labels.Labels) string {
-			lb.Reset()
-			lb.Add(model.MetricNameLabel, name)
-			lset.MatchLabels(true, identifyingLabels[:]...).Range(func(l labels.Label) {
-				lb.Add(l.Name, l.Value)
-			})
-			lb.Sort()
-			return string(lb.Labels().Bytes(buf))
+// hashIndex maps 64-bit hashes to dense int32 indices with a lazy overflow map for
+// rare 64-bit hash collisions, avoiding per-entry slice allocations in the common case.
+type hashIndex struct {
+	primary  map[uint64]int32
+	overflow map[uint64][]int32
+}
+
+func newHashIndex(sizeHint int) hashIndex {
+	if sizeHint > 0 {
+		return hashIndex{primary: make(map[uint64]int32, sizeHint)}
+	}
+	return hashIndex{primary: make(map[uint64]int32)}
+}
+
+func (hi *hashIndex) find(h uint64, match func(int32) bool) (int32, bool) {
+	idx, ok := hi.primary[h]
+	if !ok {
+		return -1, false
+	}
+	if match(idx) {
+		return idx, true
+	}
+	for _, oidx := range hi.overflow[h] {
+		if match(oidx) {
+			return oidx, true
+		}
+	}
+	return -1, false
+}
+
+func (hi *hashIndex) insert(h uint64, idx int32) {
+	if _, exists := hi.primary[h]; !exists {
+		hi.primary[h] = idx
+		return
+	}
+	if hi.overflow == nil {
+		hi.overflow = make(map[uint64][]int32)
+	}
+	hi.overflow[h] = append(hi.overflow[h], idx)
+}
+
+// infoJoinIndex holds precomputed target ordinals, contiguous slot mappings, and filtered
+// candidate data labels for joining mat with infoMat across evaluation steps.
+type infoJoinIndex struct {
+	allMatchersMatchEmpty bool
+	numInfoNames          int
+	numSlots              int
+	baseTargetOrd         []int32
+	infoSlot              []int32
+	targetSlotOffsets     []int32
+	infoDataLabels        [][]labels.Label
+}
+
+// activeInfoEntry tracks the newest active info sample for a (targetOrd, infoNameOrd) slot
+// at step lastStep (1-based).
+type activeInfoEntry struct {
+	seriesIdx int32
+	origT     int64
+	lastStep  uint64
+}
+
+// buildInfoJoinIndex precomputes target ordinals, sparse CSR slot mappings, and filtered
+// data labels once per info() call. It must run after fetchInfoSeries removes __name__
+// matchers from dataLabelMatchers.
+func buildInfoJoinIndex(mat, infoMat Matrix, ignored []bool, dataLabelMatchers map[string][]*labels.Matcher) infoJoinIndex {
+	allMatchersMatchEmpty := true
+	for _, ms := range dataLabelMatchers {
+		for _, m := range ms {
+			if !m.Matches("") {
+				allMatchersMatchEmpty = false
+				break
+			}
+		}
+		if !allMatchersMatchEmpty {
+			break
 		}
 	}
 
-	infoMetrics := map[string]struct{}{}
-	for _, is := range infoMat {
-		lblMap := is.Metric.Map()
-		infoMetrics[lblMap[model.MetricNameLabel]] = struct{}{}
+	idx := infoJoinIndex{
+		allMatchersMatchEmpty: allMatchersMatchEmpty,
 	}
-	sigfs := make(map[string]func(labels.Labels) string, len(infoMetrics))
-	for name := range infoMetrics {
-		sigfs[name] = sigFunction(name)
+	if len(infoMat) == 0 {
+		return idx
 	}
 
-	// Keep a copy of the original point slices so they can be returned to the pool.
-	origMatrices := []Matrix{
-		make(Matrix, len(mat)),
-		make(Matrix, len(infoMat)),
+	// Determine distinct info metric names. Most queries use only target_info (M == 1).
+	firstName := infoMat[0].Metric.Get(model.MetricNameLabel)
+	var nameSet map[string]struct{}
+	for _, is := range infoMat[1:] {
+		name := is.Metric.Get(model.MetricNameLabel)
+		if name != firstName {
+			if nameSet == nil {
+				nameSet = map[string]struct{}{firstName: {}}
+			}
+			nameSet[name] = struct{}{}
+		}
 	}
-	copy(origMatrices[0], mat)
-	copy(origMatrices[1], infoMat)
+
+	var infoNameOrd []int32
+	if nameSet == nil {
+		idx.numInfoNames = 1
+	} else {
+		names := make([]string, 0, len(nameSet))
+		for name := range nameSet {
+			names = append(names, name)
+		}
+		// Sort names so multi-info-metric conflict errors are deterministic.
+		slices.Sort(names)
+		idx.numInfoNames = len(names)
+		nameToOrd := make(map[string]int32, len(names))
+		for i, name := range names {
+			nameToOrd[name] = int32(i)
+		}
+		infoNameOrd = make([]int32, len(infoMat))
+		for ii, is := range infoMat {
+			infoNameOrd[ii] = nameToOrd[is.Metric.Get(model.MetricNameLabel)]
+		}
+	}
+
+	// Assign dense target ordinals over sorted identifyingLabels ("instance", "job").
+	buf := make([]byte, 0, 256)
+	targetSigToOrd := make(map[string]int32, len(infoMat))
+	infoTargetOrd := make([]int32, len(infoMat))
+	for ii, is := range infoMat {
+		sigBytes := is.Metric.BytesWithLabels(buf, identifyingLabels[:]...)
+		ord, ok := targetSigToOrd[string(sigBytes)]
+		if !ok {
+			ord = int32(len(targetSigToOrd))
+			targetSigToOrd[string(sigBytes)] = ord
+		}
+		infoTargetOrd[ii] = ord
+	}
+
+	idx.baseTargetOrd = make([]int32, len(mat))
+	for bi, bs := range mat {
+		if len(ignored) > 0 && ignored[bi] {
+			idx.baseTargetOrd[bi] = -1
+			continue
+		}
+		sigBytes := bs.Metric.BytesWithLabels(buf, identifyingLabels[:]...)
+		if ord, ok := targetSigToOrd[string(sigBytes)]; ok {
+			idx.baseTargetOrd[bi] = ord
+		} else {
+			idx.baseTargetOrd[bi] = -1
+		}
+	}
+
+	numTargets := len(targetSigToOrd)
+	if idx.numInfoNames == 1 {
+		idx.numSlots = numTargets
+		idx.infoSlot = infoTargetOrd
+	} else {
+		// Assign contiguous dense slots only for (targetOrd, infoNameOrd) pairs actually present
+		// in infoMat so sparse multi-info-metric queries stay O(len(infoMat)) instead of O(T*M).
+		type targetInfoPair struct {
+			targetOrd int32
+			nameOrd   int32
+		}
+		pairs := make([]targetInfoPair, len(infoMat))
+		for ii := range infoMat {
+			pairs[ii] = targetInfoPair{targetOrd: infoTargetOrd[ii], nameOrd: infoNameOrd[ii]}
+		}
+		slices.SortFunc(pairs, func(a, b targetInfoPair) int {
+			if c := cmp.Compare(a.targetOrd, b.targetOrd); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.nameOrd, b.nameOrd)
+		})
+		pairs = slices.Compact(pairs)
+
+		idx.numSlots = len(pairs)
+		idx.targetSlotOffsets = make([]int32, numTargets+1)
+		for _, p := range pairs {
+			idx.targetSlotOffsets[p.targetOrd+1]++
+		}
+		for t := 1; t <= numTargets; t++ {
+			idx.targetSlotOffsets[t] += idx.targetSlotOffsets[t-1]
+		}
+
+		idx.infoSlot = make([]int32, len(infoMat))
+		for ii := range infoMat {
+			tOrd := infoTargetOrd[ii]
+			nOrd := infoNameOrd[ii]
+			start := idx.targetSlotOffsets[tOrd]
+			end := idx.targetSlotOffsets[tOrd+1]
+			pos, _ := slices.BinarySearchFunc(pairs[start:end], nOrd, func(p targetInfoPair, target int32) int {
+				return cmp.Compare(p.nameOrd, target)
+			})
+			idx.infoSlot[ii] = start + int32(pos)
+		}
+	}
+
+	// Pre-extract each info series' candidate data labels into a single contiguous arena.
+	// Identifying labels ("instance", "job") always match the base series identically, so
+	// they can never be newly added or conflict and are skipped up front.
+	offsets := make([]int32, len(infoMat)+1)
+	arena := make([]labels.Label, 0, len(infoMat))
+	hasFilter := len(dataLabelMatchers) > 0
+	for ii, is := range infoMat {
+		is.Metric.Range(func(l labels.Label) {
+			if schema.IsMetadataLabel(l.Name) {
+				return
+			}
+			if l.Name == identifyingLabels[0] || l.Name == identifyingLabels[1] {
+				return
+			}
+			if hasFilter {
+				if _, ok := dataLabelMatchers[l.Name]; !ok {
+					return
+				}
+			}
+			arena = append(arena, l)
+		})
+		offsets[ii+1] = int32(len(arena))
+	}
+	idx.infoDataLabels = make([][]labels.Label, len(infoMat))
+	for ii := range infoMat {
+		s, e := offsets[ii], offsets[ii+1]
+		idx.infoDataLabels[ii] = arena[s:e:e]
+	}
+
+	return idx
+}
+
+// mergedInfoLabel holds a candidate data label merged across all active info series of a target.
+// If conflict is true, two active info series disagreed on Label.Name; any base series lacking
+// Label.Name must report a conflict error.
+type mergedInfoLabel struct {
+	labels.Label
+	conflict bool
+}
+
+// mergeTargetInfoLabels collects all candidate data labels from infoIdxs into dst in sorted
+// label-name order, deduplicating equal values and marking any label name with conflicting values.
+func mergeTargetInfoLabels(dst []mergedInfoLabel, infoIdxs []int32, infoDataLabels [][]labels.Label) []mergedInfoLabel {
+	dst = dst[:0]
+	for _, ii := range infoIdxs {
+		if ii < 0 {
+			continue
+		}
+		for _, l := range infoDataLabels[ii] {
+			dst = append(dst, mergedInfoLabel{Label: l})
+		}
+	}
+	if len(dst) <= 1 {
+		return dst
+	}
+	slices.SortFunc(dst, func(a, b mergedInfoLabel) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	out := 0
+	for i := 1; i < len(dst); i++ {
+		if dst[i].Name == dst[out].Name {
+			if dst[i].Value != dst[out].Value {
+				dst[out].conflict = true
+			}
+			continue
+		}
+		out++
+		dst[out] = dst[i]
+	}
+	return dst[:out+1]
+}
+
+// buildEnrichedLabels adds any labels from dataLabels that are not already present on base,
+// returning base directly without allocation if no labels need to be added.
+func buildEnrichedLabels(enh *EvalNodeHelper, base labels.Labels, dataLabels []labels.Label) labels.Labels {
+	built := false
+	for _, l := range dataLabels {
+		if base.Has(l.Name) {
+			continue
+		}
+		if !built {
+			enh.resetBuilder(base)
+			built = true
+		}
+		enh.lb.Set(l.Name, l.Value)
+	}
+	if !built {
+		return base
+	}
+	return enh.lb.Labels()
+}
+
+// buildEnrichedMergedLabels adds any labels from merged that are not already present on base,
+// returning an error if a conflicting label is absent from base or base directly if nothing is added.
+func buildEnrichedMergedLabels(enh *EvalNodeHelper, base labels.Labels, merged []mergedInfoLabel) (labels.Labels, error) {
+	built := false
+	for _, m := range merged {
+		if base.Has(m.Name) {
+			continue
+		}
+		if m.conflict {
+			return labels.EmptyLabels(), fmt.Errorf("conflicting label: %s", m.Name)
+		}
+		if !built {
+			enh.resetBuilder(base)
+			built = true
+		}
+		enh.lb.Set(m.Name, m.Value)
+	}
+	if !built {
+		return base, nil
+	}
+	return enh.lb.Labels(), nil
+}
+
+const (
+	// Cap lazy flap and per-step merge caches so pathological info-metric churn cannot retain
+	// unbounded memory outside MaxSamples accounting. Once full, misses fall back to resolving
+	// labels while keeping each base series' 1-entry inline cache active.
+	maxInfoFlapEntries       = 65536
+	maxInfoTupleFlapBytes    = 4 << 20
+	tupleFlapEntryBytes      = 32 // Approximate per-entry map overhead alongside encoded key bytes.
+	maxInfoStepMergedEntries = 65536
+)
+
+// infoTupleFlapCache bounds multi-info flap-history memory outside MaxSamples accounting.
+type infoTupleFlapCache struct {
+	entries  map[string]int32
+	bytes    int
+	maxBytes int
+}
+
+func (c *infoTupleFlapCache) canFitTuple(tupleLen int) bool {
+	if c.maxBytes < tupleFlapEntryBytes+4 {
+		return false
+	}
+	return tupleLen <= (c.maxBytes-tupleFlapEntryBytes)/4-1
+}
+
+func (c *infoTupleFlapCache) get(key []byte) (int32, bool) {
+	v, ok := c.entries[string(key)]
+	return v, ok
+}
+
+func (c *infoTupleFlapCache) put(key []byte, val int32) {
+	if _, exists := c.entries[string(key)]; exists {
+		return
+	}
+	remaining := c.maxBytes - c.bytes
+	if remaining < tupleFlapEntryBytes || len(key) > remaining-tupleFlapEntryBytes {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]int32)
+	}
+	c.entries[string(key)] = val
+	c.bytes += len(key) + tupleFlapEntryBytes
+}
+
+// encodeTupleKey encodes (id, tuple) as raw little-endian bytes for zero-allocation map lookups.
+func encodeTupleKey(buf []byte, id int32, tuple []int32) []byte {
+	buf = slices.Grow(buf[:0], 4*(len(tuple)+1))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(id))
+	for _, ii := range tuple {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(ii))
+	}
+	return buf
+}
+
+// populateActiveInfoEntry records an info sample at stepNum in activeInfo[slot], keeping the
+// newest origT and erroring on duplicate timestamps.
+func (ev *evaluator) populateActiveInfoEntry(activeInfo []activeInfoEntry, infoMat Matrix, slot, ii int32, origT int64, metric labels.Labels, stepNum uint64) {
+	cur := &activeInfo[slot]
+	if cur.lastStep != stepNum {
+		*cur = activeInfoEntry{
+			seriesIdx: ii,
+			origT:     origT,
+			lastStep:  stepNum,
+		}
+		return
+	}
+	switch {
+	case cur.origT > origT:
+		// Keep the other info sample, since it's newer.
+	case cur.origT < origT:
+		// Keep this info sample, since it's newer.
+		cur.seriesIdx = ii
+		cur.origT = origT
+	default:
+		// The two info samples have the same timestamp - conflict.
+		ev.errorf("found duplicate series for info metric: existing %s @ %d, new %s @ %d",
+			infoMat[cur.seriesIdx].Metric.String(), cur.origT, metric.String(), origT)
+	}
+}
+
+// combineWithInfoSeries combines mat with select data labels from infoMat.
+func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Matrix, ignored []bool, dataLabelMatchers map[string][]*labels.Matcher) (Matrix, annotations.Annotations) {
+	// Keep copies of the original point slices so they are always returned to the pool,
+	// even if evaluation aborts via ev.error.
+	origMat := slices.Clone(mat)
+	origInfoMat := slices.Clone(infoMat)
+	defer func() {
+		for _, s := range origMat {
+			putFPointSlice(s.Floats)
+			putHPointSlice(s.Histograms)
+		}
+		for _, s := range origInfoMat {
+			putFPointSlice(s.Floats)
+			putHPointSlice(s.Histograms)
+		}
+	}()
+
+	idx := buildInfoJoinIndex(mat, infoMat, ignored, dataLabelMatchers)
 
 	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
 	originalNumSamples := ev.currentSamples
+	tempNumSamples := ev.currentSamples
 
-	// Create an output vector that is as big as the input matrix with
-	// the most time series.
 	biggestLen := max(len(mat), len(infoMat))
 	baseVector := make(Vector, 0, len(mat))
 	infoVector := make(Vector, 0, len(infoMat))
-	enh := &EvalNodeHelper{
-		Out: make(Vector, 0, biggestLen),
+	baseSeriesHelpers := make([]EvalSeriesHelper, len(mat))
+	for i := range mat {
+		baseSeriesHelpers[i] = EvalSeriesHelper{sigOrdinal: i}
 	}
-	type seriesAndTimestamp struct {
-		Series
-		ts int64
+	infoSeriesHelpers := make([]EvalSeriesHelper, len(infoMat))
+	for i := range infoMat {
+		infoSeriesHelpers[i] = EvalSeriesHelper{sigOrdinal: i}
 	}
-	seriess := make(map[uint64]seriesAndTimestamp, biggestLen) // Output series by series hash.
-	tempNumSamples := ev.currentSamples
+	baseBufHelpers := make([]EvalSeriesHelper, 0, len(mat))
+	infoBufHelpers := make([]EvalSeriesHelper, 0, len(infoMat))
 
-	// For every base series, compute signature per info metric.
-	baseSigs := make(map[uint64]map[string]string, len(mat))
-	for _, s := range mat {
-		sigs := make(map[string]string, len(infoMetrics))
-		for infoName := range infoMetrics {
-			sigs[infoName] = sigfs[infoName](s.Metric)
+	enh := &EvalNodeHelper{}
+	activeInfo := make([]activeInfoEntry, idx.numSlots)
+
+	output := make(Matrix, 0, biggestLen)
+	outputLastStep := make([]uint64, 0, biggestLen)
+	hashToOutIdx := newHashIndex(biggestLen)
+
+	resolveOutputIdx := func(m labels.Labels, dropName bool) int32 {
+		h := m.Hash()
+		if outIdx, ok := hashToOutIdx.find(h, func(i int32) bool {
+			return labels.Equal(output[i].Metric, m)
+		}); ok {
+			return outIdx
 		}
-		baseSigs[s.Metric.Hash()] = sigs
+		outIdx := int32(len(output))
+		output = append(output, Series{Metric: m, DropName: dropName})
+		outputLastStep = append(outputLastStep, 0)
+		hashToOutIdx.insert(h, outIdx)
+		return outIdx
 	}
 
-	infoSigs := make(map[uint64]string, len(infoMat))
-	for _, s := range infoMat {
-		name := s.Metric.Map()[model.MetricNameLabel]
-		infoSigs[s.Metric.Hash()] = sigfs[name](s.Metric)
+	// Decouple fallbackOutIdx (used by ignored series, tOrd < 0, and unmatched fallback)
+	// from cachedOutIdx (paired with cachedInfoIdx, which holds the active info series index
+	// for M == 1 or the shared per-target tuple ID for M > 1) so unmatched steps never
+	// overwrite or desync the matched cache.
+	type infoBaseCache struct {
+		fallbackOutIdx int32
+		cachedInfoIdx  int32
+		cachedOutIdx   int32
+	}
+	baseCache := make([]infoBaseCache, len(mat))
+	for i := range baseCache {
+		baseCache[i] = infoBaseCache{
+			fallbackOutIdx: -1,
+			cachedInfoIdx:  -2,
+			cachedOutIdx:   -1,
+		}
 	}
 
-	var warnings annotations.Annotations
+	resolveFallback := func(bi int32, bs Sample) int32 {
+		bc := &baseCache[bi]
+		if bc.fallbackOutIdx < 0 {
+			bc.fallbackOutIdx = resolveOutputIdx(bs.Metric, bs.DropName)
+		}
+		return bc.fallbackOutIdx
+	}
+
+	const (
+		infoTupleUnmatched = -1
+		infoTupleUncached  = -2
+	)
+	type infoTargetTupleState struct {
+		stepNum       uint64
+		mergedStep    uint64
+		mergedStart   int
+		mergedEnd     int
+		stepTupleID   int32
+		lastTupleID   int32
+		singleInfoIdx int32
+		baseCount     uint8
+	}
+	var (
+		flapMap          map[[2]int32]int32
+		targetState      []infoTargetTupleState
+		targetLastTuples []int32
+		curTuple         []int32
+		tupleKeyBuf      []byte
+		targetTupleIDs   = infoTupleFlapCache{maxBytes: maxInfoTupleFlapBytes}
+		nextTupleID      int32
+		scratchMerged    []mergedInfoLabel
+		scratchStep      uint64
+		scratchTarget    = int32(-1)
+		stepMerged       []mergedInfoLabel
+	)
+	if idx.numInfoNames > 1 {
+		numTargets := len(idx.targetSlotOffsets) - 1
+		targetState = make([]infoTargetTupleState, numTargets)
+		maxK := int32(0)
+		for t := range numTargets {
+			targetState[t] = infoTargetTupleState{
+				stepTupleID:   infoTupleUnmatched,
+				lastTupleID:   infoTupleUnmatched,
+				singleInfoIdx: -1,
+			}
+			if k := idx.targetSlotOffsets[t+1] - idx.targetSlotOffsets[t]; k > maxK {
+				maxK = k
+			}
+		}
+		for _, tOrd := range idx.baseTargetOrd {
+			if tOrd >= 0 && targetState[tOrd].baseCount < 2 {
+				targetState[tOrd].baseCount++
+			}
+		}
+		targetLastTuples = make([]int32, idx.numSlots)
+		curTuple = make([]int32, 0, maxK)
+	}
+
+	type infoStepSample struct {
+		outIdx int32
+		f      float64
+		h      *histogram.FloatHistogram
+	}
+	stepOut := make([]infoStepSample, 0, len(mat))
+
+	var stepNum uint64
+	resolveTargetTuple := func(tOrd int32) int32 {
+		tState := &targetState[tOrd]
+		if tState.stepNum == stepNum {
+			return tState.stepTupleID
+		}
+		tState.stepNum = stepNum
+		sStart, sEnd := idx.targetSlotOffsets[tOrd], idx.targetSlotOffsets[tOrd+1]
+		curTuple = curTuple[:0]
+		matchedCount := 0
+		singleII := int32(-1)
+		for s := sStart; s < sEnd; s++ {
+			if activeInfo[s].lastStep == stepNum {
+				ii := activeInfo[s].seriesIdx
+				curTuple = append(curTuple, ii)
+				matchedCount++
+				singleII = ii
+			} else {
+				curTuple = append(curTuple, -1)
+			}
+		}
+		if matchedCount != 1 {
+			singleII = -1
+		}
+		tState.singleInfoIdx = singleII
+		if matchedCount == 0 {
+			tState.stepTupleID = infoTupleUnmatched
+			return infoTupleUnmatched
+		}
+		prev := targetLastTuples[sStart:sEnd]
+		if tState.lastTupleID >= 0 && slices.Equal(prev, curTuple) {
+			tState.stepTupleID = tState.lastTupleID
+			return tState.lastTupleID
+		}
+		tid := int32(infoTupleUncached)
+		canIntern := targetTupleIDs.canFitTuple(len(curTuple))
+		if tState.lastTupleID != infoTupleUnmatched && canIntern {
+			// Lazily record the previous tuple on first change so steady-state targets never allocate.
+			if tState.lastTupleID >= 0 {
+				tupleKeyBuf = encodeTupleKey(tupleKeyBuf, tOrd, prev)
+				targetTupleIDs.put(tupleKeyBuf, tState.lastTupleID)
+			}
+			if targetTupleIDs.entries != nil {
+				tupleKeyBuf = encodeTupleKey(tupleKeyBuf, tOrd, curTuple)
+				if existing, ok := targetTupleIDs.get(tupleKeyBuf); ok {
+					tid = existing
+				}
+			}
+		}
+		if tid == infoTupleUncached && nextTupleID < math.MaxInt32 {
+			tid = nextTupleID
+			nextTupleID++
+			if tState.lastTupleID != infoTupleUnmatched && canIntern && targetTupleIDs.entries != nil {
+				// tupleKeyBuf already holds encodeTupleKey(tOrd, curTuple) from the lookup above.
+				targetTupleIDs.put(tupleKeyBuf, tid)
+			}
+		}
+		copy(prev, curTuple)
+		tState.lastTupleID = tid
+		tState.stepTupleID = tid
+		return tid
+	}
+
 	for ts := ev.startTimestamp; ts <= ev.endTimestamp; ts += ev.interval {
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
 			ev.error(err)
 		}
+		stepNum++
 
 		// Reset number of samples in memory after each timestamp.
 		ev.currentSamples = tempNumSamples
-		// Gather input vectors for this timestamp.
-		baseVector, _ = ev.gatherVector(ts, mat, baseVector, nil, nil)
-		infoVector, _ = ev.gatherVector(ts, infoMat, infoVector, nil, nil)
-
-		enh.Ts = ts
-		result, err := ev.combineWithInfoVector(baseVector, infoVector, ignoreSeries, baseSigs, infoSigs, enh, dataLabelMatchers)
-		if err != nil {
-			ev.error(err)
+		// Gather both input vectors for this timestamp so infoMat always advances.
+		baseVector, baseBufHelpers = ev.gatherVector(ts, mat, baseVector, baseBufHelpers[:0], baseSeriesHelpers)
+		infoVector, infoBufHelpers = ev.gatherVector(ts, infoMat, infoVector, infoBufHelpers[:0], infoSeriesHelpers)
+		if len(baseVector) == 0 {
+			continue
 		}
-		enh.Out = result[:0] // Reuse result vector.
 
-		vecNumSamples := result.TotalSamples()
+		for k, s := range infoVector {
+			if s.H != nil {
+				ev.error(errors.New("info sample should be float"))
+			}
+			ii := int32(infoBufHelpers[k].sigOrdinal)
+			// Original info sample timestamps are encoded in the float value.
+			ev.populateActiveInfoEntry(activeInfo, infoMat, idx.infoSlot[ii], ii, int64(s.F), s.Metric, stepNum)
+		}
+
+		stepOut = stepOut[:0]
+		stepMerged = stepMerged[:0]
+		vecNumSamples := 0
+		for k, bs := range baseVector {
+			bi := int32(baseBufHelpers[k].sigOrdinal)
+
+			var outIdx int32
+			switch {
+			case len(ignored) > 0 && ignored[bi]:
+				outIdx = resolveFallback(bi, bs)
+
+			case idx.numInfoNames == 0 || idx.baseTargetOrd[bi] < 0:
+				if !idx.allMatchersMatchEmpty {
+					continue
+				}
+				outIdx = resolveFallback(bi, bs)
+
+			case idx.numInfoNames == 1:
+				slot := idx.baseTargetOrd[bi]
+				if activeInfo[slot].lastStep != stepNum {
+					if !idx.allMatchersMatchEmpty {
+						continue
+					}
+					outIdx = resolveFallback(bi, bs)
+					break
+				}
+				ii := activeInfo[slot].seriesIdx
+				bc := &baseCache[bi]
+				if bc.cachedInfoIdx == ii {
+					outIdx = bc.cachedOutIdx
+					break
+				}
+				if bc.cachedInfoIdx >= 0 && len(flapMap) < maxInfoFlapEntries {
+					if flapMap == nil {
+						flapMap = make(map[[2]int32]int32)
+					}
+					flapMap[[2]int32{bi, bc.cachedInfoIdx}] = bc.cachedOutIdx
+				}
+				if existing, ok := flapMap[[2]int32{bi, ii}]; ok {
+					outIdx = existing
+				} else {
+					outMetric := buildEnrichedLabels(enh, bs.Metric, idx.infoDataLabels[ii])
+					outIdx = resolveOutputIdx(outMetric, bs.DropName)
+					if flapMap != nil && len(flapMap) < maxInfoFlapEntries {
+						flapMap[[2]int32{bi, ii}] = outIdx
+					}
+				}
+				bc.cachedInfoIdx = ii
+				bc.cachedOutIdx = outIdx
+
+			default:
+				tOrd := idx.baseTargetOrd[bi]
+				tupleID := resolveTargetTuple(tOrd)
+				if tupleID == infoTupleUnmatched {
+					if !idx.allMatchersMatchEmpty {
+						continue
+					}
+					outIdx = resolveFallback(bi, bs)
+					break
+				}
+				bc := &baseCache[bi]
+				if tupleID >= 0 && bc.cachedInfoIdx == tupleID {
+					outIdx = bc.cachedOutIdx
+					break
+				}
+				if tupleID >= 0 {
+					if bc.cachedInfoIdx >= 0 && len(flapMap) < maxInfoFlapEntries {
+						if flapMap == nil {
+							flapMap = make(map[[2]int32]int32)
+						}
+						flapMap[[2]int32{bi, bc.cachedInfoIdx}] = bc.cachedOutIdx
+					}
+					if existing, ok := flapMap[[2]int32{bi, tupleID}]; ok {
+						outIdx = existing
+						bc.cachedInfoIdx = tupleID
+						bc.cachedOutIdx = outIdx
+						break
+					}
+				}
+				tState := &targetState[tOrd]
+				var outMetric labels.Labels
+				if tState.singleInfoIdx >= 0 {
+					outMetric = buildEnrichedLabels(enh, bs.Metric, idx.infoDataLabels[tState.singleInfoIdx])
+				} else {
+					var merged []mergedInfoLabel
+					switch {
+					case tState.mergedStep == stepNum:
+						merged = stepMerged[tState.mergedStart:tState.mergedEnd]
+					case scratchStep == stepNum && scratchTarget == tOrd:
+						merged = scratchMerged
+					default:
+						sStart, sEnd := idx.targetSlotOffsets[tOrd], idx.targetSlotOffsets[tOrd+1]
+						scratchMerged = mergeTargetInfoLabels(scratchMerged, targetLastTuples[sStart:sEnd], idx.infoDataLabels)
+						scratchStep = stepNum
+						scratchTarget = tOrd
+						if tState.baseCount > 1 && len(scratchMerged) <= maxInfoStepMergedEntries-len(stepMerged) {
+							tState.mergedStart = len(stepMerged)
+							stepMerged = append(stepMerged, scratchMerged...)
+							tState.mergedEnd = len(stepMerged)
+							tState.mergedStep = stepNum
+						}
+						merged = scratchMerged
+					}
+					var err error
+					outMetric, err = buildEnrichedMergedLabels(enh, bs.Metric, merged)
+					if err != nil {
+						ev.error(err)
+					}
+				}
+				outIdx = resolveOutputIdx(outMetric, bs.DropName)
+				if tupleID >= 0 {
+					if flapMap != nil && len(flapMap) < maxInfoFlapEntries {
+						flapMap[[2]int32{bi, tupleID}] = outIdx
+					}
+					bc.cachedInfoIdx = tupleID
+					bc.cachedOutIdx = outIdx
+				}
+			}
+
+			stepOut = append(stepOut, infoStepSample{outIdx: outIdx, f: bs.F, h: bs.H})
+			vecNumSamples++
+			if bs.H != nil {
+				vecNumSamples += bs.H.Size() / 16
+			}
+		}
+
 		ev.currentSamples += vecNumSamples
 		// When we reset currentSamples to tempNumSamples during the next iteration of the loop it also
 		// needs to include the samples from the result here, as they're still in memory.
@@ -485,167 +1168,21 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 			ev.error(ErrTooManySamples(env))
 		}
 
-		// Add samples in result vector to output series.
-		for _, sample := range result {
-			h := sample.Metric.Hash()
-			ss, exists := seriess[h]
-			if exists {
-				if ss.ts == ts { // If we've seen this output series before at this timestamp, it's a duplicate.
-					ev.errorf("vector cannot contain metrics with the same labelset")
-				}
-				ss.ts = ts
-			} else {
-				ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
+		// Add samples in stepOut to output series.
+		for _, sample := range stepOut {
+			if outputLastStep[sample.outIdx] == stepNum {
+				ev.errorf("vector cannot contain metrics with the same labelset")
 			}
-			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
-			seriess[h] = ss
+			outputLastStep[sample.outIdx] = stepNum
+			addToSeries(&output[sample.outIdx], ts, sample.f, sample.h, numSteps)
 		}
 	}
 
-	// Reuse the original point slices.
-	for _, m := range origMatrices {
-		for _, s := range m {
-			putFPointSlice(s.Floats)
-			putHPointSlice(s.Histograms)
-		}
-	}
-	// Assemble the output matrix. By the time we get here we know we don't have too many samples.
 	numSamples := 0
-	output := make(Matrix, 0, len(seriess))
-	for _, ss := range seriess {
-		numSamples += len(ss.Floats) + totalHPointSize(ss.Histograms)
-		output = append(output, ss.Series)
+	for _, s := range output {
+		numSamples += len(s.Floats) + totalHPointSize(s.Histograms)
 	}
 	ev.currentSamples = originalNumSamples + numSamples
 	ev.samplesStats.UpdatePeak(ev.currentSamples)
-	return output, warnings
-}
-
-// combineWithInfoVector combines base and info Vectors.
-// Base series in ignoreSeries are not combined.
-func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[uint64]struct{}, baseSigs map[uint64]map[string]string, infoSigs map[uint64]string, enh *EvalNodeHelper, dataLabelMatchers map[string][]*labels.Matcher) (Vector, error) {
-	if len(base) == 0 {
-		return nil, nil // Short-circuit: nothing is going to match.
-	}
-
-	// All samples from the info Vector hashed by the matching label/values.
-	if enh.rightStrSigs == nil {
-		enh.rightStrSigs = make(map[string]Sample, len(enh.Out))
-	} else {
-		clear(enh.rightStrSigs)
-	}
-
-	for _, s := range info {
-		if s.H != nil {
-			ev.error(errors.New("info sample should be float"))
-		}
-		// We encode original info sample timestamps via the float value.
-		origT := int64(s.F)
-
-		sig := infoSigs[s.Metric.Hash()]
-		if existing, exists := enh.rightStrSigs[sig]; exists {
-			// We encode original info sample timestamps via the float value.
-			existingOrigT := int64(existing.F)
-			switch {
-			case existingOrigT > origT:
-				// Keep the other info sample, since it's newer.
-			case existingOrigT < origT:
-				// Keep this info sample, since it's newer.
-				enh.rightStrSigs[sig] = s
-			default:
-				// The two info samples have the same timestamp - conflict.
-				ev.errorf("found duplicate series for info metric: existing %s @ %d, new %s @ %d",
-					existing.Metric.String(), existingOrigT, s.Metric.String(), origT)
-			}
-		} else {
-			enh.rightStrSigs[sig] = s
-		}
-	}
-
-	for _, bs := range base {
-		hash := bs.Metric.Hash()
-
-		if _, exists := ignoreSeries[hash]; exists {
-			// This series should not be enriched with info metric data labels.
-			enh.Out = append(enh.Out, Sample{
-				Metric:   bs.Metric,
-				F:        bs.F,
-				H:        bs.H,
-				DropName: bs.DropName,
-			})
-			continue
-		}
-
-		baseLabels := bs.Metric.Map()
-		enh.resetBuilder(labels.Labels{})
-
-		// For every info metric name, try to find an info series with the same signature.
-		seenInfoMetrics := map[string]struct{}{}
-		for infoName, sig := range baseSigs[hash] {
-			is, exists := enh.rightStrSigs[sig]
-			if !exists {
-				continue
-			}
-			if _, exists := seenInfoMetrics[infoName]; exists {
-				continue
-			}
-
-			err := is.Metric.Validate(func(l labels.Label) error {
-				if schema.IsMetadataLabel(l.Name) {
-					return nil
-				}
-				if _, exists := dataLabelMatchers[l.Name]; len(dataLabelMatchers) > 0 && !exists {
-					// Not among the specified data label matchers.
-					return nil
-				}
-
-				if v := enh.lb.Get(l.Name); v != "" && v != l.Value {
-					return fmt.Errorf("conflicting label: %s", l.Name)
-				}
-				if _, exists := baseLabels[l.Name]; exists {
-					// Skip labels already on the base metric.
-					return nil
-				}
-
-				enh.lb.Set(l.Name, l.Value)
-				return nil
-			})
-			if err != nil {
-				return nil, err
-			}
-			seenInfoMetrics[infoName] = struct{}{}
-		}
-
-		infoLbls := enh.lb.Labels()
-		if len(seenInfoMetrics) == 0 {
-			// No info series matched this base series. If there's at least one data
-			// label matcher not matching the empty string, we have to ignore this
-			// series as there are no matching info series.
-			allMatchersMatchEmpty := true
-			for _, ms := range dataLabelMatchers {
-				for _, m := range ms {
-					if !m.Matches("") {
-						allMatchersMatchEmpty = false
-						break
-					}
-				}
-			}
-			if !allMatchersMatchEmpty {
-				continue
-			}
-		}
-
-		enh.resetBuilder(bs.Metric)
-		infoLbls.Range(func(l labels.Label) {
-			enh.lb.Set(l.Name, l.Value)
-		})
-
-		enh.Out = append(enh.Out, Sample{
-			Metric:   enh.lb.Labels(),
-			F:        bs.F,
-			H:        bs.H,
-			DropName: bs.DropName,
-		})
-	}
-	return enh.Out, nil
+	return output, nil
 }
