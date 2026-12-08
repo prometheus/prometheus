@@ -864,3 +864,52 @@ http_requests_total{code="200"} 2 1624528800.000
 		})
 	}
 }
+
+func TestCheckConfigRuleGlobPatterns(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		pattern   string
+		wantError bool
+	}{
+		{name: "star", pattern: "rule*.yml"},
+		{name: "leading wildcard", pattern: "*.rules.yml"},
+		{name: "question mark", pattern: "rule?.yml"},
+		{name: "character class", pattern: "rule[12].yml"},
+		{name: "literal", pattern: "rule.yml", wantError: true},
+		{name: "escaped question mark", pattern: `rule\?.yml`, wantError: true},
+		{name: "escaped star", pattern: `rule\*.yml`, wantError: true},
+		{name: "escaped bracket", pattern: `rule\[.yml`, wantError: true},
+		{name: "escaped backslash before star", pattern: `rule\\*.yml`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if runtime.GOOS == "windows" && strings.Contains(tc.pattern, `\`) {
+				t.Skip("filepath.Match uses backslashes as path separators on Windows")
+			}
+			filename := filepath.Join(t.TempDir(), "prometheus.yml")
+			data := fmt.Sprintf("rule_files:\n- '%s'\n", tc.pattern)
+			require.NoError(t, os.WriteFile(filename, []byte(data), 0o600))
+			_, _, err := checkConfig(false, filename, true)
+			require.NoError(t, err)
+
+			files, _, err := checkConfig(false, filename, false)
+			if tc.wantError {
+				require.ErrorContains(t, err, "does not point to an existing file")
+				return
+			}
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
+	}
+}
+
+func TestHasRuleGlobWindowsVolume(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows volume syntax")
+	}
+	require.False(t, hasRuleGlob(`\\?\C:\dir\missing.yml`))
+	require.False(t, hasRuleGlob(`\??\C:\dir\missing.yml`))
+	require.True(t, hasRuleGlob(`\\?\C:\dir\*.yml`))
+}
