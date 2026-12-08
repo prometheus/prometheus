@@ -1762,7 +1762,15 @@ func (h *Head) updateWALExpiry(id chunks.HeadSeriesRef, keepUntil int64) {
 	h.walExpiriesMtx.Lock()
 	defer h.walExpiriesMtx.Unlock()
 
-	h.walExpiries[id] = max(keepUntil, h.walExpiries[id])
+	h.updateWALExpiryLocked(id, keepUntil)
+}
+
+func (h *Head) updateWALExpiryLocked(id chunks.HeadSeriesRef, keepUntil int64) {
+	if existing, ok := h.walExpiries[id]; ok {
+		h.walExpiries[id] = max(keepUntil, existing)
+	} else {
+		h.walExpiries[id] = keepUntil
+	}
 }
 
 // pinWBLSeriesRefs marks series references that the WBL uses. WAL replay maps
@@ -2213,7 +2221,7 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 
 	// Drop old chunks and remember series IDs and hashes if they can be
 	// deleted entirely.
-	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef)
+	deleted, affected, removedOOOMaxTime, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef)
 	seriesRemoved := len(deleted)
 
 	h.metrics.seriesRemoved.Add(float64(seriesRemoved))
@@ -2231,14 +2239,13 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 	h.tombstones.DeleteTombstones(deleted)
 	h.tombstones.TruncateBefore(mint)
 
-	if h.wal != nil {
+	if h.wal != nil && (len(deleted) > 0 || len(removedOOOMaxTime) > 0) {
 		h.walExpiriesMtx.Lock()
-		// Samples for deleted series are likely still in the WAL, so flag that the deleted series records should be kept during
-		// WAL checkpointing while the WAL contains data through actualInOrderMint.
-		// If we didn't keep these series records then on start up when we replay the WAL, or any other code that reads the WAL,
-		// wouldn't be able to use those samples since we would have no labels for that ref ID.
+		for ref, maxt := range removedOOOMaxTime {
+			h.updateWALExpiryLocked(ref, maxt)
+		}
 		for ref := range deleted {
-			h.walExpiries[chunks.HeadSeriesRef(ref)] = actualInOrderMint
+			h.updateWALExpiryLocked(chunks.HeadSeriesRef(ref), actualInOrderMint)
 		}
 		h.walExpiriesMtx.Unlock()
 	}
@@ -2703,10 +2710,11 @@ func newStripeSeries(stripeSize int, seriesCallback SeriesLifecycleCallback) *st
 // but the returned map goes into postings.Delete() which expects a map[storage.SeriesRef]struct
 // and there's no easy way to cast maps.
 // minMmapFile is the min mmap file number seen in the series (in-order and out-of-order) after gc'ing the series.
-func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int) {
+func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _ map[chunks.HeadSeriesRef]int64, _, _, _, _ int, _, _ int64, minMmapFile int) {
 	var (
-		deleted                       = map[storage.SeriesRef]struct{}{}
-		affected                      = map[labels.Label]struct{}{}
+		deleted                 = map[storage.SeriesRef]struct{}{}
+		affected                = map[labels.Label]struct{}{}
+		removedOOOMaxTime       map[chunks.HeadSeriesRef]int64
 		rmChunks                      = 0
 		staleSeriesDeleted            = 0
 		histogramSeriesDeleted        = 0
@@ -2720,6 +2728,20 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 	check := func(hashShard int, hash uint64, series *memSeries, deletedForCallback map[chunks.HeadSeriesRef]labels.Labels) {
 		series.Lock()
 		defer series.Unlock()
+
+		if series.ooo != nil {
+			for _, ch := range series.ooo.oooMmappedChunks {
+				if ch.ref.GreaterThan(minOOOMmapRef) {
+					break
+				}
+				if removedOOOMaxTime == nil {
+					removedOOOMaxTime = map[chunks.HeadSeriesRef]int64{}
+				}
+				if existing, ok := removedOOOMaxTime[series.ref]; !ok || ch.maxTime > existing {
+					removedOOOMaxTime[series.ref] = ch.maxTime
+				}
+			}
+		}
 
 		wasMmapReady := series.headChunkCount.Load() >= 2
 		rmChunks += series.truncateChunksBefore(mint, minOOOMmapRef)
@@ -2800,7 +2822,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		actualMint = mint
 	}
 
-	return deleted, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile
+	return deleted, affected, removedOOOMaxTime, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile
 }
 
 // gcSeries removes eligible series from the head index and updates head metrics,

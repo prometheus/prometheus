@@ -5579,3 +5579,100 @@ func TestCompactionSurvivesLateAppendWithErasedWatermarkEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestWALCheckpoint_KeepsSeriesRecordOfSeriesDeletedByOOOCompaction(t *testing.T) {
+	const chunkRange = 1000
+	ctx := t.Context()
+	db := newTestDB(t, withOpts(walExpiryTestOptions(chunkRange)))
+	db.DisableCompactions()
+
+	appendInOrderRange(t, db, labels.FromStrings("series", "other"), 0, 9*chunkRange)
+
+	series := labels.FromStrings("series", "ooo")
+	app := db.AppenderV2(ctx)
+	_, err := app.Append(0, series, 0, 8200, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+	fillWALSegments(t, db, 9*chunkRange)
+
+	require.NoError(t, db.CompactOOOHead(ctx))
+	require.Nil(t, db.head.series.getByHash(series.Hash(), series))
+
+	require.NoError(t, db.Compact(ctx))
+	_, _, err = wlog.LastCheckpoint(db.head.wal.Dir())
+	require.NoError(t, err)
+
+	requireNoUnknownWALRefsAfterRestart(t, db)
+}
+
+func TestWALCheckpoint_KeepsSeriesRecordOfSeriesDeletedAfterItsOOOChunks(t *testing.T) {
+	const chunkRange = 1000
+	ctx := t.Context()
+	db := newTestDB(t, withOpts(walExpiryTestOptions(chunkRange)))
+	db.DisableCompactions()
+	series := labels.FromStrings("series", "x")
+	other := labels.FromStrings("series", "other")
+
+	appendInOrderRange(t, db, other, 0, chunkRange)
+	appendInOrderRange(t, db, series, chunkRange, chunkRange)
+	appendInOrderRange(t, db, other, chunkRange+100, 9*chunkRange)
+
+	app := db.AppenderV2(ctx)
+	_, err := app.Append(0, series, 0, 8200, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+	fillWALSegments(t, db, 9*chunkRange)
+
+	require.NoError(t, db.CompactOOOHead(ctx))
+	require.NotNil(t, db.head.series.getByHash(series.Hash(), series))
+
+	require.NoError(t, db.Compact(ctx))
+	require.Nil(t, db.head.series.getByHash(series.Hash(), series))
+	_, _, err = wlog.LastCheckpoint(db.head.wal.Dir())
+	require.NoError(t, err)
+
+	requireNoUnknownWALRefsAfterRestart(t, db)
+}
+
+func walExpiryTestOptions(chunkRange int64) *Options {
+	opts := DefaultOptions()
+	opts.MinBlockDuration = chunkRange
+	opts.MaxBlockDuration = chunkRange
+	opts.OutOfOrderTimeWindow = 10 * chunkRange
+	opts.WALSegmentSize = 32 * 1024
+	return opts
+}
+
+func appendInOrderRange(t *testing.T, db *DB, series labels.Labels, mint, maxt int64) {
+	t.Helper()
+	app := db.AppenderV2(t.Context())
+	for ts := mint; ts <= maxt; ts += 100 {
+		_, err := app.Append(0, series, 0, ts, 1, nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+}
+
+func fillWALSegments(t *testing.T, db *DB, ts int64) {
+	t.Helper()
+	for batch := range 40 {
+		app := db.AppenderV2(t.Context())
+		for i := range 100 {
+			_, err := app.Append(0, labels.FromStrings("series", "filler", "i", strconv.Itoa(batch*100+i)), 0, ts, 1, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+}
+
+func requireNoUnknownWALRefsAfterRestart(t *testing.T, db *DB) {
+	t.Helper()
+	dir, opts := db.Dir(), db.opts
+	require.NoError(t, db.Close())
+	db, err := Open(dir, nil, nil, opts, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	for _, kind := range []string{"series", "samples"} {
+		require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.walReplayUnknownRefsTotal.WithLabelValues(kind)), kind)
+	}
+}
