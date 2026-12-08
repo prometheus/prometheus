@@ -62,6 +62,14 @@ func newAPI(url *url.URL, roundTripper http.RoundTripper, headers map[string]str
 
 // QueryInstant performs an instant query against a Prometheus server.
 func QueryInstant(url *url.URL, roundTripper http.RoundTripper, headers map[string]string, query, evalTime string, p printer) int {
+	return queryInstantWithTimeout(url, roundTripper, headers, query, evalTime, p, 2*time.Minute)
+}
+
+func queryInstantWithTimeout(url *url.URL, roundTripper http.RoundTripper, headers map[string]string, query, evalTime string, p printer, timeout time.Duration) int {
+	if timeout <= 0 {
+		fmt.Fprintln(os.Stderr, "query timeout must be positive")
+		return failureExitCode
+	}
 	api, err := newAPI(url, roundTripper, headers)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error creating API client:", err)
@@ -78,7 +86,7 @@ func QueryInstant(url *url.URL, roundTripper http.RoundTripper, headers map[stri
 	}
 
 	// Run query against client.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	val, _, _, err := api.Query(ctx, query, eTime) // Ignoring warnings and infos for now.
 	cancel()
 	if err != nil {
@@ -92,6 +100,14 @@ func QueryInstant(url *url.URL, roundTripper http.RoundTripper, headers map[stri
 
 // QueryRange performs a range query against a Prometheus server.
 func QueryRange(url *url.URL, roundTripper http.RoundTripper, headers map[string]string, query, start, end string, step time.Duration, p printer) int {
+	return queryRangeWithBudget(url, roundTripper, headers, query, start, end, step, p, 2*time.Minute, 0)
+}
+
+func queryRangeWithBudget(url *url.URL, roundTripper http.RoundTripper, headers map[string]string, query, start, end string, step time.Duration, p printer, timeout time.Duration, maxPoints uint64) int {
+	if timeout <= 0 {
+		fmt.Fprintln(os.Stderr, "query timeout must be positive")
+		return failureExitCode
+	}
 	api, err := newAPI(url, roundTripper, headers)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error creating API client:", err)
@@ -131,9 +147,14 @@ func QueryRange(url *url.URL, roundTripper http.RoundTripper, headers map[string
 		step = time.Duration(resolution) * time.Second
 	}
 
+	if err := validateRangePoints(stime, etime, step, maxPoints); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return failureExitCode
+	}
+
 	// Run query against client.
 	r := v1.Range{Start: stime, End: etime, Step: step}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	val, _, _, err := api.QueryRange(ctx, query, r) // Ignoring warnings and infos for now.
 	cancel()
 
@@ -248,4 +269,25 @@ func parseTime(s string) (time.Time, error) {
 		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("cannot parse %q to a valid timestamp", s)
+}
+
+// validateRangePoints bounds requested evaluation timestamps, not returned
+ // series count, scanned samples, or server-side execution cost.
+func validateRangePoints(start, end time.Time, step time.Duration, limit uint64) error {
+	if step <= 0 || !start.Before(end) {
+		return fmt.Errorf("range requires a positive step and increasing timestamps")
+	}
+	if limit == 0 {
+		return nil
+	}
+	span := end.Sub(start)
+	// time.Sub saturates at the duration limit. Fail closed on longer spans.
+	if !start.Add(span).Equal(end) {
+		return fmt.Errorf("range duration exceeds supported point budget calculation")
+	}
+	points := uint64(span/step) + 1
+	if points > limit {
+		return fmt.Errorf("range requires %d evaluation points, exceeds maximum %d", points, limit)
+	}
+	return nil
 }
