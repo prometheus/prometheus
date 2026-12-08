@@ -1769,8 +1769,9 @@ func readPagedPostingsOffsetTable(bs ByteSlice, off, end, postingsStart uint64, 
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		if err := table.traverse(context.Background(), name, func(value string, offset, _ uint64, pos int) (bool, error) {
-			return true, f([]byte(name), []byte(value), offset, pos)
+		nameBytes := []byte(name)
+		if err := table.traverseBytes(context.Background(), name, func(value []byte, offset, _ uint64, pos int) (bool, error) {
+			return true, f(nameBytes, value, offset, pos)
 		}); err != nil {
 			return err
 		}

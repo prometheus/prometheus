@@ -455,7 +455,7 @@ func FuzzIndexV4Page(f *testing.F) {
 	require.NoError(f, err)
 	r, err := NewReader(realByteSlice(original), DecodePostingsRaw)
 	require.NoError(f, err)
-	page := r.paged.groups["x"].pages[0]
+	page := &r.paged.groups["x"].pages[0]
 	off, size := int(page.offset), int(page.size)
 	require.NoError(f, r.Close())
 	f.Add(slices.Clone(original[off : off+size-4]))
@@ -616,7 +616,9 @@ func TestIndexV4PostingsPageBounds(t *testing.T) {
 	names := []string{"", "cluster", "pod"}
 	previousEnd := uint64(0)
 	for _, name := range names {
-		for _, p := range r.paged.groups[name].pages {
+		pages := r.paged.groups[name].pages
+		for pi := range pages {
+			p := &pages[pi]
 			require.Nil(t, p.data)
 			require.Greater(t, p.postingsEnd, p.postingsStart)
 			if previousEnd != 0 {
@@ -747,7 +749,7 @@ func TestReader_V4TOCBoundsAndFinalPostings(t *testing.T) {
 		r, err := NewReader(realByteSlice(input), DecodePostingsRaw)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, r.Close()) })
-		page := r.paged.groups[""].pages[0]
+		page := &r.paged.groups[""].pages[0]
 		require.Less(t, page.postingsEnd, r.toc.PostingsTable)
 		frame := input[page.postingsStart:]
 		binary.BigEndian.PutUint32(frame, uint32(page.postingsEnd-page.postingsStart-8+1))
@@ -956,7 +958,8 @@ func TestIndexV4PostingsPageLimit(t *testing.T) {
 
 		// Verify hits on both sides of every page boundary and misses inside and just past each page.
 		at := 0
-		for _, page := range pages {
+		for pi := range pages {
+			page := &pages[pi]
 			for _, v := range []string{want[at], want[at+page.count-1]} {
 				p, err := r.Postings(ctx, "pod", v)
 				require.NoError(t, err)
@@ -985,7 +988,9 @@ func TestIndexV4PostingsPageLimit(t *testing.T) {
 		require.NoError(t, err)
 		previousEnd := uint64(0)
 		for _, name := range []string{"", "cluster", "pod"} {
-			for pi, page := range r.paged.groups[name].pages {
+			groupPages := r.paged.groups[name].pages
+			for pi := range groupPages {
+				page := &groupPages[pi]
 				if previousEnd != 0 {
 					require.Equal(t, previousEnd, page.postingsStart)
 				}
@@ -1115,4 +1120,38 @@ func TestIndexV4PostingsCancellation(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestReadPostingsOffsetTableWithVersion_V4Allocs(t *testing.T) {
+	measure := func(entryCount int) float64 {
+		series := make([]labels.Labels, entryCount)
+		for i := range entryCount {
+			series[i] = labels.FromStrings("pod", fmt.Sprintf("pod-%04d", i))
+		}
+		data, err := os.ReadFile(writeFormatFixture(t, FormatV4, series))
+		require.NoError(t, err)
+		toc, err := NewTOCFromByteSlice(realByteSlice(data))
+		require.NoError(t, err)
+		bs := realByteSlice(data)
+		var seen int
+		allocs := testing.AllocsPerRun(5, func() {
+			seen = 0
+			err := ReadPostingsOffsetTableWithVersion(bs, toc.PostingsTable, FormatV4, func(_, _ []byte, _ uint64, _ int) error {
+				seen++
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		require.Equal(t, entryCount+1, seen) // All-series ("", "") plus each pod value.
+		return allocs
+	}
+
+	// Both fixtures have the same 2 multi-page-capable label groups ("", "pod") but 8x
+	// as many pages and entries; allocations must stay O(groups), independent of page/entry count.
+	allocs64 := measure(64)
+	allocs512 := measure(512)
+	require.Equal(t, allocs64, allocs512)
+	require.Less(t, allocs512, float64(32))
 }
