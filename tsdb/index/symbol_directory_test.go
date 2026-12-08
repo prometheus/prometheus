@@ -278,7 +278,9 @@ func FuzzIndexV4SymbolDirectory(f *testing.F) {
 		for i := 0; i < s.seen; i++ {
 			_, _ = s.Lookup(uint32(i))
 		}
-		_, _ = s.ReverseLookup("missing")
+		for _, sym := range []string{"", "00000000x", "00000001x", "missing", "zzz"} {
+			_, _ = s.ReverseLookup(sym)
+		}
 		it := s.Iter()
 		for it.Next() {
 		}
