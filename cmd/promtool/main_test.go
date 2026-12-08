@@ -864,3 +864,54 @@ http_requests_total{code="200"} 2 1624528800.000
 		})
 	}
 }
+
+func TestCheckConfigMixedTLSCredentials(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		tlsConfig string
+	}{
+		{
+			name:      "certificate file and inline key",
+			tlsConfig: "    cert_file: client.pem\n    key: inline-key\n",
+		},
+		{
+			name:      "inline certificate and key file",
+			tlsConfig: "    cert: inline-cert\n    key_file: client.pem\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			filename := filepath.Join(dir, "prometheus.yml")
+			data := "scrape_configs:\n- job_name: example\n  scheme: https\n  tls_config:\n" +
+				tc.tlsConfig + "  static_configs:\n  - targets: ['localhost:9090']\n"
+			require.NoError(t, os.WriteFile(filename, []byte(data), 0o600))
+
+			_, _, err := checkConfig(false, filename, true)
+			require.NoError(t, err)
+			_, _, err = checkConfig(false, filename, false)
+			require.ErrorContains(t, err, "client.pem")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "client.pem"), nil, 0o600))
+			_, _, err = checkConfig(false, filename, false)
+			require.NoError(t, err)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, tlsConfig, wantError string
+	}{
+		{"certificate without key", "    cert_file: client.pem\n", "exactly one of key or key_file must be configured when a client certificate is configured"},
+		{"key without certificate", "    key_file: client.pem\n", "exactly one of cert or cert_file must be configured when a client key is configured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			filename := filepath.Join(t.TempDir(), "prometheus.yml")
+			data := "scrape_configs:\n- job_name: example\n  tls_config:\n" +
+				tc.tlsConfig + "  static_configs:\n  - targets: ['localhost:9090']\n"
+			require.NoError(t, os.WriteFile(filename, []byte(data), 0o600))
+			_, _, err := checkConfig(false, filename, true)
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
