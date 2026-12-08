@@ -418,7 +418,7 @@ class TestPrepareBugScrub(unittest.TestCase):
         responses = [ref_lookup, seek_page_1, seek_page_2, full_page]
         calls = []
 
-        def fake_run_graphql(query, variables):
+        def fake_run_graphql(query, variables, **_kwargs):
             calls.append(variables)
             return responses[len(calls) - 1]
 
@@ -851,6 +851,98 @@ Maintainers for specific parts of the codebase:
             bounded = pbs.fetch_recently_active_users("prometheus", "prometheus", self.now, days=90, max_pages=2)
         self.assertEqual(len(seen_cursors), 2)
         self.assertEqual(bounded, {"u1", "r1", "u2", "r2"})
+
+    def test_fetch_graphql_connection_retries_with_smaller_page_size(self):
+        calls = []
+
+        def fake_run_graphql(query, variables, retries=3):
+            calls.append((variables["limit"], variables["after"], retries))
+            if variables["limit"] > 5:
+                return None
+            if variables["after"] is None:
+                return {
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "totalCount": 10,
+                                "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                                "nodes": [
+                                    {"number": i, "isDraft": False, "author": {"login": "alice"}}
+                                    for i in range(1, 6)
+                                ],
+                            }
+                        }
+                    }
+                }
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "totalCount": 10,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "c2"},
+                            "nodes": [
+                                {"number": i, "isDraft": False, "author": {"login": "bob"}}
+                                for i in range(6, 11)
+                            ],
+                        }
+                    }
+                }
+            }
+
+        with mock.patch.object(pbs, "run_graphql", side_effect=fake_run_graphql):
+            total, nodes = pbs.fetch_graphql_connection(
+                "prometheus",
+                "prometheus",
+                pbs.PR_GRAPHQL_QUERY,
+                "pullRequests",
+                10,
+                "UPDATED_AT",
+                "ASC",
+                skip_draft_prs=True,
+                initial_batch_size=20,
+            )
+
+        self.assertEqual(total, 10)
+        self.assertEqual([n["number"] for n in nodes], list(range(1, 11)))
+        # Halves from 20 -> 10 -> 5 at cursor None, then keeps the 5-item cap for the next page.
+        self.assertEqual(
+            calls,
+            [
+                (20, None, 1),
+                (10, None, 1),
+                (5, None, 1),
+                (5, "c1", 1),
+            ],
+        )
+
+        # Exhausting page sizes down to 1 retries with retries=3 and then raises RuntimeError.
+        fail_calls = []
+
+        def always_fail(query, variables, retries=3):
+            fail_calls.append((variables["limit"], retries))
+            return None
+
+        with mock.patch.object(pbs, "run_graphql", side_effect=always_fail):
+            with self.assertRaises(RuntimeError):
+                pbs.fetch_graphql_connection(
+                    "prometheus",
+                    "prometheus",
+                    pbs.PR_GRAPHQL_QUERY,
+                    "pullRequests",
+                    20,
+                    "UPDATED_AT",
+                    "ASC",
+                    initial_batch_size=8,
+                )
+        self.assertEqual(fail_calls, [(8, 1), (4, 1), (2, 1), (1, 3)])
+
+        # run_graphql does not sleep after its final failed attempt.
+        with mock.patch.object(pbs, "run_cmd", return_value=None) as mock_cmd, mock.patch.object(
+            pbs.time, "sleep"
+        ) as mock_sleep:
+            self.assertIsNone(pbs.run_graphql("query {}", {"owner": "prometheus"}, retries=3))
+        self.assertEqual(mock_cmd.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 2)
 
 
 if __name__ == "__main__":

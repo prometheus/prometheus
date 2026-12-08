@@ -712,16 +712,17 @@ def extract_scrub_history(comments_and_reviews, author_low):
     return scrubs
 
 
-def run_graphql(query, variables):
+def run_graphql(query, variables, retries=3):
     cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
     for k, v in variables.items():
         if v is not None:
             cmd.extend(["-F", f"{k}={v}"])
-    for attempt in range(3):
+    for attempt in range(retries):
         out = run_cmd(cmd)
         if out:
             return json.loads(out)
-        time.sleep(2 * (attempt + 1))
+        if attempt + 1 < retries:
+            time.sleep(2 * (attempt + 1))
     return None
 
 
@@ -815,6 +816,7 @@ def fetch_graphql_connection(
     order_dir,
     skip_draft_prs=True,
     start_from=None,
+    initial_batch_size=20,
 ):
     nodes = []
     total_count = 0
@@ -830,8 +832,12 @@ def fetch_graphql_connection(
         if not found:
             return total_count, []
 
+    # Start at a conservative page cap and halve on failure so heavy pages
+    # recover from GitHub GraphQL gateway timeouts instead of failing outright.
+    max_batch = max(1, initial_batch_size)
     while len(nodes) < max_items:
-        batch_size = min(35, max(15, (max_items - len(nodes)) * 2 if skip_draft_prs else (max_items - len(nodes))))
+        desired = (max_items - len(nodes)) * 2 if skip_draft_prs else (max_items - len(nodes))
+        batch_size = min(max_batch, max(15, desired))
         res = run_graphql(
             query,
             {
@@ -842,8 +848,12 @@ def fetch_graphql_connection(
                 "orderField": order_field,
                 "orderDir": order_dir,
             },
+            retries=1 if batch_size > 1 else 3,
         )
         if not res:
+            if batch_size > 1:
+                max_batch = max(1, batch_size // 2)
+                continue
             raise RuntimeError(f"Failed GraphQL fetch for {owner}/{name} ({conn_key})")
         payload = (res.get("data") or {}).get("repository")
         if not payload:
