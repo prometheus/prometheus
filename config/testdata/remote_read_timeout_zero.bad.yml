@@ -1,0 +1,3 @@
+remote_read:
+  - url: http://localhost:9090/api/v1/read
+    remote_timeout: 0s

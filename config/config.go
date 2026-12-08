@@ -1566,6 +1566,9 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if c.URL == nil {
 		return errors.New("url for remote_write is empty")
 	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_write must be positive")
+	}
 	for _, rlcfg := range c.WriteRelabelConfigs {
 		if rlcfg == nil {
 			return errors.New("empty or null relabeling rule in remote write config")
@@ -1805,6 +1808,9 @@ func (c *RemoteReadConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	if c.URL == nil {
 		return errors.New("url for remote_read is empty")
+	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_read must be positive")
 	}
 	if err := validateHeaders(c.Headers); err != nil {
 		return err

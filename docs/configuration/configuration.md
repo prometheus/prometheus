@@ -4148,7 +4148,7 @@ url: <string>
 # Read more on https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
 [ mode: <none | stateless | stateless-st> | default = none ]
 
-# Timeout for requests to the remote write endpoint.
+# Timeout for requests to the remote write endpoint. Must be greater than 0s.
 [ remote_timeout: <duration> | default = 30s ]
 
 # Custom HTTP headers to be sent along with each remote write request.
@@ -4382,7 +4382,7 @@ url: <string>
 required_matchers:
   [ <labelname>: <labelvalue> ... ]
 
-# Timeout for requests to the remote read endpoint.
+# Timeout for requests to the remote read endpoint. Must be greater than 0s.
 [ remote_timeout: <duration> | default = 1m ]
 
 # Custom HTTP headers to be sent along with each remote read request.
