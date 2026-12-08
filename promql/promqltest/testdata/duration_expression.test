@@ -296,3 +296,11 @@ eval_fail instant at 10s count_over_time(duration_metric[(1ms/4):1m])
 # Offsets still evaluate to zero.
 eval instant at 10s duration_metric offset (1ms/4)
   duration_metric 10
+
+# A 1ms literal is the smallest valid range. Smaller literals are parse errors.
+eval instant at 10s count_over_time(duration_metric[0.001])
+  {} 1
+
+# Only the result of a duration expression must be at least 1ms.
+eval instant at 10s count_over_time(duration_metric[0.0005 * 4000])
+  {} 2
