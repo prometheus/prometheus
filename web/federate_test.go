@@ -27,10 +27,13 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/textparse"
@@ -504,6 +507,67 @@ func TestFederationWithNativeHistograms(t *testing.T) {
 	// test it with switching histogram types for metric families.
 	require.Equal(t, 4, metricFamilies)
 	testutil.RequireEqual(t, expVec, actVec)
+}
+
+// TestFederationWithExemplars checks that exemplars stored for a native
+// histogram series are federated on the series' histogram sample.
+// See https://github.com/prometheus/prometheus/issues/10029.
+func TestFederationWithExemplars(t *testing.T) {
+	db := teststorage.New(t).DB
+	hist := &histogram.Histogram{
+		Count:           12,
+		ZeroCount:       2,
+		ZeroThreshold:   0.001,
+		Sum:             39.4,
+		Schema:          1,
+		PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+		PositiveBuckets: []int64{1, 1},
+	}
+	app := db.AppenderV2(context.Background())
+	l := labels.FromStrings("__name__", "test_metric_exemplar", "foo", "bar")
+	_, err := app.Append(0, l, 0, 100*60*1000, 0, nil, hist.ToFloat(nil), storage.AOptions{
+		Exemplars: []exemplar.Exemplar{{
+			Labels: labels.FromStrings("trace_id", "abc123"),
+			Value:  0.5,
+			Ts:     100 * 60 * 1000,
+			HasTs:  true,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+
+	h := &Handler{
+		localStorage:    &dbAdapter{db},
+		exemplarStorage: db,
+		lookbackDelta:   5 * time.Minute,
+		now:             func() model.Time { return 101 * 60 * 1000 }, // 101min after epoch.
+		config: &config.Config{
+			GlobalConfig: config.GlobalConfig{},
+		},
+		options: &Options{Parser: testParser},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.org/federate?match[]=test_metric_exemplar", http.NoBody)
+	req.Header.Add("Accept", `application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited`)
+	res := httptest.NewRecorder()
+
+	h.federation(res, req)
+
+	require.Equal(t, http.StatusOK, res.Code)
+	body, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	var mf dto.MetricFamily
+	require.NoError(t, expfmt.NewDecoder(bytes.NewReader(body), expfmt.NewFormat(expfmt.TypeProtoDelim)).Decode(&mf))
+	require.Equal(t, "test_metric_exemplar", mf.GetName())
+	require.Len(t, mf.Metric, 1)
+	require.NotNil(t, mf.Metric[0].Histogram)
+	require.Len(t, mf.Metric[0].Histogram.Exemplars, 1)
+	ex := mf.Metric[0].Histogram.Exemplars[0]
+	require.Equal(t, 0.5, ex.GetValue())
+	require.Equal(t, int64(6000), ex.GetTimestamp().GetSeconds())
+	require.Len(t, ex.Label, 1)
+	require.Equal(t, "trace_id", ex.Label[0].GetName())
+	require.Equal(t, "abc123", ex.Label[0].GetValue())
 }
 
 // TestFederationNHCBCountBelowBucketSum checks that a float NHCB whose count is
