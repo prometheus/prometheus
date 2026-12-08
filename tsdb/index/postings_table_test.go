@@ -66,7 +66,8 @@ func TestIndexV4(t *testing.T) {
 	for i := range 513 {
 		series = append(series, labels.FromStrings("__name__", "m", "instance", fmt.Sprintf("prefix-%06d", i), "zone", strconv.Itoa(i%7)))
 	}
-	series = append(series, labels.FromStrings("__name__", "m", "instance", "", "zero\x00", "\x00"), labels.FromStrings("__name__", "m", "instance", strings.Repeat("x", 100000), "unicode", "東京"))
+	// Keep "" and >64 KiB values on a separate label so "instance" retains a non-empty common prefix across pages.
+	series = append(series, labels.FromStrings("__name__", "m", "edge", "", "zero\x00", "\x00"), labels.FromStrings("__name__", "m", "edge", strings.Repeat("x", 100000), "unicode", "東京"))
 	for _, version := range []int{FormatV2, FormatV4} {
 		t.Run(strconv.Itoa(version), func(t *testing.T) {
 			path := writeFormatFixture(t, version, series)
@@ -76,7 +77,10 @@ func TestIndexV4(t *testing.T) {
 			require.Equal(t, version, r.Version())
 			names, err := r.LabelNames(ctx)
 			require.NoError(t, err)
-			require.Equal(t, []string{"__name__", "instance", "unicode", "zero\x00", "zone"}, names)
+			require.Equal(t, []string{"__name__", "edge", "instance", "unicode", "zero\x00", "zone"}, names)
+			if version == FormatV4 {
+				require.NotEmpty(t, r.paged.groups["instance"].prefix)
+			}
 			symbolSet := map[string]struct{}{}
 			for _, ls := range series {
 				ls.Range(func(l labels.Label) { symbolSet[l.Name] = struct{}{}; symbolSet[l.Value] = struct{}{} })
@@ -161,7 +165,7 @@ func TestIndexV4(t *testing.T) {
 					require.NoError(t, p.Err())
 					require.Positive(t, found)
 				}
-				for _, q := range []string{"!missing", "prefix-000128x", "zzzz"} {
+				for _, q := range []string{"!missing", "prefix-000128x", "prefix-000999", "zzzz"} {
 					p, err := r.Postings(ctx, name, q)
 					require.NoError(t, err)
 					require.False(t, p.Next())
@@ -450,16 +454,25 @@ func TestIndexV4CustomPostingsDecoder(t *testing.T) {
 }
 
 func FuzzIndexV4Page(f *testing.F) {
-	path := writeFormatFixture(f, FormatV4, []labels.Labels{labels.FromStrings("x", "a"), labels.FromStrings("x", "b")})
+	// Use a 3-page prefixed fixture and fuzz the middle page so both lower and upper
+	// routing fences and prefix stripping are exercised.
+	series := make([]labels.Labels, 80)
+	for i := range series {
+		series[i] = labels.FromStrings("pod", fmt.Sprintf("pod-%03d", i))
+	}
+	path := writeFormatFixture(f, FormatV4, series)
 	original, err := os.ReadFile(path)
 	require.NoError(f, err)
 	r, err := NewReader(realByteSlice(original), DecodePostingsRaw)
 	require.NoError(f, err)
-	page := &r.paged.groups["x"].pages[0]
+	group := r.paged.groups["pod"]
+	require.Len(f, group.pages, 3)
+	require.Equal(f, "pod-0", group.prefix)
+	page := &group.pages[1]
 	off, size := int(page.offset), int(page.size)
 	require.NoError(f, r.Close())
 	f.Add(slices.Clone(original[off : off+size-4]))
-	f.Fuzz(func(_ *testing.T, payload []byte) {
+	f.Fuzz(func(t *testing.T, payload []byte) {
 		if len(payload) > size-4 {
 			return
 		}
@@ -472,13 +485,22 @@ func FuzzIndexV4Page(f *testing.F) {
 			return
 		}
 		defer reader.Close()
-		_, _ = reader.LabelValues(context.Background(), "x", nil)
-		p, err := reader.Postings(context.Background(), "x", "a")
-		if err == nil {
-			for p.Next() {
+		ctx := t.Context()
+		_, _ = reader.LabelValues(ctx, "pod", nil)
+		_, _ = reader.LabelValues(ctx, "pod", &storage.LabelHints{StartAfter: "pod-031", Limit: 5})
+		for _, v := range []string{"pod-040", "pod-040x", "other"} {
+			p, err := reader.Postings(ctx, "pod", v)
+			if err == nil {
+				for p.Next() {
+				}
+				_ = p.Err()
 			}
-			_ = p.Err()
 		}
+		mp := reader.PostingsForLabelMatching(ctx, "pod", func(v string) bool { return strings.HasSuffix(v, "0") })
+		for mp.Next() {
+		}
+		_ = mp.Err()
+		_, _ = reader.PostingsRanges()
 	})
 }
 
@@ -573,34 +595,64 @@ func TestIndexV4ConcurrentFirstRead(t *testing.T) {
 }
 
 func FuzzIndexV4Directory(f *testing.F) {
-	path := writeFormatFixture(f, FormatV4, []labels.Labels{labels.FromStrings("x", "a"), labels.FromStrings("x", "b")})
+	// Use a 3-page prefixed fixture and splice arbitrary-length directory payloads
+	// (patching the PPOT0002 header length/CRC and re-appending the TOC) so zero-group,
+	// multi-page, and variable-length framing paths are all exercised.
+	series := make([]labels.Labels, 80)
+	for i := range series {
+		series[i] = labels.FromStrings("pod", fmt.Sprintf("pod-%03d", i))
+	}
+	path := writeFormatFixture(f, FormatV4, series)
 	original, err := os.ReadFile(path)
 	require.NoError(f, err)
 	toc, err := NewTOCFromByteSlice(realByteSlice(original))
 	require.NoError(f, err)
 	off := int(binary.BigEndian.Uint64(original[toc.PostingsTable+8:]))
 	size := int(binary.BigEndian.Uint64(original[toc.PostingsTable+16:]))
+	require.Equal(f, len(original)-indexTOCLen, off+size)
+	trailer := slices.Clone(original[len(original)-indexTOCLen:])
 	f.Add(slices.Clone(original[off : off+size-4]))
-	f.Fuzz(func(_ *testing.T, payload []byte) {
-		if len(payload) > size-4 {
+	f.Fuzz(func(t *testing.T, payload []byte) {
+		if len(payload) > 8192 {
 			return
 		}
-		data := slices.Clone(original)
-		clear(data[off : off+size-4])
-		copy(data[off:], payload)
-		binary.BigEndian.PutUint32(data[off+size-4:], crc32.Checksum(data[off:off+size-4], castagnoliTable))
-		reader, err := NewReader(realByteSlice(data), DecodePostingsRaw)
+		data := make([]byte, 0, off+len(payload)+4+indexTOCLen)
+		data = append(data, original[:off]...)
+		data = append(data, payload...)
+		data = binary.BigEndian.AppendUint32(data, crc32.Checksum(payload, castagnoliTable))
+		data = append(data, trailer...)
+		hdr := data[toc.PostingsTable : toc.PostingsTable+pagedTableHeaderSize]
+		binary.BigEndian.PutUint64(hdr[16:24], uint64(len(payload)+4))
+		binary.BigEndian.PutUint32(hdr[24:28], crc32.Checksum(hdr[:24], castagnoliTable))
+		bs := realByteSlice(data)
+		_ = ReadPostingsOffsetTable(bs, toc.PostingsTable, func(_, _ []byte, _ uint64, _ int) error {
+			return nil
+		})
+		reader, err := NewReader(bs, DecodePostingsRaw)
 		if err != nil {
 			return
 		}
 		defer reader.Close()
-		names, err := reader.LabelNames(context.Background())
+		ctx := t.Context()
+		names, err := reader.LabelNames(ctx)
 		if err != nil {
 			return
 		}
 		for _, name := range names {
-			_, _ = reader.LabelValues(context.Background(), name, nil)
+			_, _ = reader.LabelValues(ctx, name, nil)
+			_, _ = reader.LabelValues(ctx, name, &storage.LabelHints{StartAfter: "pod-031", Limit: 5})
+			p, err := reader.Postings(ctx, name, "pod-040")
+			if err == nil {
+				for p.Next() {
+				}
+				_ = p.Err()
+			}
+			mp := reader.PostingsForLabelMatching(ctx, name, func(v string) bool { return strings.HasSuffix(v, "0") })
+			for mp.Next() {
+			}
+			_ = mp.Err()
 		}
+		_, _ = reader.PostingsRanges()
 	})
 }
 
