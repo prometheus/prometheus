@@ -1229,7 +1229,7 @@ func searchLabelValuesResponseExamples() *orderedmap.Map[string, *base.Example] 
 
 	examples.Set("labelValuesStream", &base.Example{
 		Summary: "NDJSON stream of label values",
-		Value:   createYAMLNode("{\"results\":[{\"value\":\"localhost:9090\"},{\"value\":\"localhost:9091\"}]}\n{\"status\":\"success\",\"has_more\":true,\"returned\":2}\n"),
+		Value:   createYAMLNode("{\"results\":[{\"value\":\"localhost:9090\"},{\"value\":\"localhost:9091\"}]}\n{\"status\":\"success\",\"has_more\":true,\"returned\":2,\"next_cursor\":\"eyJ2IjoxLCJlbmRwb2ludCI6ImxhYmVsX3ZhbHVlcyIsImZ1enpfdGhyZXNob2xkIjowLCJmdXp6X2FsZyI6InN1YnNlcXVlbmNlIiwiY2FzZV9zZW5zaXRpdmUiOnRydWUsInNvcnRfZGlyIjoiYXNjIiwiaW5jbHVkZV9zY29yZSI6ZmFsc2UsImxhYmVsIjoiaW5zdGFuY2UiLCJzdGFydCI6MTcwMDAwMDAwMDAwMCwiZW5kIjoxNzAwMDAzNjAwMDAwLCJsaW1pdCI6MiwiYmF0Y2hfc2l6ZSI6MiwicmVzdW1lX2FmdGVyIjoibG9jYWxob3N0OjkwOTEifQ\"}\n"),
 	})
 
 	return examples
