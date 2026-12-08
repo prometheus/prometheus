@@ -4714,6 +4714,16 @@ func TestParseDuration(t *testing.T) {
 			input:  "123.333",
 			result: 123*time.Second + 333*time.Millisecond,
 		}, {
+			// 1.001*1e9 is 1000999999.9999999 in float64: must not lose a nanosecond.
+			input:  "1.001",
+			result: time.Second + time.Millisecond,
+		}, {
+			input:  "1.003",
+			result: time.Second + 3*time.Millisecond,
+		}, {
+			input:  "-1.001",
+			result: -(time.Second + time.Millisecond),
+		}, {
 			input:  "15s",
 			result: 15 * time.Second,
 		}, {

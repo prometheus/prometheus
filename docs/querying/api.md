@@ -104,7 +104,7 @@ URL query parameters:
    [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled and
    the value is set, and otherwise the value of the `-query.timeout` flag.
 - `limit=<number>`: Maximum number of returned series. Doesn't affect scalars or strings but truncates the number of series for matrices and vectors. Optional. 0 means disabled.
-- `lookback_delta=<duration | float>`: Override the [lookback period](#staleness) just for this query in `duration` format or float number of seconds. Optional.
+- `lookback_delta=<duration | float>`: Override the [lookback period](basics.md#staleness) just for this query in `duration` format or float number of seconds. Optional.
 - `stats=<string>`: Include query statistics in the response. Supported values are `true` (basic statistics) and `all` (additionally includes detailed per-step statistics: timings and sample counts). Any other non-empty value currently behaves like `true`, but is deprecated, adds a warning to the response, and will be rejected in the next major release. Optional. See [Query statistics](#query-statistics).
 - `cost=<bool>`: Include an estimated-versus-actual cost comparison in the response `data`. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It is a plain on/off switch: any value that is not a boolean is an error. See [Query statistics](#query-statistics).
 - `max_series=<number>`: Lower the per-query maximum number of series this query may load. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the operator-set ceiling configured via `query_max_series`, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
@@ -189,7 +189,7 @@ URL query parameters:
    [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled and
    the value is set, and otherwise the value of the `-query.timeout` flag.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
-- `lookback_delta=<duration | float>`: Override the [lookback period](#staleness) just for this query in `duration` format or float number of seconds. Optional.
+- `lookback_delta=<duration | float>`: Override the [lookback period](basics.md#staleness) just for this query in `duration` format or float number of seconds. Optional.
 - `stats=<string>`: Include query statistics in the response. Supported values are `true` (basic statistics) and `all` (additionally includes detailed per-step statistics: timings and sample counts). Any other non-empty value currently behaves like `true`, but is deprecated, adds a warning to the response, and will be rejected in the next major release. Optional. See [Query statistics](#query-statistics).
 - `cost=<bool>`: Include an estimated-versus-actual cost comparison in the response `data`. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It is a plain on/off switch: any value that is not a boolean is an error. See [Query statistics](#query-statistics).
 - `max_series=<number>`: Lower the per-query maximum number of series this query may load. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the operator-set ceiling configured via `query_max_series`, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
@@ -491,7 +491,7 @@ curl 'http://localhost:9090/api/v1/format_query?query=foo/bar'
 }
 ```
 
-## Parsing a PromQL expressions into a abstract syntax tree (AST)
+## Parsing a PromQL expression into an abstract syntax tree (AST)
 
 This endpoint is **experimental** and might change in the future. It is currently only meant to be used by Prometheus' own web UI, and the endpoint name and exact format returned may change from one Prometheus version to another. It may also be removed again in case it is no longer needed by the UI.
 
@@ -808,9 +808,9 @@ Clients must tolerate an abrupt EOF without a trailer (for example, on
 transport failure or server shutdown) and must ignore unknown fields in the
 trailer for forward compatibility.
 
-When `has_more` is `true` and the results are in alphabetical order (`sort_by`
-is unset or `alpha`), the trailer also has a `next_cursor` string. To get the
-next page, send it back as the `cursor` parameter, with no other parameters:
+When `has_more` is `true`, the trailer also has a `next_cursor` string. To get
+the next page, send it back as the `cursor` parameter, with no other
+parameters:
 
 ```bash
 curl -g 'http://localhost:9090/api/v1/search/label_values?cursor=<next_cursor>'
@@ -821,9 +821,12 @@ resolved `start` and `end`, so it is only valid for that search and on the same
 endpoint. The pages do not come from one snapshot of the data. The cursor keeps
 the resolved `start` and `end` of the first page. The in-memory head still
 returns every value it holds when its data overlaps that range. A value that
-appears after a page and sorts after its last result can be on a later page. A
+appears after a page and sorts after its last result in the order of the
+search can be on a later page. A
 value that appears after a page and sorts before its last result is not on a
-later page. A request that sends `cursor` with any
+later page. With `sort_by=score`, the results sort by score, highest first,
+and then by name or value, so the cursor resumes after the score and the value
+of the last result. A request that sends `cursor` with any
 other parameter fails with HTTP 400. The cursor is opaque and unsigned: the
 server parses each field again with the same validation as a fresh request, so
 a cursor fails if the operator lowered `--web.search.max-limit` below its
@@ -831,9 +834,7 @@ a cursor fails if the operator lowered `--web.search.max-limit` below its
 length, send the cursor in the body of a POST request. If the cursor for a
 search would be longer, the search holds text that is not valid UTF-8, or the
 last result of the page is an empty string, the trailer has no `next_cursor`
-and has a warning instead. `sort_by=score` has no cursor:
-to get more results, raise `limit` (subject to `--web.search.max-limit`) or
-narrow the request via `match[]`.
+and has a warning instead.
 
 Common URL query parameters:
 
@@ -850,8 +851,12 @@ Common URL query parameters:
   expression syntax below.
 - `fuzz_threshold=<number>`: Fuzzy threshold from 0 to 100. Optional. A value
   of 0 is the lowest fuzzy threshold.
-- `fuzz_alg=<subsequence | jarowinkler>`: Matching algorithm. Optional. Default
-  is `subsequence`.
+- `fuzz_alg=<subsequence | jarowinkler | substring | substring_left>`: Matching
+  algorithm. Optional. Default is `subsequence`. `substring` and
+  `substring_left` accept only values that contain the search term, and they
+  ignore `fuzz_threshold`. With `substring`, every match scores 1. With
+  `substring_left`, a prefix match scores 1, and a match further from the start
+  scores less, down to 0.1.
 - `case_sensitive=<bool>`: Toggle case-sensitive matching. Optional.
 - `sort_by=<string>`: Sort mode. Supported values depend on the endpoint.
 - `sort_dir=<asc | dsc>`: Sort direction. Optional. Only valid with
@@ -2215,6 +2220,10 @@ To enable native delta ingestion, pass `--enable-feature=otlp-native-delta-inges
 
 The previous `--enable-feature=otlp-deltatocumulative` flag, which converts delta metrics to cumulative metrics using the OpenTelemetry Collector's [deltatocumulative processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/deltatocumulativeprocessor), is deprecated and will be removed in a future major version.
 
+### OTLP OpenMetrics Float Labels
+
+To format classic histogram `le` and summary `quantile` labels as OpenMetrics canonical floats (matching Prometheus scrape normalization), pass `--enable-feature=otlp-openmetrics-float-labels`. See [OTLP OpenMetrics float label formatting](../feature_flags.md#otlp-openmetrics-float-label-formatting) for details.
+
 ## Notifications
 
 The following endpoints provide information about active status notifications concerning the Prometheus server itself.
@@ -2313,7 +2322,8 @@ curl http://localhost:9090/api/v1/features
     },
     "otlp_receiver": {
       "delta_conversion": false,
-      "native_delta_ingestion": false
+      "native_delta_ingestion": false,
+      "openmetrics_float_labels": false
     },
     "prometheus": {
       "agent_mode": false,

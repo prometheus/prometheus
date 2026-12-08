@@ -93,7 +93,8 @@ func isASCII(s string) bool {
 }
 
 // containsFilter accepts values that contain query. Every accepted value
-// scores 1.0, so use it only where the caller ignores the score.
+// scores 1.0, whatever the match position. It serves fuzz_alg=substring and
+// negated search_expr terms, whose score the compiler ignores.
 type containsFilter struct {
 	query string
 }

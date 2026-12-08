@@ -31,13 +31,13 @@ package v1
 //     failures or server shutdown) and MUST ignore unknown fields in the
 //     trailer for forward compatibility.
 //
-// Pagination: when "has_more" is true for a value ordering (sort_by unset or
-// "alpha"), the trailer carries a "next_cursor". The client sends it back as
-// the only "cursor" parameter to get the next page. The cursor holds every
-// parameter of the search that produced it, so it is only valid for that
-// search. It is unsigned: the server parses every field again with the same
-// validation as a fresh request. sort_by=score has no cursor. The trailer
-// carries a warning instead of a cursor when the cursor would exceed
+// Pagination: when "has_more" is true, the trailer carries a "next_cursor".
+// The client sends it back as the only "cursor" parameter to get the next
+// page. The cursor holds every parameter of the search that produced it, so it
+// is only valid for that search. It is unsigned: the server parses every field
+// again with the same validation as a fresh request. For sort_by=score, the
+// cursor also holds the score of the last result. The trailer carries a
+// warning instead of a cursor when the cursor would exceed
 // maxSearchCursorBytes, holds invalid UTF-8, or would resume after an empty
 // value.
 
@@ -111,7 +111,7 @@ var (
 // used by validation, feature registration, and API documentation. It is kept
 // unexported so it cannot be mutated by external packages; use FuzzAlgorithms()
 // to obtain a defensive copy.
-var fuzzAlgorithms = []string{defaultFuzzAlg, "jarowinkler"}
+var fuzzAlgorithms = []string{defaultFuzzAlg, "jarowinkler", "substring", "substring_left"}
 
 // FuzzAlgorithms returns the canonical list of supported fuzzy matching
 // algorithms. The returned slice is a copy and may be modified safely.
@@ -125,16 +125,17 @@ type searchParams struct {
 	searches      []string
 	searchExpr    searchexpr.Expr // Nil when search_expr is absent or empty.
 	fuzzThreshold int             // 0-100, default 0 (lowest fuzzy threshold).
-	fuzzAlg       string          // "subsequence" (default) or "jarowinkler".
+	fuzzAlg       string          // "subsequence" (default), "jarowinkler", "substring" or "substring_left".
 	caseSensitive bool            // Default true.
 	sortBy        string
 	sortDir       string // "asc" (default) or "dsc".
 	includeScore  bool   // Include relevance score in each result record.
 	start, end    time.Time
 	rangeWarning  error
-	limit         int    // Default 100.
-	batchSize     int    // Default 100.
-	resumeAfter   string // Set only from a cursor.
+	limit         int     // Default 100.
+	batchSize     int     // Default 100.
+	resumeAfter   string  // Set only from a cursor.
+	scoreAfter    float64 // Set only from a sort_by=score cursor.
 }
 
 // searchMetricNameResult is a single result record for the metric_names endpoint.
@@ -365,7 +366,8 @@ func searchHintsLimit(spLimit int) int {
 
 // searchCursor is the JSON payload of the opaque cursor parameter. It holds
 // every parameter of the search that issued it, so that a cursor cannot
-// resume a different search. The ordering is always sort_by=alpha.
+// resume a different search. An empty SortBy means sort_by=alpha, so a cursor
+// from a server without score cursors still decodes.
 type searchCursor struct {
 	Version         int      `json:"v"`
 	Endpoint        string   `json:"endpoint"`
@@ -375,7 +377,8 @@ type searchCursor struct {
 	FuzzThreshold   int      `json:"fuzz_threshold"`
 	FuzzAlg         string   `json:"fuzz_alg"`
 	CaseSensitive   bool     `json:"case_sensitive"`
-	SortDir         string   `json:"sort_dir"`
+	SortBy          string   `json:"sort_by,omitempty"` // Empty or "score".
+	SortDir         string   `json:"sort_dir"`          // Empty for sort_by=score.
 	IncludeScore    bool     `json:"include_score"`
 	IncludeMetadata bool     `json:"include_metadata,omitempty"`
 	Label           string   `json:"label,omitempty"`
@@ -386,6 +389,10 @@ type searchCursor struct {
 	Limit       int    `json:"limit"`
 	BatchSize   int    `json:"batch_size"`
 	ResumeAfter string `json:"resume_after"`
+	// ScoreAfter is set only for sort_by=score. encoding/json writes the
+	// shortest text that parses back to the same float64, so the score
+	// survives the cursor exactly.
+	ScoreAfter *float64 `json:"score_after,omitempty"`
 }
 
 // decodeSearchCursor decodes the cursor parameter of form and checks the
@@ -426,6 +433,25 @@ func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error)
 	if c.ResumeAfter == "" {
 		return nil, errors.New("invalid cursor: resume_after must not be empty")
 	}
+	switch c.SortBy {
+	case "":
+		if c.ScoreAfter != nil {
+			return nil, errors.New("invalid cursor: score_after is only valid with sort_by score")
+		}
+	case "score":
+		if c.ScoreAfter == nil {
+			return nil, errors.New("invalid cursor: score_after must be set with sort_by score")
+		}
+		if c.SortDir != "" {
+			return nil, errors.New("invalid cursor: sort_dir is not supported for sort_by score")
+		}
+		// JSON has no NaN, so the decoder already rejected it.
+		if *c.ScoreAfter < 0 || *c.ScoreAfter > 1 {
+			return nil, fmt.Errorf("invalid cursor: score_after %v is not in [0, 1]", *c.ScoreAfter)
+		}
+	default:
+		return nil, fmt.Errorf("invalid cursor: unsupported sort_by %q", c.SortBy)
+	}
 	return &c, nil
 }
 
@@ -437,11 +463,15 @@ func (c *searchCursor) formValues() url.Values {
 		"fuzz_threshold": {strconv.Itoa(c.FuzzThreshold)},
 		"fuzz_alg":       {c.FuzzAlg},
 		"case_sensitive": {strconv.FormatBool(c.CaseSensitive)},
-		"sort_by":        {"alpha"},
-		"sort_dir":       {c.SortDir},
 		"include_score":  {strconv.FormatBool(c.IncludeScore)},
 		"limit":          {strconv.Itoa(c.Limit)},
 		"batch_size":     {strconv.Itoa(c.BatchSize)},
+	}
+	if c.SortBy == "score" {
+		v["sort_by"] = []string{"score"}
+	} else {
+		v["sort_by"] = []string{"alpha"}
+		v["sort_dir"] = []string{c.SortDir}
 	}
 	if len(c.Match) > 0 {
 		v["match[]"] = c.Match
@@ -462,14 +492,18 @@ func (c *searchCursor) formValues() url.Values {
 }
 
 // encodeSearchCursor returns the next_cursor that resumes the search of c
-// after resumeAfter. The JSON encoder replaces invalid UTF-8, which would
+// after the result (resumeAfter, scoreAfter). Only a sort_by=score cursor
+// keeps scoreAfter. The JSON encoder replaces invalid UTF-8, which would
 // change the search, so such a search gets no cursor. An empty resumeAfter
 // means "no resume point", so it gets no cursor either.
-func encodeSearchCursor(c searchCursor, resumeAfter string) (string, error) {
+func encodeSearchCursor(c searchCursor, resumeAfter string, scoreAfter float64) (string, error) {
 	if resumeAfter == "" {
 		return "", errSearchCursorEmptyValue
 	}
 	c.ResumeAfter = resumeAfter
+	if c.SortBy == "score" {
+		c.ScoreAfter = &scoreAfter
+	}
 	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.SearchExpr) || !allValidUTF8(c.Match) || !allValidUTF8(c.Search) {
 		return "", errSearchCursorNotUTF8
 	}
@@ -715,6 +749,7 @@ type searchResultStreamer[T any] struct {
 	emitted   int
 	hasMore   bool
 	lastValue string
+	lastScore float64
 	toResult  func(storage.SearchResult) T
 }
 
@@ -739,14 +774,14 @@ func (s *searchResultStreamer[T]) nextBatch() ([]T, error) {
 		}
 		s.emitted++
 		r := s.rs.At()
-		s.lastValue = r.Value
+		s.lastValue, s.lastScore = r.Value, r.Score
 		batch = append(batch, s.toResult(r))
 	}
 	return batch, nil
 }
 
-// streamSearchResults streams rs to w. A non-nil cursor is the search to
-// resume in next_cursor when the limit truncates the results.
+// streamSearchResults streams rs to w. cursor is the search to resume in
+// next_cursor when the limit truncates the results.
 func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWriter, rs storage.SearchResultSet, sp searchParams, cursor *searchCursor, toResult func(storage.SearchResult) T) {
 	defer func() { _ = rs.Close() }()
 
@@ -851,8 +886,8 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 		trailerWarnings = nil
 	}
 	trailer := searchTrailer{Status: "success", HasMore: streamer.hasMore, Returned: streamer.emitted, Warnings: trailerWarnings}
-	if streamer.hasMore && cursor != nil {
-		next, err := encodeSearchCursor(*cursor, streamer.lastValue)
+	if streamer.hasMore {
+		next, err := encodeSearchCursor(*cursor, streamer.lastValue, streamer.lastScore)
 		if err != nil {
 			trailer.Warnings = append(trailer.Warnings, err.Error())
 		} else {
@@ -973,8 +1008,13 @@ func buildSearchExprFilter(expr searchexpr.Expr, fuzzThreshold int, fuzzAlg stri
 // already be lowercased for a case-insensitive search.
 func newSearchTermFilter(term string, fuzzThreshold int, fuzzAlg string) storage.Filter {
 	threshold := float64(fuzzThreshold) / 100.0
-	if fuzzAlg == "subsequence" {
+	switch fuzzAlg {
+	case "subsequence":
 		return NewSubsequenceFilter(term, threshold)
+	case "substring":
+		return &containsFilter{query: term}
+	case "substring_left":
+		return NewSubstringFilter(term)
 	}
 	// Jaro-Winkler: substring OR Jaro-Winkler fuzzy.
 	var fuzzyFilter *FuzzyFilter
@@ -1003,8 +1043,12 @@ func wrapSearchFilter(filter storage.Filter, fuzzThreshold int, fuzzAlg string, 
 // by buildSearchFilter or buildSearchExprFilter will exercise a non-trivial
 // scoring path that justifies memoization across blocks.
 func filterChainHasExpensiveScoring(fuzzThreshold int, fuzzAlg string) bool {
-	if fuzzAlg == "subsequence" {
+	switch fuzzAlg {
+	case "subsequence":
 		return true
+	case "substring", "substring_left":
+		// These ignore fuzzThreshold and build no fuzzy matcher.
+		return false
 	}
 	// Jaro-Winkler is only constructed when fuzzThreshold > 0; below that the
 	// chain is substring-only and memoization is not worth its overhead.
@@ -1017,8 +1061,8 @@ type searchRequest struct {
 	hints    *storage.SearchHints
 	searcher storage.Searcher
 	q        storage.Querier
-	// cursor is the search that next_cursor resumes, or nil when the
-	// ordering has no cursor. Handlers set the endpoint-specific fields.
+	// cursor is the search that next_cursor resumes. Handlers set the
+	// endpoint-specific fields.
 	cursor *searchCursor
 }
 
@@ -1076,6 +1120,9 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 			return nil
 		}
 		sp.resumeAfter = cursor.ResumeAfter
+		if cursor.ScoreAfter != nil {
+			sp.scoreAfter = *cursor.ScoreAfter
+		}
 	}
 
 	if sp.sortBy != "" && sp.sortBy != "alpha" && sp.sortBy != "score" {
@@ -1114,28 +1161,32 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 	}
 	hints.OrderBy = sortOrdering(sp.sortBy, sp.sortDir)
 	hints.ResumeAfter = sp.resumeAfter
+	hints.ScoreAfter = sp.scoreAfter
 
-	req := &searchRequest{sp: sp, hints: hints, searcher: searcher, q: q}
-	if hints.OrderBy != storage.OrderByScoreDesc {
-		start, end := timestamp.FromTime(sp.start), timestamp.FromTime(sp.end)
-		req.cursor = &searchCursor{
-			Version:       searchCursorVersion,
-			Endpoint:      endpoint,
-			Match:         r.Form["match[]"],
-			Search:        sp.searches,
-			SearchExpr:    r.FormValue("search_expr"),
-			FuzzThreshold: sp.fuzzThreshold,
-			FuzzAlg:       sp.fuzzAlg,
-			CaseSensitive: sp.caseSensitive,
-			SortDir:       sp.sortDir,
-			IncludeScore:  sp.includeScore,
-			Start:         &start,
-			End:           &end,
-			Limit:         sp.limit,
-			BatchSize:     sp.batchSize,
-		}
+	start, end := timestamp.FromTime(sp.start), timestamp.FromTime(sp.end)
+	next := &searchCursor{
+		Version:       searchCursorVersion,
+		Endpoint:      endpoint,
+		Match:         r.Form["match[]"],
+		Search:        sp.searches,
+		SearchExpr:    r.FormValue("search_expr"),
+		FuzzThreshold: sp.fuzzThreshold,
+		FuzzAlg:       sp.fuzzAlg,
+		CaseSensitive: sp.caseSensitive,
+		SortDir:       sp.sortDir,
+		IncludeScore:  sp.includeScore,
+		Start:         &start,
+		End:           &end,
+		Limit:         sp.limit,
+		BatchSize:     sp.batchSize,
 	}
-	return req
+	if hints.OrderBy == storage.OrderByScoreDesc {
+		next.SortBy = "score"
+		// parseSearchParams defaults sort_dir to "asc", which sort_by=score
+		// does not use.
+		next.SortDir = ""
+	}
+	return &searchRequest{sp: sp, hints: hints, searcher: searcher, q: q, cursor: next}
 }
 
 // searchMetricNames handles GET/POST /api/v1/search/metric_names.
@@ -1163,9 +1214,7 @@ func (api *API) searchMetricNames(w http.ResponseWriter, r *http.Request) {
 		metaMapDone bool
 	)
 
-	if req.cursor != nil {
-		req.cursor.IncludeMetadata = includeMetadata
-	}
+	req.cursor.IncludeMetadata = includeMetadata
 	searchResults := searchLabelValues(ctx, req.searcher, labels.MetricName, req.sp.matcherSets, req.hints)
 	streamSearchResults(ctx, api, w, searchResults, req.sp, req.cursor, func(sr storage.SearchResult) searchMetricNameResult {
 		result := searchMetricNameResult{Name: sr.Value}
@@ -1222,9 +1271,7 @@ func (api *API) searchLabelValues(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.cursor != nil {
-		req.cursor.Label = labelName
-	}
+	req.cursor.Label = labelName
 	ctx := r.Context()
 	searchResults := searchLabelValues(ctx, req.searcher, labelName, req.sp.matcherSets, req.hints)
 	streamSearchResults(ctx, api, w, searchResults, req.sp, req.cursor, func(sr storage.SearchResult) searchLabelValueResult {

@@ -241,7 +241,7 @@ func TestApplySearchHints(t *testing.T) {
 			{"desc first value", SearchHints{ResumeAfter: "a", OrderBy: OrderByValueDesc}, []string{}},
 			{"desc filter limit", SearchHints{ResumeAfter: "g", OrderBy: OrderByValueDesc, Limit: 2, Filter: acceptAll}, []string{"e", "c"}},
 			{"desc filter no limit", SearchHints{ResumeAfter: "g", OrderBy: OrderByValueDesc, Filter: acceptAll}, []string{"e", "c", "a"}},
-			{"score order ignores it", SearchHints{ResumeAfter: "c", OrderBy: OrderByScoreDesc, Filter: acceptAll}, []string{"a", "c", "e", "g"}},
+			{"value order ignores ScoreAfter", SearchHints{ResumeAfter: "c", ScoreAfter: math.NaN()}, []string{"e", "g"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := ApplySearchHints(t.Context(), sorted, &tc.hints)
@@ -251,6 +251,120 @@ func TestApplySearchHints(t *testing.T) {
 					gotValues[i] = r.Value
 				}
 				require.Equal(t, tc.want, gotValues)
+			})
+		}
+	})
+
+	t.Run("score resume after", func(t *testing.T) {
+		// Score order is (0.9, c), (0.9, g), (0.5, a), (0.5, e). The input is
+		// not sorted, because tsdb passes unsorted values for score order.
+		unsorted := []string{"g", "a", "e", "c"}
+		scores := map[string]float64{"a": 0.5, "c": 0.9, "e": 0.5, "g": 0.9}
+		filter := FilterFunc(func(v string) (bool, float64) { return true, scores[v] })
+		for _, tc := range []struct {
+			name       string
+			after      string
+			afterScore float64
+			want       []string
+		}{
+			{"tie at the resume score", "c", 0.9, []string{"g", "a", "e"}},
+			{"last value of a score", "g", 0.9, []string{"a", "e"}},
+			{"absent value at the resume score", "d", 0.9, []string{"g", "a", "e"}},
+			{"absent score", "zzz", 0.7, []string{"a", "e"}},
+			{"above every score", "a", 1, []string{"c", "g", "a", "e"}},
+			{"inside the lowest score", "a", 0.5, []string{"e"}},
+			{"last result", "e", 0.5, []string{}},
+		} {
+			for _, limit := range []int{0, 1, 2, 10} {
+				t.Run(fmt.Sprintf("%s/limit=%d", tc.name, limit), func(t *testing.T) {
+					hints := &SearchHints{Filter: filter, OrderBy: OrderByScoreDesc, Limit: limit, ResumeAfter: tc.after, ScoreAfter: tc.afterScore}
+					got, err := ApplySearchHints(t.Context(), unsorted, hints)
+					require.NoError(t, err)
+					want := tc.want
+					if limit > 0 && len(want) > limit {
+						want = want[:limit]
+					}
+					gotValues := make([]string, len(got))
+					for i, r := range got {
+						gotValues[i] = r.Value
+						require.Equal(t, scores[r.Value], r.Score)
+					}
+					require.Equal(t, want, gotValues)
+					_, wrapped := hints.Filter.(*scoreCursorFilter)
+					require.False(t, wrapped, "ApplySearchHints must not change the hints of the caller")
+				})
+			}
+		}
+
+		t.Run("pages walk every value once", func(t *testing.T) {
+			var values []string
+			scores := map[string]float64{}
+			for i := range 50 {
+				v := fmt.Sprintf("v%02d", i)
+				values = append(values, v)
+				// Five scores, so every page boundary below falls inside a tie.
+				scores[v] = float64(i%5+1) / 5
+			}
+			filter := FilterFunc(func(v string) (bool, float64) { return true, scores[v] })
+			all, err := ApplySearchHints(t.Context(), values, &SearchHints{Filter: filter, OrderBy: OrderByScoreDesc})
+			require.NoError(t, err)
+			require.Len(t, all, len(values))
+			for _, limit := range []int{1, 3, 7} {
+				var got []SearchResult
+				hints := SearchHints{Filter: filter, OrderBy: OrderByScoreDesc, Limit: limit}
+				for range len(values) + 1 {
+					page, err := ApplySearchHints(t.Context(), values, &hints)
+					require.NoError(t, err)
+					if len(page) == 0 {
+						break
+					}
+					got = append(got, page...)
+					last := page[len(page)-1]
+					hints.ResumeAfter, hints.ScoreAfter = last.Value, last.Score
+				}
+				require.Equal(t, all, got, "limit=%d", limit)
+			}
+		})
+
+		t.Run("no filter", func(t *testing.T) {
+			sorted := []string{"a", "c", "e", "g"}
+			for _, tc := range []struct {
+				name       string
+				afterScore float64
+				limit      int
+				want       []string
+			}{
+				{"resume at score 1", 1, 0, []string{"e", "g"}},
+				{"resume at score 1 with limit", 1, 1, []string{"e"}},
+				{"resume below score 1", 0.5, 0, []string{}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					got, err := ApplySearchHints(t.Context(), sorted, &SearchHints{OrderBy: OrderByScoreDesc, Limit: tc.limit, ResumeAfter: "c", ScoreAfter: tc.afterScore})
+					require.NoError(t, err)
+					gotValues := make([]string, len(got))
+					for i, r := range got {
+						gotValues[i] = r.Value
+					}
+					require.Equal(t, tc.want, gotValues)
+				})
+			}
+		})
+
+		for _, tc := range []struct {
+			name  string
+			hints SearchHints
+			want  string
+		}{
+			{"NaN", SearchHints{ResumeAfter: "a", ScoreAfter: math.NaN()}, "ScoreAfter NaN is not in [0, 1]"},
+			{"negative", SearchHints{ResumeAfter: "a", ScoreAfter: -0.1}, "ScoreAfter -0.1 is not in [0, 1]"},
+			{"above 1", SearchHints{ResumeAfter: "a", ScoreAfter: 1.1}, "ScoreAfter 1.1 is not in [0, 1]"},
+			{"without ResumeAfter", SearchHints{ScoreAfter: 0.5}, "ScoreAfter must be 0 when ResumeAfter is empty"},
+		} {
+			t.Run("invalid "+tc.name, func(t *testing.T) {
+				hints := tc.hints
+				hints.OrderBy, hints.Filter = OrderByScoreDesc, filter
+				_, err := ApplySearchHints(t.Context(), unsorted, &hints)
+				require.EqualError(t, err, "invalid search hints: "+tc.want)
 			})
 		}
 	})

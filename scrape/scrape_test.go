@@ -1050,8 +1050,7 @@ func TestScrapePoolReloadPreserveRelabeledIntervalTimeout(t *testing.T) {
 	require.Equal(t, [][]*dto.LabelPair{{{Name: &expectedName, Value: &expectedValue}}}, got)
 }
 
-// Gather metrics from the provided Gatherer with specified familyName,
-// and return all sets of name/value pairs.
+// gatherLabels gathers metrics from the given family and returns their sets of name/value pairs.
 func gatherLabels(g prometheus.Gatherer, familyName string) ([][]*dto.LabelPair, error) {
 	families, err := g.Gather()
 	if err != nil {

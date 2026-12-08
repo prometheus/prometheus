@@ -467,6 +467,19 @@ func TestBuildSearchFilter_MemoOnlyForExpensiveChain(t *testing.T) {
 			fuzzAlg:       "jarowinkler",
 			wantMemo:      true,
 		},
+		{
+			// Substring-only chains at any fuzz threshold: no memo.
+			name:          "substring with threshold",
+			fuzzThreshold: 80,
+			fuzzAlg:       "substring",
+			wantMemo:      false,
+		},
+		{
+			name:          "substring_left with threshold",
+			fuzzThreshold: 80,
+			fuzzAlg:       "substring_left",
+			wantMemo:      false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := buildSearchFilter([]string{"prom"}, tc.fuzzThreshold, tc.fuzzAlg, true)

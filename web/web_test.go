@@ -43,14 +43,22 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/route"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/notifier"
 	"github.com/prometheus/prometheus/rules"
 	"github.com/prometheus/prometheus/scrape"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/util/features"
+	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
@@ -987,4 +995,107 @@ http_server_config:
 		"all concurrent requests should complete over HTTP/2.0")
 	require.Equal(t, map[string]int{"h2": n}, alpnCounts,
 		"all concurrent requests should negotiate h2 via ALPN")
+}
+
+type otlpAppendableStorage struct {
+	storage.Storage
+	app *teststorage.Appendable
+}
+
+func (s otlpAppendableStorage) AppenderV2(ctx context.Context) storage.AppenderV2 {
+	return s.app.AppenderV2(ctx)
+}
+
+func TestOTLPOpenMetricsFloatLabels(t *testing.T) {
+	t.Parallel()
+
+	ts := pcommon.NewTimestampFromTime(time.Now())
+	exportReq := pmetricotlp.NewExportRequest()
+	ms := exportReq.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+
+	hm := ms.AppendEmpty()
+	hm.SetName("test_hist")
+	h := hm.SetEmptyHistogram()
+	h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	hdp := h.DataPoints().AppendEmpty()
+	hdp.SetTimestamp(ts)
+	hdp.SetCount(2)
+	hdp.SetSum(3)
+	hdp.ExplicitBounds().FromRaw([]float64{1})
+	hdp.BucketCounts().FromRaw([]uint64{1, 1})
+
+	sm := ms.AppendEmpty()
+	sm.SetName("test_summary")
+	sdp := sm.SetEmptySummary().DataPoints().AppendEmpty()
+	sdp.SetTimestamp(ts)
+	sdp.SetCount(1)
+	sdp.SetSum(1)
+	qv := sdp.QuantileValues().AppendEmpty()
+	qv.SetQuantile(1)
+	qv.SetValue(1)
+
+	payload, err := exportReq.MarshalProto()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name         string
+		enable       bool
+		wantLE       string
+		wantQuantile string
+	}{
+		{name: "disabled", enable: false, wantLE: "1", wantQuantile: "1"},
+		{name: "enabled", enable: true, wantLE: "1.0", wantQuantile: "1.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			app := teststorage.NewAppendable()
+			reg := features.NewRegistry()
+			h := New(nil, &Options{
+				ListenAddresses:                  []string{":0"},
+				RoutePrefix:                      "/",
+				ExternalURL:                      &url.URL{Scheme: "http", Host: "localhost", Path: "/"},
+				Storage:                          otlpAppendableStorage{app: app},
+				EnableOTLPWriteReceiver:          true,
+				EnableOTLPOpenMetricsFloatLabels: tc.enable,
+				FeatureRegistry:                  reg,
+				Registerer:                       prometheus.NewRegistry(),
+			})
+			require.NoError(t, h.ApplyConfig(&config.Config{OTLPConfig: config.DefaultOTLPConfig}))
+			h.SetReady(Ready)
+
+			apiRouter := route.New().WithPrefix("/api/v1")
+			h.apiV1.Register(apiRouter)
+
+			// Verify /api/v1/features reflects the feature flag state.
+			featRec := httptest.NewRecorder()
+			apiRouter.ServeHTTP(featRec, httptest.NewRequest(http.MethodGet, "/api/v1/features", http.NoBody))
+			require.Equal(t, http.StatusOK, featRec.Code)
+			var featResp struct {
+				Status string                     `json:"status"`
+				Data   map[string]map[string]bool `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(featRec.Body.Bytes(), &featResp))
+			require.Equal(t, tc.enable, featResp.Data[features.OTLPReceiver]["openmetrics_float_labels"])
+
+			// Verify POST /api/v1/otlp/v1/metrics formats le and quantile accordingly.
+			otlpReq := httptest.NewRequest(http.MethodPost, "/api/v1/otlp/v1/metrics", bytes.NewReader(payload))
+			otlpReq.Header.Set("Content-Type", "application/x-protobuf")
+			otlpRec := httptest.NewRecorder()
+			apiRouter.ServeHTTP(otlpRec, otlpReq)
+			require.Equal(t, http.StatusOK, otlpRec.Code)
+
+			var gotLEs, gotQuantiles []string
+			for _, s := range app.ResultSamples() {
+				if le := s.L.Get(model.BucketLabel); le != "" {
+					gotLEs = append(gotLEs, le)
+				}
+				if q := s.L.Get(model.QuantileLabel); q != "" {
+					gotQuantiles = append(gotQuantiles, q)
+				}
+			}
+			require.Equal(t, []string{tc.wantLE, "+Inf"}, gotLEs)
+			require.Equal(t, []string{tc.wantQuantile}, gotQuantiles)
+		})
+	}
 }

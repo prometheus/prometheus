@@ -60,7 +60,7 @@ func (m *SDMock) Setup() {
 	m.SetupHandlers()
 }
 
-// HandleNodesList mocks nodes list.
+// SetupHandlers registers mock handlers for Docker API endpoints.
 func (m *SDMock) SetupHandlers() {
 	headers := make(map[string]string)
 	rawHeaders, err := os.ReadFile(filepath.Join("testdata", m.directory, "headers.yml"))
