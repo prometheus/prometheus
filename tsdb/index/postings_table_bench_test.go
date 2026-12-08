@@ -265,7 +265,8 @@ func BenchmarkV4PostingsPageSize(b *testing.B) {
 						pageQueries = make([]string, 0, len(pages))
 						firstMissingQueries = make([]string, 0, len(pages))
 						at := 0
-						for pi, page := range pages {
+						for pi := range pages {
+							page := &pages[pi]
 							require.Equal(b, limit, page.count)
 							for _, v := range []string{sortedValues[at], sortedValues[at+page.count-1]} {
 								var got labels.ScratchBuilder
@@ -426,6 +427,36 @@ func BenchmarkV4PostingsPageSize(b *testing.B) {
 							}
 						}
 					})
+				})
+			}
+		})
+	}
+}
+
+func BenchmarkReadPostingsOffsetTable(b *testing.B) {
+	for _, workload := range []string{"sequential", "urls"} {
+		b.Run("workload="+workload, func(b *testing.B) {
+			_, series := indexBenchmarkSeries(workload)
+			for _, version := range []int{FormatV2, FormatV4} {
+				b.Run("version="+strconv.Itoa(version), func(b *testing.B) {
+					data, err := os.ReadFile(writeFormatFixture(b, version, series))
+					require.NoError(b, err)
+					bs := realByteSlice(data)
+					toc, err := NewTOCFromByteSlice(bs)
+					require.NoError(b, err)
+					b.ReportAllocs()
+					for b.Loop() {
+						count := 0
+						if err := ReadPostingsOffsetTable(bs, toc.PostingsTable, func(_, _ []byte, _ uint64, _ int) error {
+							count++
+							return nil
+						}); err != nil {
+							b.Fatal(err)
+						}
+						if count == 0 {
+							b.Fatal("expected postings entries")
+						}
+					}
 				})
 			}
 		})
