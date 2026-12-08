@@ -2742,3 +2742,49 @@ func TestSearchCursorLength(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"<>&"}, got.Search)
 }
+
+func TestSearchRequestParamsMatchOpenAPI(t *testing.T) {
+	builder := &OpenAPIBuilder{}
+	allPaths := builder.getAllPathDefinitions()
+	components := builder.buildComponents()
+
+	queryParams := map[string]struct{}{}
+	postProps := map[string]struct{}{}
+	searchPaths := 0
+
+	for pair := allPaths.First(); pair != nil; pair = pair.Next() {
+		if !strings.HasPrefix(pair.Key(), "/search/") {
+			continue
+		}
+		searchPaths++
+		pathItem := pair.Value()
+		require.NotNil(t, pathItem.Get, "search path %s must define GET", pair.Key())
+		for _, p := range pathItem.Get.Parameters {
+			if p.In == "query" && p.Name != "cursor" {
+				queryParams[p.Name] = struct{}{}
+			}
+		}
+		require.NotNil(t, pathItem.Post, "search path %s must define POST", pair.Key())
+		mt, ok := pathItem.Post.RequestBody.Content.Get("application/x-www-form-urlencoded")
+		require.True(t, ok, "search path %s POST must accept form-urlencoded", pair.Key())
+		schemaName := strings.TrimPrefix(mt.Schema.GetReference(), "#/components/schemas/")
+		schemaProxy, ok := components.Schemas.Get(schemaName)
+		require.True(t, ok, "schema %s not found", schemaName)
+		for prop := schemaProxy.Schema().Properties.First(); prop != nil; prop = prop.Next() {
+			if prop.Key() != "cursor" {
+				postProps[prop.Key()] = struct{}{}
+			}
+		}
+	}
+
+	require.Positive(t, searchPaths)
+
+	got := slices.Clone(searchRequestParams)
+	slices.Sort(got)
+
+	wantQuery := slices.Sorted(maps.Keys(queryParams))
+	require.Equal(t, wantQuery, got, "searchRequestParams must match the non-cursor OpenAPI query parameters on /search/* endpoints")
+
+	wantPost := slices.Sorted(maps.Keys(postProps))
+	require.Equal(t, wantPost, got, "searchRequestParams must match the non-cursor OpenAPI POST form fields on /search/* endpoints")
+}
