@@ -230,11 +230,12 @@ func TestIndexV4(t *testing.T) {
 }
 
 func TestIndexV4Empty(t *testing.T) {
+	ctx := t.Context()
 	for _, version := range []int{FormatV2, FormatV4} {
 		path := writeFormatFixture(t, version, nil)
 		r, err := NewFileReader(path, DecodePostingsRaw)
 		require.NoError(t, err)
-		names, err := r.LabelNames(context.Background())
+		names, err := r.LabelNames(ctx)
 		require.NoError(t, err)
 		require.Empty(t, names)
 		it := r.Symbols()
@@ -242,6 +243,72 @@ func TestIndexV4Empty(t *testing.T) {
 		require.NoError(t, it.Err())
 		require.NoError(t, r.Close())
 	}
+
+	// The V4 format allows an empty index to omit ("", "") and store zero directory groups.
+	t.Run("v4-zero-groups", func(t *testing.T) {
+		var buf encoding.Encbuf
+		buf.PutBE32(MagicIndex)
+		buf.PutByte(FormatV4)
+
+		symbolsOff := uint64(buf.Len())
+		buf.PutBE64(4) // Payload length: count only.
+		buf.PutBE32(0) // Symbol count.
+		buf.PutBE32(crc32.Checksum(buf.Get()[symbolsOff+8:], castagnoliTable))
+		symDirStart := buf.Len()
+		buf.PutBE32(4) // Sample directory payload length: interval only.
+		buf.PutBE32(symbolFactor)
+		buf.PutBE32(crc32.Checksum(buf.Get()[symDirStart+4:], castagnoliTable))
+
+		seriesOff := uint64(buf.Len())
+		postingsOff := seriesOff
+		postingsTableOff := postingsOff
+
+		dirOff := postingsTableOff + pagedTableHeaderSize
+		headerStart := buf.Len()
+		buf.PutString(pagedTableMagic)
+		buf.PutBE64(dirOff)
+		buf.PutBE64(8) // 4-byte zero group count + 4-byte CRC.
+		buf.PutBE32(crc32.Checksum(buf.Get()[headerStart:], castagnoliTable))
+
+		dirStart := buf.Len()
+		buf.PutBE32(0) // Zero label groups.
+		buf.PutBE32(crc32.Checksum(buf.Get()[dirStart:], castagnoliTable))
+
+		tocStart := buf.Len()
+		buf.PutBE64(symbolsOff)
+		buf.PutBE64(seriesOff)
+		buf.PutBE64(postingsOff)
+		buf.PutBE64(postingsTableOff)
+		buf.PutBE64(postingsOff)
+		buf.PutBE64(postingsTableOff)
+		buf.PutBE32(crc32.Checksum(buf.Get()[tocStart:], castagnoliTable))
+
+		raw := realByteSlice(buf.Get())
+		r, err := NewReader(raw, DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+		names, err := r.LabelNames(ctx)
+		require.NoError(t, err)
+		require.Empty(t, names)
+		vals, err := r.LabelValues(ctx, "a", nil)
+		require.NoError(t, err)
+		require.Empty(t, vals)
+		p, err := r.Postings(ctx, "", "")
+		require.NoError(t, err)
+		require.False(t, p.Next())
+		require.NoError(t, p.Err())
+		ranges, err := r.PostingsRanges()
+		require.NoError(t, err)
+		require.Empty(t, ranges)
+
+		entries := 0
+		require.NoError(t, ReadPostingsOffsetTable(raw, postingsTableOff, func(_, _ []byte, _ uint64, _ int) error {
+			entries++
+			return nil
+		}))
+		require.Zero(t, entries)
+	})
 }
 
 func TestIndexV4Corruption(t *testing.T) {
@@ -688,6 +755,100 @@ func TestReader_V4TOCBoundsAndFinalPostings(t *testing.T) {
 		require.ErrorIs(t, err, encoding.ErrInvalidSize)
 		_, err = r.PostingsRanges()
 		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+	})
+}
+
+func TestReader_V4SeriesBounds(t *testing.T) {
+	ctx := t.Context()
+	data, err := os.ReadFile(writeFormatFixture(t, FormatV4, []labels.Labels{labels.FromStrings("a", "b")}))
+	require.NoError(t, err)
+	toc, err := NewTOCFromByteSlice(realByteSlice(data))
+	require.NoError(t, err)
+
+	r, err := NewReader(realByteSlice(data), DecodePostingsRaw)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+	p, err := r.Postings(ctx, "a", "b")
+	require.NoError(t, err)
+	refs, err := ExpandPostings(p)
+	require.NoError(t, err)
+	require.Len(t, refs, 1)
+	validRef := refs[0]
+
+	for _, tc := range []struct {
+		name string
+		ref  storage.SeriesRef
+	}{
+		{name: "before series section", ref: 1},
+		{name: "at or past postings section", ref: storage.SeriesRef((toc.Postings + seriesByteAlign - 1) / seriesByteAlign)},
+		{name: "signed int64 wrap", ref: storage.SeriesRef(1 << 59)},
+		{name: "uint64 multiplication wrap", ref: storage.SeriesRef(math.MaxUint64)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sb labels.ScratchBuilder
+			require.NotPanics(t, func() {
+				err = r.Series(tc.ref, &sb, nil)
+			})
+			require.ErrorIs(t, err, encoding.ErrInvalidSize)
+
+			require.NotPanics(t, func() {
+				_, err = r.LabelNamesFor(ctx, NewListPostings([]storage.SeriesRef{tc.ref}))
+			})
+			require.ErrorIs(t, err, encoding.ErrInvalidSize)
+		})
+	}
+
+	t.Run("series record crosses postings section", func(t *testing.T) {
+		// Extend the series record's declared length 1 byte into the postings section.
+		// ErrInvalidSize (instead of ErrInvalidChecksum) proves the [Series, Postings) bound fires.
+		bad := slices.Clone(data)
+		off := int(validRef) * seriesByteAlign
+		origLen, n := binary.Uvarint(bad[off : off+binary.MaxVarintLen32])
+		require.Positive(t, n)
+		oversized := origLen + 1
+		require.Equal(t, n, binary.PutUvarint(bad[off:], oversized))
+
+		badReader, err := NewReader(realByteSlice(bad), DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, badReader.Close()) })
+
+		var sb labels.ScratchBuilder
+		require.ErrorIs(t, badReader.Series(validRef, &sb, nil), encoding.ErrInvalidSize)
+		_, err = badReader.LabelNamesFor(ctx, NewListPostings([]storage.SeriesRef{validRef}))
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+	})
+
+	t.Run("ReadPostingsOffsetTable enforces full-index TOC bounds", func(t *testing.T) {
+		// Extending directory length into the trailing 52-byte TOC must be rejected.
+		badDir := slices.Clone(data)
+		dirSize := binary.BigEndian.Uint64(badDir[toc.PostingsTable+16:])
+		binary.BigEndian.PutUint64(badDir[toc.PostingsTable+16:], dirSize+4)
+		binary.BigEndian.PutUint32(badDir[toc.PostingsTable+24:], crc32.Checksum(badDir[toc.PostingsTable:toc.PostingsTable+24], castagnoliTable))
+		err := ReadPostingsOffsetTable(realByteSlice(badDir), toc.PostingsTable, func(_, _ []byte, _ uint64, _ int) error {
+			return nil
+		})
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+
+		// A postings offset pointing before TOC.Postings (into Symbols) must be rejected.
+		badPosting := slices.Clone(data)
+		root := binary.BigEndian.Uint64(badPosting[toc.PostingsTable+8:])
+		rootSize := binary.BigEndian.Uint64(badPosting[toc.PostingsTable+16:])
+		d := encoding.Decbuf{B: badPosting[root : root+rootSize-4]}
+		_ = d.Be32()
+		_ = d.UvarintStr()
+		_ = d.UvarintStr()
+		_ = d.Be32()
+		_ = d.Be64()
+		_ = d.Be32()
+		_ = d.Be32()
+		firstOffsetAt := root + rootSize - 4 - uint64(d.Len())
+		binary.BigEndian.PutUint64(badPosting[firstOffsetAt:], toc.Symbols)
+		binary.BigEndian.PutUint32(badPosting[root+rootSize-4:], crc32.Checksum(badPosting[root:root+rootSize-4], castagnoliTable))
+		err = ReadPostingsOffsetTable(realByteSlice(badPosting), toc.PostingsTable, func(_, _ []byte, _ uint64, _ int) error {
+			return nil
+		})
+		require.EqualError(t, err, "invalid postings page bounds")
 	})
 }
 
