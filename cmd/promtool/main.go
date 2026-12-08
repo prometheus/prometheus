@@ -773,6 +773,9 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 
 	alertConfig := cfg.AlertingConfig
 	for _, amcfg := range alertConfig.AlertmanagerConfigs {
+		if err := checkTLSConfig(amcfg.HTTPClientConfig.TLSConfig, checkSyntaxOnly); err != nil {
+			return nil, nil, fmt.Errorf("checking alertmanager TLS config: %w", err)
+		}
 		for _, c := range amcfg.ServiceDiscoveryConfigs {
 			switch c := c.(type) {
 			case *file.SDConfig:
