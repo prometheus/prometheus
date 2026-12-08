@@ -811,10 +811,6 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 }
 
 func checkTLSConfig(tlsConfig promconfig.TLSConfig, checkSyntaxOnly bool) error {
-	if err := tlsConfig.Validate(); err != nil {
-		return err
-	}
-
 	if checkSyntaxOnly {
 		return nil
 	}

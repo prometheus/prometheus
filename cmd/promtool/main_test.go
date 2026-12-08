@@ -898,15 +898,20 @@ func TestCheckConfigMixedTLSCredentials(t *testing.T) {
 		})
 	}
 
-	for _, tlsConfig := range []string{"    cert_file: client.pem\n", "    key_file: client.pem\n"} {
-		t.Run(tlsConfig, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, tlsConfig, wantError string
+	}{
+		{"certificate without key", "    cert_file: client.pem\n", "exactly one of key or key_file must be configured when a client certificate is configured"},
+		{"key without certificate", "    key_file: client.pem\n", "exactly one of cert or cert_file must be configured when a client key is configured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			filename := filepath.Join(t.TempDir(), "prometheus.yml")
 			data := "scrape_configs:\n- job_name: example\n  tls_config:\n" +
-				tlsConfig + "  static_configs:\n  - targets: ['localhost:9090']\n"
+				tc.tlsConfig + "  static_configs:\n  - targets: ['localhost:9090']\n"
 			require.NoError(t, os.WriteFile(filename, []byte(data), 0o600))
 			_, _, err := checkConfig(false, filename, true)
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantError)
 		})
 	}
 }
