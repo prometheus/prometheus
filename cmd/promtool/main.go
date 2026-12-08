@@ -128,6 +128,7 @@ func main() {
 		"config-files",
 		"The config files to check.",
 	).Required().ExistingFiles()
+	checkConfigOutput := checkConfigCmd.Flag("output", "Output format for validation results.").Default("text").Enum("text", "json")
 	checkConfigSyntaxOnly := checkConfigCmd.Flag("syntax-only", "Only check the config file syntax, ignoring file and content validation referenced in the config").Bool()
 	checkConfigLint := checkConfigCmd.Flag(
 		"lint",
@@ -158,6 +159,7 @@ func main() {
 		"rule-files",
 		"The rule files to check, default is read from standard input.",
 	).ExistingFiles()
+	checkRulesOutput := checkRulesCmd.Flag("output", "Output format for validation results.").Default("text").Enum("text", "json")
 	checkRulesLint := checkRulesCmd.Flag(
 		"lint",
 		"Linting checks to apply. Available options are: "+strings.Join(lintRulesOptions, ", ")+". Use --lint=none to disable linting",
@@ -392,7 +394,11 @@ func main() {
 		os.Exit(CheckSD(*sdConfigFile, *sdJobName, *sdTimeout, prometheus.DefaultRegisterer))
 
 	case checkConfigCmd.FullCommand():
-		os.Exit(CheckConfig(*agentMode, *checkConfigSyntaxOnly, newConfigLintConfig(*checkConfigLint, *checkConfigLintFatal, *checkConfigIgnoreUnknownFields, model.UTF8Validation, model.Duration(*checkLookbackDelta)), promtoolParser, *configFiles...))
+		settings := newConfigLintConfig(*checkConfigLint, *checkConfigLintFatal, *checkConfigIgnoreUnknownFields, model.UTF8Validation, model.Duration(*checkLookbackDelta))
+		if *checkConfigOutput == "json" {
+			os.Exit(writeCheckReport(os.Stdout, checkConfigReport(*agentMode, *checkConfigSyntaxOnly, settings, promtoolParser, *configFiles...)))
+		}
+		os.Exit(CheckConfig(*agentMode, *checkConfigSyntaxOnly, settings, promtoolParser, *configFiles...))
 
 	case checkServerHealthCmd.FullCommand():
 		os.Exit(checkErr(CheckServerStatus(serverURL, checkHealth, httpRoundTripper)))
@@ -404,7 +410,11 @@ func main() {
 		os.Exit(CheckWebConfig(*webConfigFiles...))
 
 	case checkRulesCmd.FullCommand():
-		os.Exit(CheckRules(newRulesLintConfig(*checkRulesLint, *checkRulesLintFatal, *checkRulesIgnoreUnknownFields, model.UTF8Validation), promtoolParser, *ruleFiles...))
+		settings := newRulesLintConfig(*checkRulesLint, *checkRulesLintFatal, *checkRulesIgnoreUnknownFields, model.UTF8Validation)
+		if *checkRulesOutput == "json" {
+			os.Exit(writeCheckReport(os.Stdout, checkRulesReport(os.Stdin, settings, promtoolParser, *ruleFiles...)))
+		}
+		os.Exit(CheckRules(settings, promtoolParser, *ruleFiles...))
 
 	case checkMetricsCmd.FullCommand():
 		os.Exit(CheckMetrics(*checkMetricsExtended, *checkMetricsLint))
@@ -684,7 +694,11 @@ func checkFileExists(fn string) error {
 }
 
 func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]string, []*config.ScrapeConfig, error) {
-	fmt.Println("Checking", filename)
+	return checkConfigWithOutput(agentMode, filename, checkSyntaxOnly, os.Stdout, nil)
+}
+
+func checkConfigWithOutput(agentMode bool, filename string, checkSyntaxOnly bool, out io.Writer, missingDiscoveryFile func()) ([]string, []*config.ScrapeConfig, error) {
+	fmt.Fprintln(out, "Checking", filename)
 
 	cfg, err := config.LoadFile(filename, agentMode, logger)
 	if err != nil {
@@ -761,7 +775,10 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 						}
 						continue
 					}
-					fmt.Printf("  WARNING: file %q for file_sd in scrape job %q does not exist\n", file, scfg.JobName)
+					fmt.Fprintf(out, "  WARNING: file %q for file_sd in scrape job %q does not exist\n", file, scfg.JobName)
+					if missingDiscoveryFile != nil {
+						missingDiscoveryFile()
+					}
 				}
 			case discovery.StaticConfig:
 				if err := checkTargetGroupsForScrapeConfig(c, scfg); err != nil {
@@ -798,7 +815,10 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 						}
 						continue
 					}
-					fmt.Printf("  WARNING: file %q for file_sd in alertmanager config does not exist\n", file)
+					fmt.Fprintf(out, "  WARNING: file %q for file_sd in alertmanager config does not exist\n", file)
+					if missingDiscoveryFile != nil {
+						missingDiscoveryFile()
+					}
 				}
 			case discovery.StaticConfig:
 				if err := checkTargetGroupsForAlertmanager(c, amcfg); err != nil {
@@ -987,13 +1007,20 @@ func checkRuleGroups(rgs *rulefmt.RuleGroups, lintSettings rulesLintConfig) (int
 }
 
 func lintScrapeConfigs(scrapeConfigs []*config.ScrapeConfig, lintSettings configLintConfig) bool {
-	for _, scfg := range scrapeConfigs {
-		if lintSettings.lookbackDelta > 0 && scfg.ScrapeInterval >= lintSettings.lookbackDelta {
-			fmt.Fprintf(os.Stderr, "  FAILED: too long scrape interval found, data point will be marked as stale - job: %s, interval: %s\n", scfg.JobName, scfg.ScrapeInterval)
-			return true
-		}
+	if scfg := findTooLongScrapeInterval(scrapeConfigs, lintSettings); scfg != nil {
+		fmt.Fprintf(os.Stderr, "  FAILED: too long scrape interval found, data point will be marked as stale - job: %s, interval: %s\n", scfg.JobName, scfg.ScrapeInterval)
+		return true
 	}
 	return false
+}
+
+func findTooLongScrapeInterval(scrapeConfigs []*config.ScrapeConfig, lintSettings configLintConfig) *config.ScrapeConfig {
+	for _, scfg := range scrapeConfigs {
+		if lintSettings.lookbackDelta > 0 && scfg.ScrapeInterval >= lintSettings.lookbackDelta {
+			return scfg
+		}
+	}
+	return nil
 }
 
 type compareRuleType struct {
@@ -1447,4 +1474,124 @@ func labelsDeletePromQL(query, name string, p parser.Parser) error {
 
 	fmt.Println(expr.Pretty(0))
 	return nil
+}
+
+type checkDiagnostic struct {
+	Severity string `json:"severity"`
+	Category string `json:"category"`
+	Message  string `json:"message"`
+	Rule     int    `json:"rule,omitempty"`
+}
+
+type checkInputReport struct {
+	File        string            `json:"file"`
+	Kind        string            `json:"kind"`
+	Diagnostics []checkDiagnostic `json:"diagnostics"`
+}
+
+type checkReport struct {
+	Version  int                `json:"version"`
+	ExitCode int                `json:"exitCode"`
+	Inputs   []checkInputReport `json:"inputs"`
+}
+
+func newCheckInput(file, kind string) checkInputReport {
+	return checkInputReport{File: file, Kind: kind, Diagnostics: []checkDiagnostic{}}
+}
+
+func (r *checkReport) add(input checkInputReport, lintFatal bool) {
+	r.Inputs = append(r.Inputs, input)
+	for _, d := range input.Diagnostics {
+		if d.Severity == "error" {
+			r.ExitCode = failureExitCode
+		} else if d.Category == "lint" && lintFatal && r.ExitCode != failureExitCode {
+			r.ExitCode = lintErrExitCode
+		}
+	}
+}
+
+func writeCheckReport(out io.Writer, report checkReport) int {
+	if err := json.NewEncoder(out).Encode(report); err != nil {
+		fmt.Fprintln(os.Stderr, "Cannot write validation report:", err)
+		return failureExitCode
+	}
+	return report.ExitCode
+}
+
+// Rule parser errors may embed input values. JSON artifacts intentionally
+// expose safe category messages and available rule indices, not raw input.
+func appendRuleDiagnostic(input *checkInputReport, err error, stage string) {
+	d := checkDiagnostic{Severity: "error", Category: stage, Message: "Rule validation failed; run text mode for parser details."}
+	if errors.Is(err, errLint) {
+		d.Severity = "warning"
+		d.Category = "lint"
+		d.Message = "Rule lint check reported a problem; run text mode for details."
+	}
+	var ruleErr *rulefmt.Error
+	if errors.As(err, &ruleErr) {
+		d.Rule = ruleErr.Rule
+	}
+	input.Diagnostics = append(input.Diagnostics, d)
+}
+
+func reportRuleGroups(input *checkInputReport, groups *rulefmt.RuleGroups, errs []error, settings rulesLintConfig) {
+	hasErrors := false
+	for _, err := range errs {
+		appendRuleDiagnostic(input, err, "rule_validation")
+		hasErrors = hasErrors || !errors.Is(err, errLint)
+	}
+	if hasErrors || groups == nil {
+		return
+	}
+	_, lintErrors := checkRuleGroups(groups, settings)
+	for _, err := range lintErrors {
+		appendRuleDiagnostic(input, err, "rule_validation")
+	}
+}
+
+func checkRulesReport(in io.Reader, settings rulesLintConfig, p parser.Parser, files ...string) checkReport {
+	report := checkReport{Version: 1, Inputs: []checkInputReport{}}
+	if len(files) == 0 {
+		input := newCheckInput("<stdin>", "rules")
+		data, err := io.ReadAll(in)
+		if err != nil {
+			input.Diagnostics = append(input.Diagnostics, checkDiagnostic{Severity: "error", Category: "input", Message: "Could not read standard input."})
+		} else {
+			groups, errs := rulefmt.Parse(data, settings.ignoreUnknownFields, settings.nameValidationScheme, p, logger)
+			reportRuleGroups(&input, groups, errs, settings)
+		}
+		report.add(input, settings.fatal)
+		return report
+	}
+	for _, f := range files {
+		input := newCheckInput(f, "rules")
+		groups, errs := rulefmt.ParseFile(f, settings.ignoreUnknownFields, settings.nameValidationScheme, p, logger)
+		reportRuleGroups(&input, groups, errs, settings)
+		report.add(input, settings.fatal)
+	}
+	return report
+}
+
+func checkConfigReport(agentMode, syntaxOnly bool, settings configLintConfig, p parser.Parser, files ...string) checkReport {
+	report := checkReport{Version: 1, Inputs: []checkInputReport{}}
+	for _, f := range files {
+		input := newCheckInput(f, "config")
+		ruleFiles, scrapeConfigs, err := checkConfigWithOutput(agentMode, f, syntaxOnly, io.Discard, func() {
+			input.Diagnostics = append(input.Diagnostics, checkDiagnostic{Severity: "warning", Category: "missing_discovery_file", Message: "A file-based service discovery pattern did not match any files."})
+		})
+		if err != nil {
+			input.Diagnostics = append(input.Diagnostics, checkDiagnostic{Severity: "error", Category: "config_validation", Message: "Configuration validation failed; run text mode for parser or file details."})
+		}
+		if !syntaxOnly && findTooLongScrapeInterval(scrapeConfigs, settings) != nil {
+			input.Diagnostics = append(input.Diagnostics, checkDiagnostic{Severity: "warning", Category: "lint", Message: "Scrape interval is greater than or equal to the lookback delta."})
+		}
+		report.add(input, settings.fatal)
+		if !syntaxOnly && len(ruleFiles) > 0 {
+			rules := checkRulesReport(nil, settings.rulesLintConfig, p, ruleFiles...)
+			for _, ruleInput := range rules.Inputs {
+				report.add(ruleInput, settings.fatal)
+			}
+		}
+	}
+	return report
 }
