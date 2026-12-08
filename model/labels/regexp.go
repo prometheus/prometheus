@@ -383,7 +383,7 @@ func optimizeAlternatingLiterals(s string) (StringMatcher, []string) {
 		multiMatcher multiStringMatcherBuilder
 		first        string
 		hasFirst     bool
-		buf          strings.Builder
+		buf          []byte
 		segStart     int
 		usingBuf     bool
 	)
@@ -391,9 +391,10 @@ func optimizeAlternatingLiterals(s string) (StringMatcher, []string) {
 	emit := func(end int) {
 		var lit string
 		if usingBuf {
-			buf.WriteString(s[segStart:end])
-			lit = buf.String()
-			buf.Reset()
+			buf = append(buf, s[segStart:end]...)
+			// Copy into a string before reusing the scratch buffer for the next literal.
+			lit = string(buf)
+			buf = buf[:0]
 			usingBuf = false
 		} else {
 			lit = s[segStart:end]
@@ -428,8 +429,8 @@ func optimizeAlternatingLiterals(s string) (StringMatcher, []string) {
 				return nil, nil
 			}
 			usingBuf = true
-			buf.WriteString(s[segStart:i])
-			buf.WriteByte(s[i+1])
+			buf = append(buf, s[segStart:i]...)
+			buf = append(buf, s[i+1])
 			i++
 			segStart = i + 1
 		default:

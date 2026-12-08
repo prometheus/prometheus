@@ -67,6 +67,8 @@ var (
 		"(prometheus|api_prom)_api_v1_.+",
 		"10\\.0\\.(1|2)\\.+",
 		"10\\.0\\.(1|2).+",
+		`10\.0\.1\.20|10\.0\.2\.10`,
+		`\|foo\||report\.scheduled\.job_runscheduledreports`,
 		"((fo(bar))|.+foo)",
 		"(?i)report.scheduled.job_runscheduledreports",
 		"report.scheduled.job_runscheduledreports",
@@ -526,6 +528,15 @@ func TestNewFastRegexMatcher(t *testing.T) {
 				nonMatches: []string{"a|b", `a\\`},
 			},
 			{
+				// Consecutive escapes: an escaped backslash immediately followed by an escaped pipe.
+				name:       "consecutive escapes",
+				pattern:    `a\\\|b`,
+				wantFast:   true,
+				wantSet:    []string{`a\|b`},
+				matches:    []string{`a\|b`},
+				nonMatches: []string{"a|b", `a\\|b`},
+			},
+			{
 				name:       "all QuoteMeta metacharacters",
 				pattern:    regexp.QuoteMeta(`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`) + `|` + regexp.QuoteMeta(`x.y`),
 				wantFast:   true,
@@ -540,6 +551,15 @@ func TestNewFastRegexMatcher(t *testing.T) {
 				wantSet:    []string{"10.0.0.1", ""},
 				matches:    []string{"10.0.0.1", ""},
 				nonMatches: []string{"10x0x0x1"},
+			},
+			{
+				// An empty alternate between escaped literals must yield an empty set match.
+				name:       "middle empty alternate",
+				pattern:    `10\.0\.0\.1||10\.0\.0\.2`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1", "", "10.0.0.2"},
+				matches:    []string{"10.0.0.1", "", "10.0.0.2"},
+				nonMatches: []string{"10x0x0x1", "10.0.0.3"},
 			},
 			{
 				// Multi-byte UTF-8 bytes (>= 0x80) must never collide with ASCII metacharacters.
@@ -557,6 +577,14 @@ func TestNewFastRegexMatcher(t *testing.T) {
 				wantFast:   false,
 				matches:    []string{"5", "a"},
 				nonMatches: []string{"d", "55"},
+			},
+			{
+				// A metacharacter in a later alternate must fall back after multiMatcher is allocated.
+				name:       "late fallback",
+				pattern:    `a\.b|c\.d|e+f`,
+				wantFast:   false,
+				matches:    []string{"a.b", "c.d", "ef", "eef"},
+				nonMatches: []string{"e+f", "aXb"},
 			},
 			{
 				// Trailing dangling backslash must fall back so syntax.Parse reports the parse error.
@@ -586,11 +614,15 @@ func TestNewFastRegexMatcher(t *testing.T) {
 				} else {
 					require.NotNil(t, m.re)
 				}
+				// Cross-check against the RE2 engine, like the other matcher tests in this file.
+				re := regexp.MustCompile("^(?s:" + tc.pattern + ")$")
 				for _, s := range tc.matches {
 					require.True(t, m.MatchString(s), "expected %q to match %q", tc.pattern, s)
+					require.True(t, re.MatchString(s), "expected %q to match %q", tc.pattern, s)
 				}
 				for _, s := range tc.nonMatches {
 					require.False(t, m.MatchString(s), "expected %q not to match %q", tc.pattern, s)
+					require.False(t, re.MatchString(s), "expected %q not to match %q", tc.pattern, s)
 				}
 			})
 		}
