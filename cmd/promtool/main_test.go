@@ -380,6 +380,35 @@ func TestCheckConfigSyntax(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+	for _, tc := range []struct {
+		name, config, missing, other, wantError string
+	}{
+		{"alertmanager certificate file", "    tls_config:\n      cert_file: cert.pem\n      key_file: key.pem\n", "cert.pem", "key.pem", "checking alertmanager TLS config: error checking client cert file"},
+		{"alertmanager key file", "    tls_config:\n      cert_file: cert.pem\n      key_file: key.pem\n", "key.pem", "cert.pem", "checking alertmanager TLS config: error checking client key file"},
+		{"alertmanager inline cert and file key", "    tls_config:\n      cert: inline-cert\n      key_file: key.pem\n", "key.pem", "", "checking alertmanager TLS config: error checking client key file"},
+		{"alertmanager file cert and inline key", "    tls_config:\n      cert_file: cert.pem\n      key: inline-key\n", "cert.pem", "", "checking alertmanager TLS config: error checking client cert file"},
+		{"alertmanager authorization file", "    authorization:\n      credentials_file: token\n", "token", "", "checking alertmanager authorization credentials file"},
+		{"alertmanager Kubernetes SD TLS", "    kubernetes_sd_configs:\n    - role: pod\n      api_server: https://localhost:6443\n      tls_config:\n        cert_file: cert.pem\n        key_file: key.pem\n", "cert.pem", "key.pem", "checking alertmanager Kubernetes SD TLS config: error checking client cert file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			filename := filepath.Join(dir, "prometheus.yml")
+			data := "alerting:\n  alertmanagers:\n  - scheme: https\n" + tc.config + "    static_configs:\n    - targets: ['localhost:9093']\n"
+			require.NoError(t, os.WriteFile(filename, []byte(data), 0o600))
+			if tc.other != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, tc.other), nil, 0o600))
+			}
+			_, _, err := checkConfig(false, filename, true)
+			require.NoError(t, err)
+			_, _, err = checkConfig(false, filename, false)
+			require.ErrorContains(t, err, tc.wantError)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, tc.missing), nil, 0o600))
+			_, _, err = checkConfig(false, filename, false)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestAuthorizationConfig(t *testing.T) {
@@ -863,30 +892,4 @@ http_requests_total{code="200"} 2 1624528800.000
 			require.Len(t, blocks, tc.expectedBlocks)
 		})
 	}
-}
-
-func TestCheckConfigAlertmanagerTLSFiles(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	filename := filepath.Join(dir, "prometheus.yml")
-	require.NoError(t, os.WriteFile(filename, []byte(`alerting:
-  alertmanagers:
-  - scheme: https
-    tls_config:
-      cert_file: cert.pem
-      key_file: key.pem
-    static_configs:
-    - targets: ['localhost:9093']
-`), 0o600))
-
-	_, _, err := checkConfig(false, filename, true)
-	require.NoError(t, err)
-	_, _, err = checkConfig(false, filename, false)
-	require.ErrorContains(t, err, "error checking client cert file")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "cert.pem"), nil, 0o600))
-	_, _, err = checkConfig(false, filename, false)
-	require.ErrorContains(t, err, "error checking client key file")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "key.pem"), nil, 0o600))
-	_, _, err = checkConfig(false, filename, false)
-	require.NoError(t, err)
 }
