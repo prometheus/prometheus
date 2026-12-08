@@ -679,8 +679,14 @@ func checkFileExists(fn string) error {
 	if fn == "" {
 		return nil
 	}
-	_, err := os.Stat(fn)
-	return err
+	info, err := os.Stat(fn)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return errors.New("is a directory, not a file")
+	}
+	return nil
 }
 
 func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]string, []*config.ScrapeConfig, error) {

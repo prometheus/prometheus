@@ -380,6 +380,51 @@ func TestCheckConfigSyntax(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+	for _, tc := range []struct {
+		name, config, target, wantError string
+		link bool
+	}{
+		{"authorization directory", "authorization:\n    credentials_file: token", "directory", "is a directory, not a file", false},
+		{"authorization file", "authorization:\n    credentials_file: token", "file", "", false},
+		{"authorization symlink to file", "authorization:\n    credentials_file: token", "file", "", true},
+		{"authorization symlink to directory", "authorization:\n    credentials_file: token", "directory", "is a directory, not a file", true},
+		{"TLS certificate directory", "tls_config:\n    cert_file: token\n    key_file: key.pem", "directory", "is a directory, not a file", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			token := filepath.Join(dir, "token")
+			target := token
+			if tc.link {
+				target = filepath.Join(dir, "target")
+			}
+			if tc.target == "directory" {
+				require.NoError(t, os.Mkdir(target, 0o700))
+			} else {
+				require.NoError(t, os.WriteFile(target, []byte("test-token"), 0o600))
+			}
+			if tc.link {
+				if err := os.Symlink(target, token); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("creating symlink: %v", err)
+					}
+					require.NoError(t, err)
+				}
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "key.pem"), nil, 0o600))
+			filename := filepath.Join(dir, "prometheus.yml")
+			data := "scrape_configs:\n- job_name: example\n  " + tc.config + "\n  static_configs:\n  - targets: ['localhost:9090']\n"
+			require.NoError(t, os.WriteFile(filename, []byte(data), 0o600))
+			_, _, err := checkConfig(false, filename, true)
+			require.NoError(t, err)
+			_, _, err = checkConfig(false, filename, false)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestAuthorizationConfig(t *testing.T) {
