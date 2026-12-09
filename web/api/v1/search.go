@@ -139,10 +139,10 @@ func SearchAlgorithms() []string {
 // searchParams holds the common parsed parameters for all search endpoints.
 type searchParams struct {
 	matcherSets   [][]*labels.Matcher
-	search        searchexpr.Expr // Nil when search is absent or empty.
-	threshold     int             // 0-100, default 0 (lowest fuzzy threshold).
-	algorithm     string          // "subsequence" (default), "jarowinkler", "substring" or "substring_left".
-	caseSensitive bool            // Default true.
+	filter        storage.Filter // The compiled search. Nil when search is absent or empty.
+	threshold     int            // 0-100, default 0 (lowest fuzzy threshold).
+	algorithm     string         // "subsequence" (default), "jarowinkler", "substring" or "substring_left".
+	caseSensitive bool           // Default true.
 	sortBy        string
 	sortDir       string // "asc" (default) or "dsc".
 	includeScore  bool   // Include relevance score in each result record.
@@ -240,6 +240,7 @@ func (nw *ndjsonWriter) writeLine(v any) error {
 }
 
 // parseSearchParams parses the common query parameters for search endpoints.
+// It also compiles search into sp.filter.
 func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 	var sp searchParams
 
@@ -272,12 +273,12 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 		sp.matcherSets = matcherSets
 	}
 
+	var expr searchexpr.Expr
 	if v := r.FormValue("search"); v != "" {
-		expr, err := searchexpr.Parse(v)
+		expr, err = searchexpr.Parse(v)
 		if err != nil {
 			return sp, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}
 		}
-		sp.search = expr
 	}
 
 	sp.threshold = 0
@@ -304,6 +305,15 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 	}
 	sp.caseSensitive = caseSensitive
 
+	// The filter needs threshold, algorithm and case_sensitive. A search that
+	// parses can still fail to compile, for example "NOT go".
+	if expr != nil {
+		sp.filter, err = buildSearchFilter(expr, sp.threshold, sp.algorithm, sp.caseSensitive)
+		if err != nil {
+			return sp, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}
+		}
+	}
+
 	includeScore, apiErr := parseSearchBoolParam(r, "include_score", false)
 	if apiErr != nil {
 		return sp, apiErr
@@ -324,7 +334,7 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 	if sp.sortDir != "asc" && sp.sortDir != "dsc" {
 		return sp, &apiError{errorBadData, fmt.Errorf("invalid sort_dir %q: must be \"asc\" or \"dsc\"", sp.sortDir)}
 	}
-	if sp.sortBy == "score" && sp.search == nil {
+	if sp.sortBy == "score" && sp.filter == nil {
 		return sp, &apiError{errorBadData, errors.New("sort_by=score requires search to be set")}
 	}
 
@@ -1120,7 +1130,7 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 	// Without a search, metric_names and label_names list every name, so a
 	// misspelled search parameter would look like a search that matches
 	// everything.
-	if apiErr == nil && sp.search == nil && endpoint != "label_values" {
+	if apiErr == nil && sp.filter == nil && endpoint != "label_values" {
 		apiErr = &apiError{errorBadData, errors.New("missing required parameter \"search\"")}
 	}
 	if apiErr != nil {
@@ -1151,16 +1161,6 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 		return nil
 	}
 
-	var filter storage.Filter
-	if sp.search != nil {
-		var err error
-		filter, err = buildSearchFilter(sp.search, sp.threshold, sp.algorithm, sp.caseSensitive)
-		if err != nil {
-			api.respondSearchRequestError(w, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}, unknownParams)
-			return nil
-		}
-	}
-
 	q, err := api.Queryable.Querier(timestamp.FromTime(sp.start), timestamp.FromTime(sp.end))
 	if err != nil {
 		api.respondPreStreamSearchError(w, err)
@@ -1175,7 +1175,7 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 	}
 
 	hints := &storage.SearchHints{
-		Filter: filter,
+		Filter: sp.filter,
 		Limit:  searchHintsLimit(sp.limit), // Fetch one extra to detect has_more (with saturation guard).
 	}
 	hints.OrderBy = sortOrdering(sp.sortBy, sp.sortDir)

@@ -2649,6 +2649,7 @@ func TestSearchCursorRejected(t *testing.T) {
 		{"limit above maximum", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Limit = 51 })}}, "invalid cursor: limit 51 exceeds the configured maximum"},
 		{"algorithm", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Algorithm = "soundex" })}}, `invalid cursor: unsupported algorithm \"soundex\"`},
 		{"invalid search", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search = "go AND" })}}, "invalid cursor: invalid search"},
+		{"search that does not compile", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search = "NOT go" })}}, "invalid cursor: invalid search: search expression: every accepting path must require a positive term"},
 		{"matcher", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Match = []string{`{job=~".*"}`} })}}, "invalid cursor: match[] must contain at least one non-empty matcher"},
 		{"inverted time range", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Start, c.End = int64Ptr(2), int64Ptr(1) })}}, "invalid cursor: end timestamp must not be before start timestamp"},
 		{"missing label", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Label = "" })}}, `missing required parameter \"label\"`},
