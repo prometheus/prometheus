@@ -756,10 +756,12 @@ func TestMetadataResponseReleasesHeadReader(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, method, path, form, body string
+		unorderedData                  bool
 	}{
 		{
 			name: "series", method: http.MethodGet, path: "/api/v1/series?match%5B%5D=up",
-			body: `{"status":"success","data":[{"__name__":"up","job":"node"},{"__name__":"up","job":"prometheus"}]}`,
+			body:          `{"status":"success","data":[{"__name__":"up","job":"node"},{"__name__":"up","job":"prometheus"}]}`,
+			unorderedData: true,
 		},
 		{
 			name: "limited series", method: http.MethodPost, path: "/api/v1/series",
@@ -815,7 +817,18 @@ func TestMetadataResponseReleasesHeadReader(t *testing.T) {
 				<-readersReleased
 				require.True(t, writing, "expected the handler to reach the response body write")
 				require.Equal(t, http.StatusOK, rec.Code)
-				require.JSONEq(t, tc.body, rec.Body.String())
+				if tc.unorderedData {
+					// Series order can differ across label implementations.
+					var want, got map[string]any
+					require.NoError(t, json.Unmarshal([]byte(tc.body), &want))
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+					require.ElementsMatch(t, want["data"], got["data"])
+					delete(want, "data")
+					delete(got, "data")
+					require.Equal(t, want, got)
+				} else {
+					require.JSONEq(t, tc.body, rec.Body.String())
+				}
 				require.True(t, releasedBeforeWrite, "Head still has a pending reader while the metadata response write is blocked")
 			})
 		})
