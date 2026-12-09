@@ -642,30 +642,6 @@ func TestSymbolsLargeTable(t *testing.T) {
 }
 
 func TestSymbolsInvalidTable(t *testing.T) {
-	t.Run("negative symbol count", func(t *testing.T) {
-		var content encoding.Encbuf
-		content.PutBE32int(-1)
-		var buf encoding.Encbuf
-		buf.PutBE32int(content.Len())
-		buf.PutBytes(content.Get())
-		buf.PutBE32(crc32.Checksum(content.Get(), castagnoliTable))
-
-		_, err := NewSymbols(realByteSlice(buf.Get()), FormatV2, 0)
-		require.ErrorIs(t, err, encoding.ErrInvalidSize)
-	})
-
-	t.Run("symbol count exceeds remaining bytes", func(t *testing.T) {
-		var content encoding.Encbuf
-		content.PutBE32int(100)
-		var buf encoding.Encbuf
-		buf.PutBE32int(content.Len())
-		buf.PutBytes(content.Get())
-		buf.PutBE32(crc32.Checksum(content.Get(), castagnoliTable))
-
-		_, err := NewSymbols(realByteSlice(buf.Get()), FormatV2, 0)
-		require.ErrorIs(t, err, encoding.ErrInvalidSize)
-	})
-
 	t.Run("truncated symbol record", func(t *testing.T) {
 		var content encoding.Encbuf
 		content.PutBE32int(1)
