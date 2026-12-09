@@ -237,6 +237,32 @@ func TestNomadSDRefresh(t *testing.T) {
 			},
 		},
 		{
+			name: "http with token",
+			server: func(t *testing.T) string {
+				t.Helper()
+
+				mock := NewSDMock(t)
+				mock.Mux = http.NewServeMux()
+				mock.HandleServicesList()
+				mock.HandleServiceHashiCupsGet()
+
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("X-Nomad-Token") != "nomad-token" {
+						http.Error(w, "missing nomad token", http.StatusUnauthorized)
+						return
+					}
+					mock.Mux.ServeHTTP(w, r)
+				})
+
+				srv := httptest.NewServer(handler)
+				t.Cleanup(srv.Close)
+				return srv.URL + "/"
+			},
+			configure: func(cfg *SDConfig) {
+				cfg.Token = "nomad-token"
+			},
+		},
+		{
 			name: "unix",
 			server: func(t *testing.T) string {
 				t.Helper()

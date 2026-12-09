@@ -3118,7 +3118,8 @@ ACL token must be provided with the `token` setting.
 # The URL to connect to the API. It can be an HTTP(S) URL or a Unix socket
 # address of the form unix:///path/to/nomad.sock.
 [ server: <string> | default = http://localhost:4646 ]
-# The Nomad ACL token. Required when server is a Unix socket.
+# The Nomad ACL token, sent as X-Nomad-Token. Required when server is a Unix
+# socket.
 [ token: <secret> ]
 [ tag_separator: <string> | default = , ]
 
