@@ -24,7 +24,8 @@ type Codec interface {
 	CanEncode(resp *Response) bool
 
 	// Encode encodes resp, ready for transmission to an API consumer.
-	// The returned bytes must remain valid after the resources backing resp are released.
+	// The returned bytes must remain valid after the API runs the response
+	// finalizer (for example, the query's Close method) before writing them.
 	Encode(resp *Response) ([]byte, error)
 }
 

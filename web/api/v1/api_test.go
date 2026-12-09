@@ -834,6 +834,51 @@ func (w *blockingMetadataWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+func TestQueryResponseFinalizer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"instant", "/api/v1/query?query=up&time=0"},
+		{"range", "/api/v1/query_range?query=up&start=0&end=60&step=60"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &fakeEngine{}
+			api := newTestAPI(t, testhelpers.APIConfig{
+				QueryEngine: testhelpers.NewLazyLoader(func() promql.QueryEngine { return engine }),
+			})
+			rec := httptest.NewRecorder()
+			w := &responseHeaderRecorder{
+				ResponseRecorder: rec,
+				onWriteHeader: func() {
+					require.Equal(t, 1, engine.query.closeCalls, "query should be closed before writing the response")
+				},
+			}
+			api.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, http.NoBody))
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.JSONEq(t, `{"status":"success","data":{"resultType":"string","result":[0,"test"]}}`, rec.Body.String())
+			require.Equal(t, 1, engine.query.closeCalls, "query should be closed exactly once")
+		})
+	}
+}
+
+type responseHeaderRecorder struct {
+	*httptest.ResponseRecorder
+	onWriteHeader func()
+}
+
+func (w *responseHeaderRecorder) WriteHeader(code int) {
+	w.onWriteHeader()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func TestFinalizingResponseWriterUnwrap(t *testing.T) {
+	rec := httptest.NewRecorder()
+	w := &finalizingResponseWriter{ResponseWriter: rec}
+	require.NoError(t, http.NewResponseController(w).Flush())
+	require.True(t, rec.Flushed)
+}
+
 func TestQueryExemplars(t *testing.T) {
 	start := time.Unix(0, 0)
 	s := promqltest.LoadedStorage(t, `
@@ -5348,20 +5393,23 @@ func (e *fakeEngine) NewRangeQuery(context.Context, storage.Queryable, promql.Qu
 
 // fakeQuery is a fake Query implementation.
 type fakeQuery struct {
-	query     string
-	execCalls []context.Context
+	query      string
+	execCalls  []context.Context
+	closeCalls int
+	result     promql.String
 }
 
 func (q *fakeQuery) Exec(ctx context.Context) *promql.Result {
 	q.execCalls = append(q.execCalls, ctx)
-	return &promql.Result{
-		Value: &parser.StringLiteral{
-			Val: "test",
-		},
-	}
+	q.result = promql.String{V: "test"}
+	return &promql.Result{Value: &q.result}
 }
 
-func (*fakeQuery) Close() {}
+func (q *fakeQuery) Close() {
+	q.closeCalls++
+	// Simulate the result's backing storage becoming invalid after Close.
+	q.result.V = "closed"
+}
 
 func (*fakeQuery) Statement() parser.Statement {
 	return nil

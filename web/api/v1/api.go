@@ -212,33 +212,40 @@ type Response struct {
 }
 
 type apiFuncResult struct {
-	data      any
-	err       *apiError
-	warnings  annotations.Annotations
+	data     any
+	err      *apiError
+	warnings annotations.Annotations
+	// finalizer closes the query or querier after the API encodes the response.
 	finalizer func()
 }
 
 type apiFunc func(r *http.Request) apiFuncResult
 
+// finalizingResponseWriter runs the API result's finalizer before forwarding
+// the first WriteHeader or Write, so a slow client cannot hold a query open.
 type finalizingResponseWriter struct {
 	http.ResponseWriter
 	finalizer func()
 }
 
-func (w *finalizingResponseWriter) finalize() {
-	if finalize := w.finalizer; finalize != nil {
+func (w *finalizingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *finalizingResponseWriter) runFinalizer() {
+	if finalizer := w.finalizer; finalizer != nil {
 		w.finalizer = nil
-		finalize()
+		finalizer()
 	}
 }
 
 func (w *finalizingResponseWriter) WriteHeader(code int) {
-	w.finalize()
+	w.runFinalizer()
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *finalizingResponseWriter) Write(b []byte) (int, error) {
-	w.finalize()
+	w.runFinalizer()
 	return w.ResponseWriter.Write(b)
 }
 
@@ -476,10 +483,9 @@ func (api *API) Register(r *route.Router) {
 			httputil.SetCORS(w, api.CORSOrigin, r)
 			result := setUnavailStatusOnTSDBNotReady(f(r))
 			if result.finalizer != nil {
-				// Responses are encoded before the first write. Release the resources
-				// used by the encoder before writing to a potentially slow client.
 				writer := &finalizingResponseWriter{ResponseWriter: w, finalizer: result.finalizer}
-				defer writer.finalize()
+				// Also run the finalizer if the handler exits before writing.
+				defer writer.runFinalizer()
 				w = writer
 			}
 			if result.err != nil {
