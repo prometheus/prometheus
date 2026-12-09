@@ -284,8 +284,8 @@ func (*OpenAPIBuilder) labelValuesPath() *v3.PathItem {
 // commonSearchParams returns the query parameters shared by all three search endpoints.
 func commonSearchParams() []*v3.Parameter {
 	return []*v3.Parameter{
-		queryParamWithExample("fuzz_threshold", "Fuzzy threshold in the range 0-100. A value of 0 is the lowest fuzzy threshold.", false, integerSchema(), []example{{"example", 80}}),
-		queryParamWithExample("fuzz_alg", "Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.", false, enumStringSchema(FuzzAlgorithms()...), nil),
+		queryParamWithExample("threshold", "Fuzzy threshold in the range 0-100. A value of 0 is the lowest fuzzy threshold.", false, integerSchema(), []example{{"example", 80}}),
+		queryParamWithExample("algorithm", "Matching algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore threshold.", false, enumStringSchema(SearchAlgorithms()...), nil),
 		queryParamWithExample("case_sensitive", "Whether matching is case-sensitive.", false, booleanSchema(), []example{{"example", true}}),
 		queryParamWithExample("sort_by", "Sort mode. Supported values are alpha and score.", false, enumStringSchema("alpha", "score"), nil),
 		queryParamWithExample("sort_dir", "Sort direction. Only valid with sort_by=alpha. Supported values are asc and dsc.", false, enumStringSchema("asc", "dsc"), nil),
@@ -300,11 +300,7 @@ func (b *OpenAPIBuilder) searchMetricNamesPath() *v3.PathItem {
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 		}), []example{{"example", []string{"{job=\"prometheus\"}"}}}),
-		queryParamWithExample("search[]", "One or more search terms matched against metric names (OR logic).", false, base.CreateSchemaProxy(&base.Schema{
-			Type:  []string{"array"},
-			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
-		}), []example{{"example", []string{"http_req"}}}),
-		queryParamWithExample("search_expr", "Boolean search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", false, stringSchema(), []example{{"example", "http AND NOT bucket"}}),
+		queryParamWithExample("search", "Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms.", false, stringSchema(), []example{{"example", "http AND NOT bucket"}}),
 	}, commonSearchParams()...)
 	params = append(params,
 		queryParamWithExample("include_metadata", "Include metric metadata in each result.", false, booleanSchema(), []example{{"example", true}}),
@@ -337,11 +333,7 @@ func (b *OpenAPIBuilder) searchLabelNamesPath() *v3.PathItem {
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 		}), []example{{"example", []string{"{__name__=\"up\"}"}}}),
-		queryParamWithExample("search[]", "One or more search terms matched against label names (OR logic).", false, base.CreateSchemaProxy(&base.Schema{
-			Type:  []string{"array"},
-			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
-		}), []example{{"example", []string{"inst"}}}),
-		queryParamWithExample("search_expr", "Boolean search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", false, stringSchema(), []example{{"example", "inst OR job"}}),
+		queryParamWithExample("search", "Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms.", false, stringSchema(), []example{{"example", "inst OR job"}}),
 	}, commonSearchParams()...)
 	params = append(params,
 		queryParamWithExample("start", "Start timestamp for label name search.", false, timestampSchema(), timestampExamples(exampleTime.Add(-1*time.Hour))),
@@ -374,11 +366,7 @@ func (b *OpenAPIBuilder) searchLabelValuesPath() *v3.PathItem {
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 		}), []example{{"example", []string{"up"}}}),
-		queryParamWithExample("search[]", "One or more search terms matched against label values (OR logic).", false, base.CreateSchemaProxy(&base.Schema{
-			Type:  []string{"array"},
-			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
-		}), []example{{"example", []string{"909"}}}),
-		queryParamWithExample("search_expr", "Boolean search expression matched against label values. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", false, stringSchema(), []example{{"example", "909 AND NOT 9091"}}),
+		queryParamWithExample("search", "Search expression matched against label values. Supports AND, OR, NOT, parentheses and double-quoted terms.", false, stringSchema(), []example{{"example", "909 AND NOT 9091"}}),
 	}, commonSearchParams()...)
 	params = append(params,
 		queryParamWithExample("start", "Start timestamp for label value search.", false, timestampSchema(), timestampExamples(exampleTime.Add(-1*time.Hour))),

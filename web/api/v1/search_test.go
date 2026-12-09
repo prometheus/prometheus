@@ -44,6 +44,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/util/annotations"
+	"github.com/prometheus/prometheus/util/searchexpr"
 )
 
 // newSearchTestAPI creates a minimal API suitable for search endpoint testing.
@@ -446,7 +447,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("basic search", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]": []string{"go_gc"},
+			"search": []string{"go_gc"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Equal(t, "application/x-ndjson; charset=utf-8", rec.Header().Get("Content-Type"))
@@ -643,7 +644,7 @@ func TestSearchMetricNames(t *testing.T) {
 						"include_metadata": []string{strconv.FormatBool(includeMetadata)},
 					}
 					if tc.search != "" {
-						params.Set("search[]", tc.search)
+						params.Set("search", tc.search)
 					}
 					rec := doSearchRequest(t, api, "/search/metric_names", params)
 					require.Equal(t, http.StatusOK, rec.Code)
@@ -672,7 +673,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("with include_score", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]":      []string{"go_gc"},
+			"search":        []string{"go_gc"},
 			"include_score": []string{"true"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -688,7 +689,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("without include_score score is absent", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]": []string{"go_gc"},
+			"search": []string{"go_gc"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 
@@ -704,7 +705,7 @@ func TestSearchMetricNames(t *testing.T) {
 	t.Run("unknown params are ignored", func(t *testing.T) {
 		// include_cardinality is no longer supported; the endpoint should succeed and ignore it.
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]":            []string{"up"},
+			"search":              []string{"up"},
 			"include_cardinality": []string{"true"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -745,7 +746,7 @@ func TestSearchMetricNames(t *testing.T) {
 		}
 	})
 
-	t.Run("sort_by=score without search[] is rejected", func(t *testing.T) {
+	t.Run("sort_by=score without search is rejected", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
 			"sort_by": []string{"score"},
 		})
@@ -754,7 +755,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("case insensitive search", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]":       []string{"GO_GC"},
+			"search":         []string{"GO_GC"},
 			"case_sensitive": []string{"false"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -770,8 +771,8 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("fuzzy search", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]":       []string{"go_goroutins"},
-			"fuzz_threshold": []string{"80"},
+			"search":    []string{"go_goroutins"},
+			"threshold": []string{"80"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 
@@ -802,9 +803,9 @@ func TestSearchMetricNames(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
-	t.Run("invalid fuzz_threshold", func(t *testing.T) {
+	t.Run("invalid threshold", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"fuzz_threshold": []string{"200"},
+			"threshold": []string{"200"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	})
@@ -835,18 +836,18 @@ func TestSearchMetricNames(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
-	t.Run("unsupported fuzz_alg", func(t *testing.T) {
+	t.Run("unsupported algorithm", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"fuzz_alg": []string{"levenshtein"},
+			"algorithm": []string{"levenshtein"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
-	for _, alg := range FuzzAlgorithms() {
-		t.Run("valid fuzz_alg "+alg, func(t *testing.T) {
+	for _, alg := range SearchAlgorithms() {
+		t.Run("valid algorithm "+alg, func(t *testing.T) {
 			rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-				"search[]": []string{"go_gc"},
-				"fuzz_alg": []string{alg},
+				"search":    []string{"go_gc"},
+				"algorithm": []string{alg},
 			})
 			require.Equal(t, http.StatusOK, rec.Code)
 		})
@@ -871,15 +872,15 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("sort_by cardinality is invalid", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]": []string{"up"},
-			"sort_by":  []string{"cardinality"},
+			"search":  []string{"up"},
+			"sort_by": []string{"cardinality"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
 	t.Run("sort_dir with sort_by=score is invalid", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]": []string{"up"},
+			"search":   []string{"up"},
 			"sort_by":  []string{"score"},
 			"sort_dir": []string{"asc"},
 		})
@@ -1002,7 +1003,7 @@ func TestSearchLabelNames(t *testing.T) {
 
 	t.Run("basic search", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/label_names", url.Values{
-			"search[]": []string{"inst"},
+			"search": []string{"inst"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 
@@ -1032,7 +1033,7 @@ func TestSearchLabelNames(t *testing.T) {
 
 	t.Run("search by exact name", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/label_names", url.Values{
-			"search[]": []string{"job"},
+			"search": []string{"job"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 
@@ -1086,8 +1087,8 @@ func TestSearchLabelValues(t *testing.T) {
 
 	t.Run("basic search", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/label_values", url.Values{
-			"label":    []string{"job"},
-			"search[]": []string{"prom"},
+			"label":  []string{"job"},
+			"search": []string{"prom"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 
@@ -1117,8 +1118,8 @@ func TestSearchLabelValues(t *testing.T) {
 
 	t.Run("search exact value", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/label_values", url.Values{
-			"label":    []string{"job"},
-			"search[]": []string{"prometheus"},
+			"label":  []string{"job"},
+			"search": []string{"prometheus"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 
@@ -1198,8 +1199,8 @@ func TestSearchLabelValues(t *testing.T) {
 
 	t.Run("multiple search terms OR logic", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/label_values", url.Values{
-			"label":    []string{"job"},
-			"search[]": []string{"prometheus", "node"},
+			"label":  []string{"job"},
+			"search": []string{"prometheus OR node"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 
@@ -1215,105 +1216,93 @@ func TestMatchName(t *testing.T) {
 	tests := []struct {
 		name          string
 		search        string
-		fuzzThreshold int
-		fuzzAlg       string // Default "jarowinkler".
+		threshold     int
+		algorithm     string // Default "jarowinkler".
 		caseSensitive bool
 		wantMatched   bool
 		wantScore     float64
 	}{
 		{
-			// Empty searches must produce a nil filter; the subtest
-			// returns early after asserting that, so the matched/score
-			// fields below are unused for this row.
-			name: "go_goroutines", search: "", fuzzThreshold: 100, caseSensitive: true,
-		},
-		{
-			name: "go_goroutines", search: "go_gor", fuzzThreshold: 100, caseSensitive: true,
+			name: "go_goroutines", search: "go_gor", threshold: 100, caseSensitive: true,
 			wantMatched: true, wantScore: 1.0,
 		},
 		{
-			name: "go_goroutines", search: "GO_GOR", fuzzThreshold: 100, caseSensitive: true,
+			name: "go_goroutines", search: "GO_GOR", threshold: 100, caseSensitive: true,
 			wantMatched: false,
 		},
 		{
-			name: "go_goroutines", search: "GO_GOR", fuzzThreshold: 100, caseSensitive: false,
+			name: "go_goroutines", search: "GO_GOR", threshold: 100, caseSensitive: false,
 			wantMatched: true, wantScore: 1.0,
 		},
 		{
-			name: "go_goroutines", search: "xyz_not_found", fuzzThreshold: 100, caseSensitive: true,
+			name: "go_goroutines", search: "xyz_not_found", threshold: 100, caseSensitive: true,
 			wantMatched: false,
 		},
 		{
-			name: "go_goroutines", search: "go_goroutins", fuzzThreshold: 80, caseSensitive: true,
+			name: "go_goroutines", search: "go_goroutins", threshold: 80, caseSensitive: true,
 			wantMatched: true,
 		},
 		{
-			name: "go_goroutines", search: "go_goroutins", fuzzThreshold: 100, caseSensitive: true,
+			name: "go_goroutines", search: "go_goroutins", threshold: 100, caseSensitive: true,
 			wantMatched: false, // Fuzzy disabled with threshold=100.
 		},
 		{
 			// Substring but not prefix gets a position-based score < 1.0.
 			// idx=3, maxIdx=13-9=4 -> 1.0 - 0.9*3/4 = 0.325.
-			name: "go_goroutines", search: "goroutine", fuzzThreshold: 100, caseSensitive: true,
+			name: "go_goroutines", search: "goroutine", threshold: 100, caseSensitive: true,
 			wantMatched: true, wantScore: 0.325,
 		},
 		{
-			name: "go_goroutines", search: "go_gor", fuzzAlg: "substring_left", caseSensitive: true,
+			name: "go_goroutines", search: "go_gor", algorithm: "substring_left", caseSensitive: true,
 			wantMatched: true, wantScore: 1.0,
 		},
 		{
-			// The same position score as jarowinkler, at any fuzz_threshold.
-			name: "go_goroutines", search: "goroutine", fuzzThreshold: 100, fuzzAlg: "substring_left", caseSensitive: true,
+			// The same position score as jarowinkler, at any threshold.
+			name: "go_goroutines", search: "goroutine", threshold: 100, algorithm: "substring_left", caseSensitive: true,
 			wantMatched: true, wantScore: 0.325,
 		},
 		{
 			// jarowinkler accepts this at threshold 80, but substring_left has no fuzzy match.
-			name: "go_goroutines", search: "go_goroutins", fuzzThreshold: 80, fuzzAlg: "substring_left", caseSensitive: true,
+			name: "go_goroutines", search: "go_goroutins", threshold: 80, algorithm: "substring_left", caseSensitive: true,
 			wantMatched: false,
 		},
 		{
-			name: "go_goroutines", search: "GO_GOR", fuzzAlg: "substring_left", caseSensitive: false,
+			name: "go_goroutines", search: "GO_GOR", algorithm: "substring_left", caseSensitive: false,
 			wantMatched: true, wantScore: 1.0,
 		},
 		{
-			name: "go_goroutines", search: "goroutine", fuzzAlg: "substring", caseSensitive: true,
+			name: "go_goroutines", search: "goroutine", algorithm: "substring", caseSensitive: true,
 			wantMatched: true, wantScore: 1.0,
 		},
 		{
-			name: "go_goroutines", search: "go_goroutins", fuzzThreshold: 80, fuzzAlg: "substring", caseSensitive: true,
+			name: "go_goroutines", search: "go_goroutins", threshold: 80, algorithm: "substring", caseSensitive: true,
 			wantMatched: false,
 		},
 		{
 			// A subsequence of the name that is not a substring.
-			name: "go_goroutines", search: "gortns", fuzzAlg: "substring", caseSensitive: true,
+			name: "go_goroutines", search: "gortns", algorithm: "substring", caseSensitive: true,
 			wantMatched: false,
 		},
 		{
-			name: "go_goroutines", search: "GOROUTINE", fuzzAlg: "substring", caseSensitive: true,
+			name: "go_goroutines", search: "GOROUTINE", algorithm: "substring", caseSensitive: true,
 			wantMatched: false,
 		},
 		{
-			name: "go_goroutines", search: "GOROUTINE", fuzzAlg: "substring", caseSensitive: false,
+			name: "go_goroutines", search: "GOROUTINE", algorithm: "substring", caseSensitive: false,
 			wantMatched: true, wantScore: 1.0,
 		},
 	}
 
 	for _, tt := range tests {
-		fuzzAlg := tt.fuzzAlg
-		if fuzzAlg == "" {
-			fuzzAlg = "jarowinkler"
+		algorithm := tt.algorithm
+		if algorithm == "" {
+			algorithm = "jarowinkler"
 		}
-		t.Run(fuzzAlg+"_"+tt.name+"_"+tt.search, func(t *testing.T) {
-			searches := []string{tt.search}
-			if tt.search == "" {
-				searches = nil
-			}
-			filter := buildSearchFilter(searches, tt.fuzzThreshold, fuzzAlg, tt.caseSensitive)
-
-			if tt.search == "" {
-				require.Nil(t, filter, "empty searches must yield a nil filter")
-				return
-			}
+		t.Run(algorithm+"_"+tt.name+"_"+tt.search, func(t *testing.T) {
+			expr, err := searchexpr.Parse(tt.search)
+			require.NoError(t, err)
+			filter, err := buildSearchFilter(expr, tt.threshold, algorithm, tt.caseSensitive)
+			require.NoError(t, err)
 			matched, score := filter.Accept(tt.name)
 
 			require.Equal(t, tt.wantMatched, matched)
@@ -1400,7 +1389,7 @@ func TestSearchMetricNamesMetadataMapNotBuiltWhenEmpty(t *testing.T) {
 
 	rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
 		"include_metadata": []string{"true"},
-		"search[]":         []string{"this_metric_definitely_does_not_exist_xyz"},
+		"search":           []string{"this_metric_definitely_does_not_exist_xyz"},
 	})
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, 0, counting.targetsActiveCnt,
@@ -1841,42 +1830,7 @@ func TestStreamSearchResultsWarningsTrailerDiff(t *testing.T) {
 		"trailer must surface warnings that appeared only after iteration exhausted")
 }
 
-// TestSearchParamsRejectsExcessSearchTerms ensures that a request padded
-// with more than maxSearchTermsPerRequest search[] params is rejected
-// before any filter chain is built — preventing the quadratic per-value
-// cost of an unbounded term count.
-func TestSearchParamsRejectsExcessSearchTerms(t *testing.T) {
-	api := newSearchTestAPI(t)
-
-	tooMany := make([]string, maxSearchTermsPerRequest+1)
-	for i := range tooMany {
-		tooMany[i] = "t"
-	}
-
-	rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-		"search[]": tooMany,
-	})
-	require.Equal(t, http.StatusBadRequest, rec.Code)
-
-	var response Response
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
-	require.Equal(t, statusError, response.Status)
-	require.Equal(t, errorBadData.str, response.ErrorType)
-	require.Contains(t, response.Error, "too many search[] terms")
-
-	// At the cap the request must still succeed.
-	atCap := make([]string, maxSearchTermsPerRequest)
-	for i := range atCap {
-		atCap[i] = "t"
-	}
-	rec = doSearchRequest(t, api, "/search/metric_names", url.Values{
-		"search[]": atCap,
-	})
-	require.Equal(t, http.StatusOK, rec.Code,
-		"a request with exactly maxSearchTermsPerRequest terms must be accepted")
-}
-
-func TestSearchExpr(t *testing.T) {
+func TestSearch(t *testing.T) {
 	api := minimalSearchAPI()
 	// Go_Threads is the only mixed-case value, so it shows whether values are case folded.
 	api.Queryable = promqltest.LoadedStorage(t, `
@@ -1938,81 +1892,81 @@ func TestSearchExpr(t *testing.T) {
 		{
 			name:   "AND",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"go AND gc"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"go AND gc"}, "algorithm": {"jarowinkler"}},
 			want:   []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes"},
 		},
 		{
 			name:   "OR",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"up OR goroutines"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"up OR goroutines"}, "algorithm": {"jarowinkler"}},
 			want:   []string{"go_goroutines", "up"},
 		},
 		{
 			name:   "AND NOT",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"go AND NOT gc"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"go AND NOT gc"}, "algorithm": {"jarowinkler"}},
 			want:   []string{"go_goroutines"},
 		},
 		{
 			name:   "grouped OR AND NOT",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"(gc OR cpu) AND NOT heap"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"(gc OR cpu) AND NOT heap"}, "algorithm": {"jarowinkler"}},
 			want:   []string{"go_gc_duration_seconds", "process_cpu_seconds_total"},
 		},
 		{
 			name:   "double NOT is positive",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"NOT NOT goroutines"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"NOT NOT goroutines"}, "algorithm": {"jarowinkler"}},
 			want:   []string{"go_goroutines"},
 		},
 		{
 			name:   "case insensitive",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"GO AND NOT GC"}, "fuzz_alg": {"jarowinkler"}, "case_sensitive": {"false"}},
+			params: url.Values{"search": {"GO AND NOT GC"}, "algorithm": {"jarowinkler"}, "case_sensitive": {"false"}},
 			want:   []string{"go_goroutines", "Go_Threads"},
 		},
 		{
 			name:   "case insensitive negated term",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"go AND NOT THREADS"}, "fuzz_alg": {"jarowinkler"}, "case_sensitive": {"false"}},
+			params: url.Values{"search": {"go AND NOT THREADS"}, "algorithm": {"jarowinkler"}, "case_sensitive": {"false"}},
 			want:   goMetrics,
 		},
 		{
 			name:   "case sensitive positive term",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"GO"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"GO"}, "algorithm": {"jarowinkler"}},
 			want:   []string{},
 		},
 		{
 			name:   "case sensitive negated term",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"go AND NOT GC"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"go AND NOT GC"}, "algorithm": {"jarowinkler"}},
 			want:   goMetrics,
 		},
 		{
 			// "grtn" is a subsequence of go_goroutines and go_gc_duration_seconds but a substring of neither.
 			name:   "positive term is fuzzy",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"grtn AND NOT gc"}},
+			params: url.Values{"search": {"grtn AND NOT gc"}},
 			want:   []string{"go_goroutines"},
 		},
 		{
 			// "gs" is a subsequence of every go_ metric but a substring of none.
 			name:   "negated term is not fuzzy",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"go AND NOT gs"}},
+			params: url.Values{"search": {"go AND NOT gs"}},
 			want:   goMetrics,
 		},
 		{
 			name:   "label_values",
 			path:   "/search/label_values",
-			params: url.Values{"label": {"job"}, "search_expr": {"NOT prom AND o"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"label": {"job"}, "search": {"NOT prom AND o"}, "algorithm": {"jarowinkler"}},
 			want:   []string{"node"},
 		},
 		{
 			name:   "label_names",
 			path:   "/search/label_names",
-			params: url.Values{"search_expr": {"NOT job AND n"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"NOT job AND n"}, "algorithm": {"jarowinkler"}},
 			want:   []string{"__name__", "instance"},
 		},
 		{
@@ -2021,16 +1975,16 @@ func TestSearchExpr(t *testing.T) {
 			// go_goroutines scores "goroutines" at 3 of 3.
 			name:       "sort_by score orders by mean term score",
 			path:       "/search/metric_names",
-			params:     url.Values{"search_expr": {"(go AND duration) OR goroutines"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}, "include_score": {"true"}},
+			params:     url.Values{"search": {"(go AND duration) OR goroutines"}, "algorithm": {"jarowinkler"}, "sort_by": {"score"}, "include_score": {"true"}},
 			want:       []string{"go_gc_duration_seconds", "go_goroutines"},
 			ordered:    true,
 			wantScores: []float64{(1 + (1 - 0.9*6.0/14.0)) / 2, 1 - 0.9*3.0/3.0},
 		},
 		{
-			// substring_left ignores fuzz_threshold, so the scores match the row above.
+			// substring_left ignores threshold, so the scores match the row above.
 			name:       "substring_left scores by position",
 			path:       "/search/metric_names",
-			params:     url.Values{"search_expr": {"(go AND duration) OR goroutines"}, "fuzz_alg": {"substring_left"}, "fuzz_threshold": {"100"}, "sort_by": {"score"}, "include_score": {"true"}},
+			params:     url.Values{"search": {"(go AND duration) OR goroutines"}, "algorithm": {"substring_left"}, "threshold": {"100"}, "sort_by": {"score"}, "include_score": {"true"}},
 			want:       []string{"go_gc_duration_seconds", "go_goroutines"},
 			ordered:    true,
 			wantScores: []float64{(1 + (1 - 0.9*6.0/14.0)) / 2, 1 - 0.9*3.0/3.0},
@@ -2038,7 +1992,7 @@ func TestSearchExpr(t *testing.T) {
 		{
 			name:       "substring scores every match 1",
 			path:       "/search/metric_names",
-			params:     url.Values{"search_expr": {"(go AND duration) OR goroutines"}, "fuzz_alg": {"substring"}, "sort_by": {"score"}, "include_score": {"true"}},
+			params:     url.Values{"search": {"(go AND duration) OR goroutines"}, "algorithm": {"substring"}, "sort_by": {"score"}, "include_score": {"true"}},
 			want:       []string{"go_gc_duration_seconds", "go_goroutines"},
 			wantScores: []float64{1, 1},
 		},
@@ -2046,68 +2000,56 @@ func TestSearchExpr(t *testing.T) {
 			// "grtn" is a subsequence of go_goroutines but not a substring.
 			name:   "substring positive term is not fuzzy",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"grtn AND NOT gc"}, "fuzz_alg": {"substring"}},
+			params: url.Values{"search": {"grtn AND NOT gc"}, "algorithm": {"substring"}},
 			want:   []string{},
 		},
 		{
-			name:   "empty search_expr is absent",
+			name:   "empty search is absent",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {""}},
+			params: url.Values{"search": {""}},
 			want:   []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total", "up", "Go_Threads"},
 		},
 		{
-			name:   "empty search_expr with search[]",
+			name:   "old parameter names are ignored",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {""}, "search[]": {"goroutines"}, "fuzz_alg": {"jarowinkler"}},
-			want:   []string{"go_goroutines"},
+			params: url.Values{"search[]": {"up"}, "search_expr": {"goroutines"}, "fuzz_alg": {"levenshtein"}, "fuzz_threshold": {"200"}},
+			want:   []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total", "up", "Go_Threads"},
 		},
 		{
-			name:   "empty search[] with search_expr",
+			name:   "repeated search uses the first value",
 			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"goroutines"}, "search[]": {""}, "fuzz_alg": {"jarowinkler"}},
-			want:   []string{"go_goroutines"},
-		},
-		{
-			name:   "repeated search_expr uses the first value",
-			path:   "/search/metric_names",
-			params: url.Values{"search_expr": {"goroutines", "up"}, "fuzz_alg": {"jarowinkler"}},
+			params: url.Values{"search": {"goroutines", "up"}, "algorithm": {"jarowinkler"}},
 			want:   []string{"go_goroutines"},
 		},
 		{
 			name:    "parse error",
 			path:    "/search/metric_names",
-			params:  url.Values{"search_expr": {"go AND"}},
-			wantErr: "invalid search_expr: search expression: ",
+			params:  url.Values{"search": {"go AND"}},
+			wantErr: "invalid search: search expression: ",
 		},
 		{
 			name:    "spaces only",
 			path:    "/search/metric_names",
-			params:  url.Values{"search_expr": {"   "}},
-			wantErr: "invalid search_expr: search expression: expected term or (",
+			params:  url.Values{"search": {"   "}},
+			wantErr: "invalid search: search expression: expected term or (",
 		},
 		{
 			name:    "compile error",
 			path:    "/search/metric_names",
-			params:  url.Values{"search_expr": {"NOT go"}},
-			wantErr: "invalid search_expr: search expression: every accepting path must require a positive term",
-		},
-		{
-			name:    "mutually exclusive with search[]",
-			path:    "/search/metric_names",
-			params:  url.Values{"search_expr": {"go"}, "search[]": {"", "go"}},
-			wantErr: "search[] and search_expr are mutually exclusive",
+			params:  url.Values{"search": {"NOT go"}},
+			wantErr: "invalid search: search expression: every accepting path must require a positive term",
 		},
 		{
 			name:    "sort_by score without search",
 			path:    "/search/metric_names",
 			params:  url.Values{"sort_by": {"score"}},
-			wantErr: "sort_by=score requires search[] or search_expr to be set",
+			wantErr: "sort_by=score requires search to be set",
 		},
 		{
-			name:    "sort_by score with empty search_expr",
+			name:    "sort_by score with empty search",
 			path:    "/search/metric_names",
-			params:  url.Values{"sort_by": {"score"}, "search_expr": {""}},
-			wantErr: "sort_by=score requires search[] or search_expr to be set",
+			params:  url.Values{"sort_by": {"score"}, "search": {""}},
+			wantErr: "sort_by=score requires search to be set",
 		},
 	} {
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
@@ -2142,28 +2084,16 @@ func TestSearchExpr(t *testing.T) {
 		}
 	}
 
-	t.Run("single term matches search[]", func(t *testing.T) {
-		for _, params := range []url.Values{
-			{"fuzz_alg": {"subsequence"}},
-			{"fuzz_alg": {"subsequence"}, "fuzz_threshold": {"50"}},
-			{"fuzz_alg": {"jarowinkler"}},
-			{"fuzz_alg": {"jarowinkler"}, "fuzz_threshold": {"80"}},
-			{"fuzz_alg": {"subsequence"}, "case_sensitive": {"false"}},
-			{"fuzz_alg": {"jarowinkler"}, "fuzz_threshold": {"80"}, "case_sensitive": {"false"}},
-			{"fuzz_alg": {"substring"}},
-			{"fuzz_alg": {"substring"}, "case_sensitive": {"false"}},
-			{"fuzz_alg": {"substring_left"}},
-			{"fuzz_alg": {"substring_left"}, "fuzz_threshold": {"80"}, "case_sensitive": {"false"}},
-		} {
-			for _, term := range []string{"go", "gorutines", "GO_Thr"} {
-				t.Run(params.Encode()+" "+term, func(t *testing.T) {
-					params := maps.Clone(params)
-					params.Set("sort_by", "score")
-					params.Set("include_score", "true")
-					params.Set("search[]", term)
+	// The API documentation states this equivalence.
+	t.Run("substring_left matches jarowinkler with threshold 0", func(t *testing.T) {
+		for _, expr := range []string{"go", "gorutines", "GO_Thr", "go AND NOT gc", "(go AND duration) OR goroutines"} {
+			for _, caseSensitive := range []string{"true", "false"} {
+				t.Run(expr+" case_sensitive="+caseSensitive, func(t *testing.T) {
+					params := url.Values{"search": {expr}, "case_sensitive": {caseSensitive}, "sort_by": {"score"}, "include_score": {"true"}}
+					params.Set("algorithm", "substring_left")
 					want := results(t, search(t, http.MethodGet, "/search/metric_names", params))
-					params.Del("search[]")
-					params.Set("search_expr", term)
+					params.Set("algorithm", "jarowinkler")
+					params.Set("threshold", "0")
 					require.Equal(t, want, results(t, search(t, http.MethodGet, "/search/metric_names", params)))
 				})
 			}
@@ -2394,20 +2324,20 @@ func TestSearchCursorPagination(t *testing.T) {
 	}{
 		{"metric names ascending", "/search/metric_names", url.Values{}, metricNames},
 		{"metric names descending", "/search/metric_names", url.Values{"sort_by": {"alpha"}, "sort_dir": {"dsc"}}, metricNamesDesc},
-		{"metric names with search", "/search/metric_names", url.Values{"search[]": {"go_g"}, "fuzz_alg": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
-		{"metric names with search_expr", "/search/metric_names", url.Values{"search_expr": {"go AND NOT heap"}, "fuzz_alg": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_goroutines"}},
-		{"metric names with substring", "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {"substring"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
-		{"metric names with substring_left", "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {"substring_left"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names with search", "/search/metric_names", url.Values{"search": {"go_g"}, "algorithm": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names with NOT", "/search/metric_names", url.Values{"search": {"go AND NOT heap"}, "algorithm": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_goroutines"}},
+		{"metric names with substring", "/search/metric_names", url.Values{"search": {"_g"}, "algorithm": {"substring"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names with substring_left", "/search/metric_names", url.Values{"search": {"_g"}, "algorithm": {"substring_left"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
 		{"label names", "/search/label_names", url.Values{}, []string{"__name__", "instance", "job"}},
 		{"label values one matcher set", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up"}}, []string{"localhost:9090", "localhost:9091"}},
 		{"label values merged matcher sets", "/search/label_values", url.Values{"label": {"job"}, "match[]": {"up", "go_goroutines"}}, []string{"node", "prometheus"}},
 		{"label values merged matcher sets descending", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up", "go_goroutines"}, "sort_by": {"alpha"}, "sort_dir": {"dsc"}}, []string{"localhost:9091", "localhost:9090"}},
 		// Every result scores 1.0, so each page boundary falls inside a tie.
-		{"metric names by score with ties", "/search/metric_names", url.Values{"search[]": {"go"}, "sort_by": {"score"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
-		{"metric names by score", "/search/metric_names", url.Values{"search[]": {"seconds"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}}, []string{"process_cpu_seconds_total", "go_gc_duration_seconds"}},
+		{"metric names by score with ties", "/search/metric_names", url.Values{"search": {"go"}, "sort_by": {"score"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names by score", "/search/metric_names", url.Values{"search": {"seconds"}, "algorithm": {"jarowinkler"}, "sort_by": {"score"}}, []string{"process_cpu_seconds_total", "go_gc_duration_seconds"}},
 		// Three results tie at 1.0, then one scores lower.
-		{"metric names by score with search_expr", "/search/metric_names", url.Values{"search_expr": {"go OR seconds"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total"}},
-		{"label values by score merged matcher sets", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up", "go_goroutines"}, "search[]": {"localhost"}, "sort_by": {"score"}}, []string{"localhost:9090", "localhost:9091"}},
+		{"metric names by score with OR", "/search/metric_names", url.Values{"search": {"go OR seconds"}, "algorithm": {"jarowinkler"}, "sort_by": {"score"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total"}},
+		{"label values by score merged matcher sets", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up", "go_goroutines"}, "search": {"localhost"}, "sort_by": {"score"}}, []string{"localhost:9090", "localhost:9091"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			params := tc.params
@@ -2442,7 +2372,7 @@ func TestSearchCursorPagination(t *testing.T) {
 			Version:         searchCursorVersion,
 			Endpoint:        "metric_names",
 			Match:           []string{`{job="prometheus"}`},
-			FuzzAlg:         defaultFuzzAlg,
+			Algorithm:       defaultSearchAlgorithm,
 			CaseSensitive:   true,
 			SortDir:         "asc",
 			IncludeScore:    true,
@@ -2468,17 +2398,15 @@ func TestSearchCursorPagination(t *testing.T) {
 		require.Equal(t, searchMetricNameResult{Name: "go_goroutines", Score: batch.Results[0].Score, Type: "gauge", Help: "Number of goroutines."}, batch.Results[0], "include_metadata must carry over")
 	})
 
-	t.Run("cursor keeps search_expr", func(t *testing.T) {
-		_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search_expr": {"go AND NOT heap"}, "limit": {"1"}})
-		c := decodeTestCursor(t, trailer.NextCursor)
-		require.Equal(t, "go AND NOT heap", c.SearchExpr)
-		require.Empty(t, c.Search)
+	t.Run("cursor keeps search", func(t *testing.T) {
+		_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search": {"go AND NOT heap"}, "limit": {"1"}})
+		require.Equal(t, "go AND NOT heap", decodeTestCursor(t, trailer.NextCursor).Search)
 	})
 
 	for _, alg := range []string{"substring", "substring_left"} {
-		t.Run("cursor keeps fuzz_alg "+alg, func(t *testing.T) {
-			_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {alg}, "limit": {"1"}})
-			require.Equal(t, alg, decodeTestCursor(t, trailer.NextCursor).FuzzAlg)
+		t.Run("cursor keeps algorithm "+alg, func(t *testing.T) {
+			_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search": {"_g"}, "algorithm": {alg}, "limit": {"1"}})
+			require.Equal(t, alg, decodeTestCursor(t, trailer.NextCursor).Algorithm)
 		})
 	}
 
@@ -2489,7 +2417,7 @@ func TestSearchCursorPagination(t *testing.T) {
 
 	// A score cursor compares scores exactly, so it must keep every bit of the score.
 	t.Run("score cursor keeps the exact score", func(t *testing.T) {
-		params := url.Values{"search[]": {"seconds"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}, "include_score": {"true"}, "limit": {"1"}}
+		params := url.Values{"search": {"seconds"}, "algorithm": {"jarowinkler"}, "sort_by": {"score"}, "include_score": {"true"}, "limit": {"1"}}
 		rec := doSearchRequest(t, api, "/search/metric_names", params)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		lines := parseNDJSON(t, rec.Body.String())
@@ -2518,6 +2446,12 @@ func TestSearchCursorPagination(t *testing.T) {
 	t.Run("unknown parameter is ignored", func(t *testing.T) {
 		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
 		got, _ := searchPage(t, api, "/search/label_names", url.Values{"cursor": {trailer.NextCursor}, "requestId": {"Q100"}})
+		require.Equal(t, []string{"instance"}, got)
+	})
+
+	t.Run("old parameter names are ignored", func(t *testing.T) {
+		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
+		got, _ := searchPage(t, api, "/search/label_names", url.Values{"cursor": {trailer.NextCursor}, "search[]": {"go"}, "search_expr": {"go"}, "fuzz_alg": {"substring"}, "fuzz_threshold": {"50"}})
 		require.Equal(t, []string{"instance"}, got)
 	})
 
@@ -2555,7 +2489,9 @@ func TestSearchCursorRejected(t *testing.T) {
 	}
 	unknownField := validFields()
 	unknownField["after"] = 0.5
-	_, scoreTrailer := searchPage(t, api, "/search/label_values", url.Values{"label": {"job"}, "search[]": {"o"}, "sort_by": {"score"}, "limit": {"1"}})
+	oldField := validFields()
+	oldField["search_expr"] = "go"
+	_, scoreTrailer := searchPage(t, api, "/search/label_values", url.Values{"label": {"job"}, "search": {"o"}, "sort_by": {"score"}, "limit": {"1"}})
 	validScore := decodeTestCursor(t, scoreTrailer.NextCursor)
 	require.Equal(t, "score", validScore.SortBy)
 	withScore := func(f func(c *searchCursor)) string {
@@ -2587,6 +2523,7 @@ func TestSearchCursorRejected(t *testing.T) {
 		{"not base64", "/search/label_values", url.Values{"cursor": {"!!!"}}, "invalid cursor"},
 		{"not JSON", "/search/label_values", url.Values{"cursor": {base64.RawURLEncoding.EncodeToString([]byte("nope"))}}, "invalid cursor"},
 		{"unknown field", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, unknownField)}}, `unknown field \"after\"`},
+		{"old field name", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, oldField)}}, `unknown field \"search_expr\"`},
 		{"explicit sort_by alpha", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.SortBy = "alpha" })}}, `invalid cursor: unsupported sort_by \"alpha\"`},
 		{"score_after without sort_by score", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.ScoreAfter = scorePtr(0.5) })}}, "invalid cursor: score_after is only valid with sort_by score"},
 		{"sort_by score without score_after", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.ScoreAfter = nil })}}, "invalid cursor: score_after must be set with sort_by score"},
@@ -2594,7 +2531,7 @@ func TestSearchCursorRejected(t *testing.T) {
 		{"negative score_after", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.ScoreAfter = scorePtr(-0.5) })}}, "invalid cursor: score_after -0.5 is not in [0, 1]"},
 		{"score_after out of float64 range", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, scoreOutOfRange)}}, "searchCursor.score_after"},
 		{"sort_dir with sort_by score", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.SortDir = "asc" })}}, "invalid cursor: sort_dir is not supported for sort_by score"},
-		{"score cursor without search", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.Search = nil })}}, "invalid cursor: sort_by=score requires search[] or search_expr to be set"},
+		{"score cursor without search", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.Search = "" })}}, "invalid cursor: sort_by=score requires search to be set"},
 		{"missing field", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, missingStart)}}, "invalid cursor: start and end must be set"},
 		{"null field", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, nullStart)}}, "invalid cursor: start and end must be set"},
 		{"wrong type", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, stringLimit)}}, "searchCursor.limit"},
@@ -2604,10 +2541,8 @@ func TestSearchCursorRejected(t *testing.T) {
 		{"empty resume_after", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.ResumeAfter = "" })}}, "resume_after must not be empty"},
 		{"limit zero", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Limit = 0 })}}, `invalid cursor: invalid limit \"0\"`},
 		{"limit above maximum", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Limit = 51 })}}, "invalid cursor: limit 51 exceeds the configured maximum"},
-		{"fuzz_alg", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.FuzzAlg = "soundex" })}}, `invalid cursor: unsupported fuzz_alg \"soundex\"`},
-		{"too many terms", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search = make([]string, maxSearchTermsPerRequest+1) })}}, "invalid cursor: too many search[] terms"},
-		{"search_expr with search[]", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search, c.SearchExpr = []string{"up"}, "go" })}}, "invalid cursor: search[] and search_expr are mutually exclusive"},
-		{"invalid search_expr", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.SearchExpr = "go AND" })}}, "invalid cursor: invalid search_expr"},
+		{"algorithm", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Algorithm = "soundex" })}}, `invalid cursor: unsupported algorithm \"soundex\"`},
+		{"invalid search", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search = "go AND" })}}, "invalid cursor: invalid search"},
 		{"matcher", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Match = []string{`{job=~".*"}`} })}}, "invalid cursor: match[] must contain at least one non-empty matcher"},
 		{"inverted time range", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Start, c.End = int64Ptr(2), int64Ptr(1) })}}, "invalid cursor: end timestamp must not be before start timestamp"},
 		{"missing label", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Label = "" })}}, `missing required parameter \"label\"`},
@@ -2627,18 +2562,16 @@ func TestSearchCursorOmitted(t *testing.T) {
 		params url.Values
 		want   error
 	}{
-		{"too large", url.Values{"search[]": {"go", strings.Repeat("x", maxSearchCursorBytes)}}, errSearchCursorTooLarge},
-		{"search term not UTF-8", url.Values{"search[]": {"go", "\xff"}}, errSearchCursorNotUTF8},
 		{
-			// A search_expr is at most 4096 bytes, so a long matcher makes the cursor too large.
-			"too large with search_expr",
+			// A search is at most 4096 bytes, so a long matcher makes the cursor too large.
+			"too large",
 			url.Values{
-				"search_expr": {`go OR "` + strings.Repeat("x", 4000) + `"`},
-				"match[]":     {`{__name__=~"go.+|` + strings.Repeat("y", 9000) + `"}`},
+				"search":  {`go OR "` + strings.Repeat("x", 4000) + `"`},
+				"match[]": {`{__name__=~"go.+|` + strings.Repeat("y", 9000) + `"}`},
 			},
 			errSearchCursorTooLarge,
 		},
-		{"search_expr not UTF-8", url.Values{"search_expr": {"go OR \xff"}}, errSearchCursorNotUTF8},
+		{"search not UTF-8", url.Values{"search": {"go OR \xff"}}, errSearchCursorNotUTF8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.params.Set("limit", "1")
@@ -2650,14 +2583,14 @@ func TestSearchCursorOmitted(t *testing.T) {
 	}
 }
 
-func TestSearchCursorLongestSearchExpr(t *testing.T) {
+func TestSearchCursorLongestSearch(t *testing.T) {
 	api := newSearchTestAPI(t)
 	expr := `go OR "` + strings.Repeat("x", 4096-len(`go OR ""`)) + `"`
 	require.Len(t, expr, 4096)
-	_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search_expr": {expr}, "limit": {"1"}})
+	_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search": {expr}, "limit": {"1"}})
 	require.True(t, trailer.HasMore)
 	require.Empty(t, trailer.Warnings)
-	require.Equal(t, expr, decodeTestCursor(t, trailer.NextCursor).SearchExpr)
+	require.Equal(t, expr, decodeTestCursor(t, trailer.NextCursor).Search)
 }
 
 // TestSearchCursorDefaultTimeRange checks that a cursor page uses the range
@@ -2703,7 +2636,7 @@ func TestSearchCursorLength(t *testing.T) {
 	base := searchCursor{
 		Version:       searchCursorVersion,
 		Endpoint:      "label_names",
-		FuzzAlg:       defaultFuzzAlg,
+		Algorithm:     defaultSearchAlgorithm,
 		CaseSensitive: true,
 		SortDir:       "asc",
 		Start:         int64Ptr(3600000),
@@ -2714,7 +2647,7 @@ func TestSearchCursorLength(t *testing.T) {
 	// The cursor has the maximum length when its JSON has 3/4 of the bytes.
 	withTerm := func(n int) searchCursor {
 		c := base
-		c.Search = []string{strings.Repeat("x", n)}
+		c.Match = []string{strings.Repeat("x", n)}
 		return c
 	}
 	empty, err := encodeSearchCursor(withTerm(0), "a", 0)
@@ -2732,15 +2665,15 @@ func TestSearchCursorLength(t *testing.T) {
 
 	// HTML escaping would make each of these characters six bytes.
 	c := base
-	c.Search = []string{"<>&"}
+	c.Search = "<>&"
 	encoded, err := encodeSearchCursor(c, "a", 0)
 	require.NoError(t, err)
 	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
 	require.NoError(t, err)
-	require.Contains(t, string(decoded), `"search":["<>&"]`)
+	require.Contains(t, string(decoded), `"search":"<>&"`)
 	got, err := decodeSearchCursor(url.Values{"cursor": {encoded}}, "label_names")
 	require.NoError(t, err)
-	require.Equal(t, []string{"<>&"}, got.Search)
+	require.Equal(t, "<>&", got.Search)
 }
 
 func TestSearchRequestParamsMatchOpenAPI(t *testing.T) {
