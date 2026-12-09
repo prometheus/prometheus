@@ -2715,8 +2715,8 @@ func (db *DB) Querier(mint, maxt int64) (_ storage.Querier, err error) {
 }
 
 // blockChunkQuerierForRange returns individual block chunk queriers from the persistent blocks, in-order head block, and the
-// out-of-order head block, overlapping with the given time range.
-func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuerier, err error) {
+// out-of-order head block, overlapping with the given time range. newQuerier opens each block and head querier.
+func (db *DB) blockChunkQuerierForRange(mint, maxt int64, newQuerier BlockChunkQuerierFunc) (_ []storage.ChunkQuerier, err error) {
 	var blocks []BlockReader
 
 	db.mtx.RLock()
@@ -2748,7 +2748,7 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 		rh := NewRangeHead(db.head, mint, maxt)
 		// Skip the chunks of series evicted while the query runs, because the blocks have their samples.
 		rh.skipEvictedSeries = true
-		headQuerier, err = db.blockChunkQuerierFunc(rh, mint, maxt)
+		headQuerier, err = newQuerier(rh, mint, maxt)
 		if err != nil {
 			return nil, fmt.Errorf("open querier for head %s: %w", rh, err)
 		}
@@ -2768,7 +2768,7 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 			rh := NewRangeHead(db.head, newMint, maxt)
 			// Skip the chunks of series evicted while the query runs, because the blocks have their samples.
 			rh.skipEvictedSeries = true
-			headQuerier, err = db.blockChunkQuerierFunc(rh, newMint, maxt)
+			headQuerier, err = newQuerier(rh, newMint, maxt)
 			if err != nil {
 				return nil, fmt.Errorf("open querier for head while getting new querier %s: %w", rh, err)
 			}
@@ -2786,7 +2786,7 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 	}
 
 	for _, b := range blocks {
-		q, err := db.blockChunkQuerierFunc(b, mint, maxt)
+		q, err := newQuerier(b, mint, maxt)
 		if err != nil {
 			return nil, fmt.Errorf("open querier for block %s: %w", b, err)
 		}
@@ -2812,7 +2812,7 @@ func (db *DB) floatChunkEncoding() chunkenc.Encoding {
 // neither are the series sets and series obtained from it: different series
 // must not be iterated concurrently either.
 func (db *DB) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt)
+	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt, db.blockChunkQuerierFunc)
 	if err != nil {
 		return nil, err
 	}

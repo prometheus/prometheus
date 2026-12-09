@@ -1,7 +1,7 @@
 {
   "name": "@prometheus-io/mantine-ui",
   "private": true,
-  "version": "0.316.0",
+  "version": "0.317.0-rc.0",
   "type": "module",
   "scripts": {
     "start": "vite",
@@ -45,7 +45,7 @@
     "lodash": "^4.18.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-infinite-scroll-component": "^6.1.1",
+    "react-infinite-scroll-component": "^7.0.0",
     "react-redux": "^9.3.0",
     "react-router-dom": "^7.18.4",
     "sanitize-html": "^2.18.1",

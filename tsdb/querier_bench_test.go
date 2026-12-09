@@ -124,6 +124,18 @@ func benchmarkPostingsForMatchers(b *testing.B, ir IndexReader) {
 	iNot2 := labels.MustNewMatcher(labels.MatchNotEqual, "i", "2"+postingsBenchSuffix)
 	iNot2Star := labels.MustNewMatcher(labels.MatchNotRegexp, "i", "2.*")
 	iNotStar2Star := labels.MustNewMatcher(labels.MatchNotRegexp, "i", ".*2.*")
+	iNot1Star := labels.MustNewMatcher(labels.MatchNotRegexp, "i", "1.*")
+	iNot3Star := labels.MustNewMatcher(labels.MatchNotRegexp, "i", "3.*")
+	iNot4Star := labels.MustNewMatcher(labels.MatchNotRegexp, "i", "4.*")
+	iNot1Plus := labels.MustNewMatcher(labels.MatchNotRegexp, "i", "1.+")
+	// Many "not equal" regexp matchers that all reduce to a set match (literal
+	// value), so none of them scan label values. This is the case that
+	// regressed in the first attempt at #14619 (PR #15680); combining must not
+	// touch it.
+	manyNotLiteralRegexp := make([]*labels.Matcher, 0, 55)
+	for k := 1; k <= 55; k++ {
+		manyNotLiteralRegexp = append(manyNotLiteralRegexp, labels.MustNewMatcher(labels.MatchNotRegexp, "i", strconv.Itoa(k)))
+	}
 	jFooBar := labels.MustNewMatcher(labels.MatchRegexp, "j", "foo|bar")
 	jXXXYYY := labels.MustNewMatcher(labels.MatchRegexp, "j", "XXX|YYY")
 	jXplus := labels.MustNewMatcher(labels.MatchRegexp, "j", "X.+")
@@ -176,6 +188,21 @@ func benchmarkPostingsForMatchers(b *testing.B, ir IndexReader) {
 		{`n="1",i=~".+",i!~"2.*",j="foo"`, []*labels.Matcher{n1, iPlus, iNot2Star, jFoo}},
 		{`n="1",i=~".+",i!~".*2.*",j="foo"`, []*labels.Matcher{n1, iPlus, iNotStar2Star, jFoo}},
 		{`n="X",i=~".+",i!~".*2.*",j="foo"`, []*labels.Matcher{nX, iPlus, iNotStar2Star, jFoo}},
+		// A matcher that reads all values of a label listed before an empty
+		// lookup. The lookup must run first, so the read is never paid for.
+		{`i!="",n="X"`, []*labels.Matcher{iNotEmpty, nX}},
+		{`i=~".+",n="X"`, []*labels.Matcher{iPlus, nX}},
+		// Multiple regexp matchers on the same label name. These exercise the
+		// same-label scan-combining path: without combining, each matcher scans
+		// all values of "i" independently. See issue #14619.
+		{`i!~"1.*",i!~"2.*",i!~"3.*",i!~"4.*"`, []*labels.Matcher{iNot1Star, iNot2Star, iNot3Star, iNot4Star}},
+		{`n="1",i!~"1.*",i!~"2.*",i!~"3.*",i!~"4.*"`, []*labels.Matcher{n1, iNot1Star, iNot2Star, iNot3Star, iNot4Star}},
+		{`n="1",i=~".+",i!~"1.*",i!~"3.*",j="foo"`, []*labels.Matcher{n1, iPlus, iNot1Star, iNot3Star, jFoo}},
+		{`i=~"1.+",i=~".*1.*"`, []*labels.Matcher{i1Plus, iStar1Star}},
+		// Cases reproduced from the closed PR #15680 to guard against the
+		// allocation/CPU regression it introduced.
+		{`i!~"1",...,i!~"55"`, manyNotLiteralRegexp},
+		{`i!~"1.+",i!~".*2.*",i!="2"`, []*labels.Matcher{iNot1Plus, iNotStar2Star, iNot2}},
 	}
 
 	for _, c := range cases {
@@ -412,6 +439,8 @@ func BenchmarkSearchLabelValues(b *testing.B) {
 					require.NoError(b, err)
 					b.Cleanup(func() { require.NoError(b, q.Close()) })
 					searcher := q.(storage.Searcher)
+					// A cursor page from the middle of the value range.
+					resumeAfter := fmt.Sprintf("metric_%06d%s", cardinality/2, postingsBenchSuffix)
 
 					for _, tc := range []struct {
 						name     string
@@ -422,6 +451,14 @@ func BenchmarkSearchLabelValues(b *testing.B) {
 						{"limit=100_filter", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_00"}}, nil},
 						{"limit=100_matcher", &storage.SearchHints{Limit: 100}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
 						{"limit=100_filter_matcher", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_00"}}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
+						{"limit=100_resume", &storage.SearchHints{Limit: 100, ResumeAfter: resumeAfter}, nil},
+						{"limit=100_resume_matcher", &storage.SearchHints{Limit: 100, ResumeAfter: resumeAfter}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
+						// The prefix accepts every value, so the page after the resume point is full.
+						{"limit=100_filter_resume", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, ResumeAfter: resumeAfter}, nil},
+						{"limit=100_filter_matcher_resume", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, ResumeAfter: resumeAfter}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
+						// Every value scores 1.0, so score order ties on every value.
+						{"limit=100_score", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, OrderBy: storage.OrderByScoreDesc}, nil},
+						{"limit=100_score_resume", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, OrderBy: storage.OrderByScoreDesc, ResumeAfter: resumeAfter, ScoreAfter: 1.0}, nil},
 						{"unlimited", &storage.SearchHints{}, nil},
 					} {
 						b.Run(tc.name, func(b *testing.B) {

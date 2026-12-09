@@ -53,6 +53,8 @@ type CostEstimate struct {
 // CostSamplingQueryable sources measure density and point size incrementally,
 // examining at most 50 series and, for density, 50 chunks per selector. Unsupported
 // sources or windows use scrapeInterval and float-sized points with a warning.
+// When q implements CostStatsQueryable, its measurements are used instead and
+// range selectors are not capped by the samples in the window.
 //
 // Estimates follow the engine's nested evaluation grids and incremental window reads.
 // Neither figure is a guaranteed bound. Sampling may not represent all matching data;
@@ -154,10 +156,8 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 				incomplete = true
 			}
 		case *parser.VectorSelector:
-			for _, parent := range path {
-				if call, ok := parent.(*parser.Call); ok && call.Func.Name == "info" && len(call.Args) > 1 && call.Args[1] == n {
-					return nil
-				}
+			if isInfoDataLabelSelector(n, path) {
+				return nil
 			}
 			mint, maxt := getTimeRangesForSelector(stmt, n, path, evalRange)
 			isRange := evalRange > 0
@@ -220,7 +220,8 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 	}
 
 	var sampler storage.SampleAndChunkQueryable
-	if provider, ok := q.(storage.CostSamplingQueryable); ok {
+	statsSampler, hasStatsSampler := q.(storage.CostStatsQueryable)
+	if provider, ok := q.(storage.CostSamplingQueryable); ok && !hasStatsSampler {
 		if source, supported := provider.CostSamplingQueryable(); supported {
 			sampler = source
 		}
@@ -251,7 +252,27 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 		effInterval := scrapeInterval
 		avgPointCost := fallbackAvgPointCost
 		var density selectorDensity
-		if sampler != nil && series > 0 {
+		switch {
+		case hasStatsSampler && series > 0:
+			stats, ssa, err := statsSampler.SampleQueryCost(ctx, sel.mint, sel.maxt, sel.skipHistogramBuckets, sel.matchers...)
+			annos = annos.Merge(ssa)
+			if err != nil && !samplingUnsupported(err) {
+				return CostEstimate{}, annos, err
+			}
+			if err == nil {
+				if err := validateCostSamplingStats(stats); err != nil {
+					return CostEstimate{}, annos, err
+				}
+			}
+			if err != nil || stats.AveragePointCost == 0 {
+				annos.Add(errCostSamplingFallback)
+				break
+			}
+			avgPointCost = stats.AveragePointCost
+			if stats.IntervalMilliseconds > 0 {
+				effInterval = max(time.Millisecond, time.Duration(stats.IntervalMilliseconds*float64(time.Millisecond)))
+			}
+		case sampler != nil && series > 0:
 			var sia annotations.Annotations
 			density, sia, err = sampleSelectorDensity(ctx, sampler, sel.mint, sel.maxt, sel.matchers)
 			annos = annos.Merge(sia)
@@ -275,7 +296,7 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 			} else if density.intervalMs > 0 {
 				effInterval = time.Duration(density.intervalMs * float64(time.Millisecond))
 			}
-		} else if series > 0 {
+		case series > 0:
 			annos.Add(errCostSamplingFallback)
 		}
 
@@ -299,6 +320,22 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 }
 
 var errCostSamplingFallback = errors.New("query cost estimate uses the configured scrape interval and float-sized points because bounded storage sampling is unavailable")
+
+// maxCostSamplingIntervalMs keeps measured intervals representable as a time.Duration.
+const maxCostSamplingIntervalMs = float64(math.MaxInt64 / int64(time.Millisecond))
+
+// validateCostSamplingStats rejects measurements no storage can produce, so a
+// broken implementation fails the estimate instead of corrupting it.
+func validateCostSamplingStats(s storage.CostSamplingStats) error {
+	// Zero means nothing was measured. A measured point costs at least one sample.
+	if math.IsNaN(s.AveragePointCost) || math.IsInf(s.AveragePointCost, 0) || s.AveragePointCost < 0 || (s.AveragePointCost > 0 && s.AveragePointCost < 1) {
+		return fmt.Errorf("invalid query cost sampling average point cost %v", s.AveragePointCost)
+	}
+	if math.IsNaN(s.IntervalMilliseconds) || s.IntervalMilliseconds < 0 || s.IntervalMilliseconds >= maxCostSamplingIntervalMs {
+		return fmt.Errorf("invalid query cost sampling interval %vms", s.IntervalMilliseconds)
+	}
+	return nil
+}
 
 func costEstimationError(ctx context.Context, err error) error {
 	if contextErr := ctx.Err(); contextErr != nil && !errors.Is(err, contextErr) {

@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -40,6 +41,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/encoding"
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
@@ -2612,6 +2614,68 @@ func TestDelayedCompactionDoesNotBlockUnrelatedOps(t *testing.T) {
 			// The blocks were compacted.
 			db.Compact(context.Background())
 			require.Len(t, db.Blocks(), 2)
+		})
+	}
+}
+
+func TestLeveledCompactor_CompactWithBlockPopulator_AbortsIndexWriter(t *testing.T) {
+	errBoom := errors.New("populate failed")
+	for _, tc := range []struct {
+		name        string
+		populateErr error
+		cancelCtx   bool
+		wantErr     error
+	}{
+		{name: "populate_error", populateErr: errBoom, wantErr: errBoom},
+		{name: "empty_block"},
+		{name: "canceled_context", cancelCtx: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpdir := t.TempDir()
+			blockDir := createBlock(t, tmpdir, genSeries(2, 2, 0, 100))
+
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+
+			encodedPostings := false
+			compactor, err := NewLeveledCompactorWithOptions(ctx, nil, promslog.NewNopLogger(), []int64{200}, nil, LeveledCompactorOptions{
+				PE: func(e *encoding.Encbuf, refs []uint32) error {
+					encodedPostings = true
+					return index.EncodePostingsRaw(e, refs)
+				},
+			})
+			require.NoError(t, err)
+
+			ids, err := compactor.CompactWithBlockPopulator(tmpdir, []string{blockDir}, nil, blockPopulatorFunc(
+				func(_ context.Context, _ *CompactorMetrics, _ *slog.Logger, _ chunkenc.Pool, _ storage.VerticalChunkSeriesMergeFunc, _ []BlockReader, _ *BlockMeta, indexw IndexWriter, _ ChunkWriter, _ IndexReaderPostingsFunc) error {
+					require.NoError(t, indexw.AddSymbol("a"))
+					require.NoError(t, indexw.AddSymbol("b"))
+					require.NoError(t, indexw.AddSeries(0, labels.FromStrings("a", "b")))
+					if tc.cancelCtx {
+						cancel()
+					}
+					return tc.populateErr
+				},
+			))
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Empty(t, ids)
+			}
+			require.False(t, encodedPostings)
+
+			if tc.cancelCtx {
+				meta, _, err := readMetaFile(blockDir)
+				require.NoError(t, err)
+				require.False(t, meta.Compaction.Failed)
+			}
+
+			entries, err := os.ReadDir(tmpdir)
+			require.NoError(t, err)
+			for _, e := range entries {
+				require.False(t, strings.HasSuffix(e.Name(), tmpForCreationBlockDirSuffix), "leftover tmp dir %q", e.Name())
+			}
 		})
 	}
 }

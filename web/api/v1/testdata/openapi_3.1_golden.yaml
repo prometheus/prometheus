@@ -1706,7 +1706,7 @@ paths:
                         value: 80
                 - name: fuzz_alg
                   in: query
-                  description: Fuzzy algorithm. Supported values are subsequence (default) and jarowinkler.
+                  description: Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.
                   required: false
                   explode: false
                   schema:
@@ -1714,6 +1714,8 @@ paths:
                     enum:
                         - subsequence
                         - jarowinkler
+                        - substring
+                        - substring_left
                     example: subsequence
                 - name: case_sensitive
                   in: query
@@ -1757,6 +1759,13 @@ paths:
                   examples:
                     example:
                         value: true
+                - name: cursor
+                  in: query
+                  description: The next_cursor from the trailer of the previous page. It must be the only parameter, and it is only valid for the search that returned it.
+                  required: false
+                  explode: false
+                  schema:
+                    type: string
                 - name: include_metadata
                   in: query
                   description: Include metric metadata in each result.
@@ -1962,7 +1971,7 @@ paths:
                         value: 80
                 - name: fuzz_alg
                   in: query
-                  description: Fuzzy algorithm. Supported values are subsequence (default) and jarowinkler.
+                  description: Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.
                   required: false
                   explode: false
                   schema:
@@ -1970,6 +1979,8 @@ paths:
                     enum:
                         - subsequence
                         - jarowinkler
+                        - substring
+                        - substring_left
                     example: subsequence
                 - name: case_sensitive
                   in: query
@@ -2013,6 +2024,13 @@ paths:
                   examples:
                     example:
                         value: true
+                - name: cursor
+                  in: query
+                  description: The next_cursor from the trailer of the previous page. It must be the only parameter, and it is only valid for the search that returned it.
+                  required: false
+                  explode: false
+                  schema:
+                    type: string
                 - name: start
                   in: query
                   description: Start timestamp for label name search.
@@ -2162,8 +2180,8 @@ paths:
             parameters:
                 - name: label
                   in: query
-                  description: Label name whose values should be searched.
-                  required: true
+                  description: Label name whose values should be searched. Required unless cursor is set.
+                  required: false
                   explode: false
                   schema:
                     type: string
@@ -2219,7 +2237,7 @@ paths:
                         value: 80
                 - name: fuzz_alg
                   in: query
-                  description: Fuzzy algorithm. Supported values are subsequence (default) and jarowinkler.
+                  description: Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.
                   required: false
                   explode: false
                   schema:
@@ -2227,6 +2245,8 @@ paths:
                     enum:
                         - subsequence
                         - jarowinkler
+                        - substring
+                        - substring_left
                     example: subsequence
                 - name: case_sensitive
                   in: query
@@ -2270,6 +2290,13 @@ paths:
                   examples:
                     example:
                         value: true
+                - name: cursor
+                  in: query
+                  description: The next_cursor from the trailer of the previous page. It must be the only parameter, and it is only valid for the search that returned it.
+                  required: false
+                  explode: false
+                  schema:
+                    type: string
                 - name: start
                   in: query
                   description: Start timestamp for label value search.
@@ -2347,7 +2374,7 @@ paths:
                                     summary: NDJSON stream of label values
                                     value: |
                                         {"results":[{"value":"localhost:9090"},{"value":"localhost:9091"}]}
-                                        {"status":"success","has_more":true,"returned":2}
+                                        {"status":"success","has_more":true,"returned":2,"next_cursor":"eyJ2IjoxLCJlbmRwb2ludCI6ImxhYmVsX3ZhbHVlcyIsImZ1enpfdGhyZXNob2xkIjowLCJmdXp6X2FsZyI6InN1YnNlcXVlbmNlIiwiY2FzZV9zZW5zaXRpdmUiOnRydWUsInNvcnRfZGlyIjoiYXNjIiwiaW5jbHVkZV9zY29yZSI6ZmFsc2UsImxhYmVsIjoiaW5zdGFuY2UiLCJzdGFydCI6MTcwMDAwMDAwMDAwMCwiZW5kIjoxNzAwMDAzNjAwMDAwLCJsaW1pdCI6MiwiYmF0Y2hfc2l6ZSI6MiwicmVzdW1lX2FmdGVyIjoibG9jYWxob3N0OjkwOTEifQ"}
                 default:
                     description: Error searching label values.
                     content:
@@ -2397,7 +2424,7 @@ paths:
                                     summary: NDJSON stream of label values
                                     value: |
                                         {"results":[{"value":"localhost:9090"},{"value":"localhost:9091"}]}
-                                        {"status":"success","has_more":true,"returned":2}
+                                        {"status":"success","has_more":true,"returned":2,"next_cursor":"eyJ2IjoxLCJlbmRwb2ludCI6ImxhYmVsX3ZhbHVlcyIsImZ1enpfdGhyZXNob2xkIjowLCJmdXp6X2FsZyI6InN1YnNlcXVlbmNlIiwiY2FzZV9zZW5zaXRpdmUiOnRydWUsInNvcnRfZGlyIjoiYXNjIiwiaW5jbHVkZV9zY29yZSI6ZmFsc2UsImxhYmVsIjoiaW5zdGFuY2UiLCJzdGFydCI6MTcwMDAwMDAwMDAwMCwiZW5kIjoxNzAwMDAzNjAwMDAwLCJsaW1pdCI6MiwiYmF0Y2hfc2l6ZSI6MiwicmVzdW1lX2FmdGVyIjoibG9jYWxob3N0OjkwOTEifQ"}
                 default:
                     description: Error searching label values via POST.
                     content:
@@ -4948,7 +4975,9 @@ components:
                     enum:
                         - subsequence
                         - jarowinkler
-                    description: 'Form field: Fuzzy algorithm. Supported values are subsequence (default) and jarowinkler.'
+                        - substring
+                        - substring_left
+                    description: 'Form field: Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.'
                     example: subsequence
                 case_sensitive:
                     type: boolean
@@ -4992,6 +5021,9 @@ components:
                     description: 'Form field: Preferred number of results per NDJSON batch. Clamped to 1000 and the effective result limit.'
                     default: 100
                     example: 20
+                cursor:
+                    type: string
+                    description: 'Form field: The next_cursor from the trailer of the previous page. It must be the only field, and it is only valid for the search that returned it.'
                 include_metadata:
                     type: boolean
                     description: 'Form field: Include metric metadata in each result.'
@@ -5028,7 +5060,9 @@ components:
                     enum:
                         - subsequence
                         - jarowinkler
-                    description: 'Form field: Fuzzy algorithm. Supported values are subsequence (default) and jarowinkler.'
+                        - substring
+                        - substring_left
+                    description: 'Form field: Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.'
                     example: subsequence
                 case_sensitive:
                     type: boolean
@@ -5072,6 +5106,9 @@ components:
                     description: 'Form field: Preferred number of results per NDJSON batch. Clamped to 1000 and the effective result limit.'
                     default: 100
                     example: 20
+                cursor:
+                    type: string
+                    description: 'Form field: The next_cursor from the trailer of the previous page. It must be the only field, and it is only valid for the search that returned it.'
             additionalProperties: false
             description: POST request body for label name search.
         SearchLabelValuesPostInputBody:
@@ -5079,7 +5116,7 @@ components:
             properties:
                 label:
                     type: string
-                    description: 'Form field: Label name whose values should be searched.'
+                    description: 'Form field: Label name whose values should be searched. Required unless cursor is set.'
                     example: instance
                 match[]:
                     type: array
@@ -5109,7 +5146,9 @@ components:
                     enum:
                         - subsequence
                         - jarowinkler
-                    description: 'Form field: Fuzzy algorithm. Supported values are subsequence (default) and jarowinkler.'
+                        - substring
+                        - substring_left
+                    description: 'Form field: Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.'
                     example: subsequence
                 case_sensitive:
                     type: boolean
@@ -5153,8 +5192,9 @@ components:
                     description: 'Form field: Preferred number of results per NDJSON batch. Clamped to 1000 and the effective result limit.'
                     default: 100
                     example: 20
-            required:
-                - label
+                cursor:
+                    type: string
+                    description: 'Form field: The next_cursor from the trailer of the previous page. It must be the only field, and it is only valid for the search that returned it.'
             additionalProperties: false
             description: POST request body for label value search.
         SeriesOutputBody:
