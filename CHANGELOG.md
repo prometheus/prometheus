@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.13.7 / 2026-12-09
+
+* [BUGFIX] Set --platform on the per-arch docker builds #
+
 ## 3.13.6 / 2026-12-02
 
 - [SECURITY] Build with Go 1.26.11 to fix a vulnerability in `net/http` (GO-2026-6859).
