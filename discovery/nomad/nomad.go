@@ -18,7 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -121,6 +123,78 @@ func parseServer(server string) (*url.URL, error) {
 	return u, nil
 }
 
+// configureUnixSocketAuth copies the supported HTTP client settings to the
+// Nomad client configuration used for Unix sockets.
+func configureUnixSocketAuth(cfg *nomad.Config, httpConfig *config.HTTPClientConfig) error {
+	if basic := httpConfig.BasicAuth; basic != nil {
+		username, err := readSecret(basic.Username, basic.UsernameFile, basic.UsernameRef)
+		if err != nil {
+			return fmt.Errorf("unable to read basic auth username: %w", err)
+		}
+		password, err := readSecret(string(basic.Password), basic.PasswordFile, basic.PasswordRef)
+		if err != nil {
+			return fmt.Errorf("unable to read basic auth password: %w", err)
+		}
+		cfg.HttpAuth = &nomad.HttpBasicAuth{
+			Username: username,
+			Password: password,
+		}
+	}
+
+	headers := make(http.Header)
+	if auth := httpConfig.Authorization; auth != nil {
+		credentials, err := readSecret(string(auth.Credentials), auth.CredentialsFile, auth.CredentialsRef)
+		if err != nil {
+			return fmt.Errorf("unable to read authorization credentials: %w", err)
+		}
+		authType := auth.Type
+		if authType == "" {
+			authType = "Bearer"
+		}
+		headers.Set("Authorization", authType+" "+credentials)
+	}
+
+	if httpConfig.HTTPHeaders != nil {
+		for name, header := range httpConfig.HTTPHeaders.Headers {
+			for _, value := range header.Values {
+				headers.Add(name, value)
+			}
+			for _, secret := range header.Secrets {
+				headers.Add(name, string(secret))
+			}
+			for _, file := range header.Files {
+				value, err := os.ReadFile(file)
+				if err != nil {
+					return fmt.Errorf("unable to read header file %s: %w", file, err)
+				}
+				headers.Add(name, strings.TrimSpace(string(value)))
+			}
+		}
+	}
+
+	if len(headers) > 0 {
+		cfg.Headers = headers
+	}
+	return nil
+}
+
+func readSecret(value, file, ref string) (string, error) {
+	switch {
+	case value != "":
+		return value, nil
+	case file != "":
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(b)), nil
+	case ref != "":
+		return "", errors.New("secret references are not supported for Nomad SD over Unix sockets")
+	default:
+		return "", nil
+	}
+}
+
 // Discovery periodically performs nomad requests. It implements
 // the Discoverer interface.
 type Discovery struct {
@@ -166,7 +240,11 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*Discovery,
 	// The nomad/api package handles unix:// addresses natively. Using the
 	// Prometheus HTTP client would also send OAuth2 and proxy requests to the
 	// socket.
-	if serverURL.Scheme != "unix" {
+	if serverURL.Scheme == "unix" {
+		if err := configureUnixSocketAuth(&nomadConfig, &conf.HTTPClientConfig); err != nil {
+			return nil, err
+		}
+	} else {
 		HTTPClient, err := config.NewClientFromConfig(conf.HTTPClientConfig, "nomad_sd")
 		if err != nil {
 			return nil, err

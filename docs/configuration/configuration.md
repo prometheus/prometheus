@@ -3105,6 +3105,10 @@ The following meta labels are available on targets during [relabeling](#relabel_
 * `__meta_nomad_service_port`: the service port of the target
 * `__meta_nomad_tags`: the list of tags of the target joined by the tag separator
 
+When connecting over a Unix socket, the Nomad ACL token can be provided with the
+`authorization` setting (sent as a Bearer token) or with an `X-Nomad-Token`
+entry in `http_headers`.
+
 ```yaml
 # The information to access the Nomad API. It is to be defined
 # as the Nomad documentation requires.
@@ -3114,8 +3118,8 @@ The following meta labels are available on targets during [relabeling](#relabel_
 [ region: <string> | default = global ]
 # The URL to connect to the API. It can be an HTTP(S) URL or a Unix socket
 # address of the form unix:///path/to/nomad.sock. When a Unix socket is
-# used, <http_config> is ignored, including TLS, proxy, and authentication
-# settings.
+# used, only the basic_auth, authorization, and http_headers settings of
+# <http_config> apply; other settings are ignored.
 [ server: <string> | default = http://localhost:4646 ]
 [ tag_separator: <string> | default = , ]
 

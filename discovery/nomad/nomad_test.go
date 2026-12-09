@@ -26,6 +26,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
@@ -208,8 +209,9 @@ func TestNomadSDRefresh(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name   string
-		server func(t *testing.T) string
+		name      string
+		server    func(t *testing.T) string
+		configure func(*SDConfig)
 	}{
 		{
 			name: "http",
@@ -247,13 +249,35 @@ func TestNomadSDRefresh(t *testing.T) {
 				mock.HandleServicesList()
 				mock.HandleServiceHashiCupsGet()
 
-				srv := httptest.NewUnstartedServer(mock.Mux)
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("Authorization") != "Bearer bearer-token" {
+						http.Error(w, "missing authorization", http.StatusUnauthorized)
+						return
+					}
+					if r.Header.Get("X-Nomad-Token") != "nomad-token" {
+						http.Error(w, "missing nomad token", http.StatusUnauthorized)
+						return
+					}
+					mock.Mux.ServeHTTP(w, r)
+				})
+
+				srv := httptest.NewUnstartedServer(handler)
 				require.NoError(t, srv.Listener.Close())
 				srv.Listener = l
 				srv.Start()
 				t.Cleanup(srv.Close)
 
 				return "unix://" + socketPath
+			},
+			configure: func(cfg *SDConfig) {
+				cfg.HTTPClientConfig.Authorization = &config.Authorization{
+					Credentials: "bearer-token",
+				}
+				cfg.HTTPClientConfig.HTTPHeaders = &config.Headers{
+					Headers: map[string]config.Header{
+						"X-Nomad-Token": {Values: []string{"nomad-token"}},
+					},
+				}
 			},
 		},
 	}
@@ -264,6 +288,9 @@ func TestNomadSDRefresh(t *testing.T) {
 
 			cfg := DefaultSDConfig
 			cfg.Server = tc.server(t)
+			if tc.configure != nil {
+				tc.configure(&cfg)
+			}
 
 			reg := prometheus.NewRegistry()
 			refreshMetrics := discovery.NewRefreshMetrics(reg)
