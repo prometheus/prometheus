@@ -137,16 +137,18 @@ func TestConfiguredService(t *testing.T) {
 	testCases := []struct {
 		name        string
 		server      string
+		token       string
 		acceptedURL bool
 	}{
-		{"invalid hostname URL", "http://foo.bar:4646", true},
-		{"invalid even though accepted by parsing", "foo.bar:4646", true},
-		{"valid address URL", "http://172.30.29.23:4646", true},
-		{"invalid URL", "172.30.29.23:4646", false},
-		{"valid unix socket URL", "unix:///path/to/nomad.sock", true},
-		{"unix socket URL with host", "unix://var/run/nomad.sock", false},
-		{"unix socket URL without path", "unix://", false},
-		{"unix socket URL without slashes", "unix:nomad.sock", false},
+		{"invalid hostname URL", "http://foo.bar:4646", "", true},
+		{"invalid even though accepted by parsing", "foo.bar:4646", "", true},
+		{"valid address URL", "http://172.30.29.23:4646", "", true},
+		{"invalid URL", "172.30.29.23:4646", "", false},
+		{"valid unix socket URL", "unix:///path/to/nomad.sock", "token", true},
+		{"unix socket URL without token", "unix:///path/to/nomad.sock", "", false},
+		{"unix socket URL with host", "unix://var/run/nomad.sock", "token", false},
+		{"unix socket URL without path", "unix://", "token", false},
+		{"unix socket URL without slashes", "unix:nomad.sock", "token", false},
 	}
 
 	for _, tc := range testCases {
@@ -154,6 +156,7 @@ func TestConfiguredService(t *testing.T) {
 			t.Parallel()
 			conf := &SDConfig{
 				Server: tc.server,
+				Token:  config.Secret(tc.token),
 			}
 
 			reg := prometheus.NewRegistry()
@@ -181,21 +184,28 @@ func TestUnmarshalYAMLServerValidation(t *testing.T) {
 	testCases := []struct {
 		name        string
 		server      string
+		token       string
 		acceptedURL bool
 	}{
-		{"valid HTTP URL", "http://localhost:4646", true},
-		{"valid unix socket URL", "unix:///path/to/nomad.sock", true},
-		{"unix socket URL with host", "unix://var/run/nomad.sock", false},
-		{"unix socket URL without path", "unix://", false},
-		{"unix socket URL without slashes", "unix:nomad.sock", false},
+		{"valid HTTP URL", "http://localhost:4646", "", true},
+		{"valid unix socket URL", "unix:///path/to/nomad.sock", "token", true},
+		{"unix socket URL without token", "unix:///path/to/nomad.sock", "", false},
+		{"unix socket URL with host", "unix://var/run/nomad.sock", "token", false},
+		{"unix socket URL without path", "unix://", "token", false},
+		{"unix socket URL without slashes", "unix:nomad.sock", "token", false},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			input := "server: " + tc.server + "\n"
+			if tc.token != "" {
+				input += "token: " + tc.token + "\n"
+			}
+
 			var cfg SDConfig
-			err := yaml.Unmarshal([]byte("server: "+tc.server+"\n"), &cfg)
+			err := yaml.Unmarshal([]byte(input), &cfg)
 			if tc.acceptedURL {
 				require.NoError(t, err)
 			} else {
@@ -250,10 +260,6 @@ func TestNomadSDRefresh(t *testing.T) {
 				mock.HandleServiceHashiCupsGet()
 
 				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Header.Get("Authorization") != "Bearer bearer-token" {
-						http.Error(w, "missing authorization", http.StatusUnauthorized)
-						return
-					}
 					if r.Header.Get("X-Nomad-Token") != "nomad-token" {
 						http.Error(w, "missing nomad token", http.StatusUnauthorized)
 						return
@@ -270,14 +276,7 @@ func TestNomadSDRefresh(t *testing.T) {
 				return "unix://" + socketPath
 			},
 			configure: func(cfg *SDConfig) {
-				cfg.HTTPClientConfig.Authorization = &config.Authorization{
-					Credentials: "bearer-token",
-				}
-				cfg.HTTPClientConfig.HTTPHeaders = &config.Headers{
-					Headers: map[string]config.Header{
-						"X-Nomad-Token": {Values: []string{"nomad-token"}},
-					},
-				}
+				cfg.Token = "nomad-token"
 			},
 		},
 	}
