@@ -919,7 +919,7 @@ func (b *OpenAPIBuilder) commonSearchPostProps() []schemaProp {
 func (b *OpenAPIBuilder) searchMetricNamesPostInputBodySchema() *base.SchemaProxy {
 	props := append([]schemaProp{
 		{"match[]", stringArraySchemaWithDescriptionAndExample("Form field: Series selector argument used to scope metric discovery.", []string{"{job=\"prometheus\"}"})},
-		{"search", stringSchemaWithDescriptionAndExample("Form field: Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms.", "http AND NOT bucket")},
+		{"search", stringSchemaWithDescriptionAndExample("Form field: Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms. Required unless cursor is set.", "http AND NOT bucket")},
 	}, b.commonSearchPostProps()...)
 	props = append(props, schemaProp{"include_metadata", booleanSchemaWithDescription("Form field: Include metric metadata in each result.")})
 
@@ -934,7 +934,7 @@ func (b *OpenAPIBuilder) searchMetricNamesPostInputBodySchema() *base.SchemaProx
 func (b *OpenAPIBuilder) searchLabelNamesPostInputBodySchema() *base.SchemaProxy {
 	props := append([]schemaProp{
 		{"match[]", stringArraySchemaWithDescriptionAndExample("Form field: Series selector argument used to scope label discovery.", []string{"{__name__=\"up\"}"})},
-		{"search", stringSchemaWithDescriptionAndExample("Form field: Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms.", "inst OR job")},
+		{"search", stringSchemaWithDescriptionAndExample("Form field: Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms. Required unless cursor is set.", "inst OR job")},
 	}, b.commonSearchPostProps()...)
 
 	return base.CreateSchemaProxy(&base.Schema{

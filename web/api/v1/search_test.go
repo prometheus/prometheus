@@ -48,6 +48,10 @@ import (
 )
 
 // newSearchTestAPI creates a minimal API suitable for search endpoint testing.
+// searchAll matches every metric name and every label name of the test data.
+// The metric_names and label_names endpoints require a search.
+const searchAll = "_ OR up OR instance OR job"
+
 func newSearchTestAPI(t *testing.T) *API {
 	t.Helper()
 
@@ -208,8 +212,8 @@ func TestAPI_SearchEndpoints_UnavailableStorage(t *testing.T) {
 		path   string
 		params url.Values
 	}{
-		{name: "metric names", path: "/search/metric_names"},
-		{name: "label names", path: "/search/label_names"},
+		{name: "metric names", path: "/search/metric_names", params: url.Values{"search": {searchAll}}},
+		{name: "label names", path: "/search/label_names", params: url.Values{"search": {searchAll}}},
 		{name: "label values", path: "/search/label_values", params: url.Values{"label": []string{"job"}}},
 	}
 
@@ -369,6 +373,8 @@ func TestAPI_SearchEndpoints_SecondaryWarnings(t *testing.T) {
 							params := url.Values{"start": {"0"}, "end": {"120"}, "limit": {strconv.Itoa(limit)}, "batch_size": {"1"}}
 							if endpoint.field == "value" {
 								params.Set("label", "job")
+							} else {
+								params.Set("search", searchAll)
 							}
 							if tc.emptyRange {
 								params.Set("start", "-120")
@@ -471,8 +477,8 @@ func TestSearchMetricNames(t *testing.T) {
 		}
 	})
 
-	t.Run("empty search returns all", func(t *testing.T) {
-		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{})
+	t.Run("search that matches every name", func(t *testing.T) {
+		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{"search": {searchAll}})
 		require.Equal(t, http.StatusOK, rec.Code)
 
 		lines := parseNDJSON(t, rec.Body.String())
@@ -484,7 +490,8 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("with limit", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"limit": []string{"2"},
+			"search": []string{searchAll},
+			"limit":  []string{"2"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 
@@ -645,6 +652,8 @@ func TestSearchMetricNames(t *testing.T) {
 					}
 					if tc.search != "" {
 						params.Set("search", tc.search)
+					} else {
+						params.Set("search", searchAll)
 					}
 					rec := doSearchRequest(t, api, "/search/metric_names", params)
 					require.Equal(t, http.StatusOK, rec.Code)
@@ -719,6 +728,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("sort by alpha ascending", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":  []string{searchAll},
 			"sort_by": []string{"alpha"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -733,6 +743,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("sort by alpha descending", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":   []string{searchAll},
 			"sort_by":  []string{"alpha"},
 			"sort_dir": []string{"dsc"},
 		})
@@ -791,6 +802,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("invalid sort_by", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":  []string{searchAll},
 			"sort_by": []string{"invalid"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -798,6 +810,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("invalid sort_dir", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":   []string{searchAll},
 			"sort_dir": []string{"invalid"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -805,6 +818,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("invalid threshold", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":    []string{searchAll},
 			"threshold": []string{"200"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -820,7 +834,8 @@ func TestSearchMetricNames(t *testing.T) {
 		for _, param := range tests {
 			t.Run(param, func(t *testing.T) {
 				rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-					param: []string{"maybe"},
+					"search": []string{searchAll},
+					param:    []string{"maybe"},
 				})
 				require.Equal(t, http.StatusBadRequest, rec.Code)
 				require.Contains(t, rec.Body.String(), "bad_data")
@@ -831,6 +846,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("sort_dir without sort_by", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":   []string{searchAll},
 			"sort_dir": []string{"asc"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -838,6 +854,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("unsupported algorithm", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":    []string{searchAll},
 			"algorithm": []string{"levenshtein"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -856,6 +873,7 @@ func TestSearchMetricNames(t *testing.T) {
 	for _, v := range []string{"0", "-1"} {
 		t.Run("batch_size "+v+" is rejected", func(t *testing.T) {
 			rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+				"search":     []string{searchAll},
 				"batch_size": []string{v},
 			})
 			require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -863,7 +881,8 @@ func TestSearchMetricNames(t *testing.T) {
 		})
 		t.Run("limit "+v+" is rejected", func(t *testing.T) {
 			rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-				"limit": []string{v},
+				"search": []string{searchAll},
+				"limit":  []string{v},
 			})
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			require.Contains(t, rec.Body.String(), "must be a positive integer")
@@ -889,6 +908,7 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("batch_size splitting", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":     []string{searchAll},
 			"batch_size": []string{"2"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -911,8 +931,9 @@ func TestSearchMetricNames(t *testing.T) {
 
 	t.Run("end before start is rejected", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"start": []string{"7200"},
-			"end":   []string{"3600"},
+			"search": []string{searchAll},
+			"start":  []string{"7200"},
+			"end":    []string{"3600"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 		require.Contains(t, rec.Body.String(), "end timestamp must not be before start timestamp")
@@ -923,7 +944,8 @@ func TestSearchMetricNames(t *testing.T) {
 		capped.maxSearchLimit = 50
 
 		rec := doSearchRequest(t, capped, "/search/metric_names", url.Values{
-			"limit": []string{"5000"},
+			"search": []string{searchAll},
+			"limit":  []string{"5000"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 		require.Contains(t, rec.Body.String(), "exceeds the configured maximum")
@@ -937,7 +959,7 @@ func TestSearchMetricNames(t *testing.T) {
 		capped := newSearchTestAPI(t)
 		capped.maxSearchLimit = 3
 
-		rec := doSearchRequest(t, capped, "/search/metric_names", url.Values{})
+		rec := doSearchRequest(t, capped, "/search/metric_names", url.Values{"search": {searchAll}})
 		require.Equal(t, http.StatusOK, rec.Code)
 
 		lines := parseNDJSON(t, rec.Body.String())
@@ -959,7 +981,8 @@ func TestSearchMetricNames(t *testing.T) {
 		capped.maxSearchLimit = 50
 
 		rec := doSearchRequest(t, capped, "/search/metric_names", url.Values{
-			"limit": []string{"2"},
+			"search": []string{searchAll},
+			"limit":  []string{"2"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 	})
@@ -968,13 +991,15 @@ func TestSearchMetricNames(t *testing.T) {
 		// maxSearchLimit defaults to 0 in the test fixture; oversize limits
 		// must therefore be accepted.
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"limit": []string{"100000"},
+			"search": []string{searchAll},
+			"limit":  []string{"100000"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
 	})
 
 	t.Run("multiple match sets are merged and deduplicated", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+			"search":  []string{searchAll},
 			"match[]": []string{"up", `{job="prometheus"}`},
 			"sort_by": []string{"alpha"},
 		})
@@ -1020,8 +1045,8 @@ func TestSearchLabelNames(t *testing.T) {
 		require.True(t, found)
 	})
 
-	t.Run("empty search returns all", func(t *testing.T) {
-		rec := doSearchRequest(t, api, "/search/label_names", url.Values{})
+	t.Run("search that matches every name", func(t *testing.T) {
+		rec := doSearchRequest(t, api, "/search/label_names", url.Values{"search": {searchAll}})
 		require.Equal(t, http.StatusOK, rec.Code)
 
 		lines := parseNDJSON(t, rec.Body.String())
@@ -1046,6 +1071,7 @@ func TestSearchLabelNames(t *testing.T) {
 
 	t.Run("sort by alpha", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/label_names", url.Values{
+			"search":  []string{searchAll},
 			"sort_by": []string{"alpha"},
 		})
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -1060,6 +1086,7 @@ func TestSearchLabelNames(t *testing.T) {
 
 	t.Run("invalid sort_by", func(t *testing.T) {
 		rec := doSearchRequest(t, api, "/search/label_names", url.Values{
+			"search":  []string{searchAll},
 			"sort_by": []string{"invalid"},
 		})
 		require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -1067,13 +1094,15 @@ func TestSearchLabelNames(t *testing.T) {
 	for _, v := range []string{"0", "-1"} {
 		t.Run("limit "+v+" is rejected", func(t *testing.T) {
 			rec := doSearchRequest(t, api, "/search/label_names", url.Values{
-				"limit": []string{v},
+				"search": []string{searchAll},
+				"limit":  []string{v},
 			})
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			require.Contains(t, rec.Body.String(), "must be a positive integer")
 		})
 		t.Run("batch_size "+v+" is rejected", func(t *testing.T) {
 			rec := doSearchRequest(t, api, "/search/label_names", url.Values{
+				"search":     []string{searchAll},
 				"batch_size": []string{v},
 			})
 			require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -1344,6 +1373,7 @@ func TestSearchMetricNamesMetadataMapBuiltOnce(t *testing.T) {
 	api.targetRetriever = func(context.Context) TargetRetriever { return counting }
 
 	rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+		"search":           []string{searchAll},
 		"include_metadata": []string{"true"},
 	})
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -1366,6 +1396,7 @@ func TestSearchMetricNamesMetadataMapCachedAcrossRequests(t *testing.T) {
 	api.targetRetriever = func(context.Context) TargetRetriever { return counting }
 
 	rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+		"search":           []string{searchAll},
 		"include_metadata": []string{"true"},
 	})
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -1373,6 +1404,7 @@ func TestSearchMetricNamesMetadataMapCachedAcrossRequests(t *testing.T) {
 		"first request must build the metadata map exactly once")
 
 	rec = doSearchRequest(t, api, "/search/metric_names", url.Values{
+		"search":           []string{searchAll},
 		"include_metadata": []string{"true"},
 	})
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -1457,6 +1489,7 @@ func TestSearchEndpointsPartialMatcherSetError(t *testing.T) {
 	api.Queryable = queryable
 
 	rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+		"search":     []string{searchAll},
 		"match[]":    []string{"up", `{job="prometheus"}`},
 		"batch_size": []string{"2"},
 	})
@@ -1506,6 +1539,7 @@ func TestSearchEndpointsCtxCancelled(t *testing.T) {
 	cancel()
 
 	rec := doSearchRequestCtx(ctx, t, api, "/search/metric_names", url.Values{
+		"search":     []string{searchAll},
 		"batch_size": []string{"1"},
 	})
 
@@ -1662,7 +1696,7 @@ func TestAPI_SearchMetricNames_StreamErrors(t *testing.T) {
 
 				// With a batch size of five, storage errors surface while the first
 				// batch is assembled, and a sixth result is pulled for the second.
-				rec := doSearchRequestCtx(ctx, t, api, "/search/metric_names", url.Values{"batch_size": {"5"}})
+				rec := doSearchRequestCtx(ctx, t, api, "/search/metric_names", url.Values{"search": {searchAll}, "batch_size": {"5"}})
 				require.Equal(t, tc.expectedCode, rec.Code)
 
 				if tc.expectedCode != http.StatusOK {
@@ -1703,12 +1737,15 @@ func TestAPI_SearchMetricNames_StreamErrors(t *testing.T) {
 // warning set is unchanged at iteration end.
 func TestStreamSearchResultsWarningsSorted(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		rangeWarning error
-		want         []string
+		name          string
+		rangeWarning  error
+		unknownParams error
+		want          []string
 	}{
 		{name: "storage warnings only", want: []string{"a-warn", "b-warn", "c-warn"}},
 		{name: "with range warning", rangeWarning: errors.New("b-range-warn"), want: []string{"a-warn", "b-range-warn", "b-warn", "c-warn"}},
+		{name: "with unknown parameters warning", unknownParams: errors.New("b-unknown-warn"), want: []string{"a-warn", "b-unknown-warn", "b-warn", "c-warn"}},
+		{name: "with range and unknown parameters warnings", rangeWarning: errors.New("d-range-warn"), unknownParams: errors.New("0-unknown-warn"), want: []string{"0-unknown-warn", "a-warn", "b-warn", "c-warn", "d-range-warn"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var warns annotations.Annotations
@@ -1727,7 +1764,7 @@ func TestStreamSearchResultsWarningsSorted(t *testing.T) {
 			rec := httptest.NewRecorder()
 			// httptest.NewRecorder implements http.Flusher; streamSearchResults
 			// requires that.
-			sp := searchParams{limit: 100, batchSize: 100, rangeWarning: tc.rangeWarning}
+			sp := searchParams{limit: 100, batchSize: 100, rangeWarning: tc.rangeWarning, unknownParams: tc.unknownParams}
 
 			streamSearchResults(t.Context(), api, rec, rs, sp, &searchCursor{}, func(sr storage.SearchResult) string {
 				return sr.Value
@@ -1867,6 +1904,7 @@ func TestSearch(t *testing.T) {
 		var trailer searchTrailer
 		require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
 		require.Equal(t, "success", trailer.Status)
+		require.Empty(t, trailer.Warnings)
 		got := []result{}
 		for _, line := range lines[:len(lines)-1] {
 			var batch searchBatch[result]
@@ -1888,6 +1926,8 @@ func TestSearch(t *testing.T) {
 		wantScores []float64
 		// wantErr is a substring of the 400 error. want is ignored when it is set.
 		wantErr string
+		// wantWarnings are the warnings of the first batch.
+		wantWarnings []string
 	}{
 		{
 			name:   "AND",
@@ -2004,16 +2044,48 @@ func TestSearch(t *testing.T) {
 			want:   []string{},
 		},
 		{
-			name:   "empty search is absent",
-			path:   "/search/metric_names",
-			params: url.Values{"search": {""}},
-			want:   []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total", "up", "Go_Threads"},
+			name:    "metric_names requires search",
+			path:    "/search/metric_names",
+			params:  url.Values{},
+			wantErr: `missing required parameter "search"`,
 		},
 		{
-			name:   "old parameter names are ignored",
-			path:   "/search/metric_names",
-			params: url.Values{"search[]": {"up"}, "search_expr": {"goroutines"}, "fuzz_alg": {"levenshtein"}, "fuzz_threshold": {"200"}},
-			want:   []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total", "up", "Go_Threads"},
+			name:    "label_names requires search",
+			path:    "/search/label_names",
+			params:  url.Values{},
+			wantErr: `missing required parameter "search"`,
+		},
+		{
+			name:    "empty search is missing",
+			path:    "/search/metric_names",
+			params:  url.Values{"search": {""}},
+			wantErr: `missing required parameter "search"`,
+		},
+		{
+			name:   "label_values does not require search",
+			path:   "/search/label_values",
+			params: url.Values{"label": {"job"}},
+			want:   []string{"node", "prometheus", "test"},
+		},
+		{
+			name:         "old parameter names are ignored",
+			path:         "/search/metric_names",
+			params:       url.Values{"search": {"goroutines"}, "algorithm": {"jarowinkler"}, "search[]": {"up"}, "search_expr": {"process"}, "fuzz_alg": {"levenshtein"}, "fuzz_threshold": {"200"}},
+			want:         []string{"go_goroutines"},
+			wantWarnings: []string{`ignored unknown parameters: "fuzz_alg", "fuzz_threshold", "search[]", "search_expr"`},
+		},
+		{
+			name:         "unknown parameters with no results",
+			path:         "/search/label_names",
+			params:       url.Values{"search": {"absent"}, "requestId": {"Q100"}},
+			want:         []string{},
+			wantWarnings: []string{`ignored unknown parameters: "requestId"`},
+		},
+		{
+			name:    "error names the unknown parameters",
+			path:    "/search/metric_names",
+			params:  url.Values{"search[]": {"up"}, `x"y`: {"1"}},
+			wantErr: `missing required parameter "search"; ignored unknown parameters: "search[]", "x\"y"`,
 		},
 		{
 			name:   "repeated search uses the first value",
@@ -2077,6 +2149,9 @@ func TestSearch(t *testing.T) {
 					return
 				}
 				got := results(t, rec)
+				var first searchBatch[result]
+				require.NoError(t, json.Unmarshal(parseNDJSON(t, rec.Body.String())[0], &first))
+				require.Equal(t, tc.wantWarnings, first.Warnings)
 				values := make([]string, 0, len(got))
 				for _, r := range got {
 					values = append(values, r.Name+r.Value)
@@ -2119,11 +2194,16 @@ func TestSearchBatchSize(t *testing.T) {
 	t.Run("oversized batch on all endpoints", func(t *testing.T) {
 		for _, path := range []string{"/search/metric_names", "/search/label_names", "/search/label_values"} {
 			t.Run(path, func(t *testing.T) {
-				rec := doSearchRequest(t, api, path, url.Values{
+				params := url.Values{
 					"batch_size": {strconv.Itoa(math.MaxInt)},
 					"limit":      {"1"},
-					"label":      {"job"},
-				})
+				}
+				if path == "/search/label_values" {
+					params.Set("label", "job")
+				} else {
+					params.Set("search", searchAll)
+				}
+				rec := doSearchRequest(t, api, path, params)
 				require.Equal(t, http.StatusOK, rec.Code)
 				lines := parseNDJSON(t, rec.Body.String())
 				require.Len(t, lines, 2)
@@ -2235,8 +2315,8 @@ func TestSearchParamsDefaultTimeRange(t *testing.T) {
 		path   string
 		params url.Values
 	}{
-		{"/search/metric_names", url.Values{}},
-		{"/search/label_names", url.Values{}},
+		{"/search/metric_names", url.Values{"search": {searchAll}}},
+		{"/search/label_names", url.Values{"search": {searchAll}}},
 		{"/search/label_values", url.Values{"label": {"job"}}},
 	} {
 		t.Run("over HTTP"+endpoint.path, func(t *testing.T) {
@@ -2335,14 +2415,14 @@ func TestSearchCursorPagination(t *testing.T) {
 		params url.Values
 		want   []string
 	}{
-		{"metric names ascending", "/search/metric_names", url.Values{}, metricNames},
-		{"metric names descending", "/search/metric_names", url.Values{"sort_by": {"alpha"}, "sort_dir": {"dsc"}}, metricNamesDesc},
+		{"metric names ascending", "/search/metric_names", url.Values{"search": {searchAll}}, metricNames},
+		{"metric names descending", "/search/metric_names", url.Values{"search": {searchAll}, "sort_by": {"alpha"}, "sort_dir": {"dsc"}}, metricNamesDesc},
 		{"metric names with search", "/search/metric_names", url.Values{"search": {"go_g"}, "algorithm": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
 		{"metric names with threshold", "/search/metric_names", url.Values{"search": {"go_goroutins"}, "algorithm": {"jarowinkler"}, "threshold": {"80"}}, []string{"go_gc_duration_seconds", "go_goroutines"}},
 		{"metric names with NOT", "/search/metric_names", url.Values{"search": {"go AND NOT heap"}, "algorithm": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_goroutines"}},
 		{"metric names with substring", "/search/metric_names", url.Values{"search": {"_g"}, "algorithm": {"substring"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
 		{"metric names with substring_left", "/search/metric_names", url.Values{"search": {"_g"}, "algorithm": {"substring_left"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
-		{"label names", "/search/label_names", url.Values{}, []string{"__name__", "instance", "job"}},
+		{"label names", "/search/label_names", url.Values{"search": {searchAll}}, []string{"__name__", "instance", "job"}},
 		{"label values one matcher set", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up"}}, []string{"localhost:9090", "localhost:9091"}},
 		{"label values merged matcher sets", "/search/label_values", url.Values{"label": {"job"}, "match[]": {"up", "go_goroutines"}}, []string{"node", "prometheus"}},
 		{"label values merged matcher sets descending", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up", "go_goroutines"}, "sort_by": {"alpha"}, "sort_dir": {"dsc"}}, []string{"localhost:9091", "localhost:9090"}},
@@ -2379,6 +2459,7 @@ func TestSearchCursorPagination(t *testing.T) {
 			"include_score":    {"true"},
 			"include_metadata": {"true"},
 			"match[]":          {`{job="prometheus"}`},
+			"search":           {searchAll},
 		}
 		_, trailer := searchPage(t, api, "/search/metric_names", params)
 		c := decodeTestCursor(t, trailer.NextCursor)
@@ -2386,6 +2467,7 @@ func TestSearchCursorPagination(t *testing.T) {
 			Version:         searchCursorVersion,
 			Endpoint:        "metric_names",
 			Match:           []string{`{job="prometheus"}`},
+			Search:          searchAll,
 			Algorithm:       defaultSearchAlgorithm,
 			CaseSensitive:   true,
 			SortDir:         "asc",
@@ -2458,19 +2540,27 @@ func TestSearchCursorPagination(t *testing.T) {
 	})
 
 	t.Run("unknown parameter is ignored", func(t *testing.T) {
-		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
-		got, _ := searchPage(t, api, "/search/label_names", url.Values{"cursor": {trailer.NextCursor}, "requestId": {"Q100"}})
-		require.Equal(t, []string{"instance"}, got)
+		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"search": {searchAll}, "limit": {"1"}})
+		rec := doSearchRequest(t, api, "/search/label_names", url.Values{"cursor": {trailer.NextCursor}, "requestId": {"Q100"}})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var batch searchBatch[searchLabelNameResult]
+		require.NoError(t, json.Unmarshal(parseNDJSON(t, rec.Body.String())[0], &batch))
+		require.Equal(t, []searchLabelNameResult{{Name: "instance"}}, batch.Results)
+		require.Equal(t, []string{`ignored unknown parameters: "requestId"`}, batch.Warnings)
 	})
 
 	t.Run("old parameter names are ignored", func(t *testing.T) {
-		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
-		got, _ := searchPage(t, api, "/search/label_names", url.Values{"cursor": {trailer.NextCursor}, "search[]": {"go"}, "search_expr": {"go"}, "fuzz_alg": {"substring"}, "fuzz_threshold": {"50"}})
-		require.Equal(t, []string{"instance"}, got)
+		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"search": {searchAll}, "limit": {"1"}})
+		rec := doSearchRequest(t, api, "/search/label_names", url.Values{"cursor": {trailer.NextCursor}, "search[]": {"go"}, "search_expr": {"go"}, "fuzz_alg": {"substring"}, "fuzz_threshold": {"50"}})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var batch searchBatch[searchLabelNameResult]
+		require.NoError(t, json.Unmarshal(parseNDJSON(t, rec.Body.String())[0], &batch))
+		require.Equal(t, []searchLabelNameResult{{Name: "instance"}}, batch.Results)
+		require.Equal(t, []string{`ignored unknown parameters: "fuzz_alg", "fuzz_threshold", "search[]", "search_expr"`}, batch.Warnings)
 	})
 
 	t.Run("POST form", func(t *testing.T) {
-		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
+		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"search": {searchAll}, "limit": {"1"}})
 		r := route.New()
 		api.Register(r)
 		req := httptest.NewRequest(http.MethodPost, "/search/label_names", strings.NewReader(url.Values{"cursor": {trailer.NextCursor}}.Encode()))
@@ -2531,6 +2621,8 @@ func TestSearchCursorRejected(t *testing.T) {
 	}{
 		{"other parameter", "/search/label_values", url.Values{"cursor": {trailer.NextCursor}, "limit": {"5"}}, "cursor and other search parameters are mutually exclusive"},
 		{"other parameter with empty value", "/search/label_values", url.Values{"cursor": {trailer.NextCursor}, "match[]": {""}}, "cursor and other search parameters are mutually exclusive"},
+		{"other parameter and unknown parameter", "/search/label_values", url.Values{"cursor": {trailer.NextCursor}, "limit": {"5"}, "requestId": {"Q100"}}, `cursor and other search parameters are mutually exclusive; ignored unknown parameters: \"requestId\"`},
+		{"invalid field and unknown parameter", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Limit = 0 })}, "requestId": {"Q100"}}, `invalid cursor: invalid limit \"0\": must be a positive integer; ignored unknown parameters: \"requestId\"`},
 		{"cursor twice", "/search/label_values", url.Values{"cursor": {trailer.NextCursor, trailer.NextCursor}}, "cursor must be given once"},
 		{"empty cursor", "/search/label_values", url.Values{"cursor": {""}}, "invalid cursor"},
 		{"too long", "/search/label_values", url.Values{"cursor": {strings.Repeat("A", maxSearchCursorBytes+1)}}, "exceeds maximum of 16384 bytes"},
@@ -2623,7 +2715,7 @@ func TestSearchCursorDefaultTimeRange(t *testing.T) {
 		return batch, trailer
 	}
 
-	batch, trailer := firstBatch(url.Values{"limit": {"1"}})
+	batch, trailer := firstBatch(url.Values{"search": {searchAll}, "limit": {"1"}})
 	require.Equal(t, []string{"start or end not given, applied a default: start=1970-01-01T00:00:00Z, end=1970-01-01T02:00:00Z"}, batch.Warnings)
 	c := decodeTestCursor(t, trailer.NextCursor)
 	require.Equal(t, int64Ptr(0), c.Start)
@@ -2640,7 +2732,7 @@ func TestSearchCursorEmptyLastValue(t *testing.T) {
 		{Value: "", Score: 1},
 		{Value: "a", Score: 1},
 	}, nil)}}
-	_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
+	_, trailer := searchPage(t, api, "/search/label_names", url.Values{"search": {searchAll}, "limit": {"1"}})
 	require.True(t, trailer.HasMore)
 	require.Empty(t, trailer.NextCursor)
 	require.Equal(t, []string{errSearchCursorEmptyValue.Error()}, trailer.Warnings)

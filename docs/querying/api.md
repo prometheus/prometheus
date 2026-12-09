@@ -841,11 +841,13 @@ Common URL query parameters:
 - `match[]=<series_selector>`: Repeated series selector used to scope the
   search. Optional.
 - `search=<string>`: Search expression matched against names or values.
-  Optional. Prometheus treats an empty value as absent. A value with only
-  spaces is not empty, so Prometheus returns an error for it. If the request
-  repeats `search`, Prometheus uses only the first value. In a POST request,
-  the values in the body come before the values in the URL. See the search
-  expression syntax below.
+  Required for `/api/v1/search/metric_names` and
+  `/api/v1/search/label_names` unless `cursor` is set, and optional for
+  `/api/v1/search/label_values`. Prometheus treats an empty value as absent.
+  A value with only spaces is not empty, so Prometheus returns an error for
+  it. If the request repeats `search`, Prometheus uses only the first value.
+  In a POST request, the values in the body come before the values in the
+  URL. See the search expression syntax below.
 - `threshold=<number>`: Fuzzy threshold from 0 to 100. Optional. A value of 0
   is the lowest fuzzy threshold.
 - `algorithm=<subsequence | jarowinkler | substring | substring_left>`:
@@ -867,8 +869,12 @@ Common URL query parameters:
 - `batch_size=<number>`: Preferred number of results per NDJSON batch.
   Optional. Default is 100. Clamped to 1000 and the effective result limit.
 - `cursor=<string>`: The `next_cursor` of the previous page. Optional. It must
-  not be combined with any other search parameter, including `label`. Unknown
-  parameters are ignored.
+  not be combined with any other search parameter, including `label`.
+
+Prometheus ignores a parameter that this section does not list. The first
+batch line then has a warning that names each such parameter, for example
+`ignored unknown parameters: "search_expr"`. If Prometheus rejects the
+request with HTTP 400, the error message ends with the same text, after `; `.
 
 The `start` and `end` parameters narrow results to the selected time window.
 Results may include values from series active slightly outside that window,
