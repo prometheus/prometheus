@@ -3886,6 +3886,107 @@ func TestWALCheckpoint_KeepsSeriesRecordOfSeriesDeletedAfterItsOOOChunks(t *test
 	}, query(t, q, labels.MustNewMatcher(labels.MatchRegexp, "series", "deleted|kept")))
 }
 
+// TestWALCheckpoint_KeepsSeriesRecordOfSeriesEvictedAfterItsOOOChunks covers a series with an
+// out-of-order sample newer than its in-order data. The out-of-order compaction removes the series'
+// out-of-order chunks, and then an eviction of the series from the head, as CompactStaleHead and
+// CompactSelectedSeries do, deletes it. The WAL holds its out-of-order sample, so a WAL checkpoint
+// with a mint at or below the sample's timestamp must keep its series record.
+func TestWALCheckpoint_KeepsSeriesRecordOfSeriesEvictedAfterItsOOOChunks(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stale bool
+		evict func(db *DB, ref storage.SeriesRef) error
+	}{
+		"CompactSelectedSeries": {
+			evict: func(db *DB, ref storage.SeriesRef) error {
+				return db.CompactSelectedSeries([]storage.SeriesRef{ref})
+			},
+		},
+		"CompactStaleHead": {
+			stale: true,
+			evict: func(db *DB, _ storage.SeriesRef) error { return db.CompactStaleHead() },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const chunkRange = 1000
+			ctx := context.Background()
+			opts := DefaultOptions()
+			opts.MinBlockDuration = chunkRange
+			opts.MaxBlockDuration = chunkRange
+			opts.OutOfOrderTimeWindow = 10 * chunkRange
+
+			db := newTestDB(t, withOpts(opts))
+			db.DisableCompactions()
+			other := labels.FromStrings("series", "other")
+			evicted := labels.FromStrings("series", "evicted")
+
+			app := db.AppenderV2(ctx)
+			for _, ts := range []int64{10, 3 * chunkRange, 6 * chunkRange} {
+				_, err := app.Append(0, other, 0, ts, 1, nil, nil, storage.AOptions{})
+				require.NoError(t, err)
+			}
+			require.NoError(t, app.Commit())
+			require.NoError(t, db.Compact(ctx))
+			headMint := db.head.MinTime()
+
+			// In-order data of the series, stale if the eviction picks stale series, then a sample of
+			// another series far ahead.
+			inOrderValue := 1.0
+			if tc.stale {
+				inOrderValue = math.Float64frombits(value.StaleNaN)
+			}
+			app = db.AppenderV2(ctx)
+			evictedRef, err := app.Append(0, evicted, 0, headMint+100, inOrderValue, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			_, err = app.Append(0, other, 0, 9*chunkRange, 1, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			// An out-of-order sample of the series, newer than its in-order data.
+			const oooTime = 7 * chunkRange
+			app = db.AppenderV2(ctx)
+			_, err = app.Append(evictedRef, evicted, 0, oooTime, 1, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			// The out-of-order compaction removes the series' out-of-order chunks, so the eviction
+			// doesn't skip the series. The series stays in the head for its in-order data.
+			require.NoError(t, db.CompactOOOHead(ctx))
+			s := db.head.series.getByID(chunks.HeadSeriesRef(evictedRef))
+			require.NotNil(t, s, "the series must stay in the head for its in-order data")
+			require.Nil(t, s.ooo)
+
+			require.NoError(t, tc.evict(db, evictedRef))
+			require.Nil(t, db.head.series.getByID(chunks.HeadSeriesRef(evictedRef)), "the eviction must delete the series")
+			// The WAL still holds the out-of-order sample, so the WAL checkpoints must keep the series
+			// record at least until their mint passes the sample's timestamp.
+			keepUntil, ok := db.head.getWALExpiry(chunks.HeadSeriesRef(evictedRef))
+			require.True(t, ok, "the eviction must set a WAL expiry for the deleted series")
+			require.GreaterOrEqual(t, keepUntil, int64(oooTime), "the WAL expiry of the deleted series must cover its sample in the WAL")
+
+			_, firstCheckpoint, err := wlog.LastCheckpoint(db.head.wal.Dir())
+			if err != nil {
+				firstCheckpoint = -1
+			}
+			for range 10 {
+				db.head.lastWALTruncationTime.Store(0)
+				require.NoError(t, db.head.truncateWAL(oooTime-500))
+			}
+			_, lastCheckpoint, err := wlog.LastCheckpoint(db.head.wal.Dir())
+			require.NoError(t, err)
+			require.Greater(t, lastCheckpoint, firstCheckpoint)
+
+			dir := db.Dir()
+			require.NoError(t, db.Close())
+			db, err = Open(dir, nil, nil, opts, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			for _, kind := range []string{"series", "samples"} {
+				require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.walReplayUnknownRefsTotal.WithLabelValues(kind)), kind)
+			}
+		})
+	}
+}
+
 // TestCompactStaleHead_ChunkBoundarySampleNotLost verifies that CompactStaleHead
 // preserves a sample whose timestamp lands exactly on a chunk-range boundary.
 //
