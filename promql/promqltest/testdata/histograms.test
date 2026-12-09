@@ -1079,6 +1079,11 @@ eval instant at 50m histogram_quantiles(nonmonotonic_bucket, "q", 0.01, 0.5, 0.9
     {q="0.5"} 8.5
     {q="0.99"} 979.75
 
+# Each step with nonmonotonic buckets is counted once in the info annotation.
+eval range from 10m to 50m step 10m histogram_quantile(0.5, nonmonotonic_bucket)
+    expect info msg: PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "nonmonotonic_bucket", from buckets 1 to +Inf, with a max diff of 10, over 5 samples from 1970-01-01T00:10:00Z to 1970-01-01T00:50:00Z (1:25)
+    {} 8.5 8.5 8.5 8.5 8.5
+
 # Buckets with different representations of the same upper bound.
 eval instant at 50m histogram_quantile(0.5, rate(mixed_bucket[10m]))
 	{instance="ins1", job="job1"} 0.15
@@ -1250,6 +1255,41 @@ eval instant at 0 histogram_fraction(-Inf, 1, series)
 	expect no_info
 	expect warn msg: PromQL warning: bucket label "le" is missing or has a malformed value of "Hello World" for metric name "series" (1:29)
 	# Should return no results.
+
+clear
+
+# A histogram with only an invalid NaN boundary must not produce output.
+load 1m
+  invalid_only{le="NaN"} 1
+
+eval instant at 0 histogram_quantile(0.5, invalid_only)
+	expect no_info
+	expect warn msg: PromQL warning: bucket label "le" is missing or has a malformed value of "NaN" for metric name "invalid_only" (1:25)
+	# Should return no results.
+
+clear
+
+# Test histogram functions ignore NaN bucket boundaries and warn.
+load 1m
+  series{le="0.5"} 1
+  series{le="+Inf"} 3
+  series{le="NaN"} 2
+
+eval instant at 0 histogram_quantile(0.5, series)
+	expect no_info
+	expect warn msg: PromQL warning: bucket label "le" is missing or has a malformed value of "NaN" for metric name "series" (1:25)
+	{} 0.5
+
+eval instant at 0 histogram_quantiles(series, "q", 0.25, 0.5)
+	expect no_info
+	expect warn msg: PromQL warning: bucket label "le" is missing or has a malformed value of "NaN" for metric name "series" (1:21)
+	{q="0.25"} 0.375
+	{q="0.5"} 0.5
+
+eval instant at 0 histogram_fraction(-Inf, 1, series)
+	expect no_info
+	expect warn msg: PromQL warning: bucket label "le" is missing or has a malformed value of "NaN" for metric name "series" (1:29)
+	{} 0.3333333333333333
 
 clear
 

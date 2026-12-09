@@ -4,21 +4,26 @@
     "exclude_alerts": true,
     "label_values_match": true,
     "lifecycle": false,
+    "metadata_default_time_range": false,
     "openapi_3.1": true,
     "openapi_3.2": true,
     "otlp_write_receiver": false,
+    "query_cost": false,
     "query_stats": true,
     "query_warnings": true,
     "remote_write_receiver": false,
     "search": false,
     "search_fuzz_alg_jarowinkler": true,
     "search_fuzz_alg_subsequence": true,
+    "search_fuzz_alg_substring": true,
+    "search_fuzz_alg_substring_left": true,
     "time_range_labels": true,
     "time_range_series": true
   },
   "otlp_receiver": {
     "delta_conversion": false,
-    "native_delta_ingestion": false
+    "native_delta_ingestion": false,
+    "openmetrics_float_labels": false
   },
   "prometheus": {
     "agent_mode": false,
@@ -47,6 +52,7 @@
     "smoothed": true,
     "subqueries": true,
     "type_and_unit_labels": false,
+    "unquoted_utf8_names": true,
     "without": true
   },
   "promql_functions": {
@@ -163,6 +169,9 @@
     "and": true,
     "atan2": true,
     "avg": true,
+    "bitand": true,
+    "bitor": true,
+    "bitxor": true,
     "bottomk": true,
     "count": true,
     "count_values": true,
@@ -180,12 +189,16 @@
     "unless": true
   },
   "rules": {
+    "auto_recording_metadata": false,
     "concurrent_rule_eval": false,
     "keep_firing_for": true,
-    "query_offset": true
+    "query_offset": true,
+    "recording_rule_metadata": true,
+    "type_and_unit_labels": false
   },
   "scrape": {
     "extra_scrape_metrics": true,
+    "metadata_relabeling": false,
     "openmetrics2": false,
     "start_timestamp_zero_ingestion": false,
     "type_and_unit_labels": false
@@ -212,6 +225,7 @@
     "lightsail": true,
     "linode": true,
     "marathon": true,
+    "mq": true,
     "msk": true,
     "nerve": true,
     "nomad": true,

@@ -16,8 +16,10 @@ package labels
 import (
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 
+	"github.com/grafana/regexp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -225,6 +227,89 @@ func TestIsRegexOptimized(t *testing.T) {
 	}
 }
 
+func TestMatcher_Helpers(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		mType            MatchType
+		labelName        string
+		labelValue       string
+		expectedRegexStr string
+		expectedSet      []string
+	}{
+		{
+			name:             "MatchEqual",
+			mType:            MatchEqual,
+			labelName:        "service",
+			labelValue:       "api",
+			expectedRegexStr: "",
+			expectedSet:      nil,
+		},
+		{
+			name:             "MatchNotEqual",
+			mType:            MatchNotEqual,
+			labelName:        "service",
+			labelValue:       "api",
+			expectedRegexStr: "",
+			expectedSet:      nil,
+		},
+		{
+			name:             "MatchRegexp with literal alternating set",
+			mType:            MatchRegexp,
+			labelName:        "zone",
+			labelValue:       "us-east-1|us-west-2",
+			expectedRegexStr: "us-east-1|us-west-2",
+			expectedSet:      []string{"us-east-1", "us-west-2"},
+		},
+		{
+			name:             "MatchRegexp with wildcard",
+			mType:            MatchRegexp,
+			labelName:        "env",
+			labelValue:       "prod.*",
+			expectedRegexStr: "prod.*",
+			expectedSet:      nil,
+		},
+		{
+			name:             "MatchNotRegexp with literal alternating set (for inversePostingsForMatcher)",
+			mType:            MatchNotRegexp,
+			labelName:        "zone",
+			labelValue:       "us-east-1|us-west-2",
+			expectedRegexStr: "us-east-1|us-west-2",
+			expectedSet:      []string{"us-east-1", "us-west-2"},
+		},
+		{
+			name:             "MatchNotRegexp with wildcard",
+			mType:            MatchNotRegexp,
+			labelName:        "env",
+			labelValue:       "prod.*",
+			expectedRegexStr: "prod.*",
+			expectedSet:      nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := MustNewMatcher(tc.mType, tc.labelName, tc.labelValue)
+			require.Equal(t, tc.mType, m.Type)
+			require.Equal(t, tc.labelName, m.Name)
+			require.Equal(t, tc.labelValue, m.Value)
+			require.Equal(t, tc.expectedRegexStr, m.GetRegexString())
+			if tc.expectedSet == nil {
+				require.Nil(t, m.SetMatches())
+			} else {
+				require.ElementsMatch(t, tc.expectedSet, m.SetMatches())
+			}
+		})
+	}
+
+	// MustNewMatcher must panic on invalid regex for both MatchRegexp and MatchNotRegexp.
+	t.Run("panic on invalid regex", func(t *testing.T) {
+		require.Panics(t, func() {
+			MustNewMatcher(MatchRegexp, "invalid", "[open-bracket")
+		})
+		require.Panics(t, func() {
+			MustNewMatcher(MatchNotRegexp, "invalid", "[open-bracket")
+		})
+	})
+}
+
 func BenchmarkMatchType_String(b *testing.B) {
 	for i := 0; i <= b.N; i++ {
 		_ = MatchType(i % int(MatchNotRegexp+1)).String()
@@ -246,6 +331,65 @@ func BenchmarkNewMatcher(b *testing.B) {
 			NewMatcher(MatchRegexp, "foo", "((.*)(bar|b|buzz)(.+)|foo){10}")
 		}
 	})
+
+	joinAlternates := func(count int, quote bool, format func(int) string) string {
+		var sb strings.Builder
+		for i := range count {
+			if i > 0 {
+				sb.WriteByte('|')
+			}
+			v := format(i)
+			if quote {
+				v = regexp.QuoteMeta(v)
+			}
+			sb.WriteString(v)
+		}
+		return sb.String()
+	}
+
+	for _, tc := range []struct {
+		name         string
+		buildPattern func() string
+	}{
+		{
+			name: "255 quoted IPv4 literals",
+			buildPattern: func() string {
+				return joinAlternates(255, true, func(i int) string {
+					return fmt.Sprintf("10.%d.%d.%d:8080", (i*7)%256, (i*13)%256, (i*17)%256)
+				})
+			},
+		},
+		{
+			name: "255 quoted FQDN literals",
+			buildPattern: func() string {
+				return joinAlternates(255, true, func(i int) string {
+					return fmt.Sprintf("pod-%03d.svc-%02d.ns-%02d.cluster.local:8080", i, i%20, i%5)
+				})
+			},
+		},
+		{
+			name: "255 plain literals",
+			buildPattern: func() string {
+				return joinAlternates(255, false, func(i int) string {
+					return fmt.Sprintf("pod-%03d-svc-%02d-ns-%02d-cluster-local", i, i%20, i%5)
+				})
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			pattern := tc.buildPattern()
+			m, err := NewMatcher(MatchRegexp, "instance", pattern)
+			require.NoError(b, err)
+			require.True(b, m.re.HasSetMatches())
+
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := NewMatcher(MatchRegexp, "instance", pattern); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkMatcher_String(b *testing.B) {

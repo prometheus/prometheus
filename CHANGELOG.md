@@ -2,8 +2,287 @@
 
 ## main / unreleased
 
-- [BUGFIX] Web: Upgrade `exporter-toolkit` to v0.20.0, fixing HTTP/2 ALPN negotiation loss under Go 1.27+ when TLS is enabled with `http2: true`. The server no longer silently falls back to HTTP/1.1, preventing excess TCP connections under concurrent load. #19807
-- [ENHANCEMENT] Remote write / Alertmanager: Upgrade `github.com/prometheus/sigv4` to v0.5.0, adding `session_name` and `tags` fields to the `sigv4` configuration block for STS AssumeRole sessions. The existing but previously undocumented `service_name` field is also documented.
+## 3.17.0-rc.0 / 2026-11-30
+- [SECURITY] Build: Bump Go to 1.26.10 (CVE-2026-111943). #20156
+- [SECURITY] Dependencies: Bump `golang.org/x/net` to v0.62.0 (CVE-2026-78661 / GO-2026-6860, CVE-2026-97045 / GO-2026-6866). #20211
+- [SECURITY] UI: Fix open redirect in the `/graph` compatibility redirect, where `..` segments in the query string were resolved into the redirect target. #20055
+- [CHANGE] Kubernetes SD: `__meta_kubernetes_service_loadbalancer_ip` is again populated only from `spec.loadBalancerIP`, reverting the change from 3.15. It is deprecated in favor of `__meta_kubernetes_service_loadbalancer_ips` and will be removed in Prometheus 4.0. #20411
+- [CHANGE] OTLP: Deprecate the `otlp-deltatocumulative` feature flag in favor of `otlp-native-delta-ingestion`. #19950
+- [CHANGE] PromQL: Reject an empty data label selector in the experimental `info` function. Write `info(v)` instead of `info(v, {})`. #19820
+- [CHANGE] Relabel: Validate static `replacement` values for `target_label: __type__` against known OpenMetrics metric types. #20101
+- [CHANGE] Rules: Strip reserved `__type__` and `__unit__` schema labels from `Alert.Labels`, `ALERTS`, and `ALERTS_FOR_STATE`, including when explicitly set in alerting rule or group `labels`. #20407
+- [FEATURE] API: Add `metadata-default-time-range` feature flag. With it, the series, label names, label values and search endpoints apply a default time range when `start` or `end` is omitted, and return a warning. #20308
+- [FEATURE] API: Add a `search_expr` parameter with `AND`, `OR` and `NOT` to the experimental search endpoints. #20460
+- [FEATURE] AWS SD: Add MQ role (`mq`) for discovering Amazon MQ brokers. #19750
+- [FEATURE] Azure SD: Add `__meta_azure_machine_state` label with the VM power state. It is fetched with one additional subscription-wide request per refresh. #17851
+- [FEATURE] Kubernetes SD: Add `__meta_kubernetes_service_loadbalancer_ips` with the comma-separated IPs from `status.loadBalancer.ingress`. #20411
+- [FEATURE] PromQL: Accept unquoted Unicode and dotted names by default; `--enable-feature=promql-unquoted-utf8-names` now enables unquoted printing only, while quoted printing remains the default for compatibility with earlier 3.x releases. #20169 #20345
+- [FEATURE] PromQL: Add bitwise binary operators `bitand`, `bitor`, and `bitxor`. #19827
+- [FEATURE] PromQL: Query native histograms with custom buckets (NHCB) as classic histograms behind `--enable-feature=promql-native-histograms-as-classic`. #18048
+- [FEATURE] Relabel: Allow reading and modifying metric metadata via `__type__`, `__unit__`, and `__help__` labels in `metric_relabel_configs` behind `--enable-feature=metadata-relabeling`. Pre-existing use of these reserved label names as temporary labels in `metric_relabel_configs` will interact with this feature when enabled. #20101
+- [FEATURE] Remote Write: Add experimental `mode` configuration field (`stateless`, `stateless-st`) for Remote-Write 2.0 mode negotiation and data filtering. #20098
+- [FEATURE] Rules: Add `--enable-feature=auto-recording-metadata` to automatically deduce series metadata for recording rules. #20274
+- [FEATURE] Rules: Add optional `metadata` configuration block (`help`, `type`, and `unit`) to recording rules and append configured metadata when `metadata-wal-records` or `type-and-unit-labels` is enabled. #20243
+- [FEATURE] UI: Support unquoted Unicode and dotted PromQL names. #20170
+- [ENHANCEMENT] API: The experimental search endpoints add a `returned` field to the success trailer holding the number of results in the response. #20436
+- [ENHANCEMENT] Remote write: Add `prometheus_remote_storage_samples_metadata_total` and `prometheus_remote_storage_histograms_metadata_total` metrics, with a `field` label (`type`, `unit`, `help`), counting samples and histograms sent via Remote Write 2.0 whose series have that metadata field set. #20107
+- [ENHANCEMENT] Remote write: Coalesce exemplars onto matching `io.prometheus.write.v2.TimeSeries` entries within a batch across all Remote-Write 2.0 modes (`none`, `stateless`, and `stateless-st`), enabling exemplar delivery in `stateless` and `stateless-st`. Unmatched exemplars are still sent detached in `none` mode instead of dropped. #20070
+- [ENHANCEMENT] Scrape: Support `OpenMetricsText2.0.0-rc` (`application/openmetrics-text;version=2.0.0-rc`) when `--enable-feature=openmetrics2` is enabled. #20091
+- [ENHANCEMENT] TSDB, Agent: Write the zero sample for a start timestamp (`created-timestamp-zero-ingestion`) with that start timestamp, like the samples that follow. This keeps XOR2 chunks about three times smaller. #20074
+- [ENHANCEMENT] TSDB: Add `prometheus_tsdb_duplicate_samples_total` and per-series commit statistics for duplicate-timestamp samples discarded during ingestion. #19711
+- [ENHANCEMENT] TSDB: Add `prometheus_tsdb_head_chunk_reads_of_removed_series_total` to count skipped reads of chunks belonging to series evicted from the head by `CompactSelectedSeries` or `CompactStaleHead`. #20204
+- [ENHANCEMENT] TSDB: Make postings context-aware to allow cancellation of queries during long postings iterations. #20406
+- [ENHANCEMENT] TSDB: Prevent frequent compaction notifications from starving periodic block reloads and mmap. #20161
+- [ENHANCEMENT] UI: Emphasize the focused graph series with a thicker line when hovering over the graph or its legend. #20470
+- [ENHANCEMENT] promtool: `tsdb analyze --extended` now also reports disk usage by metric name. #16701
+- [PERF] Agent: Clear pointer references in pooled appender slices and preallocate `sampleSeries`. #20320
+- [PERF] PromQL: Avoid per-step float slice shifts in `matrixIterSlice` and scan sliding windows incrementally in `rate`, `increase`, `resets`, and `changes`. #20353
+- [PERF] PromQL: Evaluate simple unary float functions in place on matrices and evaluate `timestamp` and `start_timestamp` over vector selectors without `rangeEval`. #20355
+- [PERF] PromQL: Reduce allocations in `quantile`, `quantile_over_time` and `mad_over_time` with float-only quantile scratch storage. #20341
+- [PERF] PromQL: Reuse scalar argument vectors across range-function steps. #19389
+- [PERF] Remote read: Reuse the label buffer when streaming chunked read responses, reducing allocations per series. #20199
+- [PERF] Remote write: Free stale series from memory immediately when a lagging WAL watcher restarts from a new checkpoint. #20090
+- [PERF] Scrape: Acquire storage appenders only after reading the target HTTP response. #20319
+- [PERF] Scrape: Intern metric family metadata in `scrapeCache` using `unique.Handle`. #20322
+- [PERF] Scrape: Reduce `scrapeCache` memory usage by storing series cache entries by `uint64` hash and value instead of `string` keys and pointers. #20316
+- [PERF] Scrape: Replace `seriesCur` and `seriesPrev` staleness maps in `scrapeCache` with `[]uint64` metric-hash slices. #20321
+- [PERF] Scrape: Reuse existing storage `labels.Labels` on cold scrape cache misses across TSDB and Agent mode. #20318
+- [PERF] Storage: Reduce allocations when encoding histogram series into chunks. #20225
+- [PERF] TSDB: Avoid reordering postings lists when many series are created concurrently. #20009
+- [PERF] TSDB: Faster writes to XOR and histogram chunks. #20404
+- [PERF] TSDB: Intern metadata strings when decoding WAL metadata records. #20126
+- [PERF] TSDB: Skip postings lookups for label values that the search filter rejects, when `/api/v1/search/label_values` has both `search[]` and `match[]`. #20234
+- [PERF] TSDB: Skip the ID-index lookup for zero-reference AppenderV2 samples. #20186
+- [BUGFIX] AWS SD: Emit ElastiCache serverless cache usage limit and reader endpoint labels under their documented names. #20185
+- [BUGFIX] Agent: Fix a deadlock on shutdown when it coincides with a WAL truncation. #20301
+- [BUGFIX] Agent: Preserve metadata for stale samples when metadata WAL records are enabled. #20196
+- [BUGFIX] Agent: Stop re-sending samples from a failed commit and growing memory while WAL writes fail. #20105
+- [BUGFIX] Discovery: Keep `prometheus_sd_refresh_*` metrics when a reload changes a scrape job that still uses them, and properly remove `prometheus_sd_refresh_*` metrics of `aws_sd` jobs removed on reload. #19878
+- [BUGFIX] Federation: Fix federated NHCBs from PromQL results occasionally being rejected by the receiver with a negative `+Inf` bucket due to floating point rounding. #20307
+- [BUGFIX] File SD: Prevent a deadlock on Windows when a watched directory receives a burst of filesystem events during refresh. #20102
+- [BUGFIX] Hetzner SD: Do not set `<nil>` as the address and public IP labels of hcloud servers without a public IP. #20544
+- [BUGFIX] Histograms: Preserve integer cumulative bucket counts when converting native histograms with custom buckets to classic histograms. #20330
+- [BUGFIX] Linode SD: Fix `__meta_linode_specs_transfer_bytes` reporting values 1,024 times too small. #20206
+- [BUGFIX] OTLP: Copy the zero threshold of exponential histograms when converting them to native histograms, instead of always using `1e-128`. This avoids a zero bucket that overlaps populated buckets. #20400
+- [BUGFIX] OTLP: Do not abort an entire OTLP payload ingestion if one metric has an unsupported temporality, such as delta without native delta ingestion. Regression in v3.7.0. #20536
+- [BUGFIX] OTLP: Do not skip the `target_info` metric when `keep_identifying_resource_attributes` is enabled and the resource only has identifying attributes. #20401
+- [BUGFIX] OTLP: Return an error when committing ingested samples fails, so senders retry instead of receiving a false 200 OK. #20351
+- [BUGFIX] OVHcloud SD: Discover VPS servers that have a keyboard layout (`keymap`) set. They were skipped with a "Could not get details" warning. #20394
+- [BUGFIX] OpenMetrics parser: Unescape exemplar label values instead of storing them with escape sequences intact. #20302
+- [BUGFIX] PromQL: Align duration `min_of` and `max_of` NaN handling with scalar functions. #20309
+- [BUGFIX] PromQL: Experimental `max_of()` and `min_of()` functions only return `NaN` if both arguments are `NaN`, consistent with the `max` and `min` aggregators. #20265
+- [BUGFIX] PromQL: Fix missing samples and false "conflicting counter resets" warnings in `histogram_count()`, `histogram_sum()` and `histogram_avg()` of histograms added or subtracted with `+` or `-`. #20099
+- [BUGFIX] PromQL: Preserve equal subnormal samples during quantile interpolation, including the median used by `mad_over_time`. #20180
+- [BUGFIX] PromQL: Preserve milliseconds when printing duration expressions such as `(1s1ms)`, which recording and alerting rules print and re-parse. #20392
+- [BUGFIX] PromQL: Put a signed left operand of `^` in parentheses when printing a query, so that `inf ^ 2` no longer prints as `+Inf ^ 2`. #19821
+- [BUGFIX] PromQL: Stop native-histogram-to-classic conversion between samples when a query is cancelled or times out. #20288
+- [BUGFIX] Relabeling: Fix quoted `null` and `~` regexps corrupting the default regexp. #20295
+- [BUGFIX] Remote Write 2.0: Fall back to cached WAL metadata for metric type and unit when `--enable-feature=type-and-unit-labels` is enabled and `__type__` or `__unit__` labels are empty. #20223
+- [BUGFIX] Remote write: Fix a panic on config reload after an earlier reload failed. #20106
+- [BUGFIX] Rules: Do not log a "multiple document" warning for a rule file whose only document has a YAML syntax error. #20250
+- [BUGFIX] Scrape: Fix a possible panic in the experimental start timestamp synthesis when a target exposes a native histogram with an invalid bucket layout. #20109
+- [BUGFIX] Scrape: Parse a protobuf float native histogram whose only observations are in a zero bucket with a zero threshold of 0 as a native histogram, not a classic one. #19868
+- [BUGFIX] Scrape: Unescape label names and values of OpenMetrics exemplars. #20299
+- [BUGFIX] Scrape: Update target metadata cache using post-relabel metric names and exclude metrics dropped by `metric_relabel_configs`. #20103
+- [BUGFIX] Search API: Honor request cancellation during metric name and label searches, and report deadline errors as timeouts. #19991
+- [BUGFIX] TSDB: Avoid a panic when merging tombstones with intervals ending at the maximum timestamp. #19919
+- [BUGFIX] TSDB: Close the last head chunk file when reading its header fails during startup repair. #20002
+- [BUGFIX] TSDB: Do not drop exemplars or report unknown series references when a full-range tombstone is replayed before its series' exemplars are processed. #20469
+- [BUGFIX] TSDB: Don't store start timestamps in chunks when the `st-storage` feature is disabled. With XOR2 or ST-capable histogram chunks, they were stored until the next WAL replay. #20073
+- [BUGFIX] TSDB: Ensure streamed remote reads respect head isolation for in-order samples. #20184
+- [BUGFIX] TSDB: Keep head chunk file numbering monotonic across truncation, so out-of-order samples are not lost after a restart on a low-volume server. #20149
+- [BUGFIX] TSDB: Log compaction cancellation at info level instead of error during clean shutdown. #20520
+- [BUGFIX] TSDB: Preserve WAL series declarations needed for sample replay after stale or selected series compaction with exemplars. #20467
+- [BUGFIX] TSDB: Prevent queries from failing with "not found" errors when `CompactSelectedSeries` or `CompactStaleHead` removes series from the head during a query. #20204
+- [BUGFIX] TSDB: Prevent sample loss during WAL replay when a series is recreated during eviction. #20415
+- [BUGFIX] TSDB: Prevent sample loss on WAL replay when concurrent appenders use newly created series. #20565
+- [BUGFIX] TSDB: Retry deleting an empty head chunk file on Windows when the OS briefly reports a sharing violation. #18543
+- [BUGFIX] TSDB: Stop counting in-order histogram exact duplicates as out-of-order sample rejections. #19711
+- [BUGFIX] TSDB: Validate appends correctly when recovery leaves a series with only memory-mapped chunks, so out-of-order samples are no longer silently dropped and conflicting values are rejected. #19722
+- [BUGFIX] UI: Accept trailing-dot floats, uppercase and underscored hexadecimal literals, and case-insensitive duration keywords in the query editor. #20456
+- [BUGFIX] UI: Escape line breaks in label values and string literals when building PromQL, so the tree view and the metrics explorer no longer produce invalid queries for strings containing newlines. #20602
+- [BUGFIX] UI: Escape line breaks in label values inserted by autocompletion, so the resulting query stays valid. #20610
+- [BUGFIX] UI: Fix crashes and invalid chart dimensions when displaying histograms containing only a zero bucket. #20203
+- [BUGFIX] UI: Fix false type errors in the PromQL editor for `pi()`, and align the `histogram_quantiles` argument limit and the `cosh`/`sinh` names with the PromQL parser. #20499
+- [BUGFIX] UI: Fix syntax highlighting of several PromQL functions, `count_values` and the `fill` modifiers in the query editor. #20488
+- [BUGFIX] UI: Show durations that round up to a full minute or hour correctly, e.g. "1m" instead of "60s" and "1h" instead of "59m 60s". #20607
+- [BUGFIX] promtool: Send the correct metadata type for gauge histograms with `push metrics`. #20352
+- [BUGFIX] promtool: `tsdb dump` and `tsdb dump-openmetrics` now report errors reading a series' samples, such as a corrupt chunk, instead of stopping early and exiting successfully. #20251
+
+## 3.16.0 / 2026-11-04
+- [CHANGE] API: The experimental search endpoints now clamp `batch_size` to 1000. #19731
+- [CHANGE] Configuration: Default --web.external-url to https when --web.config.file enables TLS. #19241
+- [CHANGE] PromQL: Subqueries now contribute their underlying sample consumption to the query TotalSamples and TotalSamplesPerStep statistics, and SamplesRead now counts reads from subqueries with an @ modifier in range queries. #19165
+- [CHANGE] Remote write: Stop exposing the deprecated `prometheus_remote_storage_metadata_total`, `prometheus_remote_storage_metadata_failed_total`, `prometheus_remote_storage_metadata_retried_total`, and `prometheus_remote_storage_metadata_bytes_total` metrics for Remote Write 2.0 queues. #20080
+- [CHANGE] Remote write receiver: Count Remote Write 2.x samples and histograms ingested without metadata in `prometheus_api_remote_write_without_metadata_appended_samples_total` even when `metadata-wal-records` is disabled. #19812
+- [CHANGE] TSDB: Reject exemplars whose label names are not unique, instead of storing them and serving a duplicate JSON key from `/api/v1/query_exemplars`. #19896
+- [FEATURE] API: Allow overriding PromQL Start Timestamp processing on a per-query basis using the `X-Prometheus-Use-Start-Timestamps` HTTP header. #19066
+- [FEATURE] Agent: Support metadata-wal-records in Prometheus Agent mode. #19684
+- [FEATURE] PromQL: Add experimental `integral()` function for computing integral-over-time of range vectors behind the `--enable-feature=promql-experimental-functions` flag. #14440
+- [FEATURE] PromQL: Add experimental query cost estimation, actual cost reporting, and configurable execution limits, enabled with `--enable-feature=query-cost`. #20028
+- [FEATURE] PromQL: Smoothed and Anchored vector selectors are now stable and always-on. #19697
+- [FEATURE] PromQL: Use start timestamps to detect counter resets when float timeseries are queried using extended range selector modifiers (`anchored`, `smoothed`). This feature is hidden behind `use-start-timestamps` feature flag. #18966
+- [FEATURE] Promtool: print test filename during promtool tests #18271
+- [FEATURE] PromQL: Allow unquoted Unicode letters and dots behind a feature flag #20162
+- [ENHANCEMENT] Search API: Warn when participating remote-read storage does not support search. #19992
+- [ENHANCEMENT] Remote Read: Add native histogram prometheus_remote_read_handler_gate_wait_duration_seconds to measure concurrency-gate wait duration, including requests canceled while waiting. #18355
+- [ENHANCEMENT] Remote Write: Add experimental flag `convert_nhcb_to_classic` to convert NHCB to classic histograms for external systems that dont support NHCBs. #17205
+- [ENHANCEMENT] promtool: Add `--allow-incompatible-block-duration` so users can specify any max-block-duration instead of being restricted to the default Prometheus block durations. #19363
+- [PERF] Remote write: Cache repeated OTLP histogram metric names. #19717
+- [PERF] OpenMetrics 2.0 parser: Reuse classic histogram and summary expansion buffers across scrapes. #19907
+- [PERF] PromQL: Decode only histogram sum/count (not buckets) for timestamp(), start_timestamp() and absent(). #19738
+- [PERF] PromQL: Only select the fixed window for subqueries with an `@` modifier. #19863
+- [PERF] Remote write / TSDB: Deduplicate per-series metadata structs in memory with `unique.Handle`. #20040
+- [PERF] Scrape: Avoid some copies of scrape response bodies. #19394
+- [PERF] TSDB: Improve XOR2 compression and append performance by selecting value windows based on encoding cost. #19962
+- [PERF] TSDB: Reduce memory used writing and reading checkpoint metadata records. #19712
+- [PERF] Scrape: Convert classic histograms to NHCB directly in the OpenMetrics 2.0 parser without wrapping in `NHCBParser`. #19880
+- [PERF] Scrape: Reduce OpenMetrics 2.0 parser allocations and CPU overhead by lazily constructing composite series and exemplar labels. #19895
+- [BUGFIX] Remote read: Abort failed streaming responses without writing duplicate headers or appending plain-text errors to the protobuf stream #19749
+- [BUGFIX] TSDB: Fix loss of out-of-order samples when a WAL checkpoint drops a series record that the out-of-order write-behind log still needs #19737
+- [BUGFIX] TSDB: Fix queries that seek within a head chunk returning samples committed after the query started #19854
+- [BUGFIX] TSDB: Preserve mapped chunks when WAL replay merges multiple references for the same series, preventing missing out-of-order samples and duplicate in-order chunks after restart #19805
+- [BUGFIX] Fix auto-reload logic to reload after reverting a failed configuration change #19838
+- [BUGFIX] API: Do not match metric family metadata for doubled _total and _info suffixes in experimental search API. #19910
+- [BUGFIX] API: Reject `timeout` and `lookback_delta` values that overflow int64 instead of turning them into a negative duration #19658
+- [BUGFIX] API: Resolve metric family metadata for suffixed metric names in search results, in experimental search API. #19824
+- [BUGFIX] AWS SD: Describe each ElastiCache cluster once instead of twice for clusters that are not replication group members. #19434
+- [BUGFIX] Build: Allow installing promtool with version-suffixed go install commands #19754
+- [BUGFIX] Discovery: Fix a panic in Azure service discovery when a VM tag has a null value. #19755
+- [BUGFIX] Federation: fix corruption of float native histograms. #19679
+- [BUGFIX] Fix ts_of_last_over_time for samples before the Unix epoch. #19828
+- [BUGFIX] Histograms: Fix ConvertNHCBToClassic inflating classic bucket counts for integer native histograms whose spans have gaps. #19659
+- [BUGFIX] Logging: Preserve rule and TSDB block values in JSON logs. #19572
+- [BUGFIX] OTLP receiver: Drop exemplars with timestamps more than 10 minutes in the future instead of storing them and blocking subsequent exemplars for that series. #19812
+- [BUGFIX] OTLP: Count only out-of-order exemplars in `prometheus_api_otlp_out_of_order_exemplars_total`, not every rejected exemplar. #20030
+- [BUGFIX] OTLP: Do not drop exemplars that have a `trace_id` or `span_id` filtered attribute in addition to a trace or span ID. The trace context now takes precedence over the colliding attribute, as required by the OpenTelemetry specification. #20004
+- [BUGFIX] OTLP: Do not emit `le="+Inf"` twice when a histogram's explicit bounds end at `+Inf`, and warn about the bound. #19425
+- [BUGFIX] OTLP: Stop dropping exemplars that arrive out of timestamp order within a data point. #20029
+- [BUGFIX] OpenMetrics 2.0: Attach histogram exemplars to matching classic `_bucket` series and preserve them when scraping both native and classic histograms. #20020
+- [BUGFIX] PromQL: Avoid intermediate overflow in `rad()` and `deg()` conversions. #19901
+- [BUGFIX] PromQL: Consistently ignore and drop `__type__` and `__unit__` labels in `without` aggregations, `absent()`, `info()`, and binary operator fill matching. #19986
+- [BUGFIX] PromQL: Do not panic when printing the partial AST returned alongside a parse error. #19797
+- [BUGFIX] PromQL: Drop __type__ and __unit__ in binary operations so they are transparent to users, similar to how __name__ is handled. #18680
+- [BUGFIX] PromQL: Fix `==`, `!=`, `changes()` and `count_values` on native histograms giving wrong results inside `histogram_count()`, `histogram_sum()` and `histogram_avg()`. #20024
+- [BUGFIX] PromQL: Fix histogram_fraction returning wrong results for native histograms with custom buckets when a bucket boundary is exactly 0. #19657
+- [BUGFIX] PromQL: Fix histogram_quantile and histogram_quantiles interpolating within the wrong bucket for native histograms whose sum is NaN. #19973
+- [BUGFIX] PromQL: Fix lexing of subqueries whose range is a duration keyword expression, e.g. `foo[range():1s]`. #19729
+- [BUGFIX] PromQL: Fix warning and error locations for duration expressions `min_of` and `max_of`. #19742
+- [BUGFIX] PromQL: Ignore NaN classic histogram bucket boundaries in `histogram_quantile`, `histogram_quantiles` and `histogram_fraction` and return correct value instead of NaN if there are normal buckets. #20057
+- [BUGFIX] PromQL: Preserve infinite values at exact quantile ranks. #19899
+- [BUGFIX] PromQL: Preserve original operand sides for experimental fill modifiers with group_right matching. #19939
+- [BUGFIX] PromQL: Preserve subquery step expressions when printing queries after preprocessing. #19743
+- [BUGFIX] PromQL: Range vector functions no longer raise a spurious "vector cannot contain metrics with the same labelset" error when series have different metric names but the same remaining labels, as long as their timestamps do not overlap within the evaluated range window #18631
+- [BUGFIX] PromQL: Do not count the materialized results of a subquery again in the query total sample statistics. #19873
+- [BUGFIX] Remote write: Prevent future-dated exemplars from scaling shards down to the minimum. #19866
+- [BUGFIX] Agent: Prevent future sent timestamps from advancing WAL truncation beyond the minimum retention window. #19866
+- [BUGFIX] Rules: Restore firing alerts with for durations shorter than --rules.alert.for-grace-period after a restart. #19882
+- [BUGFIX] Scrape: fix failing scrape when float histogram is emitted over protobuf with count, zero count and buckets all zero, for example a result of recording `rate(x[1m])` over constant histogram. #19682
+- [BUGFIX] Search API: Return the lexically smallest label values when `limit` is set on `/api/v1/search/label_values`, instead of an arbitrary subset #19694
+- [BUGFIX] TSDB: Fix WAL watcher permanently skipping checkpoint series garbage collection when lagging behind head truncation. #20041
+- [BUGFIX] Search API: Avoid panics when the requested time range has no participating storage. #19992
+- [BUGFIX] TSDB: Fix a race in selected-series and stale-series compaction where a sample committed after the block was written but before the series was evicted from the head could be silently lost. The fix no longer depends on isolation being enabled. #19666
+- [BUGFIX] TSDB: Fix a rare case where a sample could be lost during selected-series or stale-series compaction if an unrelated write to the same series ran cleanup that erased the evidence needed to protect it. #19672
+- [BUGFIX] TSDB: Fix spurious "unknown series references" warnings during WAL replay after a restart, when the only blocks on disk were produced by selected-series or stale-series compaction. #19734
+- [BUGFIX] TSDB: Increment `prometheus_tsdb_wal_corruptions_total` when WAL corruption is detected during checkpoint creation, so the metric reflects corruption found at compaction time rather than only after a restart-triggered repair. #19858
+- [BUGFIX] TSDB: Preserve series identities needed to recover exemplars after compaction and restart. #19940
+- [BUGFIX] TSDB: Reject native histograms whose span offsets overflow the int32 bucket index instead of storing them with corrupted buckets. #20034
+- [BUGFIX] TSDB: fix no passing metadata-wal-records to TSDB from main feature flag. #19678
+- [BUGFIX] Templates: Preserve IPv6 addresses with dotted zone identifiers in `stripDomain`. #19908
+- [BUGFIX] UI: Don't automatically open an autocomplete dropdown after closing a function call body or aggregation operator with a closing parenthesis. #19825
+- [BUGFIX] Web: Fix HTTP/2 negotiation silently falling back to HTTP/1.1 under Go 1.27+ when TLS is enabled with `http2: true`. The server now correctly advertises `h2` via ALPN and multiplexes concurrent requests over a single connection. #19848
+- [BUGFIX] mixin: Fix double-counting of failed samples in the `PrometheusRemoteStorageFailures` alert denominator. #19877
+- [BUGFIX] promtool: Honor `--enable-feature` when evaluating rules in `test rules`. #20046
+- [BUGFIX] Scrape: Ensure UTF-8 works with the experimental OpenMetrics 2.0 #19902
+- [BUGFIX] Scrape: Reject sum-only classic histograms during NHCB conversion #19315
+
+## 3.15.1 / 2026-10-21
+
+- [SECURITY] Container images: Update CA certificates to distrust "emSign ECC Root CA - G3" and "Comodo AAA Services root" following the compromise of eMudhra intermediate CA private keys.
+- [SECURITY] Build with Go 1.27.3 to fix vulnerabilities in `net/http`, `net/textproto`, `crypto/tls` and `html/template`.
+- [SECURITY] Bump golang.org/x/net to v0.60.0 to fix HTTP/2 vulnerabilities (GO-2026-6603, GO-2026-6610, GO-2026-6611, GO-2026-6612, GO-2026-6617).
+
+## 3.15.0 / 2026-09-24
+- [CHANGE] PromQL: A range query whose `end` was not aligned to `step` caused subqueries inside it to evaluate past the parent's last actual step, inflating `peakSamples` in the query stats and against the `query.max-samples` limit, and wasting storage I/O reading samples that were never used in the result. Add tests to prevent regression of the fix made in #18081. #18598
+- [CHANGE] PromQL: Do not register a start timestamp reset if the start timestamp hasn't changed between subsequent samples. #19454
+- [CHANGE] Logging: Deprecate `--log.level`; use `runtime.log_level` configuration to supply the default level. #19511
+- [FEATURE] Configuration: Allow changing the process log level through `runtime.log_level` on configuration reload. #19511
+- [FEATURE] Prometheus: Add `--auto-gomemlimit.refresh-interval` flag to periodically re-detect the container or system memory limit and update `GOMEMLIMIT` at runtime. #18843
+- [FEATURE] Scraping: Add support for scraping targets via Unix Domain Sockets. #12024. #18091
+- [FEATURE] scrape: Implement OM2.0 scrape format. #18606
+- [ENHANCEMENT] Reduce TSDB head CPU utilization when initializing. #18001
+- [ENHANCEMENT] Docker SD: Add labels `__meta_docker_container_image` and `__meta_docker_container_image_id`. #19386
+- [ENHANCEMENT] Mixin: Add a p95/p99 remote-write send-batch latency panel to the remote-write dashboard. #19500
+- [ENHANCEMENT] Mixin: Support native histograms in the remote-write send-batch latency panel. #19522
+- [ENHANCEMENT] PromQL/TSDB: The `--enable-feature=st-storage` flag now automatically enables XOR2 float chunk encoding and ST-capable histogram chunk encoding, so you no longer need to pass `xor2-encoding` and `histograms-st-encoding` alongside it. #19518
+- [ENHANCEMENT] Remote write / Alertmanager: upgrade sigv4 to v0.5.0, adding `session_name` and `tags` fields for STS AssumeRole sessions. The previously undocumented `service_name` field is now also documented. #19569
+- [ENHANCEMENT] Scraping: Support zstd-compressed scrape responses, enabled via feature flag `zstd-scrape`. #19502
+- [ENHANCEMENT] TSDB: Stabilize the XOR2 float chunk encoding. `--enable-feature=xor2-encoding` is deprecated; use `storage.tsdb.chunk_encoding.floats: xor2` instead. Check that other software reading the TSDB directly (e.g. Thanos sidecar) supports XOR2 before enabling. #19461
+- [ENHANCEMENT] TSDB: add `prometheus_tsdb_head_appenders_created_total` metric. #19411
+- [ENHANCEMENT] Tracing: add more spans to scrapes, API queries and rule evaluations. #19410
+- [ENHANCEMENT] UI: Show the effective configuration for each scrape pool on the Targets and Service Discovery pages. #19384
+- [ENHANCEMENT] scrape: Enable start time synthesis for summary `_count` and `_sum` series in scrape appender v2. #19323
+- [ENHANCEMENT] scrape: stop all pools in parallel for faster shutdowns. #19295
+- [ENHANCEMENT] storage/remote: Add undocumented failed_request_logging config field to debug log remote write V2 requests on send errors. #19249
+- [ENHANCEMENT] TSDB: Add fast path for XOR chunk decompression to speed up queries. #18049
+- [ENHANCEMENT] UI: Improve native histogram table formatting and add a background bar indicating the bucket count. #19332
+- [ENHANCEMENT] TSDB: Add `prometheus_tsdb_head_series_pending_commit_underflow_total` to report pending-sample reservation underflows. #19470
+- [PERF] AWS SD: Build RDS cluster labels once per cluster instead of once per instance. #19504
+- [PERF] AWS SD: Describe RDS instances of different clusters concurrently, bounded by `request_concurrency`. #19506
+- [PERF] AWS SD: Describe each ElastiCache resource once per refresh instead of twice. #19585
+- [PERF] Remote read: Avoid cloning labels for sampled reads when no external labels are configured. #19503
+- [PERF] Remote write: Reuse OTLP converter scratch state between requests. #19388
+- [PERF] scrape: conversion from classic to native histograms should only parse start times when enabled. #19446
+- [BUGFIX] PromQL: Fix `info()` enrichment for composite expressions with mixed `@`/offset references or selector-free vector branches, preventing metadata from being evaluated at an unrelated timestamp. #19387
+- [BUGFIX] PromQL: Fix info() enrichment when input series use different subsets of identifying labels. #19557
+- [BUGFIX] PromQL: Preserve metric-name dropping through the info function when delayed name removal is enabled. #19413
+- [BUGFIX] TSDB: Don't silently drop samples when head garbage collection removes a series while it is being appended to. #19272
+- [BUGFIX] TSDB: Keep series with uncommitted samples during selected- and stale-series compaction, including when appenders overlap. #19470
+- [BUGFIX] TSDB: Do not retain head series after a synthetic start-timestamp zero sample is rejected. #19470
+- [BUGFIX] TSDB: Prevent query panics during series eviction after WAL replay. #19664
+- [BUGFIX] TSDB: fix potential deadlock between mmapSeriesChunks and gcSeries. #19460
+- [BUGFIX] TSDB: fix default block reload interval for custom options. #19368
+- [BUGFIX] AWS SD: Do not crash on serverless MSK clusters or MSK clusters without Open Monitoring. #19194
+- [BUGFIX] AWS SD: Do not panic when the ElastiCache API omits optional fields of a serverless cache or cache cluster. #19435
+- [BUGFIX] AWS SD: Reject non-positive `request_concurrency` instead of hanging service discovery indefinitely. #19524
+- [BUGFIX] Discovery/AWS: Avoid a panic when discovering standalone ECS tasks with custom task groups. #19302
+- [BUGFIX] Discovery: Do not panic in AWS Lightsail service discovery when an instance is missing optional fields such as availability zone, blueprint, bundle, name, state or support code. #19324
+- [BUGFIX] Discovery: delete the stale `prometheus_sd_last_update_timestamp_seconds` series for a config that is removed on reload. #19131
+- [BUGFIX] HTTP: Avoid truncating compressed responses when handlers set Content-Length. #19661
+- [BUGFIX] IONOS SD: Do not panic when the API response omits the server, NIC or volume collections, or a server's properties. #19438
+- [BUGFIX] Metadata will not affect the number of Remote Write v2 shards. #19218
+- [BUGFIX] Mixins: Fix label mismatches that prevented PrometheusHAGroupNotIngestingSamples and PrometheusHAGroupCrashlooping from firing. #19444
+- [BUGFIX] Native histograms: `DetectReset` no longer misses a counter reset when a populated bucket behind an empty one disappears, which could make histogram `rate()`/`increase()` undercount. #19367
+- [BUGFIX] Never skip histogram buckets for histogram_stddev and histogram_stdvar functions. #19521
+- [BUGFIX] OTLP: Do not abort an entire OTLP payload ingestion if one metric has no datapoints. #19343
+- [BUGFIX] PromQL: Fix FastRegexMatcher false-positive match when a capturing group is directly adjacent to a literal (e.g. `.*\|(foo)\|.*`). #19516
+- [BUGFIX] PromQL: Fix a panic in range selectors using the experimental `anchored` or `smoothed` modifier when the selected series has no samples inside the query window, for example a query evaluated inside a scrape gap. #19431
+- [BUGFIX] PromQL: Fix empty results when a subquery with `@` is used as the matrix argument of a call that is not step-invariant (for example `quantile_over_time(scalar(x), metric[...:...] @ T)`). #19187
+- [BUGFIX] PromQL: Make the "found duplicate series for the match group" many-to-many matching error message deterministic by sorting the two duplicate labels. #18810
+- [BUGFIX] PromQL: Preserve parentheses around duration literals on Expr.String() round-trip. #19403
+- [BUGFIX] PromQL: Reject duration-expression offsets and `@ start()` / `@ end()` before range selectors, matching the existing rejection of literal offsets and `@ <timestamp>`. #19406
+- [BUGFIX] PromQL: Report the position of the histogram argument rather than of a scalar argument in the native histogram NaN observation annotations of `histogram_quantile` and `histogram_fraction`. #19330
+- [BUGFIX] PromQL: info() now applies the @ modifier/offset when evaluating the info series, so info(v @ T) enriches as of T consistently instead of depending on the query start/eval time. #19266
+- [BUGFIX] Rules: Fix a panic when a rule manager created without a logger loads a rule file containing multiple YAML documents. #19433
+- [BUGFIX] Scrape: Do not append a stale marker for a series that is still exposed when the storage returns a new series reference for it. #19328
+- [BUGFIX] Scrape: JSON log formatter correctly format scrape target info. #19472
+- [BUGFIX] TSDB: Fix in-order chunk ID overflow by wrapping head chunk IDs modulo 2^23 so they never collide with the out-of-order flag bit. #19450
+- [BUGFIX] TSDB: Fix out-of-order chunk ID overflow by wrapping `firstOOOChunkID` modulo 2^23 instead of growing unbounded. #19216
+- [BUGFIX] UI: Remove an extraneous X-axis tick mark in the native histogram chart when using the "linear" display mode. #19326
+- [BUGFIX] discovery/aws: Avoid a panic when an ElastiCache ARN is missing its resource ID. #19333
+- [BUGFIX] discovery/aws: Do not panic on MSK clusters whose optional API fields are absent. #19584
+- [BUGFIX] discovery/aws: Do not panic when the EC2 API omits optional instance fields. #19512
+- [BUGFIX] discovery/aws: Don't panic on ECS tasks with absent optional fields. #19396
+- [BUGFIX] discovery/aws: MSK Optional Custom Configuration Fields #19422. #19422
+- [BUGFIX] discovery/ionos: Fix panic when the IONOS API omits optional server fields. #19418
+- [BUGFIX] discovery/kubernetes: Populate `__meta_kubernetes_service_loadbalancer_ip` from `status.loadBalancer.ingress`, falling back to deprecated `spec.loadBalancerIP`. #19404
+- [BUGFIX] histogram: Fix Compact moving buckets to wrong indices, and producing negative bucket counts for integer histograms, when more than one span is merged in the same pass. #19312
+- [BUGFIX] promtool: Fixed `tsdb dump` silently dropping native histogram samples. #18051
+- [BUGFIX] scrape: fix data race in `Manager.TargetsDroppedCounts` to avoid miscounting dropped targets. #19304
+- [BUGFIX] scrape: fix nil histogram when native and classic histograms are mixed in one metric family. #19452
+- [BUGFIX] TSDB: Fix WAL and GC log messages to emit human-readable duration strings instead of nanosecond integers. #19307
+- [BUGFIX] TSDB: Avoid WAL corruption after a failed WAL write in Agent mode. #19700
+- [BUGFIX] Agent: Ignore unknown WAL record types, to help users rolling back. #19814
 
 ## 3.14.0 / 2026-08-17
 
@@ -164,7 +443,7 @@ This release fixes mutiple security issues.
 We would like to thank the following people for the responsible disclosures:
 - Shadowbyte (4c1dr3aper) - Charlie Lewis for the Remote-Read snappy decode vulnerability.
 - Brett Gervasoni for the AzureAD OAuth `client_secret` vulnerability.
-- @iiihaiii and @Ngocnn97 for the Old UI XSS vulnerability. 
+- @iiihaiii and @Ngocnn97 for the Old UI XSS vulnerability.
 
 - [SECURITY] AzureAD remote write: Fix OAuth `client_secret` being exposed in plaintext via `/-/config` endpoint. GHSA-wg65-39gg-5wfj / CVE-2026-42151 #18590
 - [SECURITY] Remote-read: Reject snappy-compressed requests whose declared decoded length exceeds the decode limit. GHSA-8rm2-7qqf-34qm / CVE-2026-42154 #18584

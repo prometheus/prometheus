@@ -30,6 +30,9 @@ import (
 // The errors exposed.
 var (
 	ErrNotFound = errors.New("not found")
+	// ErrCostSamplingUnsupported means the requested window cannot be sampled incrementally.
+	// It must not be returned with other failures, including failures closing rejected readers.
+	ErrCostSamplingUnsupported = errors.New("bounded query cost sampling is unavailable")
 	// ErrOutOfOrderSample is when out of order support is disabled and the sample is out of order.
 	ErrOutOfOrderSample = errors.New("out of order sample")
 	// ErrOutOfBounds is when out of order support is disabled and the sample is older than the min valid time for the append.
@@ -161,6 +164,38 @@ func (q *MockQuerier) Select(_ context.Context, sortSeries bool, hints *SelectHi
 type ChunkQueryable interface {
 	// ChunkQuerier returns a new ChunkQuerier on the storage.
 	ChunkQuerier(mint, maxt int64) (ChunkQuerier, error)
+}
+
+// CostSamplingQueryable optionally provides incremental density and point-size sampling.
+// The source must retain its selected backends across reloads and must not eagerly
+// encode a whole series or window. Unsupported windows return ErrCostSamplingUnsupported
+// after closing any opened readers; other failures remain errors.
+// False means unsupported; nil with true means a definitively empty backend.
+// Callers own each returned querier, but not the source itself.
+type CostSamplingQueryable interface {
+	CostSamplingQueryable() (SampleAndChunkQueryable, bool)
+}
+
+// CostSamplingStats holds measurements from bounded storage sampling.
+// They do not imply that any complete series was sampled.
+type CostSamplingStats struct {
+	// IntervalMilliseconds is the measured average interval between samples.
+	// Zero keeps the configured scrape interval.
+	IntervalMilliseconds float64
+	// AveragePointCost is the measured average cost of a point, in the sample
+	// units of promql.CostEstimate.SamplesRead. Zero means nothing was measured,
+	// so both the configured scrape interval and float-sized points are used.
+	AveragePointCost float64
+}
+
+// CostStatsQueryable optionally returns sampling measurements computed by the
+// storage itself, e.g. by remote backends that cannot cheaply expose chunks.
+// It takes precedence over CostSamplingQueryable. It is only detected on the
+// queryable passed to the estimator: wrappers such as the fanout storage do not
+// forward it. Implementations must bound their own work. Unsupported selectors
+// return ErrCostSamplingUnsupported; other errors fail the estimate.
+type CostStatsQueryable interface {
+	SampleQueryCost(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (CostSamplingStats, annotations.Annotations, error)
 }
 
 // ChunkQuerier provides querying access over time series data of a fixed time range.
@@ -335,6 +370,25 @@ type LabelHints struct {
 	// LimitSmallest requires Limit and will select the lexically smallest N
 	// values of the full set.
 	LimitSmallest bool
+
+	// ValueFilter, if set, reports whether a label value can be part of the
+	// result. It is an optimization hint: a reader may call it to skip values
+	// before it does per-value postings work, or it may ignore it. The caller
+	// must still filter the values that the reader returns.
+	//
+	// Leave Limit at zero when ValueFilter is set. A reader that ignores
+	// ValueFilter applies Limit to the unfiltered values, so the caller can
+	// receive fewer matching values than exist.
+	ValueFilter func(value string) bool
+
+	// StartAfter, when non-empty, restricts label values to those lexically
+	// greater than StartAfter, and Limit and LimitSmallest then count only
+	// those values. The TSDB IndexReader implementations honour it, and
+	// tsdb.IndexReader requires an implementation that applies Limit to
+	// also apply StartAfter. Other readers, and label name reads, can ignore
+	// it and still apply Limit from the first value, so only set it when the
+	// reader is known to honour it.
+	StartAfter string
 }
 
 // AllowsEarlyStop reports whether a read may stop as soon as it holds Limit
@@ -343,16 +397,27 @@ func (h *LabelHints) AllowsEarlyStop() bool {
 	return h != nil && h.Limit > 0 && !h.LimitSmallest
 }
 
-// ApplyLimit reduces values to at most Limit entries. It keeps the lexically
-// smallest values when LimitSmallest is set, and otherwise the leading ones. A
-// nil receiver, and a Limit of zero or less, both leave values unchanged.
+// ApplyLimit drops the values at or before StartAfter, then reduces values to
+// at most Limit entries. It keeps the lexically smallest values when
+// LimitSmallest is set, and otherwise the leading ones. A nil receiver leaves
+// values unchanged, and so does an empty StartAfter with a Limit of zero or
+// less.
 //
 // The limited result set is returned, along with a bool which indicates if the result
 // has re-used the same input slice or if a newly allocated slice has been created.
 //
 // Do not mutate the returned slice if the returned allocated=false.
 func (h *LabelHints) ApplyLimit(values []string) (limited []string, allocated bool) {
-	if h == nil || h.Limit <= 0 || len(values) <= h.Limit {
+	if h == nil {
+		return values, false
+	}
+	if h.StartAfter != "" {
+		if h.Limit > 0 && h.LimitSmallest {
+			return smallestNValuesAfter(values, h.Limit, h.StartAfter), true
+		}
+		return valuesGreaterThan(values, h.StartAfter, h.Limit), true
+	}
+	if h.Limit <= 0 || len(values) <= h.Limit {
 		return values, false
 	}
 	if h.LimitSmallest {
@@ -376,6 +441,21 @@ type SearchHints struct {
 	// OrderBy selects the ordering of results. The zero value is
 	// OrderByValueAsc, which matches the natural index order.
 	OrderBy Ordering
+
+	// ResumeAfter, when non-empty, restricts results to the values that come
+	// after it in OrderBy order: greater values for OrderByValueAsc, smaller
+	// values for OrderByValueDesc. ResumeAfter itself is excluded. For
+	// OrderByScoreDesc, results come after the pair (ScoreAfter, ResumeAfter):
+	// a result is excluded if its score is greater than ScoreAfter, or equal
+	// to ScoreAfter with a value that is not greater than ResumeAfter. Limit
+	// counts only the results after the resume point. Every Searcher must
+	// apply it, see Searcher.
+	ResumeAfter string
+
+	// ScoreAfter is the score of the resume point for OrderByScoreDesc. It
+	// must be in [0, 1], and it must be 0 when ResumeAfter is empty. Value
+	// orderings ignore it.
+	ScoreAfter float64
 }
 
 // SearchResult represents a single search result with its relevance score.
@@ -394,6 +474,12 @@ type SearchResult struct {
 //
 // For a given Value and SearchHints.Filter, Score must be deterministic
 // and identical across Searcher implementations.
+// Implementations must stop on context cancellation and report the context error through Err.
+// Composites may convert errors from best-effort secondary storage into warnings.
+//
+// Every implementation must apply SearchHints.ResumeAfter and, for
+// OrderByScoreDesc, SearchHints.ScoreAfter, because the search API pages with
+// them and does not check the results again.
 type Searcher interface {
 	// SearchLabelNames returns an iterator over label names matching the search criteria.
 	// Results include relevance scores based on the Filter.
@@ -461,11 +547,16 @@ type Appender interface {
 	StartTimestampAppender
 }
 
-// GetRef is an extra interface on Appenders used by downstream projects
-// (e.g. Cortex) to avoid maintaining a parallel set of references.
+// GetRef is an extra interface on Appenders. Scraping uses it to keep the
+// labels the storage already holds instead of its own copy, and downstream
+// projects (e.g. Cortex) use it to avoid maintaining a parallel set of references.
+// Under -tags dedupelabels, storages that replace series labels on symbol table
+// rebuilds (such as tsdb.Head) are skipped unless the appender also implements
+// ImmutableGetRefLabels() bool returning true.
 type GetRef interface {
-	// GetRef returns a reference number that can be used to pass to AppenderV2.Append(),
-	// and a set of labels that will not cause another copy when passed to AppenderV2.Append().
+	// GetRef returns a reference number that can be used to pass to Appender.Append()
+	// or AppenderV2.Append(), and a set of labels that will not cause another copy
+	// when passed to Appender.Append() or AppenderV2.Append().
 	// 0 means the appender does not have a reference to this series.
 	// hash should be a hash of lset.
 	GetRef(lset labels.Labels, hash uint64) (SeriesRef, labels.Labels)

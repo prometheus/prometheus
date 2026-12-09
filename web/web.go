@@ -281,6 +281,7 @@ type Options struct {
 	ExemplarStorage       storage.ExemplarQueryable
 	QueryEngine           *promql.Engine
 	LookbackDelta         time.Duration
+	QueryTimeout          time.Duration
 	ScrapeManager         *scrape.Manager
 	RuleManager           *rules.Manager
 	Notifier              *notifier.Manager
@@ -289,34 +290,36 @@ type Options struct {
 	NotificationsSub      func() (<-chan notifications.Notification, func(), bool)
 	Flags                 map[string]string
 
-	ListenAddresses            []string
-	CORSOrigin                 *regexp.Regexp
-	ReadTimeout                time.Duration
-	MaxConnections             int
-	ExternalURL                *url.URL
-	RoutePrefix                string
-	UseLocalAssets             bool
-	UserAssetsPath             string
-	ConsoleTemplatesPath       string
-	ConsoleLibrariesPath       string
-	UseOldUI                   bool
-	EnableLifecycle            bool
-	EnableAdminAPI             bool
-	EnableSearch               bool
-	MaxSearchLimit             int
-	PageTitle                  string
-	RemoteReadSampleLimit      int
-	RemoteReadConcurrencyLimit int
-	RemoteReadBytesInFrame     int
-	EnableRemoteWriteReceiver  bool
-	EnableOTLPWriteReceiver    bool
-	ConvertOTLPDelta           bool
-	NativeOTLPDeltaIngestion   bool
-	IsAgent                    bool
-	STZeroIngestionEnabled     bool
-	EnableTypeAndUnitLabels    bool
-	AppendMetadata             bool
-	AppName                    string
+	ListenAddresses                  []string
+	CORSOrigin                       *regexp.Regexp
+	ReadTimeout                      time.Duration
+	MaxConnections                   int
+	ExternalURL                      *url.URL
+	RoutePrefix                      string
+	UseLocalAssets                   bool
+	UserAssetsPath                   string
+	ConsoleTemplatesPath             string
+	ConsoleLibrariesPath             string
+	UseOldUI                         bool
+	EnableLifecycle                  bool
+	EnableAdminAPI                   bool
+	EnableSearch                     bool
+	EnableQueryCost                  bool
+	MaxSearchLimit                   int
+	MetadataDefaultTimeRange         time.Duration // Zero disables the default time range.
+	PageTitle                        string
+	RemoteReadSampleLimit            int
+	RemoteReadConcurrencyLimit       int
+	RemoteReadBytesInFrame           int
+	EnableRemoteWriteReceiver        bool
+	EnableOTLPWriteReceiver          bool
+	ConvertOTLPDelta                 bool
+	NativeOTLPDeltaIngestion         bool
+	EnableOTLPOpenMetricsFloatLabels bool
+	IsAgent                          bool
+	EnableTypeAndUnitLabels          bool
+	AppendMetadata                   bool
+	AppName                          string
 
 	AcceptRemoteWriteProtoMsgs remoteapi.MessageTypes
 
@@ -381,12 +384,9 @@ func New(logger *slog.Logger, o *Options) *Handler {
 	factoryAr := func(context.Context) api_v1.AlertmanagerRetriever { return h.notifier }
 	FactoryRr := func(context.Context) api_v1.RulesRetriever { return h.ruleManager }
 
-	var (
-		app   storage.Appendable
-		appV2 storage.AppendableV2
-	)
+	var appV2 storage.AppendableV2
 	if o.EnableRemoteWriteReceiver || o.EnableOTLPWriteReceiver {
-		app, appV2 = h.storage, h.storage
+		appV2 = h.storage
 	}
 
 	version := ""
@@ -394,7 +394,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		version = o.Version.Version
 	}
 
-	h.apiV1 = api_v1.NewAPI(h.queryEngine, h.storage, app, appV2, h.exemplarStorage, factorySPr, factoryTr, factoryAr,
+	h.apiV1 = api_v1.NewAPI(h.queryEngine, h.storage, appV2, h.exemplarStorage, factorySPr, factoryTr, factoryAr,
 		func() config.Config {
 			h.mtx.RLock()
 			defer h.mtx.RUnlock()
@@ -431,7 +431,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		o.EnableOTLPWriteReceiver,
 		o.ConvertOTLPDelta,
 		o.NativeOTLPDeltaIngestion,
-		o.STZeroIngestionEnabled,
+		o.EnableOTLPOpenMetricsFloatLabels,
 		o.LookbackDelta,
 		o.EnableTypeAndUnitLabels,
 		o.AppendMetadata,
@@ -443,6 +443,9 @@ func New(logger *slog.Logger, o *Options) *Handler {
 			MaxSearchLimit: o.MaxSearchLimit,
 		},
 		o.Parser,
+		o.EnableQueryCost,
+		o.QueryTimeout,
+		o.MetadataDefaultTimeRange,
 	)
 
 	if r := o.FeatureRegistry; r != nil {
@@ -451,12 +454,15 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		r.Set(features.API, "admin", o.EnableAdminAPI)
 		r.Set(features.API, "remote_write_receiver", o.EnableRemoteWriteReceiver)
 		r.Set(features.API, "otlp_write_receiver", o.EnableOTLPWriteReceiver)
+		r.Set(features.API, "query_cost", o.EnableQueryCost)
 		r.Set(features.API, "search", o.EnableSearch)
+		r.Set(features.API, "metadata_default_time_range", o.MetadataDefaultTimeRange > 0)
 		for _, alg := range api_v1.FuzzAlgorithms() {
 			r.Enable(features.API, "search_fuzz_alg_"+alg)
 		}
 		r.Set(features.OTLPReceiver, "delta_conversion", o.ConvertOTLPDelta)
 		r.Set(features.OTLPReceiver, "native_delta_ingestion", o.NativeOTLPDeltaIngestion)
+		r.Set(features.OTLPReceiver, "openmetrics_float_labels", o.EnableOTLPOpenMetricsFloatLabels)
 		r.Enable(features.API, "label_values_match") // match[] parameter for label values endpoint.
 		r.Enable(features.API, "query_warnings")     // warnings in query responses.
 		r.Enable(features.API, "query_stats")        // stats parameter for query endpoints.
@@ -493,7 +499,14 @@ func New(logger *slog.Logger, o *Options) *Handler {
 
 	if !o.UseOldUI {
 		router.Get("/graph", func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, path.Join(o.ExternalURL.Path, "/query?"+r.URL.RawQuery), http.StatusFound)
+			// Join only the path. The query string must not go through
+			// path.Join, as its path.Clean would resolve ".." segments
+			// inside the query and let a request rewrite the redirect target.
+			u := path.Join(o.ExternalURL.Path, "/query")
+			if r.URL.RawQuery != "" {
+				u += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, u, http.StatusFound)
 		})
 	}
 

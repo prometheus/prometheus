@@ -85,13 +85,34 @@ Example:
 
 ---
 
+## Library Use and API Stability
+
+- Prometheus offers no stability guarantees for the Go APIs of packages that
+  are part of the server (see [docs/stability.md](docs/stability.md)), and
+  this repository is
+  [not designed for use as a library](README.md#using-prometheus-as-a-go-library).
+- Still, many projects use this repository as a library, so keep changes to
+  exported Go APIs to a minimum. Before removing or changing an exported
+  function, method or type, check how downstream projects such as
+  [Cortex](https://github.com/cortexproject/cortex),
+  [Thanos](https://github.com/thanos-io/thanos) and
+  [Mimir](https://github.com/grafana/mimir) use it.
+- A bug fix must fix the behaviour of Prometheus itself. A problem that is
+  only reachable through Go library use, for example using a type in a way
+  that no Prometheus code path does, is not a bug: do not label the change
+  `[BUGFIX]`, do not call it a regression, and do not propose backports.
+- Properties of a type that are not documented, such as concurrency safety,
+  are not guarantees. Check the type's documentation before relying on them.
+
+---
+
 ## Performance Work
 
 Maintainers take performance seriously. For any PERF PR:
 
 - Performance improvements require a benchmark that demonstrates the improvement.
 - Run benchmarks before and after the change using `go test -count=6 -benchmem -bench <directory changed in PR>`
-- Provide benchmark numbers in the PR body using `benchstat` output.
+- Always output benchmark results in raw `benchstat` format in the PR body (and review comments), and always include a link to the exact commit(s) (`before` and `after`) that the benchmark refers to. Rerun benchmarks and update the commit link whenever addressing review comments that touch benchmarked code or benchmarks.
 - If a subset of benchmark results show a regression, address this or explain why the case is not important.
 - Reuse allocations in hot paths where possible (slices, buffers). 
 - When reusing buffers passed to interfaces, document that callers must copy

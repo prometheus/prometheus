@@ -16,15 +16,20 @@ package v1
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -159,20 +164,41 @@ func (q errorSearchQuerier) SearchLabelValues(context.Context, string, *storage.
 	return storage.ErrSearchResultSet(q.err)
 }
 
-func TestSearchEndpointsMapTSDBNotReadyToUnavailable(t *testing.T) {
+func TestAPI_SearchEndpoints_UnavailableStorage(t *testing.T) {
 	testCases := []struct {
-		name      string
-		queryable errorTestQueryable
+		name          string
+		newQueryable  func() errorTestQueryable
+		expectedError string
 	}{
 		{
-			name:      "querier error",
-			queryable: errorTestQueryable{err: tsdb.ErrNotReady},
+			name:          "querier error",
+			newQueryable:  func() errorTestQueryable { return errorTestQueryable{err: tsdb.ErrNotReady} },
+			expectedError: tsdb.ErrNotReady.Error(),
 		},
 		{
 			name: "search result error",
-			queryable: errorTestQueryable{
-				q: errorSearchQuerier{err: tsdb.ErrNotReady},
+			newQueryable: func() errorTestQueryable {
+				return errorTestQueryable{q: errorSearchQuerier{err: tsdb.ErrNotReady}}
 			},
+			expectedError: tsdb.ErrNotReady.Error(),
+		},
+		{
+			name: "unsupported primary",
+			newQueryable: func() errorTestQueryable {
+				return errorTestQueryable{q: &closeCountingQuerier{Querier: errorTestQuerier{}}}
+			},
+			expectedError: "search not supported by storage",
+		},
+		{
+			name: "unsupported primary in a merge",
+			newQueryable: func() errorTestQueryable {
+				return errorTestQueryable{q: &closeCountingQuerier{Querier: storage.NewMergeQuerier(
+					[]storage.Querier{fixedSearchQuerier{rs: storage.EmptySearchResultSet()}, errorTestQuerier{}},
+					nil,
+					storage.ChainedSeriesMerge,
+				)}}
+			},
+			expectedError: "search not supported by storage",
 		},
 	}
 
@@ -189,19 +215,227 @@ func TestSearchEndpointsMapTSDBNotReadyToUnavailable(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			api := minimalSearchAPI()
-			api.Queryable = tc.queryable
+			r := route.New()
+			api.Register(r)
 
 			for _, endpoint := range endpoints {
-				t.Run(endpoint.name, func(t *testing.T) {
-					rec := doSearchRequest(t, api, endpoint.path, endpoint.params)
-					require.Equal(t, http.StatusInternalServerError, rec.Code)
+				for _, method := range []string{http.MethodGet, http.MethodPost} {
+					t.Run(method+" "+endpoint.name, func(t *testing.T) {
+						queryable := tc.newQueryable()
+						api.Queryable = queryable
+						var req *http.Request
+						if method == http.MethodPost {
+							req = httptest.NewRequest(method, "http://example.com"+endpoint.path, strings.NewReader(endpoint.params.Encode()))
+							req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+						} else {
+							req = httptest.NewRequest(method, "http://example.com"+endpoint.path+"?"+endpoint.params.Encode(), http.NoBody)
+						}
+						rec := httptest.NewRecorder()
+						r.ServeHTTP(rec, req.WithContext(t.Context()))
+						if q, ok := queryable.q.(*closeCountingQuerier); ok {
+							require.Equal(t, 1, q.closeCalls)
+						}
+						require.Equal(t, http.StatusInternalServerError, rec.Code)
+						require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
 
-					var response Response
-					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
-					require.Equal(t, statusError, response.Status)
-					require.Equal(t, errorUnavailable.str, response.ErrorType)
-					require.Contains(t, response.Error, tsdb.ErrNotReady.Error())
-				})
+						var response Response
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+						require.Equal(t, statusError, response.Status)
+						require.Equal(t, errorUnavailable.str, response.ErrorType)
+						require.Equal(t, tc.expectedError, response.Error)
+					})
+				}
+			}
+		})
+	}
+}
+
+type closeCountingQuerier struct {
+	storage.Querier
+	closeCalls int
+}
+
+type searchTestQueryable struct {
+	storage.Queryable
+	storage.ChunkQueryable
+}
+
+func (q *closeCountingQuerier) Close() error {
+	q.closeCalls++
+	return q.Querier.Close()
+}
+
+type closeCountingSearchQuerier struct {
+	*closeCountingQuerier
+	sets []*closeCountingSearchSet
+}
+
+func (q *closeCountingSearchQuerier) track(rs storage.SearchResultSet) storage.SearchResultSet {
+	set := &closeCountingSearchSet{SearchResultSet: rs}
+	q.sets = append(q.sets, set)
+	return set
+}
+
+func (q *closeCountingSearchQuerier) SearchLabelNames(ctx context.Context, hints *storage.SearchHints, matchers ...*labels.Matcher) storage.SearchResultSet {
+	return q.track(q.Querier.(storage.Searcher).SearchLabelNames(ctx, hints, matchers...))
+}
+
+func (q *closeCountingSearchQuerier) SearchLabelValues(ctx context.Context, name string, hints *storage.SearchHints, matchers ...*labels.Matcher) storage.SearchResultSet {
+	return q.track(q.Querier.(storage.Searcher).SearchLabelValues(ctx, name, hints, matchers...))
+}
+
+type closeCountingSearchSet struct {
+	storage.SearchResultSet
+	closeCalls int
+}
+
+func (s *closeCountingSearchSet) Close() error {
+	s.closeCalls++
+	return s.SearchResultSet.Close()
+}
+
+func TestAPI_SearchEndpoints_SecondaryWarnings(t *testing.T) {
+	local := promqltest.LoadedStorage(t, `
+		load 1m
+			up{job="prometheus"} 1+0x2
+			requests_total{job="node"} 0+1x2
+	`)
+
+	for _, tc := range []struct {
+		name          string
+		nested        bool
+		secondaryOnly bool
+		noopSecondary bool
+		empty         bool
+		emptyRange    bool
+	}{
+		{name: "unsupported secondary"},
+		{name: "nested unsupported secondaries", nested: true},
+		{name: "unsupported secondary only", secondaryOnly: true, empty: true},
+		{name: "empty matching results", empty: true},
+		{name: "noop secondary", noopSecondary: true},
+		{name: "empty time range", empty: true, emptyRange: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, endpoint := range []struct {
+				name     string
+				path     string
+				field    string
+				expected []string
+			}{
+				{"metric names", "/search/metric_names", "name", []string{"requests_total", "up"}},
+				{"label names", "/search/label_names", "name", []string{"__name__", "job"}},
+				{"label values", "/search/label_values", "value", []string{"node", "prometheus"}},
+			} {
+				for _, method := range []string{http.MethodGet, http.MethodPost} {
+					for _, limit := range []int{1, 100} {
+						t.Run(fmt.Sprintf("%s/%s/limit=%d", endpoint.name, method, limit), func(t *testing.T) {
+							api := minimalSearchAPI()
+							var queriers []*closeCountingQuerier
+							var searchers []*closeCountingSearchQuerier
+							api.Queryable = searchTestQueryable{Queryable: storage.QueryableFunc(func(mint, maxt int64) (storage.Querier, error) {
+								if tc.emptyRange {
+									return local.Querier(mint, maxt)
+								}
+								var primaries []storage.Querier
+								if !tc.secondaryOnly {
+									q, err := local.Querier(mint, maxt)
+									if err != nil {
+										return nil, err
+									}
+									primary := &closeCountingSearchQuerier{closeCountingQuerier: &closeCountingQuerier{Querier: q}}
+									queriers = append(queriers, primary.closeCountingQuerier)
+									searchers = append(searchers, primary)
+									primaries = []storage.Querier{primary}
+								}
+								secondary := storage.NoopQuerier()
+								if !tc.noopSecondary {
+									unsupported := &closeCountingQuerier{Querier: errorTestQuerier{}}
+									queriers = append(queriers, unsupported)
+									secondary = unsupported
+									if tc.nested {
+										other := &closeCountingQuerier{Querier: errorTestQuerier{}}
+										queriers = append(queriers, other)
+										secondary = storage.NewMergeQuerier(nil, []storage.Querier{unsupported, other}, storage.ChainedSeriesMerge)
+									}
+								}
+								merged := storage.NewMergeQuerier(primaries, []storage.Querier{secondary}, storage.ChainedSeriesMerge)
+								root := &closeCountingSearchQuerier{closeCountingQuerier: &closeCountingQuerier{Querier: merged}}
+								queriers = append(queriers, root.closeCountingQuerier)
+								searchers = append(searchers, root)
+								return root, nil
+							}), ChunkQueryable: local}
+							params := url.Values{"start": {"0"}, "end": {"120"}, "limit": {strconv.Itoa(limit)}, "batch_size": {"1"}}
+							if endpoint.field == "value" {
+								params.Set("label", "job")
+							}
+							if tc.emptyRange {
+								params.Set("start", "-120")
+								params.Set("end", "-60")
+							} else if tc.empty {
+								params.Set("match[]", "absent")
+							}
+							var req *http.Request
+							if method == http.MethodPost {
+								req = httptest.NewRequest(method, endpoint.path, strings.NewReader(params.Encode()))
+								req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+							} else {
+								req = httptest.NewRequest(method, endpoint.path+"?"+params.Encode(), http.NoBody)
+							}
+							r := route.New()
+							api.Register(r)
+							rec := httptest.NewRecorder()
+							r.ServeHTTP(rec, req.WithContext(t.Context()))
+							require.Equal(t, http.StatusOK, rec.Code)
+							require.Equal(t, "application/x-ndjson; charset=utf-8", rec.Header().Get("Content-Type"))
+
+							lines := parseNDJSON(t, rec.Body.String())
+							require.GreaterOrEqual(t, len(lines), 2)
+							var results, warnings []string
+							for _, line := range lines[:len(lines)-1] {
+								var batch searchBatch[map[string]string]
+								require.NoError(t, json.Unmarshal(line, &batch))
+								for _, result := range batch.Results {
+									results = append(results, result[endpoint.field])
+								}
+								warnings = append(warnings, batch.Warnings...)
+							}
+							var trailer searchTrailer
+							require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
+							require.Equal(t, "success", trailer.Status)
+							require.Empty(t, trailer.Warnings)
+							expected := endpoint.expected
+							if tc.empty {
+								expected = nil
+							}
+							require.Equal(t, !tc.empty && limit < len(expected), trailer.HasMore)
+							if limit < len(expected) {
+								expected = expected[:limit]
+							}
+							require.Equal(t, expected, results)
+							wantTrailer := map[string]any{"status": "success", "has_more": trailer.HasMore, "returned": len(results)}
+							if trailer.HasMore {
+								require.NotEmpty(t, trailer.NextCursor)
+								wantTrailer["next_cursor"] = trailer.NextCursor
+							}
+							wantJSON, err := json.Marshal(wantTrailer)
+							require.NoError(t, err)
+							require.JSONEq(t, string(wantJSON), string(lines[len(lines)-1]))
+							if tc.noopSecondary || tc.emptyRange {
+								require.Empty(t, warnings)
+							} else {
+								require.Equal(t, []string{"search is not supported by a secondary storage backend; results may be incomplete"}, warnings)
+							}
+							for _, q := range queriers {
+								require.Equal(t, 1, q.closeCalls)
+							}
+							for _, q := range searchers {
+								require.Len(t, q.sets, 1)
+								require.Equal(t, 1, q.sets[0].closeCalls)
+							}
+						})
+					}
+				}
 			}
 		})
 	}
@@ -264,20 +498,176 @@ func TestSearchMetricNames(t *testing.T) {
 	})
 
 	t.Run("with metadata", func(t *testing.T) {
-		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]":         []string{"go_gc_duration"},
-			"include_metadata": []string{"true"},
-		})
-		require.Equal(t, http.StatusOK, rec.Code)
+		for _, tc := range []struct {
+			name     string
+			metadata scrape.MetricMetadata
+			// Extra metadata is exposed by a second target.
+			extra      []scrape.MetricMetadata
+			extraFirst bool
+			search     string
+			matching   []string
+			missing    []string
+			// Filtered series are loaded but excluded by the search term.
+			filtered []string
+		}{
+			{
+				name:     "gauge",
+				metadata: scrape.MetricMetadata{MetricFamily: "go_goroutines", Type: model.MetricTypeGauge, Help: "Number of goroutines."},
+				matching: []string{"go_goroutines"},
+				missing:  []string{"go_goroutines_total", "go_goroutines_count", "go_goroutines_bucket", "go_goroutines_info"},
+			},
+			{
+				name:     "search filter",
+				metadata: scrape.MetricMetadata{MetricFamily: "go_goroutines", Type: model.MetricTypeGauge, Help: "Number of goroutines."},
+				search:   "go_goroutines",
+				matching: []string{"go_goroutines"},
+				filtered: []string{"go_threads"},
+			},
+			{
+				name:     "name without underscore",
+				metadata: scrape.MetricMetadata{MetricFamily: "up", Type: model.MetricTypeGauge, Help: "Target is up."},
+				matching: []string{"up"},
+				missing:  []string{"uptime"},
+			},
+			{
+				name:     "OpenMetrics counter",
+				metadata: scrape.MetricMetadata{MetricFamily: "process_cpu_seconds", Type: model.MetricTypeCounter, Help: "Total CPU time.", Unit: "seconds"},
+				matching: []string{"process_cpu_seconds_total"},
+				missing:  []string{"process_cpu_seconds_created", "process_cpu_seconds_sum", "process_cpu_seconds_bucket", "process_cpu_seconds_total_total"},
+			},
+			{
+				name:     "Prometheus counter",
+				metadata: scrape.MetricMetadata{MetricFamily: "process_cpu_seconds_total", Type: model.MetricTypeCounter, Help: "Total CPU time.", Unit: "seconds"},
+				matching: []string{"process_cpu_seconds_total"},
+				missing:  []string{"process_cpu_seconds"},
+			},
+			{
+				// A counter family named with _total is in the Prometheus text
+				// style, so its series has the family name, as in
+				// isSeriesPartOfFamily in scrape/scrape.go.
+				name:     "Prometheus counter with doubled suffix",
+				metadata: scrape.MetricMetadata{MetricFamily: "process_cpu_seconds_total", Type: model.MetricTypeCounter, Help: "Total CPU time.", Unit: "seconds"},
+				matching: []string{"process_cpu_seconds_total"},
+				missing:  []string{"process_cpu_seconds_total_total"},
+			},
+			{
+				name:     "exact metadata for doubled suffix",
+				metadata: scrape.MetricMetadata{MetricFamily: "requests_total_total", Type: model.MetricTypeGauge, Help: "Independent gauge."},
+				extra:    []scrape.MetricMetadata{{MetricFamily: "requests_total", Type: model.MetricTypeCounter, Help: "Requests."}},
+				matching: []string{"requests_total_total"},
+			},
+			{
+				name:     "conflicting types across targets",
+				metadata: scrape.MetricMetadata{MetricFamily: "requests", Type: model.MetricTypeCounter, Help: "Requests."},
+				extra:    []scrape.MetricMetadata{{MetricFamily: "requests", Type: model.MetricTypeGauge, Help: "In-flight requests."}},
+				matching: []string{"requests_total"},
+			},
+			{
+				name:       "conflicting types across targets with incompatible type first",
+				metadata:   scrape.MetricMetadata{MetricFamily: "requests", Type: model.MetricTypeCounter, Help: "Requests."},
+				extra:      []scrape.MetricMetadata{{MetricFamily: "requests", Type: model.MetricTypeGauge, Help: "In-flight requests."}},
+				extraFirst: true,
+				matching:   []string{"requests_total"},
+			},
+			{
+				name:     "exact metadata takes precedence",
+				metadata: scrape.MetricMetadata{MetricFamily: "http_request_duration_seconds_count", Type: model.MetricTypeGauge, Help: "Independent gauge."},
+				extra:    []scrape.MetricMetadata{{MetricFamily: "http_request_duration_seconds", Type: model.MetricTypeHistogram, Help: "Request duration.", Unit: "seconds"}},
+				matching: []string{"http_request_duration_seconds_count"},
+			},
+			{
+				name:     "histogram",
+				metadata: scrape.MetricMetadata{MetricFamily: "http_request_duration_seconds", Type: model.MetricTypeHistogram, Help: "Request duration.", Unit: "seconds"},
+				matching: []string{"http_request_duration_seconds", "http_request_duration_seconds_bucket", "http_request_duration_seconds_sum", "http_request_duration_seconds_count"},
+				missing:  []string{"http_request_duration_seconds_created", "http_request_duration_seconds_total", "http_request_duration_seconds_gsum", "http_request_duration_seconds_gcount"},
+			},
+			{
+				name:     "summary",
+				metadata: scrape.MetricMetadata{MetricFamily: "go_gc_duration_seconds", Type: model.MetricTypeSummary, Help: "GC duration.", Unit: "seconds"},
+				matching: []string{"go_gc_duration_seconds", "go_gc_duration_seconds_sum", "go_gc_duration_seconds_count"},
+				missing:  []string{"go_gc_duration_seconds_created", "go_gc_duration_seconds_bucket", "go_gc_duration_seconds_total"},
+			},
+			{
+				// OpenMetrics text uses _gsum and _gcount, the protobuf format
+				// uses _sum and _count.
+				name:     "gauge histogram",
+				metadata: scrape.MetricMetadata{MetricFamily: "queue_size", Type: model.MetricTypeGaugeHistogram, Help: "Queue size."},
+				matching: []string{"queue_size", "queue_size_bucket", "queue_size_gsum", "queue_size_gcount", "queue_size_sum", "queue_size_count"},
+				missing:  []string{"queue_size_total", "queue_size_created"},
+			},
+			{
+				name:     "info",
+				metadata: scrape.MetricMetadata{MetricFamily: "target", Type: model.MetricTypeInfo, Help: "Target information."},
+				matching: []string{"target_info"},
+				missing:  []string{"target_total", "target_created"},
+			},
+			{
+				name:     "Prometheus info with doubled suffix",
+				metadata: scrape.MetricMetadata{MetricFamily: "go_build_info", Type: model.MetricTypeInfo, Help: "Build information."},
+				matching: []string{"go_build_info"},
+				missing:  []string{"go_build_info_info"},
+			},
+			{
+				name:     "unknown type",
+				metadata: scrape.MetricMetadata{MetricFamily: "custom_metric", Type: model.MetricTypeUnknown, Help: "Custom metric."},
+				matching: []string{"custom_metric"},
+				missing:  []string{"custom_metric_total", "custom_metric_sum", "custom_metric_count", "custom_metric_created"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				api := minimalSearchAPI()
+				var input strings.Builder
+				input.WriteString("load 1m\n")
+				for _, names := range [][]string{tc.matching, tc.missing, tc.filtered} {
+					for _, name := range names {
+						fmt.Fprintf(&input, "  %s{job=\"test\"} 0+1x100\n", name)
+					}
+				}
+				api.Queryable = promqltest.LoadedStorage(t, input.String())
+				tr := newTestTargetRetriever([]*testTargetParams{
+					{Identifier: "a", Labels: labels.FromStrings(model.AddressLabel, "a:9090"), Params: url.Values{}, Active: true},
+					{Identifier: "b", Labels: labels.FromStrings(model.AddressLabel, "b:9090"), Params: url.Values{}, Active: true},
+				})
+				require.NoError(t, tr.SetMetadataStoreForTargets("a", &testMetaStore{Metadata: []scrape.MetricMetadata{tc.metadata}}))
+				require.NoError(t, tr.SetMetadataStoreForTargets("b", &testMetaStore{Metadata: tc.extra}))
+				// Keep both targets in one pool so their traversal order is deterministic.
+				targets := []*scrape.Target{tr.activeTargets["a"][0], tr.activeTargets["b"][0]}
+				if tc.extraFirst {
+					targets[0], targets[1] = targets[1], targets[0]
+				}
+				tr.activeTargets = map[string][]*scrape.Target{"test": targets}
+				api.targetRetriever = tr.toFactory()
 
-		lines := parseNDJSON(t, rec.Body.String())
-		var batch searchBatch[searchMetricNameResult]
-		require.NoError(t, json.Unmarshal(lines[0], &batch))
-		require.Len(t, batch.Results, 1)
-		require.Equal(t, "go_gc_duration_seconds", batch.Results[0].Name)
-		require.Equal(t, "gauge", batch.Results[0].Type)
-		require.Equal(t, "GC duration.", batch.Results[0].Help)
-		require.Equal(t, "seconds", batch.Results[0].Unit)
+				for _, includeMetadata := range []bool{true, false} {
+					params := url.Values{
+						"include_metadata": []string{strconv.FormatBool(includeMetadata)},
+					}
+					if tc.search != "" {
+						params.Set("search[]", tc.search)
+					}
+					rec := doSearchRequest(t, api, "/search/metric_names", params)
+					require.Equal(t, http.StatusOK, rec.Code)
+
+					lines := parseNDJSON(t, rec.Body.String())
+					var batch searchBatch[searchMetricNameResult]
+					require.NoError(t, json.Unmarshal(lines[0], &batch))
+					var want []searchMetricNameResult
+					for _, name := range tc.matching {
+						result := searchMetricNameResult{Name: name}
+						if includeMetadata {
+							result.Type = string(tc.metadata.Type)
+							result.Help = tc.metadata.Help
+							result.Unit = tc.metadata.Unit
+						}
+						want = append(want, result)
+					}
+					for _, name := range tc.missing {
+						want = append(want, searchMetricNameResult{Name: name})
+					}
+					require.ElementsMatch(t, want, batch.Results)
+				}
+			})
+		}
 	})
 
 	t.Run("with include_score", func(t *testing.T) {
@@ -452,13 +842,15 @@ func TestSearchMetricNames(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
-	t.Run("valid fuzz_alg", func(t *testing.T) {
-		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-			"search[]": []string{"go_gc"},
-			"fuzz_alg": []string{"jarowinkler"},
+	for _, alg := range FuzzAlgorithms() {
+		t.Run("valid fuzz_alg "+alg, func(t *testing.T) {
+			rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
+				"search[]": []string{"go_gc"},
+				"fuzz_alg": []string{alg},
+			})
+			require.Equal(t, http.StatusOK, rec.Code)
 		})
-		require.Equal(t, http.StatusOK, rec.Code)
-	})
+	}
 
 	for _, v := range []string{"0", "-1"} {
 		t.Run("batch_size "+v+" is rejected", func(t *testing.T) {
@@ -824,6 +1216,7 @@ func TestMatchName(t *testing.T) {
 		name          string
 		search        string
 		fuzzThreshold int
+		fuzzAlg       string // Default "jarowinkler".
 		caseSensitive bool
 		wantMatched   bool
 		wantScore     float64
@@ -864,15 +1257,58 @@ func TestMatchName(t *testing.T) {
 			name: "go_goroutines", search: "goroutine", fuzzThreshold: 100, caseSensitive: true,
 			wantMatched: true, wantScore: 0.325,
 		},
+		{
+			name: "go_goroutines", search: "go_gor", fuzzAlg: "substring_left", caseSensitive: true,
+			wantMatched: true, wantScore: 1.0,
+		},
+		{
+			// The same position score as jarowinkler, at any fuzz_threshold.
+			name: "go_goroutines", search: "goroutine", fuzzThreshold: 100, fuzzAlg: "substring_left", caseSensitive: true,
+			wantMatched: true, wantScore: 0.325,
+		},
+		{
+			// jarowinkler accepts this at threshold 80, but substring_left has no fuzzy match.
+			name: "go_goroutines", search: "go_goroutins", fuzzThreshold: 80, fuzzAlg: "substring_left", caseSensitive: true,
+			wantMatched: false,
+		},
+		{
+			name: "go_goroutines", search: "GO_GOR", fuzzAlg: "substring_left", caseSensitive: false,
+			wantMatched: true, wantScore: 1.0,
+		},
+		{
+			name: "go_goroutines", search: "goroutine", fuzzAlg: "substring", caseSensitive: true,
+			wantMatched: true, wantScore: 1.0,
+		},
+		{
+			name: "go_goroutines", search: "go_goroutins", fuzzThreshold: 80, fuzzAlg: "substring", caseSensitive: true,
+			wantMatched: false,
+		},
+		{
+			// A subsequence of the name that is not a substring.
+			name: "go_goroutines", search: "gortns", fuzzAlg: "substring", caseSensitive: true,
+			wantMatched: false,
+		},
+		{
+			name: "go_goroutines", search: "GOROUTINE", fuzzAlg: "substring", caseSensitive: true,
+			wantMatched: false,
+		},
+		{
+			name: "go_goroutines", search: "GOROUTINE", fuzzAlg: "substring", caseSensitive: false,
+			wantMatched: true, wantScore: 1.0,
+		},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name+"_"+tt.search, func(t *testing.T) {
+		fuzzAlg := tt.fuzzAlg
+		if fuzzAlg == "" {
+			fuzzAlg = "jarowinkler"
+		}
+		t.Run(fuzzAlg+"_"+tt.name+"_"+tt.search, func(t *testing.T) {
 			searches := []string{tt.search}
 			if tt.search == "" {
 				searches = nil
 			}
-			filter := buildSearchFilter(searches, tt.fuzzThreshold, "jarowinkler", tt.caseSensitive)
+			filter := buildSearchFilter(searches, tt.fuzzThreshold, fuzzAlg, tt.caseSensitive)
 
 			if tt.search == "" {
 				require.Nil(t, filter, "empty searches must yield a nil filter")
@@ -1066,21 +1502,16 @@ func TestSearchEndpointsCtxCancelled(t *testing.T) {
 	// Use a controlled fake searcher so the test does not depend on the
 	// shape of any storage fixture. With three explicit results and
 	// batch_size=1, firstBatch is non-empty and the streaming loop must
-	// observe the pre-cancelled context on its first iteration and return
-	// before writing a success trailer.
-	q := &sequentialSearchQuerier{
-		calls: []sequentialResp{
-			{results: []storage.SearchResult{
-				{Value: "alpha", Score: 1.0},
-				{Value: "beta", Score: 1.0},
-				{Value: "gamma", Score: 1.0},
-			}},
-		},
-	}
-	queryable := errorTestQueryable{q: q}
+	// observe the pre-cancelled context on its first iteration, returning
+	// before it pulls more results or writes a success trailer.
+	rs := &hookedSearchResultSet{SearchResultSet: storage.NewSearchResultSetFromSlice([]storage.SearchResult{
+		{Value: "alpha", Score: 1.0},
+		{Value: "beta", Score: 1.0},
+		{Value: "gamma", Score: 1.0},
+	}, nil)}
 
 	api := minimalSearchAPI()
-	api.Queryable = queryable
+	api.Queryable = errorTestQueryable{q: fixedSearchQuerier{rs: rs}}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -1097,6 +1528,8 @@ func TestSearchEndpointsCtxCancelled(t *testing.T) {
 	// returning. An empty body would otherwise let a regression slip
 	// through this test silently.
 	require.NotEmpty(t, lines, "expected at least the first batch line to be written before ctx-cancel takes effect")
+	// An abandoned request must not keep iterating storage past the first batch.
+	require.Equal(t, 1, rs.calls, "expected no Next call after the first batch")
 
 	// No line should decode as a success trailer. This is robust to a
 	// truncated body, an empty firstBatch path, or an earlier exit before
@@ -1125,45 +1558,154 @@ func (q fixedSearchQuerier) SearchLabelValues(context.Context, string, *storage.
 	return q.rs
 }
 
-// TestSearchStreamFirstBatchError exercises the boundary where the first
-// batch that streamSearchResults assembles already contains both partial
-// results and a tail error. The handler must stream the partial results
-// before terminating with an in-band NDJSON error line.
-func TestSearchStreamFirstBatchError(t *testing.T) {
-	rs := storage.NewSearchResultSetFromSliceAndError(
-		[]storage.SearchResult{
-			{Value: "alpha", Score: 1.0},
-			{Value: "beta", Score: 1.0},
-		},
-		nil,
-		errors.New("tail failure"),
-	)
-	queryable := errorTestQueryable{q: fixedSearchQuerier{rs: rs}}
+// hookedSearchResultSet counts Next calls and runs onNext, if set, before each
+// one, so tests can observe how far streaming pulls or act at a given call.
+type hookedSearchResultSet struct {
+	storage.SearchResultSet
+	calls  int
+	onNext func(call int)
+}
 
-	api := minimalSearchAPI()
-	api.Queryable = queryable
-
-	// batch_size=5 ensures both results land in firstBatch; the iterator
-	// then surfaces the tail error in the same nextBatch call.
-	rec := doSearchRequest(t, api, "/search/metric_names", url.Values{
-		"batch_size": []string{"5"},
-	})
-	require.Equal(t, http.StatusOK, rec.Code, "partial first-batch results must not be lost to a JSON error response")
-
-	lines := parseNDJSON(t, rec.Body.String())
-	require.GreaterOrEqual(t, len(lines), 2, "expected a batch line followed by an error line")
-
-	var firstBatch searchBatch[searchMetricNameResult]
-	require.NoError(t, json.Unmarshal(lines[0], &firstBatch))
-	names := make([]string, 0, len(firstBatch.Results))
-	for _, r := range firstBatch.Results {
-		names = append(names, r.Name)
+func (s *hookedSearchResultSet) Next() bool {
+	s.calls++
+	if s.onNext != nil {
+		s.onNext(s.calls)
 	}
-	require.Equal(t, []string{"alpha", "beta"}, names)
+	return s.SearchResultSet.Next()
+}
 
-	var lastTrailer searchTrailer
-	require.NoError(t, json.Unmarshal(lines[len(lines)-1], &lastTrailer))
-	require.Equal(t, "error", lastTrailer.Status, "stream must terminate with an error line, not a success trailer")
+// TestAPI_SearchMetricNames_StreamErrors checks storage errors and request
+// deadlines before streaming and after partial results.
+func TestAPI_SearchMetricNames_StreamErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		resultSet storage.SearchResultSet
+		// expireOnNext, when positive, lets the request deadline pass during that Next call.
+		expireOnNext      int
+		expectedNames     []string
+		expectedCode      int
+		expectedErrorType string
+		expectedError     string
+	}{
+		{
+			name: "execution error after partial results",
+			resultSet: storage.NewSearchResultSetFromSliceAndError(
+				[]storage.SearchResult{{Value: "alpha", Score: 1.0}, {Value: "beta", Score: 1.0}},
+				nil,
+				errors.New("tail failure"),
+			),
+			expectedNames:     []string{"alpha", "beta"},
+			expectedCode:      http.StatusOK,
+			expectedErrorType: errorExec.str,
+			expectedError:     "tail failure",
+		},
+		{
+			name:              "deadline error before streaming",
+			resultSet:         storage.ErrSearchResultSet(context.DeadlineExceeded),
+			expectedCode:      http.StatusServiceUnavailable,
+			expectedErrorType: errorTimeout.str,
+			expectedError:     context.DeadlineExceeded.Error(),
+		},
+		{
+			name: "deadline error after partial results",
+			resultSet: storage.NewSearchResultSetFromSliceAndError(
+				[]storage.SearchResult{{Value: "alpha", Score: 1.0}},
+				nil,
+				context.DeadlineExceeded,
+			),
+			expectedNames:     []string{"alpha"},
+			expectedCode:      http.StatusOK,
+			expectedErrorType: errorTimeout.str,
+			expectedError:     context.DeadlineExceeded.Error(),
+		},
+		{
+			// Composites turn secondary errors, deadlines included, into
+			// warnings, so a nil Err does not prove the results are complete.
+			// Unlike a finished ApplySearchHints scan, results pulled after
+			// the deadline are therefore rejected.
+			name: "deadline during first batch",
+			resultSet: storage.NewSearchResultSetFromSlice(
+				[]storage.SearchResult{{Value: "alpha", Score: 1.0}, {Value: "beta", Score: 1.0}},
+				nil,
+			),
+			expireOnNext:      2,
+			expectedCode:      http.StatusServiceUnavailable,
+			expectedErrorType: errorTimeout.str,
+			expectedError:     context.DeadlineExceeded.Error(),
+		},
+		{
+			name: "deadline after first batch",
+			resultSet: storage.NewSearchResultSetFromSlice(
+				[]storage.SearchResult{
+					{Value: "alpha", Score: 1.0},
+					{Value: "beta", Score: 1.0},
+					{Value: "gamma", Score: 1.0},
+					{Value: "delta", Score: 1.0},
+					{Value: "epsilon", Score: 1.0},
+					{Value: "zeta", Score: 1.0},
+				},
+				nil,
+			),
+			expireOnNext:      6,
+			expectedNames:     []string{"alpha", "beta", "gamma", "delta", "epsilon"},
+			expectedCode:      http.StatusOK,
+			expectedErrorType: errorTimeout.str,
+			expectedError:     context.DeadlineExceeded.Error(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The bubble's fake clock lets a Next call sleep past the request
+			// deadline deterministically.
+			synctest.Test(t, func(t *testing.T) {
+				// A custom cause must not hide the deadline from the stream.
+				ctx, cancel := context.WithTimeoutCause(t.Context(), time.Minute, errors.New("search deadline"))
+				defer cancel()
+				rs := tc.resultSet
+				if tc.expireOnNext > 0 {
+					rs = &hookedSearchResultSet{SearchResultSet: rs, onNext: func(call int) {
+						if call == tc.expireOnNext {
+							time.Sleep(2 * time.Minute)
+						}
+					}}
+				}
+				api := minimalSearchAPI()
+				api.Queryable = errorTestQueryable{q: fixedSearchQuerier{rs: rs}}
+
+				// With a batch size of five, storage errors surface while the first
+				// batch is assembled, and a sixth result is pulled for the second.
+				rec := doSearchRequestCtx(ctx, t, api, "/search/metric_names", url.Values{"batch_size": {"5"}})
+				require.Equal(t, tc.expectedCode, rec.Code)
+
+				if tc.expectedCode != http.StatusOK {
+					require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+					var response Response
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+					require.Equal(t, statusError, response.Status)
+					require.Equal(t, tc.expectedErrorType, response.ErrorType)
+					require.Equal(t, tc.expectedError, response.Error)
+					return
+				}
+
+				require.Equal(t, "application/x-ndjson; charset=utf-8", rec.Header().Get("Content-Type"))
+				lines := parseNDJSON(t, rec.Body.String())
+				require.Len(t, lines, 2, "expected a batch line followed by an error line")
+
+				var firstBatch searchBatch[searchMetricNameResult]
+				require.NoError(t, json.Unmarshal(lines[0], &firstBatch))
+				names := make([]string, 0, len(firstBatch.Results))
+				for _, result := range firstBatch.Results {
+					names = append(names, result.Name)
+				}
+				require.Equal(t, tc.expectedNames, names)
+
+				var terminal searchErrorResponse
+				require.NoError(t, json.Unmarshal(lines[1], &terminal))
+				require.Equal(t, "error", terminal.Status)
+				require.Equal(t, tc.expectedErrorType, terminal.ErrorType)
+				require.Equal(t, tc.expectedError, terminal.Error)
+			})
+		})
+	}
 }
 
 // TestStreamSearchResultsWarningsSorted verifies that warnings emitted in the
@@ -1171,41 +1713,52 @@ func TestSearchStreamFirstBatchError(t *testing.T) {
 // that the trailer's order-independent dedup correctly omits them when the
 // warning set is unchanged at iteration end.
 func TestStreamSearchResultsWarningsSorted(t *testing.T) {
-	var warns annotations.Annotations
-	// Add in non-alphabetical order to stress the map-iteration behaviour.
-	warns.Add(errors.New("c-warn"))
-	warns.Add(errors.New("a-warn"))
-	warns.Add(errors.New("b-warn"))
+	for _, tc := range []struct {
+		name         string
+		rangeWarning error
+		want         []string
+	}{
+		{name: "storage warnings only", want: []string{"a-warn", "b-warn", "c-warn"}},
+		{name: "with range warning", rangeWarning: errors.New("b-range-warn"), want: []string{"a-warn", "b-range-warn", "b-warn", "c-warn"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var warns annotations.Annotations
+			// Add in non-alphabetical order to stress the map-iteration behaviour.
+			warns.Add(errors.New("c-warn"))
+			warns.Add(errors.New("a-warn"))
+			warns.Add(errors.New("b-warn"))
 
-	results := []storage.SearchResult{
-		{Value: "alpha", Score: 1.0},
-		{Value: "beta", Score: 0.9},
+			results := []storage.SearchResult{
+				{Value: "alpha", Score: 1.0},
+				{Value: "beta", Score: 0.9},
+			}
+			rs := storage.NewSearchResultSetFromSlice(results, warns)
+
+			api := newSearchTestAPI(t)
+			rec := httptest.NewRecorder()
+			// httptest.NewRecorder implements http.Flusher; streamSearchResults
+			// requires that.
+			sp := searchParams{limit: 100, batchSize: 100, rangeWarning: tc.rangeWarning}
+
+			streamSearchResults(t.Context(), api, rec, rs, sp, &searchCursor{}, func(sr storage.SearchResult) string {
+				return sr.Value
+			})
+
+			lines := parseNDJSON(t, rec.Body.String())
+			require.GreaterOrEqual(t, len(lines), 2, "expected at least a batch and a trailer line")
+
+			var batch searchBatch[string]
+			require.NoError(t, json.Unmarshal(lines[0], &batch))
+			require.Equal(t, tc.want, batch.Warnings,
+				"first batch must carry warnings in sorted order so the on-wire format is deterministic")
+
+			var trailer searchTrailer
+			require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
+			require.Equal(t, "success", trailer.Status)
+			require.Empty(t, trailer.Warnings,
+				"trailer must not re-emit warnings already carried by the first batch")
+		})
 	}
-	rs := storage.NewSearchResultSetFromSlice(results, warns)
-
-	api := newSearchTestAPI(t)
-	rec := httptest.NewRecorder()
-	// httptest.NewRecorder implements http.Flusher; streamSearchResults
-	// requires that.
-	sp := searchParams{limit: 100, batchSize: 100}
-
-	streamSearchResults(t.Context(), api, rec, rs, sp, func(sr storage.SearchResult) string {
-		return sr.Value
-	})
-
-	lines := parseNDJSON(t, rec.Body.String())
-	require.GreaterOrEqual(t, len(lines), 2, "expected at least a batch and a trailer line")
-
-	var batch searchBatch[string]
-	require.NoError(t, json.Unmarshal(lines[0], &batch))
-	require.Equal(t, []string{"a-warn", "b-warn", "c-warn"}, batch.Warnings,
-		"first batch must carry warnings in sorted order so the on-wire format is deterministic")
-
-	var trailer searchTrailer
-	require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
-	require.Equal(t, "success", trailer.Status)
-	require.Empty(t, trailer.Warnings,
-		"trailer must not re-emit warnings already carried by the first batch")
 }
 
 // warningsOnExhaustResultSet is a SearchResultSet that returns base warnings
@@ -1268,7 +1821,7 @@ func TestStreamSearchResultsWarningsTrailerDiff(t *testing.T) {
 	// warnings snapshot is taken before the inner is exhausted.
 	sp := searchParams{limit: 100, batchSize: 1}
 
-	streamSearchResults(t.Context(), api, rec, rs, sp, func(sr storage.SearchResult) string {
+	streamSearchResults(t.Context(), api, rec, rs, sp, &searchCursor{}, func(sr storage.SearchResult) string {
 		return sr.Value
 	})
 
@@ -1323,6 +1876,301 @@ func TestSearchParamsRejectsExcessSearchTerms(t *testing.T) {
 		"a request with exactly maxSearchTermsPerRequest terms must be accepted")
 }
 
+func TestSearchExpr(t *testing.T) {
+	api := minimalSearchAPI()
+	// Go_Threads is the only mixed-case value, so it shows whether values are case folded.
+	api.Queryable = promqltest.LoadedStorage(t, `
+		load 1m
+			go_gc_duration_seconds{instance="localhost:9090", job="prometheus"} 0+1x100
+			go_gc_heap_goal_bytes{instance="localhost:9090", job="prometheus"} 0+1x100
+			go_goroutines{instance="localhost:9090", job="prometheus"} 0+1x100
+			up{instance="localhost:9090", job="prometheus"} 1+0x100
+			up{instance="localhost:9091", job="node"} 1+0x100
+			process_cpu_seconds_total{instance="localhost:9090", job="prometheus"} 0+1x100
+			Go_Threads{job="test"} 0+1x100
+	`)
+	r := route.New()
+	api.Register(r)
+	type result struct {
+		Name, Value string
+		Score       *float64
+	}
+	search := func(t *testing.T, method, path string, params url.Values) *httptest.ResponseRecorder {
+		var req *http.Request
+		if method == http.MethodPost {
+			req = httptest.NewRequest(method, path, strings.NewReader(params.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		} else {
+			req = httptest.NewRequest(method, path+"?"+params.Encode(), http.NoBody)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req.WithContext(t.Context()))
+		return rec
+	}
+	results := func(t *testing.T, rec *httptest.ResponseRecorder) []result {
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		lines := parseNDJSON(t, rec.Body.String())
+		var trailer searchTrailer
+		require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
+		require.Equal(t, "success", trailer.Status)
+		got := []result{}
+		for _, line := range lines[:len(lines)-1] {
+			var batch searchBatch[result]
+			require.NoError(t, json.Unmarshal(line, &batch))
+			got = append(got, batch.Results...)
+		}
+		return got
+	}
+	goMetrics := []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}
+
+	for _, tc := range []struct {
+		name   string
+		path   string
+		params url.Values
+		want   []string
+		// ordered makes the order of want significant.
+		ordered bool
+		// wantScores is checked when it is set. It needs include_score.
+		wantScores []float64
+		// wantErr is a substring of the 400 error. want is ignored when it is set.
+		wantErr string
+	}{
+		{
+			name:   "AND",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"go AND gc"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes"},
+		},
+		{
+			name:   "OR",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"up OR goroutines"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"go_goroutines", "up"},
+		},
+		{
+			name:   "AND NOT",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"go AND NOT gc"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"go_goroutines"},
+		},
+		{
+			name:   "grouped OR AND NOT",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"(gc OR cpu) AND NOT heap"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"go_gc_duration_seconds", "process_cpu_seconds_total"},
+		},
+		{
+			name:   "double NOT is positive",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"NOT NOT goroutines"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"go_goroutines"},
+		},
+		{
+			name:   "case insensitive",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"GO AND NOT GC"}, "fuzz_alg": {"jarowinkler"}, "case_sensitive": {"false"}},
+			want:   []string{"go_goroutines", "Go_Threads"},
+		},
+		{
+			name:   "case insensitive negated term",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"go AND NOT THREADS"}, "fuzz_alg": {"jarowinkler"}, "case_sensitive": {"false"}},
+			want:   goMetrics,
+		},
+		{
+			name:   "case sensitive positive term",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"GO"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{},
+		},
+		{
+			name:   "case sensitive negated term",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"go AND NOT GC"}, "fuzz_alg": {"jarowinkler"}},
+			want:   goMetrics,
+		},
+		{
+			// "grtn" is a subsequence of go_goroutines and go_gc_duration_seconds but a substring of neither.
+			name:   "positive term is fuzzy",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"grtn AND NOT gc"}},
+			want:   []string{"go_goroutines"},
+		},
+		{
+			// "gs" is a subsequence of every go_ metric but a substring of none.
+			name:   "negated term is not fuzzy",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"go AND NOT gs"}},
+			want:   goMetrics,
+		},
+		{
+			name:   "label_values",
+			path:   "/search/label_values",
+			params: url.Values{"label": {"job"}, "search_expr": {"NOT prom AND o"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"node"},
+		},
+		{
+			name:   "label_names",
+			path:   "/search/label_names",
+			params: url.Values{"search_expr": {"NOT job AND n"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"__name__", "instance"},
+		},
+		{
+			// Substring scores are 1 - 0.9*position/(len(value)-len(term)).
+			// go_gc_duration_seconds scores the mean of "go" at 0 and "duration" at 6 of 14.
+			// go_goroutines scores "goroutines" at 3 of 3.
+			name:       "sort_by score orders by mean term score",
+			path:       "/search/metric_names",
+			params:     url.Values{"search_expr": {"(go AND duration) OR goroutines"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}, "include_score": {"true"}},
+			want:       []string{"go_gc_duration_seconds", "go_goroutines"},
+			ordered:    true,
+			wantScores: []float64{(1 + (1 - 0.9*6.0/14.0)) / 2, 1 - 0.9*3.0/3.0},
+		},
+		{
+			// substring_left ignores fuzz_threshold, so the scores match the row above.
+			name:       "substring_left scores by position",
+			path:       "/search/metric_names",
+			params:     url.Values{"search_expr": {"(go AND duration) OR goroutines"}, "fuzz_alg": {"substring_left"}, "fuzz_threshold": {"100"}, "sort_by": {"score"}, "include_score": {"true"}},
+			want:       []string{"go_gc_duration_seconds", "go_goroutines"},
+			ordered:    true,
+			wantScores: []float64{(1 + (1 - 0.9*6.0/14.0)) / 2, 1 - 0.9*3.0/3.0},
+		},
+		{
+			name:       "substring scores every match 1",
+			path:       "/search/metric_names",
+			params:     url.Values{"search_expr": {"(go AND duration) OR goroutines"}, "fuzz_alg": {"substring"}, "sort_by": {"score"}, "include_score": {"true"}},
+			want:       []string{"go_gc_duration_seconds", "go_goroutines"},
+			wantScores: []float64{1, 1},
+		},
+		{
+			// "grtn" is a subsequence of go_goroutines but not a substring.
+			name:   "substring positive term is not fuzzy",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"grtn AND NOT gc"}, "fuzz_alg": {"substring"}},
+			want:   []string{},
+		},
+		{
+			name:   "empty search_expr is absent",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {""}},
+			want:   []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total", "up", "Go_Threads"},
+		},
+		{
+			name:   "empty search_expr with search[]",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {""}, "search[]": {"goroutines"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"go_goroutines"},
+		},
+		{
+			name:   "empty search[] with search_expr",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"goroutines"}, "search[]": {""}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"go_goroutines"},
+		},
+		{
+			name:   "repeated search_expr uses the first value",
+			path:   "/search/metric_names",
+			params: url.Values{"search_expr": {"goroutines", "up"}, "fuzz_alg": {"jarowinkler"}},
+			want:   []string{"go_goroutines"},
+		},
+		{
+			name:    "parse error",
+			path:    "/search/metric_names",
+			params:  url.Values{"search_expr": {"go AND"}},
+			wantErr: "invalid search_expr: search expression: ",
+		},
+		{
+			name:    "spaces only",
+			path:    "/search/metric_names",
+			params:  url.Values{"search_expr": {"   "}},
+			wantErr: "invalid search_expr: search expression: expected term or (",
+		},
+		{
+			name:    "compile error",
+			path:    "/search/metric_names",
+			params:  url.Values{"search_expr": {"NOT go"}},
+			wantErr: "invalid search_expr: search expression: every accepting path must require a positive term",
+		},
+		{
+			name:    "mutually exclusive with search[]",
+			path:    "/search/metric_names",
+			params:  url.Values{"search_expr": {"go"}, "search[]": {"", "go"}},
+			wantErr: "search[] and search_expr are mutually exclusive",
+		},
+		{
+			name:    "sort_by score without search",
+			path:    "/search/metric_names",
+			params:  url.Values{"sort_by": {"score"}},
+			wantErr: "sort_by=score requires search[] or search_expr to be set",
+		},
+		{
+			name:    "sort_by score with empty search_expr",
+			path:    "/search/metric_names",
+			params:  url.Values{"sort_by": {"score"}, "search_expr": {""}},
+			wantErr: "sort_by=score requires search[] or search_expr to be set",
+		},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			t.Run(method+" "+tc.name, func(t *testing.T) {
+				rec := search(t, method, tc.path, tc.params)
+				if tc.wantErr != "" {
+					require.Equal(t, http.StatusBadRequest, rec.Code)
+					var response Response
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+					require.Equal(t, errorBadData.str, response.ErrorType)
+					require.Contains(t, response.Error, tc.wantErr)
+					return
+				}
+				got := results(t, rec)
+				values := make([]string, 0, len(got))
+				for _, r := range got {
+					values = append(values, r.Name+r.Value)
+				}
+				if tc.ordered {
+					require.Equal(t, tc.want, values)
+				} else {
+					require.ElementsMatch(t, tc.want, values)
+				}
+				if tc.wantScores != nil {
+					require.Len(t, got, len(tc.wantScores))
+					for i, r := range got {
+						require.NotNil(t, r.Score, values[i])
+						require.InDelta(t, tc.wantScores[i], *r.Score, 1e-9, values[i])
+					}
+				}
+			})
+		}
+	}
+
+	t.Run("single term matches search[]", func(t *testing.T) {
+		for _, params := range []url.Values{
+			{"fuzz_alg": {"subsequence"}},
+			{"fuzz_alg": {"subsequence"}, "fuzz_threshold": {"50"}},
+			{"fuzz_alg": {"jarowinkler"}},
+			{"fuzz_alg": {"jarowinkler"}, "fuzz_threshold": {"80"}},
+			{"fuzz_alg": {"subsequence"}, "case_sensitive": {"false"}},
+			{"fuzz_alg": {"jarowinkler"}, "fuzz_threshold": {"80"}, "case_sensitive": {"false"}},
+			{"fuzz_alg": {"substring"}},
+			{"fuzz_alg": {"substring"}, "case_sensitive": {"false"}},
+			{"fuzz_alg": {"substring_left"}},
+			{"fuzz_alg": {"substring_left"}, "fuzz_threshold": {"80"}, "case_sensitive": {"false"}},
+		} {
+			for _, term := range []string{"go", "gorutines", "GO_Thr"} {
+				t.Run(params.Encode()+" "+term, func(t *testing.T) {
+					params := maps.Clone(params)
+					params.Set("sort_by", "score")
+					params.Set("include_score", "true")
+					params.Set("search[]", term)
+					want := results(t, search(t, http.MethodGet, "/search/metric_names", params))
+					params.Del("search[]")
+					params.Set("search_expr", term)
+					require.Equal(t, want, results(t, search(t, http.MethodGet, "/search/metric_names", params)))
+				})
+			}
+		}
+	})
+}
+
 func TestSearchBatchSize(t *testing.T) {
 	api := newSearchTestAPI(t)
 	t.Run("oversized batch on all endpoints", func(t *testing.T) {
@@ -1375,6 +2223,100 @@ func TestSearchBatchSize(t *testing.T) {
 	}
 }
 
+func TestSearchParamsDefaultTimeRange(t *testing.T) {
+	// newSearchTestAPI fixes now at t=7200s.
+	now := time.Unix(7200, 0)
+	for _, tc := range []struct {
+		name        string
+		defaultTR   time.Duration
+		params      url.Values
+		wantStart   time.Time
+		wantEnd     time.Time
+		wantWarning string
+	}{
+		{
+			name:      "disabled, no start or end keeps the 1h search default",
+			params:    url.Values{},
+			wantStart: now.Add(-time.Hour),
+			wantEnd:   now,
+		},
+		{
+			name:        "enabled, no start or end",
+			defaultTR:   2 * time.Hour,
+			params:      url.Values{},
+			wantStart:   time.Unix(0, 0),
+			wantEnd:     now,
+			wantWarning: "start or end not given, applied a default: start=1970-01-01T00:00:00Z, end=1970-01-01T02:00:00Z",
+		},
+		{
+			name:        "enabled, end only",
+			defaultTR:   2 * time.Hour,
+			params:      url.Values{"end": {"9000"}},
+			wantStart:   time.Unix(1800, 0),
+			wantEnd:     time.Unix(9000, 0),
+			wantWarning: "start or end not given, applied a default: start=1970-01-01T00:30:00Z, end=1970-01-01T02:30:00Z",
+		},
+		{
+			name:        "enabled, start only",
+			defaultTR:   2 * time.Hour,
+			params:      url.Values{"start": {"3600"}},
+			wantStart:   time.Unix(3600, 0),
+			wantEnd:     now,
+			wantWarning: "start or end not given, applied a default: start=1970-01-01T01:00:00Z, end=1970-01-01T02:00:00Z",
+		},
+		{
+			name:      "enabled, start and end",
+			defaultTR: 2 * time.Hour,
+			params:    url.Values{"start": {"100"}, "end": {"200"}},
+			wantStart: time.Unix(100, 0),
+			wantEnd:   time.Unix(200, 0),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newSearchTestAPI(t)
+			api.metadataDefaultTimeRange = tc.defaultTR
+			req := httptest.NewRequest(http.MethodGet, "/search/metric_names?"+tc.params.Encode(), http.NoBody)
+			sp, apiErr := api.parseSearchParams(req)
+			require.Nil(t, apiErr)
+			require.True(t, tc.wantStart.Equal(sp.start), "start: want %s, got %s", tc.wantStart, sp.start)
+			require.True(t, tc.wantEnd.Equal(sp.end), "end: want %s, got %s", tc.wantEnd, sp.end)
+			if tc.wantWarning == "" {
+				require.NoError(t, sp.rangeWarning)
+			} else {
+				require.EqualError(t, sp.rangeWarning, tc.wantWarning)
+			}
+		})
+	}
+
+	for _, endpoint := range []struct {
+		path   string
+		params url.Values
+	}{
+		{"/search/metric_names", url.Values{}},
+		{"/search/label_names", url.Values{}},
+		{"/search/label_values", url.Values{"label": {"job"}}},
+	} {
+		t.Run("over HTTP"+endpoint.path, func(t *testing.T) {
+			api := newSearchTestAPI(t)
+			api.metadataDefaultTimeRange = 2 * time.Hour
+			rec := doSearchRequest(t, api, endpoint.path, endpoint.params)
+			require.Equal(t, http.StatusOK, rec.Code)
+
+			lines := parseNDJSON(t, rec.Body.String())
+			require.GreaterOrEqual(t, len(lines), 2, "expected at least a batch and a trailer line")
+			var batch searchBatch[map[string]any]
+			require.NoError(t, json.Unmarshal(lines[0], &batch))
+			require.NotEmpty(t, batch.Results)
+			require.Equal(t, []string{"start or end not given, applied a default: start=1970-01-01T00:00:00Z, end=1970-01-01T02:00:00Z"}, batch.Warnings)
+
+			var trailer searchTrailer
+			require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
+			require.Equal(t, "success", trailer.Status)
+			require.Empty(t, trailer.Warnings)
+		})
+	}
+}
+
 func TestSearchResultStreamerBatchCapacity(t *testing.T) {
 	for _, count := range []int{3, 4} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
@@ -1393,4 +2335,403 @@ func TestSearchResultStreamerBatchCapacity(t *testing.T) {
 			require.Equal(t, count > 3, streamer.hasMore)
 		})
 	}
+}
+
+// searchPage runs one search request and returns the names or values of its
+// results and its trailer.
+func searchPage(t *testing.T, api *API, path string, params url.Values) ([]string, searchTrailer) {
+	t.Helper()
+	rec := doSearchRequest(t, api, path, params)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	lines := parseNDJSON(t, rec.Body.String())
+	require.NotEmpty(t, lines)
+	var got []string
+	for _, line := range lines[:len(lines)-1] {
+		var batch searchBatch[map[string]any]
+		require.NoError(t, json.Unmarshal(line, &batch))
+		for _, r := range batch.Results {
+			v, ok := r["value"]
+			if !ok {
+				v = r["name"]
+			}
+			got = append(got, v.(string))
+		}
+	}
+	var trailer searchTrailer
+	require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
+	require.Equal(t, "success", trailer.Status)
+	return got, trailer
+}
+
+// decodeTestCursor decodes a next_cursor without the server-side checks.
+func decodeTestCursor(t *testing.T, raw string) searchCursor {
+	t.Helper()
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	require.NoError(t, err)
+	var c searchCursor
+	require.NoError(t, json.Unmarshal(data, &c))
+	return c
+}
+
+func encodeTestCursor(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	require.NoError(t, err)
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func TestSearchCursorPagination(t *testing.T) {
+	api := newSearchTestAPI(t)
+	metricNames := []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total", "up"}
+	metricNamesDesc := slices.Clone(metricNames)
+	slices.Reverse(metricNamesDesc)
+
+	for _, tc := range []struct {
+		name   string
+		path   string
+		params url.Values
+		want   []string
+	}{
+		{"metric names ascending", "/search/metric_names", url.Values{}, metricNames},
+		{"metric names descending", "/search/metric_names", url.Values{"sort_by": {"alpha"}, "sort_dir": {"dsc"}}, metricNamesDesc},
+		{"metric names with search", "/search/metric_names", url.Values{"search[]": {"go_g"}, "fuzz_alg": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names with search_expr", "/search/metric_names", url.Values{"search_expr": {"go AND NOT heap"}, "fuzz_alg": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_goroutines"}},
+		{"metric names with substring", "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {"substring"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names with substring_left", "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {"substring_left"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"label names", "/search/label_names", url.Values{}, []string{"__name__", "instance", "job"}},
+		{"label values one matcher set", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up"}}, []string{"localhost:9090", "localhost:9091"}},
+		{"label values merged matcher sets", "/search/label_values", url.Values{"label": {"job"}, "match[]": {"up", "go_goroutines"}}, []string{"node", "prometheus"}},
+		{"label values merged matcher sets descending", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up", "go_goroutines"}, "sort_by": {"alpha"}, "sort_dir": {"dsc"}}, []string{"localhost:9091", "localhost:9090"}},
+		// Every result scores 1.0, so each page boundary falls inside a tie.
+		{"metric names by score with ties", "/search/metric_names", url.Values{"search[]": {"go"}, "sort_by": {"score"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names by score", "/search/metric_names", url.Values{"search[]": {"seconds"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}}, []string{"process_cpu_seconds_total", "go_gc_duration_seconds"}},
+		// Three results tie at 1.0, then one scores lower.
+		{"metric names by score with search_expr", "/search/metric_names", url.Values{"search_expr": {"go OR seconds"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines", "process_cpu_seconds_total"}},
+		{"label values by score merged matcher sets", "/search/label_values", url.Values{"label": {"instance"}, "match[]": {"up", "go_goroutines"}, "search[]": {"localhost"}, "sort_by": {"score"}}, []string{"localhost:9090", "localhost:9091"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := tc.params
+			params.Set("limit", "1")
+			var got []string
+			for range len(tc.want) + 1 {
+				page, trailer := searchPage(t, api, tc.path, params)
+				got = append(got, page...)
+				if !trailer.HasMore {
+					require.Empty(t, trailer.NextCursor)
+					break
+				}
+				require.NotEmpty(t, trailer.NextCursor)
+				params = url.Values{"cursor": {trailer.NextCursor}}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("cursor keeps the request fields", func(t *testing.T) {
+		params := url.Values{
+			"limit":            {"1"},
+			"start":            {"3600.123"},
+			"end":              {"7000.456"},
+			"include_score":    {"true"},
+			"include_metadata": {"true"},
+			"match[]":          {`{job="prometheus"}`},
+		}
+		_, trailer := searchPage(t, api, "/search/metric_names", params)
+		c := decodeTestCursor(t, trailer.NextCursor)
+		require.Equal(t, searchCursor{
+			Version:         searchCursorVersion,
+			Endpoint:        "metric_names",
+			Match:           []string{`{job="prometheus"}`},
+			FuzzAlg:         defaultFuzzAlg,
+			CaseSensitive:   true,
+			SortDir:         "asc",
+			IncludeScore:    true,
+			IncludeMetadata: true,
+			Start:           int64Ptr(3600123),
+			End:             int64Ptr(7000456),
+			Limit:           1,
+			BatchSize:       1,
+			ResumeAfter:     "go_gc_duration_seconds",
+		}, c)
+
+		rec := doSearchRequest(t, api, "/search/metric_names", url.Values{"cursor": {trailer.NextCursor}})
+		require.Equal(t, http.StatusOK, rec.Code)
+		var batch searchBatch[searchMetricNameResult]
+		require.NoError(t, json.Unmarshal(parseNDJSON(t, rec.Body.String())[0], &batch))
+		require.Len(t, batch.Results, 1)
+		require.Equal(t, "go_gc_heap_goal_bytes", batch.Results[0].Name)
+		require.NotNil(t, batch.Results[0].Score, "include_score must carry over")
+
+		_, trailer = searchPage(t, api, "/search/metric_names", url.Values{"cursor": {trailer.NextCursor}})
+		rec = doSearchRequest(t, api, "/search/metric_names", url.Values{"cursor": {trailer.NextCursor}})
+		require.NoError(t, json.Unmarshal(parseNDJSON(t, rec.Body.String())[0], &batch))
+		require.Equal(t, searchMetricNameResult{Name: "go_goroutines", Score: batch.Results[0].Score, Type: "gauge", Help: "Number of goroutines."}, batch.Results[0], "include_metadata must carry over")
+	})
+
+	t.Run("cursor keeps search_expr", func(t *testing.T) {
+		_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search_expr": {"go AND NOT heap"}, "limit": {"1"}})
+		c := decodeTestCursor(t, trailer.NextCursor)
+		require.Equal(t, "go AND NOT heap", c.SearchExpr)
+		require.Empty(t, c.Search)
+	})
+
+	for _, alg := range []string{"substring", "substring_left"} {
+		t.Run("cursor keeps fuzz_alg "+alg, func(t *testing.T) {
+			_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search[]": {"_g"}, "fuzz_alg": {alg}, "limit": {"1"}})
+			require.Equal(t, alg, decodeTestCursor(t, trailer.NextCursor).FuzzAlg)
+		})
+	}
+
+	t.Run("cursor of label values keeps the label", func(t *testing.T) {
+		_, trailer := searchPage(t, api, "/search/label_values", url.Values{"label": {"job"}, "limit": {"1"}})
+		require.Equal(t, "job", decodeTestCursor(t, trailer.NextCursor).Label)
+	})
+
+	// A score cursor compares scores exactly, so it must keep every bit of the score.
+	t.Run("score cursor keeps the exact score", func(t *testing.T) {
+		params := url.Values{"search[]": {"seconds"}, "fuzz_alg": {"jarowinkler"}, "sort_by": {"score"}, "include_score": {"true"}, "limit": {"1"}}
+		rec := doSearchRequest(t, api, "/search/metric_names", params)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		lines := parseNDJSON(t, rec.Body.String())
+		var batch searchBatch[searchMetricNameResult]
+		require.NoError(t, json.Unmarshal(lines[0], &batch))
+		require.Len(t, batch.Results, 1)
+		var trailer searchTrailer
+		require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
+		c := decodeTestCursor(t, trailer.NextCursor)
+		require.Equal(t, "score", c.SortBy)
+		require.Empty(t, c.SortDir)
+		require.Equal(t, batch.Results[0].Name, c.ResumeAfter)
+		require.NotNil(t, c.ScoreAfter)
+		require.Equal(t, math.Float64bits(*batch.Results[0].Score), math.Float64bits(*c.ScoreAfter))
+
+		for _, score := range []float64{0, 1, 0.1 + 0.2, math.Nextafter(1, 0), math.Nextafter(0.5, 1), math.SmallestNonzeroFloat64} {
+			encoded, err := encodeSearchCursor(c, c.ResumeAfter, score)
+			require.NoError(t, err)
+			got, err := decodeSearchCursor(url.Values{"cursor": {encoded}}, "metric_names")
+			require.NoError(t, err)
+			require.NotNil(t, got.ScoreAfter)
+			require.Equal(t, math.Float64bits(score), math.Float64bits(*got.ScoreAfter), "score %v", score)
+		}
+	})
+
+	t.Run("POST form", func(t *testing.T) {
+		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
+		r := route.New()
+		api.Register(r)
+		req := httptest.NewRequest(http.MethodPost, "/search/label_names", strings.NewReader(url.Values{"cursor": {trailer.NextCursor}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var batch searchBatch[searchLabelNameResult]
+		require.NoError(t, json.Unmarshal(parseNDJSON(t, rec.Body.String())[0], &batch))
+		require.Equal(t, []searchLabelNameResult{{Name: "instance"}}, batch.Results)
+	})
+}
+
+func TestSearchCursorRejected(t *testing.T) {
+	api := newSearchTestAPI(t)
+	api.maxSearchLimit = 50
+	_, trailer := searchPage(t, api, "/search/label_values", url.Values{"label": {"job"}, "limit": {"1"}})
+	valid := decodeTestCursor(t, trailer.NextCursor)
+	with := func(f func(c *searchCursor)) string {
+		c := valid
+		f(&c)
+		return encodeTestCursor(t, c)
+	}
+	validFields := func() map[string]any {
+		var m map[string]any
+		data, err := json.Marshal(valid)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(data, &m))
+		return m
+	}
+	unknownField := validFields()
+	unknownField["after"] = 0.5
+	_, scoreTrailer := searchPage(t, api, "/search/label_values", url.Values{"label": {"job"}, "search[]": {"o"}, "sort_by": {"score"}, "limit": {"1"}})
+	validScore := decodeTestCursor(t, scoreTrailer.NextCursor)
+	require.Equal(t, "score", validScore.SortBy)
+	withScore := func(f func(c *searchCursor)) string {
+		c := validScore
+		f(&c)
+		return encodeTestCursor(t, c)
+	}
+	scoreOutOfRange := validFields()
+	scoreOutOfRange["sort_by"], scoreOutOfRange["sort_dir"], scoreOutOfRange["score_after"] = "score", "", json.Number("1e400")
+	scorePtr := func(f float64) *float64 { return &f }
+	missingStart := validFields()
+	delete(missingStart, "start")
+	nullStart := validFields()
+	nullStart["start"] = nil
+	stringLimit := validFields()
+	stringLimit["limit"] = "5"
+
+	for _, tc := range []struct {
+		name    string
+		path    string
+		params  url.Values
+		wantErr string
+	}{
+		{"other parameter", "/search/label_values", url.Values{"cursor": {trailer.NextCursor}, "limit": {"5"}}, "cursor and other search parameters are mutually exclusive"},
+		{"cursor twice", "/search/label_values", url.Values{"cursor": {trailer.NextCursor, trailer.NextCursor}}, "cursor must be given once"},
+		{"empty cursor", "/search/label_values", url.Values{"cursor": {""}}, "invalid cursor"},
+		{"too long", "/search/label_values", url.Values{"cursor": {strings.Repeat("A", maxSearchCursorBytes+1)}}, "exceeds maximum of 16384 bytes"},
+		{"not base64", "/search/label_values", url.Values{"cursor": {"!!!"}}, "invalid cursor"},
+		{"not JSON", "/search/label_values", url.Values{"cursor": {base64.RawURLEncoding.EncodeToString([]byte("nope"))}}, "invalid cursor"},
+		{"unknown field", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, unknownField)}}, `unknown field \"after\"`},
+		{"explicit sort_by alpha", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.SortBy = "alpha" })}}, `invalid cursor: unsupported sort_by \"alpha\"`},
+		{"score_after without sort_by score", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.ScoreAfter = scorePtr(0.5) })}}, "invalid cursor: score_after is only valid with sort_by score"},
+		{"sort_by score without score_after", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.ScoreAfter = nil })}}, "invalid cursor: score_after must be set with sort_by score"},
+		{"score_after above 1", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.ScoreAfter = scorePtr(1.5) })}}, "invalid cursor: score_after 1.5 is not in [0, 1]"},
+		{"negative score_after", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.ScoreAfter = scorePtr(-0.5) })}}, "invalid cursor: score_after -0.5 is not in [0, 1]"},
+		{"score_after out of float64 range", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, scoreOutOfRange)}}, "searchCursor.score_after"},
+		{"sort_dir with sort_by score", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.SortDir = "asc" })}}, "invalid cursor: sort_dir is not supported for sort_by score"},
+		{"score cursor without search", "/search/label_values", url.Values{"cursor": {withScore(func(c *searchCursor) { c.Search = nil })}}, "invalid cursor: sort_by=score requires search[] or search_expr to be set"},
+		{"missing field", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, missingStart)}}, "invalid cursor: start and end must be set"},
+		{"null field", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, nullStart)}}, "invalid cursor: start and end must be set"},
+		{"wrong type", "/search/label_values", url.Values{"cursor": {encodeTestCursor(t, stringLimit)}}, "searchCursor.limit"},
+		{"not an object", "/search/label_values", url.Values{"cursor": {base64.RawURLEncoding.EncodeToString([]byte("[1]"))}}, "cannot unmarshal array"},
+		{"other version", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Version = 2 })}}, "unsupported version 2"},
+		{"other endpoint", "/search/label_names", url.Values{"cursor": {trailer.NextCursor}}, `issued by \"label_values\", not \"label_names\"`},
+		{"empty resume_after", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.ResumeAfter = "" })}}, "resume_after must not be empty"},
+		{"limit zero", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Limit = 0 })}}, `invalid cursor: invalid limit \"0\"`},
+		{"limit above maximum", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Limit = 51 })}}, "invalid cursor: limit 51 exceeds the configured maximum"},
+		{"fuzz_alg", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.FuzzAlg = "soundex" })}}, `invalid cursor: unsupported fuzz_alg \"soundex\"`},
+		{"too many terms", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search = make([]string, maxSearchTermsPerRequest+1) })}}, "invalid cursor: too many search[] terms"},
+		{"search_expr with search[]", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search, c.SearchExpr = []string{"up"}, "go" })}}, "invalid cursor: search[] and search_expr are mutually exclusive"},
+		{"invalid search_expr", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.SearchExpr = "go AND" })}}, "invalid cursor: invalid search_expr"},
+		{"matcher", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Match = []string{`{job=~".*"}`} })}}, "invalid cursor: match[] must contain at least one non-empty matcher"},
+		{"inverted time range", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Start, c.End = int64Ptr(2), int64Ptr(1) })}}, "invalid cursor: end timestamp must not be before start timestamp"},
+		{"missing label", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Label = "" })}}, `missing required parameter \"label\"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doSearchRequest(t, api, tc.path, tc.params)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), tc.wantErr)
+		})
+	}
+}
+
+func TestSearchCursorOmitted(t *testing.T) {
+	api := newSearchTestAPI(t)
+	for _, tc := range []struct {
+		name   string
+		params url.Values
+		want   error
+	}{
+		{"too large", url.Values{"search[]": {"go", strings.Repeat("x", maxSearchCursorBytes)}}, errSearchCursorTooLarge},
+		{"search term not UTF-8", url.Values{"search[]": {"go", "\xff"}}, errSearchCursorNotUTF8},
+		{
+			// A search_expr is at most 4096 bytes, so a long matcher makes the cursor too large.
+			"too large with search_expr",
+			url.Values{
+				"search_expr": {`go OR "` + strings.Repeat("x", 4000) + `"`},
+				"match[]":     {`{__name__=~"go.+|` + strings.Repeat("y", 9000) + `"}`},
+			},
+			errSearchCursorTooLarge,
+		},
+		{"search_expr not UTF-8", url.Values{"search_expr": {"go OR \xff"}}, errSearchCursorNotUTF8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.params.Set("limit", "1")
+			_, trailer := searchPage(t, api, "/search/metric_names", tc.params)
+			require.True(t, trailer.HasMore)
+			require.Empty(t, trailer.NextCursor)
+			require.Equal(t, []string{tc.want.Error()}, trailer.Warnings)
+		})
+	}
+}
+
+func TestSearchCursorLongestSearchExpr(t *testing.T) {
+	api := newSearchTestAPI(t)
+	expr := `go OR "` + strings.Repeat("x", 4096-len(`go OR ""`)) + `"`
+	require.Len(t, expr, 4096)
+	_, trailer := searchPage(t, api, "/search/metric_names", url.Values{"search_expr": {expr}, "limit": {"1"}})
+	require.True(t, trailer.HasMore)
+	require.Empty(t, trailer.Warnings)
+	require.Equal(t, expr, decodeTestCursor(t, trailer.NextCursor).SearchExpr)
+}
+
+// TestSearchCursorDefaultTimeRange checks that a cursor page uses the range
+// of the first page and carries no default range warning.
+func TestSearchCursorDefaultTimeRange(t *testing.T) {
+	api := newSearchTestAPI(t)
+	api.metadataDefaultTimeRange = 2 * time.Hour
+	firstBatch := func(params url.Values) (searchBatch[searchLabelNameResult], searchTrailer) {
+		rec := doSearchRequest(t, api, "/search/label_names", params)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		lines := parseNDJSON(t, rec.Body.String())
+		var batch searchBatch[searchLabelNameResult]
+		require.NoError(t, json.Unmarshal(lines[0], &batch))
+		var trailer searchTrailer
+		require.NoError(t, json.Unmarshal(lines[len(lines)-1], &trailer))
+		return batch, trailer
+	}
+
+	batch, trailer := firstBatch(url.Values{"limit": {"1"}})
+	require.Equal(t, []string{"start or end not given, applied a default: start=1970-01-01T00:00:00Z, end=1970-01-01T02:00:00Z"}, batch.Warnings)
+	c := decodeTestCursor(t, trailer.NextCursor)
+	require.Equal(t, int64Ptr(0), c.Start)
+	require.Equal(t, int64Ptr(7200000), c.End)
+
+	batch, _ = firstBatch(url.Values{"cursor": {trailer.NextCursor}})
+	require.Empty(t, batch.Warnings)
+	require.Equal(t, []searchLabelNameResult{{Name: "instance"}}, batch.Results)
+}
+
+func TestSearchCursorEmptyLastValue(t *testing.T) {
+	api := minimalSearchAPI()
+	api.Queryable = errorTestQueryable{q: fixedSearchQuerier{rs: storage.NewSearchResultSetFromSlice([]storage.SearchResult{
+		{Value: "", Score: 1},
+		{Value: "a", Score: 1},
+	}, nil)}}
+	_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
+	require.True(t, trailer.HasMore)
+	require.Empty(t, trailer.NextCursor)
+	require.Equal(t, []string{errSearchCursorEmptyValue.Error()}, trailer.Warnings)
+}
+
+func TestSearchCursorLength(t *testing.T) {
+	base := searchCursor{
+		Version:       searchCursorVersion,
+		Endpoint:      "label_names",
+		FuzzAlg:       defaultFuzzAlg,
+		CaseSensitive: true,
+		SortDir:       "asc",
+		Start:         int64Ptr(3600000),
+		End:           int64Ptr(7200000),
+		Limit:         10,
+		BatchSize:     10,
+	}
+	// The cursor has the maximum length when its JSON has 3/4 of the bytes.
+	withTerm := func(n int) searchCursor {
+		c := base
+		c.Search = []string{strings.Repeat("x", n)}
+		return c
+	}
+	empty, err := encodeSearchCursor(withTerm(0), "a", 0)
+	require.NoError(t, err)
+	termAtMax := maxSearchCursorBytes*3/4 - base64.RawURLEncoding.DecodedLen(len(empty))
+
+	atMax, err := encodeSearchCursor(withTerm(termAtMax), "a", 0)
+	require.NoError(t, err)
+	require.Len(t, atMax, maxSearchCursorBytes)
+	_, err = decodeSearchCursor(url.Values{"cursor": {atMax}}, "label_names")
+	require.NoError(t, err, "a cursor at the maximum length must decode")
+
+	_, err = encodeSearchCursor(withTerm(termAtMax+1), "a", 0)
+	require.ErrorIs(t, err, errSearchCursorTooLarge)
+
+	// HTML escaping would make each of these characters six bytes.
+	c := base
+	c.Search = []string{"<>&"}
+	encoded, err := encodeSearchCursor(c, "a", 0)
+	require.NoError(t, err)
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+	require.NoError(t, err)
+	require.Contains(t, string(decoded), `"search":["<>&"]`)
+	got, err := decodeSearchCursor(url.Values{"cursor": {encoded}}, "label_names")
+	require.NoError(t, err)
+	require.Equal(t, []string{"<>&"}, got.Search)
 }

@@ -16,8 +16,11 @@ package storage_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
@@ -31,6 +34,77 @@ import (
 	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/prometheus/prometheus/util/testutil"
 )
+
+type costSamplingTestStorage struct {
+	storage.Storage
+	source    storage.SampleAndChunkQueryable
+	supported bool
+	queries   int
+}
+
+func (s *costSamplingTestStorage) CostSamplingQueryable() (storage.SampleAndChunkQueryable, bool) {
+	return s.source, s.supported
+}
+
+func (s *costSamplingTestStorage) Querier(int64, int64) (storage.Querier, error) {
+	s.queries++
+	return nil, errors.New("unexpected secondary sampling")
+}
+
+func (s *costSamplingTestStorage) ChunkQuerier(int64, int64) (storage.ChunkQuerier, error) {
+	s.queries++
+	return nil, errors.New("unexpected secondary sampling")
+}
+
+// Hide the optional sampling capability of the embedded concrete storage.
+type costSamplingUnknownStorage struct{ storage.Storage }
+
+func TestFanout_CostSamplingQueryable(t *testing.T) {
+	primary := teststorage.New(t)
+	native, supported := primary.CostSamplingQueryable()
+	require.True(t, supported)
+	empty := &costSamplingTestStorage{Storage: primary, supported: true}
+	unsafe := &costSamplingTestStorage{Storage: primary}
+	extraNative := &costSamplingTestStorage{Storage: primary, source: native, supported: true}
+	unknown := costSamplingUnknownStorage{Storage: primary}
+	for _, tc := range []struct {
+		name      string
+		primary   storage.Storage
+		secondary []storage.Storage
+		supported bool
+		empty     bool
+	}{
+		{name: "native primary", primary: primary, supported: true},
+		{name: "empty secondary", primary: primary, secondary: []storage.Storage{empty}, supported: true},
+		{name: "unsafe secondary", primary: primary, secondary: []storage.Storage{unsafe}},
+		{name: "unknown secondary", primary: primary, secondary: []storage.Storage{unknown}},
+		{name: "multiple native sources", primary: primary, secondary: []storage.Storage{extraNative}},
+		{name: "unknown primary", primary: unknown},
+		{name: "all empty", primary: empty, secondary: []storage.Storage{empty}, supported: true, empty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fanout := storage.NewFanout(nil, tc.primary, tc.secondary...)
+			source, supported := fanout.(storage.CostSamplingQueryable).CostSamplingQueryable()
+			require.Equal(t, tc.supported, supported)
+			if !supported || tc.empty {
+				require.Nil(t, source)
+			} else {
+				require.Equal(t, native, source)
+			}
+		})
+	}
+	t.Run("selected source survives secondary reload", func(t *testing.T) {
+		source, supported := storage.NewFanout(nil, primary, empty).(storage.CostSamplingQueryable).CostSamplingQueryable()
+		require.True(t, supported)
+		empty.supported = false
+		q, err := source.ChunkQuerier(0, 100)
+		require.NoError(t, err)
+		require.NoError(t, q.Close())
+		require.Zero(t, empty.queries, "the selected source must not re-enter the live fanout")
+		_, supported = storage.NewFanout(nil, primary, empty).(storage.CostSamplingQueryable).CostSamplingQueryable()
+		require.False(t, supported)
+	})
+}
 
 func TestFanout_SelectSorted(t *testing.T) {
 	inputLabel := labels.FromStrings(model.MetricNameLabel, "a")
@@ -314,9 +388,78 @@ func TestFanoutErrors(t *testing.T) {
 	}
 }
 
+func TestFanout_Querier_SearcherCapability(t *testing.T) {
+	primary := teststorage.New(t)
+	app := primary.Appender(t.Context())
+	_, err := app.Append(0, labels.FromStrings("__name__", "up", "job", "prometheus"), 0, 1)
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+
+	for _, tc := range []struct {
+		name      string
+		secondary storage.Storage
+		warning   bool
+	}{
+		{
+			name:      "active unsupported secondary",
+			secondary: errStorage{},
+			warning:   true,
+		},
+		{
+			name:      "noop secondary",
+			secondary: fixedQuerierStorage{q: storage.NoopQuerier()},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fanoutStorage := storage.NewFanout(nil, primary, tc.secondary)
+			querier, err := fanoutStorage.Querier(0, 1)
+			require.NoError(t, err)
+			defer querier.Close()
+
+			searcher, ok := querier.(storage.Searcher)
+			require.True(t, ok)
+			for _, method := range []struct {
+				name     string
+				search   func() storage.SearchResultSet
+				expected []string
+			}{
+				{"names", func() storage.SearchResultSet { return searcher.SearchLabelNames(t.Context(), nil) }, []string{"__name__", "job"}},
+				{"values", func() storage.SearchResultSet { return searcher.SearchLabelValues(t.Context(), "job", nil) }, []string{"prometheus"}},
+			} {
+				t.Run(method.name, func(t *testing.T) {
+					rs := method.search()
+					defer func() { require.NoError(t, rs.Close()) }()
+					var values []string
+					for rs.Next() {
+						values = append(values, rs.At().Value)
+					}
+					require.NoError(t, rs.Err())
+					require.Equal(t, method.expected, values)
+					if tc.warning {
+						warnings := rs.Warnings().AsErrors()
+						require.Len(t, warnings, 1)
+						require.EqualError(t, warnings[0], "search is not supported by a secondary storage backend; results may be incomplete")
+					} else {
+						require.Empty(t, rs.Warnings())
+					}
+				})
+			}
+		})
+	}
+}
+
 var errSelect = errors.New("select error")
 
 type errStorage struct{}
+
+type fixedQuerierStorage struct {
+	storage.Storage
+	q storage.Querier
+}
+
+func (s fixedQuerierStorage) Querier(_, _ int64) (storage.Querier, error) {
+	return s.q, nil
+}
 
 type errQuerier struct{}
 
@@ -529,6 +672,10 @@ func TestFanoutAppenderV2(t *testing.T) {
 				// This is because in V2 flow we must append sample even when first append partially failed with exemplars.
 				// Filtering out exemplars is neither feasible, nor important.
 				require.Len(t, pErr.ExemplarErrors, 2)
+				// Both errors refer to the same, only exemplar.
+				for _, eErr := range pErr.ExemplarErrors {
+					require.Equal(t, 0, eErr.Index)
+				}
 			default:
 				require.NoError(t, err)
 			}
@@ -561,6 +708,168 @@ func TestFanoutAppenderV2(t *testing.T) {
 			require.Nil(t, tt.secondary.PendingSamples())
 			testutil.RequireEqual(t, tt.expectSecondarySamples, tt.secondary.ResultSamples())
 			require.Nil(t, tt.secondary.RolledbackSamples())
+		})
+	}
+}
+
+func TestFanoutAppenderV2_CommitStats(t *testing.T) {
+	primaryStats := storage.CommitStats{DiscardedSamples: storage.DiscardedSampleStats{
+		SameTimestampSameValue: []storage.DiscardedSeriesSamples{{Labels: labels.FromStrings("source", "primary"), Count: 2}},
+	}}
+	secondaryStats := storage.CommitStats{DiscardedSamples: storage.DiscardedSampleStats{
+		SameTimestampDifferentValue: []storage.DiscardedSeriesSamples{{Labels: labels.FromStrings("source", "secondary"), Count: 3}},
+	}}
+
+	for _, tc := range []struct {
+		name             string
+		primaryReports   bool
+		secondaryReports bool
+		want             storage.CommitStats
+	}{
+		{name: "primary reports", primaryReports: true, want: primaryStats},
+		{name: "secondary does not contribute", primaryReports: true, secondaryReports: true, want: primaryStats},
+		{name: "primary does not report", secondaryReports: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var primary storage.AppendableV2 = teststorage.NewAppendable()
+			if tc.primaryReports {
+				primary = commitStatsAppendableV2{AppendableV2: primary, stats: primaryStats}
+			}
+			var secondary storage.AppendableV2 = teststorage.NewAppendable()
+			if tc.secondaryReports {
+				secondary = commitStatsAppendableV2{AppendableV2: secondary, stats: secondaryStats}
+			}
+
+			f := storage.NewFanout(nil, mockStorage{appV2: primary}, mockStorage{appV2: secondary})
+			app := f.AppenderV2(t.Context())
+			require.NoError(t, app.Commit())
+			reporter, ok := app.(storage.CommitStatsReporter)
+			require.True(t, ok)
+			require.Equal(t, tc.want, reporter.CommitStats())
+		})
+	}
+}
+
+type commitStatsAppendableV2 struct {
+	storage.AppendableV2
+	stats storage.CommitStats
+}
+
+func (a commitStatsAppendableV2) AppenderV2(ctx context.Context) storage.AppenderV2 {
+	return commitStatsAppenderV2{AppenderV2: a.AppendableV2.AppenderV2(ctx), stats: a.stats}
+}
+
+type commitStatsAppenderV2 struct {
+	storage.AppenderV2
+	stats storage.CommitStats
+}
+
+func (a commitStatsAppenderV2) CommitStats() storage.CommitStats {
+	return a.stats
+}
+
+type immutableStorage struct {
+	storage.Storage
+}
+
+type immutableAppender struct {
+	storage.Appender
+}
+
+func (a immutableAppender) GetRef(lset labels.Labels, hash uint64) (storage.SeriesRef, labels.Labels) {
+	if gr, ok := a.Appender.(storage.GetRef); ok {
+		return gr.GetRef(lset, hash)
+	}
+	return 0, labels.EmptyLabels()
+}
+
+func (immutableAppender) ImmutableGetRefLabels() bool { return true }
+
+type immutableAppenderV2 struct {
+	storage.AppenderV2
+}
+
+func (a immutableAppenderV2) GetRef(lset labels.Labels, hash uint64) (storage.SeriesRef, labels.Labels) {
+	if gr, ok := a.AppenderV2.(storage.GetRef); ok {
+		return gr.GetRef(lset, hash)
+	}
+	return 0, labels.EmptyLabels()
+}
+
+func (immutableAppenderV2) ImmutableGetRefLabels() bool { return true }
+
+func (s immutableStorage) Appender(ctx context.Context) storage.Appender {
+	return immutableAppender{Appender: s.Storage.Appender(ctx)}
+}
+
+func (s immutableStorage) AppenderV2(ctx context.Context) storage.AppenderV2 {
+	return immutableAppenderV2{AppenderV2: s.Storage.AppenderV2(ctx)}
+}
+
+func TestFanoutAppender_GetRef(t *testing.T) {
+	stored := labels.FromStrings(model.MetricNameLabel, "metric1", "job", "prometheus")
+	lookup := labels.FromStrings(model.MetricNameLabel, "metric1", "job", strings.Clone("prometheus"))
+	missing := labels.FromStrings(model.MetricNameLabel, "metric2", "job", "prometheus")
+	require.NotSame(t, unsafe.StringData(stored.Get("job")), unsafe.StringData(lookup.Get("job")))
+
+	db := teststorage.New(t)
+	app := db.AppenderV2(t.Context())
+	ref, err := app.Append(0, stored, 0, 1, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+
+	type immutableChecker interface {
+		ImmutableGetRefLabels() bool
+	}
+
+	for _, appV2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("appV2=%v", appV2), func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				primary       storage.Storage
+				lset          labels.Labels
+				wantRef       storage.SeriesRef
+				wantImmutable bool
+			}{
+				{name: "series in primary", primary: db, lset: lookup, wantRef: ref, wantImmutable: false},
+				{name: "series in immutable primary", primary: immutableStorage{Storage: db}, lset: lookup, wantRef: ref, wantImmutable: true},
+				{name: "series not in primary", primary: db, lset: missing, wantImmutable: false},
+				{
+					name:    "primary without GetRef",
+					primary: mockStorage{app: teststorage.NewAppendable(), appV2: teststorage.NewAppendable()},
+					lset:    lookup,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := storage.NewFanout(nil, tc.primary, mockStorage{app: teststorage.NewAppendable(), appV2: teststorage.NewAppendable()})
+					var fanoutApp any
+					if appV2 {
+						a := f.AppenderV2(t.Context())
+						t.Cleanup(func() { _ = a.Rollback() })
+						fanoutApp = a
+					} else {
+						a := f.Appender(t.Context())
+						t.Cleanup(func() { _ = a.Rollback() })
+						fanoutApp = a
+					}
+
+					gr, ok := fanoutApp.(storage.GetRef)
+					require.True(t, ok)
+					ic, ok := fanoutApp.(immutableChecker)
+					require.True(t, ok)
+					require.Equal(t, tc.wantImmutable, ic.ImmutableGetRefLabels())
+
+					gotRef, gotLset := gr.GetRef(tc.lset, tc.lset.Hash())
+					require.Equal(t, tc.wantRef, gotRef)
+					if tc.wantRef == 0 {
+						require.True(t, gotLset.IsEmpty())
+						return
+					}
+					testutil.RequireEqual(t, stored, gotLset)
+					require.Same(t, unsafe.StringData(stored.Get("job")), unsafe.StringData(gotLset.Get("job")))
+					require.NotSame(t, unsafe.StringData(lookup.Get("job")), unsafe.StringData(gotLset.Get("job")))
+				})
+			}
 		})
 	}
 }
@@ -598,7 +907,11 @@ func TestFanoutAppenderV2_AppendExemplars(t *testing.T) {
 			case tt.expectExemplarError:
 				var pErr *storage.AppendPartialError
 				require.ErrorAs(t, err, &pErr)
+				// One for primary, one for secondary, both for the only exemplar.
 				require.Len(t, pErr.ExemplarErrors, 2)
+				for _, eErr := range pErr.ExemplarErrors {
+					require.Equal(t, 0, eErr.Index)
+				}
 			default:
 				require.NoError(t, err)
 			}
