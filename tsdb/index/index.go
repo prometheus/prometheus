@@ -1450,7 +1450,6 @@ type Symbols struct {
 	off     int
 	dataEnd int
 	end     int
-
 	seen    int
 	version int
 
@@ -1503,14 +1502,14 @@ func NewSymbols(bs ByteSlice, version, off int) (*Symbols, error) {
 	return s, nil
 }
 
-func (s Symbols) bytes() []byte {
+func (s *Symbols) bytes() []byte {
 	if s.version == FormatV4 {
 		return s.bs.Range(0, s.dataEnd)
 	}
 	return s.bs.Range(0, s.bs.Len())
 }
 
-func (s Symbols) groupRange(group int) (int, int) {
+func (s *Symbols) groupRange(group int) (int, int) {
 	end := s.dataEnd
 	if group+1 < len(s.offsets) {
 		end = s.offsets[group+1]
@@ -1545,6 +1544,10 @@ func (s Symbols) withDenseOffsets() (*Symbols, error) {
 }
 
 func (s Symbols) Lookup(o uint32) (string, error) {
+	return s.lookup(o)
+}
+
+func (s *Symbols) lookup(o uint32) (string, error) {
 	if s.version == FormatV1 {
 		d := encoding.Decbuf{
 			B: s.bytes(),
@@ -1835,11 +1838,12 @@ func (r *Reader) lookupSymbol(_ context.Context, o uint32) (string, error) {
 	if s, ok := r.nameSymbols[o]; ok {
 		return s, nil
 	}
-	return r.symbols.Lookup(o)
+	return r.symbols.lookup(o)
 }
 
 // WithDenseSymbolOffsets returns a reader with a dense symbol-offset table for
-// compaction. Tables exceeding 262144 symbols keep sparse offsets to bound the
+// V2/V3 compaction. V1, V4 and tables exceeding 262144 symbols keep their
+// original lookup. The symbol count limit bounds the
 // additional offset storage to 1 MiB per reader. Its construction and memory
 // cost are paid by the caller, not by ordinary readers. The returned reader borrows the original reader's byte slice:
 // the original reader must remain open until the returned reader is no longer
