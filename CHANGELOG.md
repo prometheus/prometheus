@@ -2,7 +2,7 @@
 
 ## 3.13.7 / 2026-12-09
 
-* [BUGFIX] Set --platform on the per-arch docker builds #
+- [BUGFIX] Container images: Set `--platform` on per-arch Docker builds so non-amd64 images build and publish properly. #19437
 
 ## 3.13.6 / 2026-12-02
 
