@@ -2022,6 +2022,19 @@ func TestSearch(t *testing.T) {
 			want:   []string{"go_goroutines"},
 		},
 		{
+			// No value contains go_goroutins, so only the fuzzy matcher accepts values.
+			name:   "threshold adds fuzzy matches",
+			path:   "/search/metric_names",
+			params: url.Values{"search": {"go_goroutins"}, "algorithm": {"jarowinkler"}, "threshold": {"80"}},
+			want:   []string{"go_gc_duration_seconds", "go_goroutines"},
+		},
+		{
+			name:   "higher threshold rejects weaker fuzzy matches",
+			path:   "/search/metric_names",
+			params: url.Values{"search": {"go_goroutins"}, "algorithm": {"jarowinkler"}, "threshold": {"90"}},
+			want:   []string{"go_goroutines"},
+		},
+		{
 			name:    "parse error",
 			path:    "/search/metric_names",
 			params:  url.Values{"search": {"go AND"}},
@@ -2325,6 +2338,7 @@ func TestSearchCursorPagination(t *testing.T) {
 		{"metric names ascending", "/search/metric_names", url.Values{}, metricNames},
 		{"metric names descending", "/search/metric_names", url.Values{"sort_by": {"alpha"}, "sort_dir": {"dsc"}}, metricNamesDesc},
 		{"metric names with search", "/search/metric_names", url.Values{"search": {"go_g"}, "algorithm": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
+		{"metric names with threshold", "/search/metric_names", url.Values{"search": {"go_goroutins"}, "algorithm": {"jarowinkler"}, "threshold": {"80"}}, []string{"go_gc_duration_seconds", "go_goroutines"}},
 		{"metric names with NOT", "/search/metric_names", url.Values{"search": {"go AND NOT heap"}, "algorithm": {"jarowinkler"}}, []string{"go_gc_duration_seconds", "go_goroutines"}},
 		{"metric names with substring", "/search/metric_names", url.Values{"search": {"_g"}, "algorithm": {"substring"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},
 		{"metric names with substring_left", "/search/metric_names", url.Values{"search": {"_g"}, "algorithm": {"substring_left"}}, []string{"go_gc_duration_seconds", "go_gc_heap_goal_bytes", "go_goroutines"}},

@@ -200,9 +200,9 @@ const (
 
 // memoizingFilter caches the (accepted, score) returned by the inner filter
 // for each distinct value. It is intended to be used as the outermost wrapper
-// in buildSearchFilter and buildSearchExprFilter so that values reaching the
-// chain multiple times in a single search (e.g. once per TSDB block during a
-// multi-block lookup) are scored only once.
+// in buildSearchFilter so that values reaching the chain multiple times in a
+// single search (e.g. once per TSDB block during a multi-block lookup) are
+// scored only once.
 //
 // memoizingFilter is not safe for concurrent use: the search path drives
 // SearchResultSet iteration from a single goroutine (the merge driver pulls

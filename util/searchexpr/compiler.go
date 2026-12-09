@@ -31,7 +31,9 @@ type TermFilterFactory func(term string, negated bool) (storage.Filter, error)
 
 // Compile validates expr and converts it into a storage.Filter. The score is
 // the highest mean of the positive term scores on any accepting path. Negated
-// terms do not add to a path's score.
+// terms do not add to a path's score. A rejected value scores 0, except when
+// expr is one positive term: Compile then returns the term filter, so a
+// rejected value keeps the score of the term filter.
 // The filter is safe for concurrent use if its term filters are.
 func Compile(expr Expr, newTermFilter TermFilterFactory) (storage.Filter, error) {
 	if newTermFilter == nil {

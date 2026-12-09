@@ -284,7 +284,7 @@ func (*OpenAPIBuilder) labelValuesPath() *v3.PathItem {
 // commonSearchParams returns the query parameters shared by all three search endpoints.
 func commonSearchParams() []*v3.Parameter {
 	return []*v3.Parameter{
-		queryParamWithExample("threshold", "Fuzzy threshold in the range 0-100. A value of 0 is the lowest fuzzy threshold.", false, integerSchema(), []example{{"example", 80}}),
+		queryParamWithExample("threshold", "Fuzzy threshold in the range 0-100. Default is 0, the lowest fuzzy threshold.", false, integerSchema(), []example{{"example", 80}}),
 		queryParamWithExample("algorithm", "Matching algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore threshold.", false, enumStringSchema(SearchAlgorithms()...), nil),
 		queryParamWithExample("case_sensitive", "Whether matching is case-sensitive.", false, booleanSchema(), []example{{"example", true}}),
 		queryParamWithExample("sort_by", "Sort mode. Supported values are alpha and score.", false, enumStringSchema("alpha", "score"), nil),

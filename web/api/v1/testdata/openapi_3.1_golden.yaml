@@ -1682,7 +1682,7 @@ paths:
                         value: http AND NOT bucket
                 - name: threshold
                   in: query
-                  description: Fuzzy threshold in the range 0-100. A value of 0 is the lowest fuzzy threshold.
+                  description: Fuzzy threshold in the range 0-100. Default is 0, the lowest fuzzy threshold.
                   required: false
                   explode: false
                   schema:
@@ -1933,7 +1933,7 @@ paths:
                         value: inst OR job
                 - name: threshold
                   in: query
-                  description: Fuzzy threshold in the range 0-100. A value of 0 is the lowest fuzzy threshold.
+                  description: Fuzzy threshold in the range 0-100. Default is 0, the lowest fuzzy threshold.
                   required: false
                   explode: false
                   schema:
@@ -2185,7 +2185,7 @@ paths:
                         value: 909 AND NOT 9091
                 - name: threshold
                   in: query
-                  description: Fuzzy threshold in the range 0-100. A value of 0 is the lowest fuzzy threshold.
+                  description: Fuzzy threshold in the range 0-100. Default is 0, the lowest fuzzy threshold.
                   required: false
                   explode: false
                   schema:
