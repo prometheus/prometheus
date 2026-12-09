@@ -1316,7 +1316,7 @@ func (s Symbols) Lookup(o uint32) (string, error) {
 	if s.version == FormatV1 {
 		d.Skip(int(o))
 	} else {
-		if s.seen <= 0 || uint64(o) >= uint64(s.seen) {
+		if uint64(o) >= uint64(s.seen) {
 			return "", fmt.Errorf("unknown symbol offset %d", o)
 		}
 		d.Skip(s.offsets[int(o/symbolFactor)])
