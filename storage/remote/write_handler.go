@@ -171,10 +171,9 @@ func (h *writeHandler) write(ctx context.Context, req *prompb.WriteRequest) (err
 		err = appV2.Commit()
 		if err == nil {
 			h.samplesAppendedWithoutMetadata.Add(float64(samplesAppended))
-			return
-		}
-		if samplesWithUnsortedLabels > 0 {
-			h.samplesWithUnsortedLabelsTotal.Add(float64(samplesWithUnsortedLabels))
+			if samplesWithUnsortedLabels > 0 {
+				h.samplesWithUnsortedLabelsTotal.Add(float64(samplesWithUnsortedLabels))
+			}
 		}
 	}()
 
