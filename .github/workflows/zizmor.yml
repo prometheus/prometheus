@@ -29,12 +29,12 @@ name: GitHub Actions Security
 on:
   pull_request:
     paths:
-      - ".github/workflows/*"
-      - "scripts/*.yml"
+      - ".github/**"
+      - "**.yml"
   push:
     paths:
-      - ".github/workflows/*"
-      - "scripts/*.yml"
+      - ".github/**"
+      - "**.yml"
     branches:
       - main
       - master

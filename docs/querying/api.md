@@ -2220,6 +2220,10 @@ To enable native delta ingestion, pass `--enable-feature=otlp-native-delta-inges
 
 The previous `--enable-feature=otlp-deltatocumulative` flag, which converts delta metrics to cumulative metrics using the OpenTelemetry Collector's [deltatocumulative processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/deltatocumulativeprocessor), is deprecated and will be removed in a future major version.
 
+### OTLP OpenMetrics Float Labels
+
+To format classic histogram `le` and summary `quantile` labels as OpenMetrics canonical floats (matching Prometheus scrape normalization), pass `--enable-feature=otlp-openmetrics-float-labels`. See [OTLP OpenMetrics float label formatting](../feature_flags.md#otlp-openmetrics-float-label-formatting) for details.
+
 ## Notifications
 
 The following endpoints provide information about active status notifications concerning the Prometheus server itself.
@@ -2318,7 +2322,8 @@ curl http://localhost:9090/api/v1/features
     },
     "otlp_receiver": {
       "delta_conversion": false,
-      "native_delta_ingestion": false
+      "native_delta_ingestion": false,
+      "openmetrics_float_labels": false
     },
     "prometheus": {
       "agent_mode": false,
