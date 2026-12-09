@@ -40,6 +40,11 @@ func Compile(expr Expr, newTermFilter TermFilterFactory) (storage.Filter, error)
 	if err := Validate(expr); err != nil {
 		return nil, err
 	}
+	// The mean of one positive term is its own score, so the term filter
+	// needs no evaluator. A rejected value keeps the score of the term filter.
+	if term, ok := expr.(Term); ok {
+		return compileTermFilter(term.Value, false, newTermFilter)
+	}
 	root, err := compileEvaluator(expr, false, false, newTermFilter)
 	if err != nil {
 		return nil, err
@@ -370,17 +375,25 @@ func (n compiledNode) asAlternatives() *alternativesNode {
 	return &alternativesNode{fixed: n.scalar}
 }
 
+func compileTermFilter(term string, negated bool, newTermFilter TermFilterFactory) (storage.Filter, error) {
+	filter, err := newTermFilter(term, negated)
+	if err != nil {
+		return nil, fmt.Errorf("search expression: compile term %q: %w", term, err)
+	}
+	if filter == nil {
+		return nil, fmt.Errorf("search expression: term filter factory returned nil for %q", term)
+	}
+	return filter, nil
+}
+
 // compileEvaluator expects an expression that Validate accepts. inAnd is true
 // beneath an effective AND, after the De Morgan rewrite.
 func compileEvaluator(expr Expr, negated, inAnd bool, newTermFilter TermFilterFactory) (compiledNode, error) {
 	switch expr := expr.(type) {
 	case Term:
-		filter, err := newTermFilter(expr.Value, negated)
+		filter, err := compileTermFilter(expr.Value, negated, newTermFilter)
 		if err != nil {
-			return compiledNode{}, fmt.Errorf("search expression: compile term %q: %w", expr.Value, err)
-		}
-		if filter == nil {
-			return compiledNode{}, fmt.Errorf("search expression: term filter factory returned nil for %q", expr.Value)
+			return compiledNode{}, err
 		}
 		count := 1
 		if negated {
