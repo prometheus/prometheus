@@ -13,7 +13,7 @@ on:
       - main
       - master
   schedule:
-    - cron: '33 2 * * *'
+    - cron: '33 2 * * 3'
 
 permissions:
   contents: read
@@ -29,6 +29,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get -y install libsnmp-dev
         if: github.repository == 'prometheus/snmp_exporter'
       - id: govulncheck
-        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # master
+        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         env:
           GOOS: ${{ contains(github.repository, 'windows_exporter') && 'windows' || '' }}

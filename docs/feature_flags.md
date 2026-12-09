@@ -256,6 +256,16 @@ These may not work well if the `<range>` is not a multiple of the collection int
 
 * If there are multiple samples being ingested at the same timestamp, only one of the points is kept - the samples are **not** summed together (this is how Prometheus works in general - duplicate timestamp samples are rejected). Any aggregation will have to be done before sending samples to Prometheus.
 
+## OTLP OpenMetrics float label formatting
+
+`--enable-feature=otlp-openmetrics-float-labels`
+
+Formats classic histogram `le` and summary `quantile` labels ingested via the OTLP receiver using OpenMetrics canonical float formatting (for example, `le="1.0"`, `le="1e-05"`, `quantile="0.0"`, `quantile="1.0"`) instead of Go's decimal `strconv.FormatFloat` formatting (`le="1"`, `le="0.00001"`, `quantile="0"`, `quantile="1"`).
+
+This matches [Prometheus 3.0's scrape normalization](migration.md#le-and-quantile-label-values) and NHCB-to-classic conversion, keeping series identity consistent between scraped and OTLP-ingested metrics. Because enabling this flag changes `le` and `quantile` label values for existing OTLP-ingested classic histograms and summaries, it is opt-in in Prometheus 3.x and planned to be enabled by default in Prometheus 4.0.
+
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features), where it is reported as `openmetrics_float_labels` in the `otlp_receiver` category.
+
 ## Metadata Relabeling
 
 `--enable-feature=metadata-relabeling`
@@ -494,3 +504,36 @@ Print Unicode letters and dots in metric and label names without quotes where
 allowed by PromQL. By default, the printer quotes names outside the traditional
 ASCII syntax for compatibility with earlier Prometheus 3.x releases. Unquoted
 input is accepted regardless of this flag.
+
+## Metadata default time range
+
+`--enable-feature=metadata-default-time-range`
+
+By default, the [`/api/v1/series`](querying/api.md#finding-series-by-label-matchers),
+[`/api/v1/labels`](querying/api.md#getting-label-names) and
+[`/api/v1/label/<label_name>/values`](querying/api.md#querying-label-values)
+endpoints query all data when a request omits `start` or `end`. This can cause
+high load. With this feature enabled, these endpoints and the
+[search API](querying/api.md#searching-metric-names-label-names-and-label-values)
+endpoints apply a default time range instead:
+
+| Request                 | Time range used          |
+|-------------------------|--------------------------|
+| No `start` and no `end` | `now - <range>` to `now` |
+| `end` only              | `end - <range>` to `end` |
+| `start` only            | `start` to `now`         |
+| `start` and `end`       | unchanged                |
+
+The `--web.metadata.default-time-range` flag sets `<range>`. The default is `1h`.
+When Prometheus applies the default time range, the response contains a warning
+with the time range that it used.
+
+The Prometheus web UI does not send `start` or `end` when it loads the metric
+names list and the metrics explorer. With this feature enabled, these views show
+only the names and series from the last `<range>`.
+
+Without this feature, the search API endpoints keep their fixed default of the
+last hour and do not return a warning.
+
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features),
+where it is reported as `metadata_default_time_range` in the `api` category.

@@ -285,11 +285,12 @@ func (*OpenAPIBuilder) labelValuesPath() *v3.PathItem {
 func commonSearchParams() []*v3.Parameter {
 	return []*v3.Parameter{
 		queryParamWithExample("fuzz_threshold", "Fuzzy threshold in the range 0-100. A value of 0 is the lowest fuzzy threshold.", false, integerSchema(), []example{{"example", 80}}),
-		queryParamWithExample("fuzz_alg", "Fuzzy algorithm. Supported values are subsequence (default) and jarowinkler.", false, enumStringSchema(FuzzAlgorithms()...), nil),
+		queryParamWithExample("fuzz_alg", "Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.", false, enumStringSchema(FuzzAlgorithms()...), nil),
 		queryParamWithExample("case_sensitive", "Whether matching is case-sensitive.", false, booleanSchema(), []example{{"example", true}}),
 		queryParamWithExample("sort_by", "Sort mode. Supported values are alpha and score.", false, enumStringSchema("alpha", "score"), nil),
 		queryParamWithExample("sort_dir", "Sort direction. Only valid with sort_by=alpha. Supported values are asc and dsc.", false, enumStringSchema("asc", "dsc"), nil),
 		queryParamWithExample("include_score", "Include the relevance score in each result.", false, booleanSchema(), []example{{"example", true}}),
+		queryParamWithExample("cursor", "The next_cursor from the trailer of the previous page. It must be the only parameter, and it is only valid for the search that returned it.", false, stringSchema(), nil),
 	}
 }
 
@@ -303,6 +304,7 @@ func (b *OpenAPIBuilder) searchMetricNamesPath() *v3.PathItem {
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 		}), []example{{"example", []string{"http_req"}}}),
+		queryParamWithExample("search_expr", "Boolean search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", false, stringSchema(), []example{{"example", "http AND NOT bucket"}}),
 	}, commonSearchParams()...)
 	params = append(params,
 		queryParamWithExample("include_metadata", "Include metric metadata in each result.", false, booleanSchema(), []example{{"example", true}}),
@@ -339,6 +341,7 @@ func (b *OpenAPIBuilder) searchLabelNamesPath() *v3.PathItem {
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 		}), []example{{"example", []string{"inst"}}}),
+		queryParamWithExample("search_expr", "Boolean search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", false, stringSchema(), []example{{"example", "inst OR job"}}),
 	}, commonSearchParams()...)
 	params = append(params,
 		queryParamWithExample("start", "Start timestamp for label name search.", false, timestampSchema(), timestampExamples(exampleTime.Add(-1*time.Hour))),
@@ -366,7 +369,7 @@ func (b *OpenAPIBuilder) searchLabelNamesPath() *v3.PathItem {
 
 func (b *OpenAPIBuilder) searchLabelValuesPath() *v3.PathItem {
 	params := append([]*v3.Parameter{
-		queryParamWithExample("label", "Label name whose values should be searched.", true, stringSchema(), []example{{"example", "instance"}}),
+		queryParamWithExample("label", "Label name whose values should be searched. Required unless cursor is set.", false, stringSchema(), []example{{"example", "instance"}}),
 		queryParamWithExample("match[]", "Series selector argument used to scope label value discovery.", false, base.CreateSchemaProxy(&base.Schema{
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
@@ -375,6 +378,7 @@ func (b *OpenAPIBuilder) searchLabelValuesPath() *v3.PathItem {
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 		}), []example{{"example", []string{"909"}}}),
+		queryParamWithExample("search_expr", "Boolean search expression matched against label values. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", false, stringSchema(), []example{{"example", "909 AND NOT 9091"}}),
 	}, commonSearchParams()...)
 	params = append(params,
 		queryParamWithExample("start", "Start timestamp for label value search.", false, timestampSchema(), timestampExamples(exampleTime.Add(-1*time.Hour))),

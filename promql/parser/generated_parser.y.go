@@ -1703,8 +1703,10 @@ yydefault:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		{
 			if numLit, ok := yyDollar[1].node.(*NumberLiteral); ok {
-				if numLit.Val <= 0 {
-					yylex.(*parser).addParseErrf(numLit.PositionRange(), "duration must be greater than 0")
+				// The engine evaluates ranges and steps in whole milliseconds, so
+				// a literal below 1ms would become a zero range or step.
+				if numLit.Val <= 0 || math.Round(numLit.Val*float64(time.Second)) < float64(time.Millisecond) {
+					yylex.(*parser).addParseErrf(numLit.PositionRange(), "duration must be at least 1ms")
 					yyVAL.node = &NumberLiteral{Val: 0} // Return 0 on error.
 					break
 				}

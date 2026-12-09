@@ -99,6 +99,7 @@ func newTestAPI(t *testing.T, cfg testhelpers.APIConfig) *testhelpers.APIWrapper
 		false,                              // otlpEnabled
 		false,                              // otlpDeltaToCumulative
 		false,                              // otlpNativeDeltaIngestion
+		false,                              // otlpOpenMetricsFloatLabels
 		5*time.Minute,                      // lookbackDelta
 		false,                              // enableTypeAndUnitLabels
 		false,                              // appendMetadata
@@ -108,6 +109,7 @@ func newTestAPI(t *testing.T, cfg testhelpers.APIConfig) *testhelpers.APIWrapper
 		parser.NewParser(parser.Options{}), // promqlParser
 		false,                              // enableQueryCost
 		0,                                  // queryTimeoutFlag
+		0,                                  // metadataDefaultTimeRange
 	)
 
 	// Register routes.

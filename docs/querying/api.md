@@ -104,7 +104,7 @@ URL query parameters:
    [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled and
    the value is set, and otherwise the value of the `-query.timeout` flag.
 - `limit=<number>`: Maximum number of returned series. Doesn't affect scalars or strings but truncates the number of series for matrices and vectors. Optional. 0 means disabled.
-- `lookback_delta=<duration | float>`: Override the [lookback period](#staleness) just for this query in `duration` format or float number of seconds. Optional.
+- `lookback_delta=<duration | float>`: Override the [lookback period](basics.md#staleness) just for this query in `duration` format or float number of seconds. Optional.
 - `stats=<string>`: Include query statistics in the response. Supported values are `true` (basic statistics) and `all` (additionally includes detailed per-step statistics: timings and sample counts). Any other non-empty value currently behaves like `true`, but is deprecated, adds a warning to the response, and will be rejected in the next major release. Optional. See [Query statistics](#query-statistics).
 - `cost=<bool>`: Include an estimated-versus-actual cost comparison in the response `data`. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It is a plain on/off switch: any value that is not a boolean is an error. See [Query statistics](#query-statistics).
 - `max_series=<number>`: Lower the per-query maximum number of series this query may load. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the operator-set ceiling configured via `query_max_series`, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
@@ -189,7 +189,7 @@ URL query parameters:
    [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled and
    the value is set, and otherwise the value of the `-query.timeout` flag.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
-- `lookback_delta=<duration | float>`: Override the [lookback period](#staleness) just for this query in `duration` format or float number of seconds. Optional.
+- `lookback_delta=<duration | float>`: Override the [lookback period](basics.md#staleness) just for this query in `duration` format or float number of seconds. Optional.
 - `stats=<string>`: Include query statistics in the response. Supported values are `true` (basic statistics) and `all` (additionally includes detailed per-step statistics: timings and sample counts). Any other non-empty value currently behaves like `true`, but is deprecated, adds a warning to the response, and will be rejected in the next major release. Optional. See [Query statistics](#query-statistics).
 - `cost=<bool>`: Include an estimated-versus-actual cost comparison in the response `data`. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It is a plain on/off switch: any value that is not a boolean is an error. See [Query statistics](#query-statistics).
 - `max_series=<number>`: Lower the per-query maximum number of series this query may load. Optional. Ignored unless the [`query-cost`](../feature_flags.md#query-cost) feature flag is enabled. It may only *lower* the operator-set ceiling configured via `query_max_series`, never raise it: a higher value is rejected with HTTP 400 (`bad_data`) rather than silently clamped.
@@ -491,7 +491,7 @@ curl 'http://localhost:9090/api/v1/format_query?query=foo/bar'
 }
 ```
 
-## Parsing a PromQL expressions into a abstract syntax tree (AST)
+## Parsing a PromQL expression into an abstract syntax tree (AST)
 
 This endpoint is **experimental** and might change in the future. It is currently only meant to be used by Prometheus' own web UI, and the endpoint name and exact format returned may change from one Prometheus version to another. It may also be removed again in case it is no longer needed by the UI.
 
@@ -586,6 +586,10 @@ URL query parameters:
 - `end=<rfc3339 | unix_timestamp>`: End timestamp.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
 
+If `--enable-feature=metadata-default-time-range` is set and `start` or `end` is
+omitted, a default time range applies and the response contains a warning. See
+[Metadata default time range](../feature_flags.md#metadata-default-time-range).
+
 You can URL-encode these parameters directly in the request body by using the `POST` method and
 `Content-Type: application/x-www-form-urlencoded` header. This is useful when specifying a large
 or dynamic number of series selectors that may breach server-side URL character limits.
@@ -642,6 +646,10 @@ URL query parameters:
   series from which to read the label names. Optional.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
 
+If `--enable-feature=metadata-default-time-range` is set and `start` or `end` is
+omitted, a default time range applies and the response contains a warning. See
+[Metadata default time range](../feature_flags.md#metadata-default-time-range).
+
 The `data` section of the JSON response is a list of string label names. Note
 that the `start` and `end` times are approximate and the result may contain
 label names for series which have no samples in the given interval.
@@ -696,6 +704,10 @@ URL query parameters:
 - `match[]=<series_selector>`: Repeated series selector argument that selects the
   series from which to read the label values. Optional.
 - `limit=<number>`: Maximum number of returned series. Optional. 0 means disabled.
+
+If `--enable-feature=metadata-default-time-range` is set and `start` or `end` is
+omitted, a default time range applies and the response contains a warning. See
+[Metadata default time range](../feature_flags.md#metadata-default-time-range).
 
 The `data` section of the JSON response is a list of string label values. Note
 that the `start` and `end` times are approximate and the result may contain
@@ -767,8 +779,12 @@ These endpoints return newline-delimited JSON with content type
 - Zero or more **batch lines**, each with a `results` array and an optional
   `warnings` array.
 - The stream then ends with **either** a **trailer line** (`status`, `has_more`,
-  optional `warnings`) **or** an **error line** (`status`, `errorType`, `error`)
-  if iteration failed mid-stream after the first batch was sent.
+  `returned`, optional `next_cursor`, optional `warnings`) **or** an **error
+  line** (`status`, `errorType`, `error`) if iteration failed mid-stream after
+  the first batch was sent.
+
+The `returned` field in the trailer is the number of results in the response,
+across all batch lines.
 
 Searches return results from supported storage backends. Participating
 remote-read storage that does not support search contributes a warning instead
@@ -780,7 +796,7 @@ only describes truncation of the available results by the requested limit.
 
 ```json
 {"results":[{"name":"http_requests_total","type":"counter","help":"Total HTTP requests."}]}
-{"status":"success","has_more":false}
+{"status":"success","has_more":false,"returned":1}
 ```
 
 If an error occurs **before** streaming starts, the API returns the usual
@@ -792,10 +808,33 @@ Clients must tolerate an abrupt EOF without a trailer (for example, on
 transport failure or server shutdown) and must ignore unknown fields in the
 trailer for forward compatibility.
 
-The `has_more` field in the trailer is informational only: this version of
-the API does not provide a pagination cursor. To retrieve more results, raise
-`limit` (subject to the operator-configured `--web.search.max-limit`) or narrow
-the request via `match[]`. A future version of the API may add a cursor.
+When `has_more` is `true`, the trailer also has a `next_cursor` string. To get
+the next page, send it back as the `cursor` parameter, with no other
+parameters:
+
+```bash
+curl -g 'http://localhost:9090/api/v1/search/label_values?cursor=<next_cursor>'
+```
+
+A cursor holds every parameter of the search that returned it, including the
+resolved `start` and `end`, so it is only valid for that search and on the same
+endpoint. The pages do not come from one snapshot of the data. The cursor keeps
+the resolved `start` and `end` of the first page. The in-memory head still
+returns every value it holds when its data overlaps that range. A value that
+appears after a page and sorts after its last result in the order of the
+search can be on a later page. A
+value that appears after a page and sorts before its last result is not on a
+later page. With `sort_by=score`, the results sort by score, highest first,
+and then by name or value, so the cursor resumes after the score and the value
+of the last result. A request that sends `cursor` with any
+other parameter fails with HTTP 400. The cursor is opaque and unsigned: the
+server parses each field again with the same validation as a fresh request, so
+a cursor fails if the operator lowered `--web.search.max-limit` below its
+`limit` after the server returned it. Cursors are limited to 16384 bytes. If a proxy limits the URL
+length, send the cursor in the body of a POST request. If the cursor for a
+search would be longer, the search holds text that is not valid UTF-8, or the
+last result of the page is an empty string, the trailer has no `next_cursor`
+and has a warning instead.
 
 Common URL query parameters:
 
@@ -803,10 +842,21 @@ Common URL query parameters:
   search. Optional.
 - `search[]=<string>`: Repeated search string matched against names or values.
   Multiple values use OR semantics. Optional.
+- `search_expr=<string>`: Boolean search expression matched against names or
+  values. Optional. You cannot use it together with a non-empty `search[]`
+  value. Prometheus treats an empty value as absent. A value with only spaces
+  is not empty, so Prometheus returns an error for it. If the request repeats
+  `search_expr`, Prometheus uses only the first value. In a POST request, the
+  values in the body come before the values in the URL. See the search
+  expression syntax below.
 - `fuzz_threshold=<number>`: Fuzzy threshold from 0 to 100. Optional. A value
   of 0 is the lowest fuzzy threshold.
-- `fuzz_alg=<subsequence | jarowinkler>`: Matching algorithm. Optional. Default
-  is `subsequence`.
+- `fuzz_alg=<subsequence | jarowinkler | substring | substring_left>`: Matching
+  algorithm. Optional. Default is `subsequence`. `substring` and
+  `substring_left` accept only values that contain the search term, and they
+  ignore `fuzz_threshold`. With `substring`, every match scores 1. With
+  `substring_left`, a prefix match scores 1, and a match further from the start
+  scores less, down to 0.1.
 - `case_sensitive=<bool>`: Toggle case-sensitive matching. Optional.
 - `sort_by=<string>`: Sort mode. Supported values depend on the endpoint.
 - `sort_dir=<asc | dsc>`: Sort direction. Optional. Only valid with
@@ -818,10 +868,18 @@ Common URL query parameters:
   100.
 - `batch_size=<number>`: Preferred number of results per NDJSON batch.
   Optional. Default is 100. Clamped to 1000 and the effective result limit.
+- `cursor=<string>`: The `next_cursor` of the previous page. Optional. It must
+  be the only parameter.
 
 The `start` and `end` parameters narrow results to the selected time window.
 Results may include values from series active slightly outside that window,
 because Prometheus stores data in fixed-size blocks (typically 2 hours each).
+
+If `--enable-feature=metadata-default-time-range` is set and `start` or `end` is
+omitted, a default time range applies and the response contains a warning. See
+[Metadata default time range](../feature_flags.md#metadata-default-time-range).
+A page that you get with a `cursor` uses the range of the first page and has no
+such warning.
 
 Additional parameters for `/api/v1/search/metric_names`:
 
@@ -853,8 +911,28 @@ Additional parameters for `/api/v1/search/label_names`:
 
 Additional parameters for `/api/v1/search/label_values`:
 
-- `label=<label_name>`: Label name whose values should be searched. Required.
+- `label=<label_name>`: Label name whose values should be searched. Required
+  unless `cursor` is set.
 - `sort_by=<alpha | score>`
+
+A `search_expr` expression combines terms with `NOT`, `AND`, `OR`, and
+parentheses. `NOT` binds more tightly than `AND`, and `AND` binds more tightly
+than `OR`. Operators are case-insensitive. Write each operator explicitly:
+`http requests` is not valid, but `http AND requests` is. To search for a term
+that contains a space, a parenthesis, or an operator word, put it in double
+quotes. Inside quotes, `\"` and `\\` are the only escapes.
+
+A positive term has an even number of `NOT` operators above it. A negated term
+has an odd number, so in `NOT NOT http` the term `http` is positive. Every
+accepting path must contain a positive term, so `NOT http` alone is not valid.
+An expression can have at most 4096 bytes, 32 terms, and 16 nesting levels.
+Each `NOT` and each parenthesized group adds one nesting level.
+
+A positive term uses the same matching as a `search[]` term, with `fuzz_alg`,
+`fuzz_threshold`, and `case_sensitive`. A negated term excludes only the values
+that contain the term as a substring. A fuzzy match of a negated term never
+excludes a value. The score of a result is the highest mean score of the
+positive terms on any path that accepts the value.
 
 This example searches metric names for autocomplete:
 
@@ -864,7 +942,7 @@ curl -g 'http://localhost:9090/api/v1/search/metric_names?search[]=http_req&sort
 
 ```json
 {"results":[{"name":"http_requests_total","type":"counter","help":"Total HTTP requests."}]}
-{"status":"success","has_more":false}
+{"status":"success","has_more":false,"returned":1}
 ```
 
 This example searches label values for the `instance` label within the `up`
@@ -876,7 +954,13 @@ curl -g 'http://localhost:9090/api/v1/search/label_values?label=instance&match[]
 
 ```json
 {"results":[{"value":"localhost:9090"},{"value":"localhost:9091"}]}
-{"status":"success","has_more":true}
+{"status":"success","has_more":true,"returned":2}
+```
+
+This example searches metric names that contain `http` but not `bucket`:
+
+```bash
+curl -G 'http://localhost:9090/api/v1/search/metric_names' --data-urlencode 'search_expr=http AND NOT bucket'
 ```
 
 ## Querying exemplars
@@ -2136,6 +2220,10 @@ To enable native delta ingestion, pass `--enable-feature=otlp-native-delta-inges
 
 The previous `--enable-feature=otlp-deltatocumulative` flag, which converts delta metrics to cumulative metrics using the OpenTelemetry Collector's [deltatocumulative processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/deltatocumulativeprocessor), is deprecated and will be removed in a future major version.
 
+### OTLP OpenMetrics Float Labels
+
+To format classic histogram `le` and summary `quantile` labels as OpenMetrics canonical floats (matching Prometheus scrape normalization), pass `--enable-feature=otlp-openmetrics-float-labels`. See [OTLP OpenMetrics float label formatting](../feature_flags.md#otlp-openmetrics-float-label-formatting) for details.
+
 ## Notifications
 
 The following endpoints provide information about active status notifications concerning the Prometheus server itself.
@@ -2234,7 +2322,8 @@ curl http://localhost:9090/api/v1/features
     },
     "otlp_receiver": {
       "delta_conversion": false,
-      "native_delta_ingestion": false
+      "native_delta_ingestion": false,
+      "openmetrics_float_labels": false
     },
     "prometheus": {
       "agent_mode": false,
