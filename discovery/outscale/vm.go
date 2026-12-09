@@ -17,7 +17,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"reflect"
 	"strconv"
+	"strings"
 
 	osc "github.com/outscale/osc-sdk-go/v2"
 	"github.com/prometheus/common/model"
@@ -38,8 +40,9 @@ const (
 )
 
 type vmDiscovery struct {
-	client *osc.APIClient
-	cfg    *SDConfig
+	client  *osc.APIClient
+	cfg     *SDConfig
+	filters *osc.FiltersVm
 }
 
 func newVMDiscovery(conf *SDConfig) (*vmDiscovery, error) {
@@ -47,9 +50,14 @@ func newVMDiscovery(conf *SDConfig) (*vmDiscovery, error) {
 	if err != nil {
 		return nil, err
 	}
+	filters, err := buildFiltersVM(conf.Filters)
+	if err != nil {
+		return nil, err
+	}
 	return &vmDiscovery{
-		client: client,
-		cfg:    conf,
+		client:  client,
+		cfg:     conf,
+		filters: filters,
 	}, nil
 }
 
@@ -67,10 +75,8 @@ func (d *vmDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error)
 
 	tg := &targetgroup.Group{Source: d.cfg.Region}
 
-	filters := buildFiltersVM(d.cfg.Tags)
-
 	var allVms []osc.Vm
-	req := d.client.VmApi.ReadVms(ctx).ReadVmsRequest(osc.ReadVmsRequest{Filters: filters})
+	req := d.client.VmApi.ReadVms(ctx).ReadVmsRequest(osc.ReadVmsRequest{Filters: d.filters})
 
 	for {
 		resp, _, err := req.Execute()
@@ -83,20 +89,49 @@ func (d *vmDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error)
 		if resp.NextPageToken == nil || *resp.NextPageToken == "" {
 			break
 		}
-		req = d.client.VmApi.ReadVms(ctx).ReadVmsRequest(osc.ReadVmsRequest{Filters: filters, NextPageToken: resp.NextPageToken})
+		req = d.client.VmApi.ReadVms(ctx).ReadVmsRequest(osc.ReadVmsRequest{Filters: d.filters, NextPageToken: resp.NextPageToken})
 	}
 
 	tg.Targets = vmsToLabelSets(allVms, d.cfg)
 	return []*targetgroup.Group{tg}, nil
 }
 
-// buildFiltersVM returns the Outscale API filters restricting discovery to
-// VMs carrying all of the given tags, or nil if no tags are configured.
-func buildFiltersVM(tags []string) *osc.FiltersVm {
-	if len(tags) == 0 {
-		return nil
+// buildFiltersVM converts the configured filters into the filters of a ReadVms
+// request, or nil if there are none. The fields of osc.FiltersVm are named
+// after the API filters they hold, so the filters are looked up by name there
+// rather than in a list maintained here.
+func buildFiltersVM(filters []Filter) (*osc.FiltersVm, error) {
+	if len(filters) == 0 {
+		return nil, nil
 	}
-	return &osc.FiltersVm{Tags: &tags}
+	out := &osc.FiltersVm{}
+	fields := reflect.ValueOf(out).Elem()
+	for _, f := range filters {
+		if len(f.Values) == 0 {
+			return nil, fmt.Errorf("outscale SD configuration filter %q requires at least one value", f.Name)
+		}
+		field := fields.FieldByName(f.Name)
+		if !field.IsValid() {
+			return nil, fmt.Errorf("outscale SD configuration has unknown filter %q", f.Name)
+		}
+		values, ok := reflect.TypeAssert[**[]string](field.Addr())
+		if !ok {
+			return nil, fmt.Errorf("outscale SD configuration filter %q is not supported, only filters taking a list of strings are", f.Name)
+		}
+		if f.Name == "Tags" {
+			// The API answers a malformed tag with a bare 400, so check them here.
+			for _, tag := range f.Values {
+				if key, _, ok := strings.Cut(tag, "="); !ok || key == "" {
+					return nil, fmt.Errorf("outscale SD configuration filter %q requires values formatted as \"key=value\", got %q", f.Name, tag)
+				}
+			}
+		}
+		if *values == nil {
+			*values = &[]string{}
+		}
+		**values = append(**values, f.Values...)
+	}
+	return out, nil
 }
 
 // vmsToLabelSets converts Outscale VMs into target label sets.
