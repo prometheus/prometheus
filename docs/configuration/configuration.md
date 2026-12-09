@@ -2930,8 +2930,8 @@ The following meta labels are available on targets during [relabeling](#relabel_
 [ region: <string> | default = global ]
 # The URL to connect to the API. It can be an HTTP(S) URL or a Unix socket
 # address of the form unix:///path/to/nomad.sock. When a Unix socket is
-# used, only the authentication and custom HTTP header settings of
-# <http_config> apply.
+# used, <http_config> is ignored, including TLS, proxy, and authentication
+# settings.
 [ server: <string> ]
 [ tag_separator: <string> | default = ,]
 

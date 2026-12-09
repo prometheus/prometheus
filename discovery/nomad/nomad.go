@@ -103,7 +103,22 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if strings.TrimSpace(c.Server) == "" {
 		return errors.New("nomad SD configuration requires a server address")
 	}
+	if _, err := parseServer(c.Server); err != nil {
+		return err
+	}
 	return c.HTTPClientConfig.Validate()
+}
+
+// parseServer parses and validates the Nomad server address.
+func parseServer(server string) (*url.URL, error) {
+	u, err := url.Parse(server)
+	if err != nil {
+		return nil, fmt.Errorf("invalid nomad server address %q: %w", server, err)
+	}
+	if u.Scheme == "unix" && (u.Host != "" || u.Path == "") {
+		return nil, fmt.Errorf("invalid nomad server address %q: unix socket addresses must use the form unix:///path/to/socket", server)
+	}
+	return u, nil
 }
 
 // Discovery periodically performs nomad requests. It implements
@@ -137,34 +152,29 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*Discovery,
 		metrics:         m,
 	}
 
-	serverURL, err := url.Parse(conf.Server)
-	if err != nil {
-		return nil, fmt.Errorf("invalid nomad server address %q: %w", conf.Server, err)
-	}
-
-	var clientOpts []config.HTTPClientOption
-	if serverURL.Scheme == "unix" {
-		socketPath := serverURL.Path
-		clientOpts = append(clientOpts, config.WithDialContextFunc(
-			func(_ context.Context, _, _ string) (net.Conn, error) {
-				return net.Dial("unix", socketPath)
-			},
-		))
-	}
-
-	HTTPClient, err := config.NewClientFromConfig(conf.HTTPClientConfig, "nomad_sd", clientOpts...)
+	serverURL, err := parseServer(conf.Server)
 	if err != nil {
 		return nil, err
 	}
 
-	config := nomad.Config{
-		Address:    conf.Server,
-		HttpClient: HTTPClient,
-		Namespace:  conf.Namespace,
-		Region:     conf.Region,
+	nomadConfig := nomad.Config{
+		Address:   conf.Server,
+		Namespace: conf.Namespace,
+		Region:    conf.Region,
 	}
 
-	client, err := nomad.NewClient(&config)
+	// The nomad/api package handles unix:// addresses natively. Using the
+	// Prometheus HTTP client would also send OAuth2 and proxy requests to the
+	// socket.
+	if serverURL.Scheme != "unix" {
+		HTTPClient, err := config.NewClientFromConfig(conf.HTTPClientConfig, "nomad_sd")
+		if err != nil {
+			return nil, err
+		}
+		nomadConfig.HttpClient = HTTPClient
+	}
+
+	client, err := nomad.NewClient(&nomadConfig)
 	if err != nil {
 		return nil, err
 	}

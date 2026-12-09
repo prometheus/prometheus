@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v2"
 
 	"github.com/prometheus/prometheus/discovery"
 )
@@ -141,6 +143,9 @@ func TestConfiguredService(t *testing.T) {
 		{"valid address URL", "http://172.30.29.23:4646", true},
 		{"invalid URL", "172.30.29.23:4646", false},
 		{"valid unix socket URL", "unix:///path/to/nomad.sock", true},
+		{"unix socket URL with host", "unix://var/run/nomad.sock", false},
+		{"unix socket URL without path", "unix://", false},
+		{"unix socket URL without slashes", "unix:nomad.sock", false},
 	}
 
 	for _, tc := range testCases {
@@ -161,6 +166,35 @@ func TestConfiguredService(t *testing.T) {
 				Metrics: metrics,
 				SetName: "nomad",
 			})
+			if tc.acceptedURL {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestUnmarshalYAMLServerValidation(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name        string
+		server      string
+		acceptedURL bool
+	}{
+		{"valid HTTP URL", "http://localhost:4646", true},
+		{"valid unix socket URL", "unix:///path/to/nomad.sock", true},
+		{"unix socket URL with host", "unix://var/run/nomad.sock", false},
+		{"unix socket URL without path", "unix://", false},
+		{"unix socket URL without slashes", "unix:nomad.sock", false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var cfg SDConfig
+			err := yaml.Unmarshal([]byte("server: "+tc.server+"\n"), &cfg)
 			if tc.acceptedURL {
 				require.NoError(t, err)
 			} else {
@@ -198,18 +232,26 @@ func TestNomadSDRefresh(t *testing.T) {
 					t.Skip("Unix domain sockets are not supported on Windows")
 				}
 
-				socketPath := filepath.Join(t.TempDir(), "nomad.sock")
+				// The socket path must stay under the 104 byte sun_path limit,
+				// so it is not derived from the test name.
+				dir, err := os.MkdirTemp("", "nomad")
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+
+				socketPath := filepath.Join(dir, "nomad.sock")
 				l, err := net.Listen("unix", socketPath)
 				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, l.Close()) })
 
 				mock := NewSDMock(t)
 				mock.Mux = http.NewServeMux()
 				mock.HandleServicesList()
 				mock.HandleServiceHashiCupsGet()
-				go func() {
-					_ = http.Serve(l, mock.Mux)
-				}()
+
+				srv := httptest.NewUnstartedServer(mock.Mux)
+				require.NoError(t, srv.Listener.Close())
+				srv.Listener = l
+				srv.Start()
+				t.Cleanup(srv.Close)
 
 				return "unix://" + socketPath
 			},
