@@ -28,19 +28,29 @@ func BenchmarkDecodeHotPaths(b *testing.B) {
 	const (
 		numSeries          = 100000
 		numLabelNamesRefs  = 1024
-		expectedLabelNames = 3
+		expectedLabelNames = 6
+		numChunks          = 4
 	)
 
 	ctx := b.Context()
 	input := make(indexWriterSeriesSlice, 0, numSeries)
 	for i := range numSeries {
+		chks := make([]chunks.Meta, numChunks)
+		for j := range chks {
+			// Chunk references must increase across all series in the index.
+			ref := int64(i*numChunks + j + 1)
+			chks[j] = chunks.Meta{Ref: chunks.ChunkRef(ref), MinTime: ref * 2, MaxTime: ref*2 + 1}
+		}
 		input = append(input, &indexWriterSeries{
 			labels: labels.FromStrings(
 				"__name__", "benchmark",
+				"cluster", "benchmark",
 				"instance", fmt.Sprintf("%06d", i),
 				"job", "benchmark",
+				"namespace", "benchmark",
+				"pod", fmt.Sprintf("pod-%06d", i),
 			),
-			chunks: []chunks.Meta{{Ref: 1, MinTime: 0, MaxTime: 1}},
+			chunks: chks,
 		})
 	}
 	ir, _, _ := createFileReader(ctx, b, input)
@@ -51,40 +61,42 @@ func BenchmarkDecodeHotPaths(b *testing.B) {
 	require.NoError(b, err)
 	require.Len(b, refs, numSeries)
 
+	// Spread the input over the whole index without decoding every series per operation.
+	sampledRefs := make([]storage.SeriesRef, numLabelNamesRefs)
+	for i := range sampledRefs {
+		sampledRefs[i] = refs[i*(len(refs)-1)/(numLabelNamesRefs-1)]
+	}
+
 	b.Run("Reader.Series", func(b *testing.B) {
 		var (
 			builder labels.ScratchBuilder
 			chks    []chunks.Meta
 		)
-		// Decode the same series to keep cache behavior constant across comparisons.
-		ref := refs[len(refs)/2]
-		require.NoError(b, ir.Series(ref, &builder, &chks))
+		require.NoError(b, ir.Series(sampledRefs[0], &builder, &chks))
 		require.Equal(b, expectedLabelNames, builder.Labels().Len())
-		require.Len(b, chks, 1)
+		require.Len(b, chks, numChunks)
 
 		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			require.NoError(b, ir.Series(ref, &builder, &chks))
+		for n := 0; b.Loop(); n++ {
+			// Cycle deterministically so different symbol table walk lengths are covered.
+			ref := sampledRefs[n%len(sampledRefs)]
+			if err := ir.Series(ref, &builder, &chks); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 
 	b.Run("Reader.LabelNamesFor", func(b *testing.B) {
-		// Spread the input over the whole index without decoding every series per operation.
-		sampledRefs := make([]storage.SeriesRef, numLabelNamesRefs)
-		for i := range sampledRefs {
-			sampledRefs[i] = refs[i*(len(refs)-1)/(numLabelNamesRefs-1)]
-		}
-
 		names, err := ir.LabelNamesFor(ctx, NewListPostings(sampledRefs))
 		require.NoError(b, err)
-		require.Equal(b, []string{"__name__", "instance", "job"}, names)
+		require.Equal(b, []string{"__name__", "cluster", "instance", "job", "namespace", "pod"}, names)
 
 		b.ReportAllocs()
-		b.ResetTimer()
 		for b.Loop() {
 			names, err = ir.LabelNamesFor(ctx, NewListPostings(sampledRefs))
-			require.NoError(b, err)
+			if err != nil {
+				b.Fatal(err)
+			}
 		}
 		require.Len(b, names, expectedLabelNames)
 	})
