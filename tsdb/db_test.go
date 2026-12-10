@@ -3694,8 +3694,8 @@ func TestCompactStaleHead_EvictedSeriesRecordKeptInCheckpoint(t *testing.T) {
 
 // TestWALCheckpoint_KeepsSeriesRecordOfGarbageCollectedOOOSeries covers a series with only an
 // out-of-order sample, which the out-of-order compaction writes to a block and the head GC then
-// deletes, while another series with only out-of-order data stays in the head, so that the lowest
-// in-order time of the head's series is undefined. The WAL holds the deleted series' sample, so a
+// deletes, while another series with only out-of-order data stays in the head, so that GC's computed
+// in-order minimum is math.MinInt64. The WAL holds the deleted series' sample, so a
 // WAL checkpoint with a mint at or below the sample's timestamp must keep its series record too.
 func TestWALCheckpoint_KeepsSeriesRecordOfGarbageCollectedOOOSeries(t *testing.T) {
 	const chunkRange = 1000
@@ -3777,8 +3777,8 @@ func TestWALCheckpoint_KeepsSeriesRecordOfGarbageCollectedOOOSeries(t *testing.T
 		require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.walReplayUnknownRefsTotal.WithLabelValues(kind)), kind)
 	}
 
-	// The unknown references would have been harmless: the out-of-order compaction already wrote the samples
-	// to blocks, so none of them depends on the WAL.
+	// The unknown references would have been harmless for local queries in this test: the out-of-order compaction
+	// already wrote the samples to blocks, so none of them depends on the WAL.
 	q, err := db.Querier(math.MinInt64, math.MaxInt64)
 	require.NoError(t, err)
 	require.Equal(t, map[string][]chunks.Sample{
@@ -3878,8 +3878,8 @@ func TestWALCheckpoint_KeepsSeriesRecordOfSeriesDeletedAfterItsOOOChunks(t *test
 		require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.walReplayUnknownRefsTotal.WithLabelValues(kind)), kind)
 	}
 
-	// The unknown references would have been harmless: the compactions already wrote all the samples
-	// to blocks, so none of them depends on the WAL.
+	// The unknown references would have been harmless for local queries in this test: the compactions
+	// already wrote all the samples to blocks, so none of them depends on the WAL.
 	q, err := db.Querier(math.MinInt64, math.MaxInt64)
 	require.NoError(t, err)
 	require.Equal(t, map[string][]chunks.Sample{

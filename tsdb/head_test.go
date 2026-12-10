@@ -1518,8 +1518,8 @@ func BenchmarkHead_Truncate(b *testing.B) {
 	}
 }
 
-// BenchmarkHead_GCWALExpiries measures Head.gc, which also sets the WAL expiries of the series it deletes,
-// for the series that an ingester has after out-of-order compactions and series churn. Every iteration
+// BenchmarkHead_GCWALExpiries measures Head.gc, including WAL expiry tracking for deleted series
+// and surviving series that have out-of-order chunks removed. Every iteration
 // refills the head with the timer stopped, so run it with a fixed -benchtime, such as 5x. Compare
 // allocations and walExpiries/op, the number of WAL expiries that the GC leaves, between versions.
 func BenchmarkHead_GCWALExpiries(b *testing.B) {
@@ -1562,12 +1562,12 @@ func BenchmarkHead_GCWALExpiries(b *testing.B) {
 				s.mmappedChunks = inOrder(alive)
 			}
 		}},
-		// The out-of-order compaction removed the chunks of series that stay for their in-order data.
+		// GC removes the out-of-order chunks; in-order data keeps the series alive.
 		{"ooo_compacted_series_stay", func(_ int, s *memSeries) {
 			s.mmappedChunks = inOrder(alive)
 			s.ooo = oooRemovable()
 		}},
-		// The out-of-order compaction removed the chunks of series that only have out-of-order data.
+		// GC removes the out-of-order chunks and deletes the series.
 		{"ooo_compacted_series_deleted", func(_ int, s *memSeries) { s.ooo = oooRemovable() }},
 		{"mixed_ingester", func(i int, s *memSeries) {
 			switch {
