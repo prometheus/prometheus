@@ -233,12 +233,15 @@ func (b *writeBenchmark) startProfiling() error {
 		return fmt.Errorf("bench: could not create cpu profile: %w", err)
 	}
 	if err := pprof.StartCPUProfile(b.cpuprof); err != nil {
+		b.cpuprof.Close()
+		b.cpuprof = nil
 		return fmt.Errorf("bench: could not start CPU profile: %w", err)
 	}
 
 	// Start memory profiling.
 	b.memprof, err = os.Create(filepath.Join(b.outPath, "mem.prof"))
 	if err != nil {
+		_ = b.stopProfiling()
 		return fmt.Errorf("bench: could not create memory profile: %w", err)
 	}
 	runtime.MemProfileRate = 64 * 1024
@@ -246,12 +249,14 @@ func (b *writeBenchmark) startProfiling() error {
 	// Start fatal profiling.
 	b.blockprof, err = os.Create(filepath.Join(b.outPath, "block.prof"))
 	if err != nil {
+		_ = b.stopProfiling()
 		return fmt.Errorf("bench: could not create block profile: %w", err)
 	}
 	runtime.SetBlockProfileRate(20)
 
 	b.mtxprof, err = os.Create(filepath.Join(b.outPath, "mutex.prof"))
 	if err != nil {
+		_ = b.stopProfiling()
 		return fmt.Errorf("bench: could not create mutex profile: %w", err)
 	}
 	runtime.SetMutexProfileFraction(20)
@@ -259,35 +264,44 @@ func (b *writeBenchmark) startProfiling() error {
 }
 
 func (b *writeBenchmark) stopProfiling() error {
+	var errs []error
 	if b.cpuprof != nil {
 		pprof.StopCPUProfile()
-		b.cpuprof.Close()
+		if err := b.cpuprof.Close(); err != nil {
+			errs = append(errs, err)
+		}
 		b.cpuprof = nil
 	}
 	if b.memprof != nil {
 		if err := pprof.Lookup("heap").WriteTo(b.memprof, 0); err != nil {
-			return fmt.Errorf("error writing mem profile: %w", err)
+			errs = append(errs, fmt.Errorf("error writing mem profile: %w", err))
 		}
-		b.memprof.Close()
+		if err := b.memprof.Close(); err != nil {
+			errs = append(errs, err)
+		}
 		b.memprof = nil
 	}
 	if b.blockprof != nil {
 		if err := pprof.Lookup("block").WriteTo(b.blockprof, 0); err != nil {
-			return fmt.Errorf("error writing block profile: %w", err)
+			errs = append(errs, fmt.Errorf("error writing block profile: %w", err))
 		}
-		b.blockprof.Close()
+		if err := b.blockprof.Close(); err != nil {
+			errs = append(errs, err)
+		}
 		b.blockprof = nil
 		runtime.SetBlockProfileRate(0)
 	}
 	if b.mtxprof != nil {
 		if err := pprof.Lookup("mutex").WriteTo(b.mtxprof, 0); err != nil {
-			return fmt.Errorf("error writing mutex profile: %w", err)
+			errs = append(errs, fmt.Errorf("error writing mutex profile: %w", err))
 		}
-		b.mtxprof.Close()
+		if err := b.mtxprof.Close(); err != nil {
+			errs = append(errs, err)
+		}
 		b.mtxprof = nil
 		runtime.SetMutexProfileFraction(0)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func measureTime(stage string, f func() error) (time.Duration, error) {
