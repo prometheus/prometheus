@@ -948,7 +948,7 @@ func TestRangeBinaryEvalMatchesInstantQueries(t *testing.T) {
 
 	// Populate LHS and RHS series where the active RHS series for job="api" switches mid-range
 	// (stale NaN on primary before standby starts, then back to primary) to exercise
-	// binopPairCache invalidation, enh.resultMetric cache hits, fill_left/fill_right,
+	// outMetricIndex pair-cache invalidation, serialized pair-bytes cache hits, fill_left/fill_right,
 	// filtered comparisons, and set operations.
 	lhs1 := labels.FromStrings("__name__", "req_total", "job", "api", "path", "/a")
 	lhs2 := labels.FromStrings("__name__", "req_total", "job", "api", "path", "/b")
