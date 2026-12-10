@@ -773,13 +773,8 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 
 	alertConfig := cfg.AlertingConfig
 	for _, amcfg := range alertConfig.AlertmanagerConfigs {
-		if !checkSyntaxOnly && amcfg.HTTPClientConfig.Authorization != nil {
-			if err := checkFileExists(amcfg.HTTPClientConfig.Authorization.CredentialsFile); err != nil {
-				return nil, nil, fmt.Errorf("checking alertmanager authorization credentials file %q: %w", amcfg.HTTPClientConfig.Authorization.CredentialsFile, err)
-			}
-		}
-		if err := checkTLSConfig(amcfg.HTTPClientConfig.TLSConfig, checkSyntaxOnly); err != nil {
-			return nil, nil, fmt.Errorf("checking alertmanager TLS config: %w", err)
+		if err := checkHTTPClientFiles("alertmanager", amcfg.HTTPClientConfig, checkSyntaxOnly); err != nil {
+			return nil, nil, err
 		}
 		for _, c := range amcfg.ServiceDiscoveryConfigs {
 			switch c := c.(type) {
@@ -819,7 +814,32 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 			}
 		}
 	}
+	for _, rwcfg := range cfg.RemoteWriteConfigs {
+		if err := checkHTTPClientFiles("remote_write", rwcfg.HTTPClientConfig, checkSyntaxOnly); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, rrcfg := range cfg.RemoteReadConfigs {
+		if err := checkHTTPClientFiles("remote_read", rrcfg.HTTPClientConfig, checkSyntaxOnly); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := checkTLSConfig(cfg.TracingConfig.TLSConfig, checkSyntaxOnly); err != nil {
+		return nil, nil, fmt.Errorf("checking tracing TLS config: %w", err)
+	}
 	return ruleFiles, scfgs, nil
+}
+
+func checkHTTPClientFiles(component string, httpCfg promconfig.HTTPClientConfig, checkSyntaxOnly bool) error {
+	if !checkSyntaxOnly && httpCfg.Authorization != nil {
+		if err := checkFileExists(httpCfg.Authorization.CredentialsFile); err != nil {
+			return fmt.Errorf("checking %s authorization credentials file %q: %w", component, httpCfg.Authorization.CredentialsFile, err)
+		}
+	}
+	if err := checkTLSConfig(httpCfg.TLSConfig, checkSyntaxOnly); err != nil {
+		return fmt.Errorf("checking %s TLS config: %w", component, err)
+	}
+	return nil
 }
 
 func checkTLSConfig(tlsConfig promconfig.TLSConfig, checkSyntaxOnly bool) error {

@@ -944,3 +944,28 @@ func TestCheckConfigMixedTLSCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckConfigRemoteAndTracingFiles(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, cfg, missing, wantErr string }{
+		{"remote_write tls", "remote_write:\n- url: https://localhost:9090/write\n  tls_config:\n    cert: inline\n    key_file: key.pem\n", "key.pem", "checking remote_write TLS config: error checking client key file"},
+		{"remote_write auth", "remote_write:\n- url: https://localhost:9090/write\n  authorization:\n    credentials_file: token\n", "token", "checking remote_write authorization credentials file"},
+		{"remote_read tls", "remote_read:\n- url: https://localhost:9090/read\n  tls_config:\n    cert_file: cert.pem\n    key: inline\n", "cert.pem", "checking remote_read TLS config: error checking client cert file"},
+		{"remote_read auth", "remote_read:\n- url: https://localhost:9090/read\n  authorization:\n    credentials_file: token\n", "token", "checking remote_read authorization credentials file"},
+		{"tracing tls", "tracing:\n  endpoint: localhost:4317\n  tls_config:\n    cert_file: cert.pem\n    key: inline\n", "cert.pem", "checking tracing TLS config: error checking client cert file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := filepath.Join(t.TempDir(), "prometheus.yml")
+			require.NoError(t, os.WriteFile(fn, []byte(tc.cfg), 0o600))
+			_, _, err := checkConfig(false, fn, true)
+			require.NoError(t, err)
+			_, _, err = checkConfig(false, fn, false)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(fn), tc.missing), nil, 0o600))
+			_, _, err = checkConfig(false, fn, false)
+			require.NoError(t, err)
+		})
+	}
+}
