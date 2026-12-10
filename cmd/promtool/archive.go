@@ -15,6 +15,7 @@ package main
 
 import (
 	"archive/tar"
+	"errors"
 	"fmt"
 	"os"
 
@@ -44,13 +45,11 @@ func newTarGzFileWriter(archiveName string) (*tarGzFileWriter, error) {
 }
 
 func (w *tarGzFileWriter) close() error {
-	if err := w.tarWriter.Close(); err != nil {
-		return err
-	}
-	if err := w.gzWriter.Close(); err != nil {
-		return err
-	}
-	return w.file.Close()
+	return errors.Join(
+		w.tarWriter.Close(),
+		w.gzWriter.Close(),
+		w.file.Close(),
+	)
 }
 
 func (w *tarGzFileWriter) write(filename string, b []byte) error {
