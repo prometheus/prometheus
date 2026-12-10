@@ -1522,13 +1522,14 @@ func BenchmarkHead_Truncate(b *testing.B) {
 // and surviving series that have out-of-order chunks removed. Every iteration
 // refills the head with the timer stopped, so run it with a fixed -benchtime, such as 5x. Compare
 // allocations and walExpiries/op, the number of WAL expiries that the GC leaves, between versions.
+// The largest heads need gigabytes and minutes, so select the sizes with -bench, for example
+// -bench 'BenchmarkHead_GCWALExpiries/series=200000/'.
 func BenchmarkHead_GCWALExpiries(b *testing.B) {
 	const (
 		chunkRange = 1000
 		mint       = 100 * chunkRange // The head min time when the GC runs.
-		total      = 200_000
-		alive      = 2 * mint // The max time of in-order data that stays after the GC.
-		old        = mint / 2 // The max time of in-order data that the GC removes.
+		alive      = 2 * mint         // The max time of in-order data that stays after the GC.
+		old        = mint / 2         // The max time of in-order data that the GC removes.
 	)
 	minOOOMmapRef := chunks.ChunkDiskMapperRef(uint64(5) << 32)
 	removableRef := chunks.ChunkDiskMapperRef(uint64(1) << 32) // Not above minOOOMmapRef.
@@ -1550,80 +1551,83 @@ func BenchmarkHead_GCWALExpiries(b *testing.B) {
 		return f
 	}
 
-	for _, sc := range []struct {
-		name string
-		fill func(i int, s *memSeries)
-	}{
-		{"nothing_removed", func(_ int, s *memSeries) { s.mmappedChunks = inOrder(alive) }},
-		{"in_order_churn_10pct_deleted", func(i int, s *memSeries) {
-			if i%10 == 0 {
-				s.mmappedChunks = inOrder(old)
-			} else {
-				s.mmappedChunks = inOrder(alive)
-			}
-		}},
-		// GC removes the out-of-order chunks; in-order data keeps the series alive.
-		{"ooo_compacted_series_stay", func(_ int, s *memSeries) {
-			s.mmappedChunks = inOrder(alive)
-			s.ooo = oooRemovable()
-		}},
-		// GC removes the out-of-order chunks and deletes the series.
-		{"ooo_compacted_series_deleted", func(_ int, s *memSeries) { s.ooo = oooRemovable() }},
-		{"mixed_ingester", func(i int, s *memSeries) {
-			switch {
-			case i%100 < 85: // Most series are in-order and stay.
-				s.mmappedChunks = inOrder(alive)
-			case i%100 < 95: // Churn.
-				s.mmappedChunks = inOrder(old)
-			case i%100 < 98: // Out-of-order chunks removed, in-order data stays.
+	for _, total := range []int{200_000, 1_000_000, 2_000_000} {
+		for _, sc := range []struct {
+			name string
+			fill func(i int, s *memSeries)
+		}{
+			{"nothing_removed", func(_ int, s *memSeries) { s.mmappedChunks = inOrder(alive) }},
+			{"in_order_churn_10pct_deleted", func(i int, s *memSeries) {
+				if i%10 == 0 {
+					s.mmappedChunks = inOrder(old)
+				} else {
+					s.mmappedChunks = inOrder(alive)
+				}
+			}},
+			// GC removes the out-of-order chunks; in-order data keeps the series alive.
+			{"ooo_compacted_series_stay", func(_ int, s *memSeries) {
 				s.mmappedChunks = inOrder(alive)
 				s.ooo = oooRemovable()
-			default: // Out-of-order-only series removed.
-				s.ooo = oooRemovable()
-			}
-		}},
-	} {
-		for _, withWAL := range []bool{true, false} {
-			b.Run(fmt.Sprintf("%s/wal=%v", sc.name, withWAL), func(b *testing.B) {
-				h, w := newTestHead(b, chunkRange, compression.None, true)
-				h.initTime(0)
-				if !withWAL {
-					// The head doesn't close a WAL that it doesn't know.
-					h.wal = nil
-					b.Cleanup(func() { require.NoError(b, w.Close()) })
+			}},
+			// GC removes the out-of-order chunks and deletes the series.
+			{"ooo_compacted_series_deleted", func(_ int, s *memSeries) { s.ooo = oooRemovable() }},
+			{"mixed_ingester", func(i int, s *memSeries) {
+				switch {
+				case i%100 < 85: // Most series are in-order and stay.
+					s.mmappedChunks = inOrder(alive)
+				case i%100 < 95: // Churn.
+					s.mmappedChunks = inOrder(old)
+				case i%100 < 98: // Out-of-order chunks removed, in-order data stays.
+					s.mmappedChunks = inOrder(alive)
+					s.ooo = oooRemovable()
+				default: // Out-of-order-only series removed.
+					s.ooo = oooRemovable()
 				}
-
-				lsets := make([]labels.Labels, total)
-				for i := range lsets {
-					lsets[i] = labels.FromStrings("__name__", "bench", "idx", strconv.Itoa(i), "grp", strconv.Itoa(i%1000))
-				}
-
-				b.ReportAllocs()
-				var walExpiries int
-				for b.Loop() {
-					b.StopTimer()
-					// Refill: the series that the previous GC deleted are created again, the others are reset.
-					h.walExpiriesMtx.Lock()
-					h.walExpiries = map[chunks.HeadSeriesRef]int64{}
-					h.walExpiriesMtx.Unlock()
-					for i, lset := range lsets {
-						s, _, _ := h.getOrCreate(lset.Hash(), lset, false)
-						s.mmappedChunks, s.ooo = nil, nil
-						sc.fill(i, s)
+			}},
+		} {
+			for _, withWAL := range []bool{true, false} {
+				b.Run(fmt.Sprintf("series=%d/%s/wal=%v", total, sc.name, withWAL), func(b *testing.B) {
+					h, w := newTestHead(b, chunkRange, compression.None, true)
+					h.initTime(0)
+					if !withWAL {
+						// The head doesn't close a WAL that it doesn't know.
+						h.wal = nil
+						b.Cleanup(func() { require.NoError(b, w.Close()) })
 					}
-					h.minTime.Store(mint)
-					h.minValidTime.Store(mint)
-					h.minOOOMmapRef.Store(uint64(minOOOMmapRef))
-					b.StartTimer()
 
-					h.gc()
+					lsets := make([]labels.Labels, total)
+					for i := range lsets {
+						lsets[i] = labels.FromStrings("__name__", "bench", "idx", strconv.Itoa(i), "grp", strconv.Itoa(i%1000))
+					}
 
-					b.StopTimer()
-					walExpiries = len(h.walExpiries)
-					b.StartTimer()
-				}
-				b.ReportMetric(float64(walExpiries), "walExpiries/op")
-			})
+					b.ReportAllocs()
+					var walExpiries int
+					for b.Loop() {
+						b.StopTimer()
+						// Refill: the series that the previous GC deleted are created again, the others are reset.
+						h.walExpiriesMtx.Lock()
+						h.walExpiries = map[chunks.HeadSeriesRef]int64{}
+						h.walExpiriesMtx.Unlock()
+						for i, lset := range lsets {
+							s, _, _ := h.getOrCreate(lset.Hash(), lset, false)
+							s.mmappedChunks, s.ooo = nil, nil
+							sc.fill(i, s)
+						}
+						h.minTime.Store(mint)
+						h.minValidTime.Store(mint)
+						h.minOOOMmapRef.Store(uint64(minOOOMmapRef))
+						b.StartTimer()
+
+						h.gc()
+
+						b.StopTimer()
+						walExpiries = len(h.walExpiries)
+						b.StartTimer()
+					}
+					b.ReportMetric(float64(walExpiries), "walExpiries/op")
+					b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(total), "ns/series")
+				})
+			}
 		}
 	}
 }
