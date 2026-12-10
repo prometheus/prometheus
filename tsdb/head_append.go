@@ -2130,6 +2130,7 @@ func (a *headAppenderBase) Commit() (err error) {
 
 // insert is like append, except it inserts. Used for OOO samples.
 func (s *memSeries) insert(st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, o chunkOpts, oooCapMax int64, logger *slog.Logger) (inserted, chunkCreated bool, mmapRefs []chunks.ChunkDiskMapperRef) {
+	s.hadOOO = true
 	if s.ooo == nil {
 		s.ooo = &memSeriesOOOFields{}
 	}

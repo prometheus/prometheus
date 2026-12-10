@@ -1568,6 +1568,72 @@ func TestHead_MaxOOOTimeIsPublishedBeforeTheCommittedSeriesCanBeCollected(t *tes
 	}
 }
 
+// TestHead_WALExpiryOfDeletedSeriesIncludesMaxOOOTimeOnlyForSeriesWithOOOData checks that the head GC keeps
+// the series record of a deleted series through the head's max out-of-order time only if the series ever had
+// out-of-order samples, even after an out-of-order compaction removed their chunks. The series that only had
+// in-order samples keep the previous retention.
+func TestHead_WALExpiryOfDeletedSeriesIncludesMaxOOOTimeOnlyForSeriesWithOOOData(t *testing.T) {
+	const (
+		mint    = 5000
+		oooTime = 7000
+	)
+	opts := newTestHeadDefaultOptions(1000, true)
+	opts.OutOfOrderTimeWindow.Store(10000)
+	head, _ := newTestHeadWithOptions(t, compression.None, opts)
+	require.NoError(t, head.Init(0))
+	ctx := context.Background()
+
+	plain := labels.FromStrings("series", "plain")
+	withOOO := labels.FromStrings("series", "with_ooo")
+	other := labels.FromStrings("series", "other")
+
+	// The two series are older than mint, and the other series keeps the oldest in-order data of the head
+	// below the out-of-order time.
+	app := head.AppenderV2(ctx)
+	plainRef, err := app.Append(0, plain, 0, 1000, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	withOOORef, err := app.Append(0, withOOO, 0, 2000, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	_, err = app.Append(0, other, 0, 5500, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	_, err = app.Append(0, other, 0, 10000, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+
+	// An out-of-order sample of one of them: below the appendable window of the head, and newer than the series' in-order data.
+	app = head.AppenderV2(ctx)
+	_, err = app.Append(withOOORef, withOOO, 0, oooTime, 1, nil, nil, storage.AOptions{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+	require.Equal(t, int64(oooTime), head.MaxOOOTime())
+	require.False(t, head.series.getByID(chunks.HeadSeriesRef(plainRef)).hadOOO)
+	require.True(t, head.series.getByID(chunks.HeadSeriesRef(withOOORef)).hadOOO)
+
+	// The out-of-order compaction removes the out-of-order chunks. The series stays in the head for its in-order
+	// data, and remembers that it had out-of-order samples.
+	ch, err := NewOOOCompactionHead(ctx, head)
+	require.NoError(t, err)
+	require.NoError(t, head.truncateOOO(ch.LastWBLFile(), ch.LastMmapRef()))
+	s := head.series.getByID(chunks.HeadSeriesRef(withOOORef))
+	require.NotNil(t, s)
+	require.Nil(t, s.ooo)
+	require.True(t, s.hadOOO)
+
+	// Both series are deleted by the same GC.
+	require.NoError(t, head.truncateMemory(mint))
+	require.Nil(t, head.series.getByID(chunks.HeadSeriesRef(plainRef)))
+	require.Nil(t, head.series.getByID(chunks.HeadSeriesRef(withOOORef)))
+
+	plainKeepUntil, ok := head.getWALExpiry(chunks.HeadSeriesRef(plainRef))
+	require.True(t, ok)
+	require.GreaterOrEqual(t, plainKeepUntil, int64(mint))
+	require.Less(t, plainKeepUntil, int64(oooTime), "a series without out-of-order samples must keep the previous retention")
+
+	withOOOKeepUntil, ok := head.getWALExpiry(chunks.HeadSeriesRef(withOOORef))
+	require.True(t, ok)
+	require.GreaterOrEqual(t, withOOOKeepUntil, int64(oooTime), "the series record must cover the out-of-order sample that the WAL holds")
+}
+
 func TestHead_Truncate(t *testing.T) {
 	h, _ := newTestHead(t, 1000, compression.None, false)
 
@@ -3949,7 +4015,7 @@ func TestStripeSeries_gc(t *testing.T) {
 			{mint: 151, minFile: 2, remaining: 1},
 			{mint: 251, minFile: math.MaxInt32, remaining: 0},
 		} {
-			_, _, _, _, _, _, _, _, minFile := s.gc(tc.mint, 0)
+			_, _, _, _, _, _, _, _, minFile, _ := s.gc(tc.mint, 0)
 			require.Equal(t, tc.minFile, minFile, "mint=%d", tc.mint)
 			require.Len(t, series.mmappedChunks, tc.remaining)
 		}
@@ -4024,14 +4090,14 @@ func TestStripeSeries_gc(t *testing.T) {
 		require.True(t, created)
 		require.Same(t, series, got)
 
-		deleted, _, _, _, _, _, _, _, _ := s.gc(0, 0)
+		deleted, _, _, _, _, _, _, _, _, _ := s.gc(0, 0)
 		require.Empty(t, deleted)
 		require.Same(t, series, s.getByID(series.ref))
 
 		series.Lock()
 		require.True(t, series.unmarkPendingCommit())
 		series.Unlock()
-		deleted, _, _, _, _, _, _, _, _ = s.gc(0, 0)
+		deleted, _, _, _, _, _, _, _, _, _ = s.gc(0, 0)
 		require.Contains(t, deleted, storage.SeriesRef(series.ref))
 		require.Nil(t, s.getByID(series.ref))
 	})
