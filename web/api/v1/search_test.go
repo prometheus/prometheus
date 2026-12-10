@@ -2515,6 +2515,12 @@ func TestSearchCursorPagination(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown parameter is ignored", func(t *testing.T) {
+		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
+		got, _ := searchPage(t, api, "/search/label_names", url.Values{"cursor": {trailer.NextCursor}, "requestId": {"Q100"}})
+		require.Equal(t, []string{"instance"}, got)
+	})
+
 	t.Run("POST form", func(t *testing.T) {
 		_, trailer := searchPage(t, api, "/search/label_names", url.Values{"limit": {"1"}})
 		r := route.New()
@@ -2574,6 +2580,7 @@ func TestSearchCursorRejected(t *testing.T) {
 		wantErr string
 	}{
 		{"other parameter", "/search/label_values", url.Values{"cursor": {trailer.NextCursor}, "limit": {"5"}}, "cursor and other search parameters are mutually exclusive"},
+		{"other parameter with empty value", "/search/label_values", url.Values{"cursor": {trailer.NextCursor}, "match[]": {""}}, "cursor and other search parameters are mutually exclusive"},
 		{"cursor twice", "/search/label_values", url.Values{"cursor": {trailer.NextCursor, trailer.NextCursor}}, "cursor must be given once"},
 		{"empty cursor", "/search/label_values", url.Values{"cursor": {""}}, "invalid cursor"},
 		{"too long", "/search/label_values", url.Values{"cursor": {strings.Repeat("A", maxSearchCursorBytes+1)}}, "exceeds maximum of 16384 bytes"},
@@ -2734,4 +2741,50 @@ func TestSearchCursorLength(t *testing.T) {
 	got, err := decodeSearchCursor(url.Values{"cursor": {encoded}}, "label_names")
 	require.NoError(t, err)
 	require.Equal(t, []string{"<>&"}, got.Search)
+}
+
+func TestSearchRequestParamsMatchOpenAPI(t *testing.T) {
+	builder := &OpenAPIBuilder{}
+	allPaths := builder.getAllPathDefinitions()
+	components := builder.buildComponents()
+
+	queryParams := map[string]struct{}{}
+	postProps := map[string]struct{}{}
+	searchPaths := 0
+
+	for pair := allPaths.First(); pair != nil; pair = pair.Next() {
+		if !strings.HasPrefix(pair.Key(), "/search/") {
+			continue
+		}
+		searchPaths++
+		pathItem := pair.Value()
+		require.NotNil(t, pathItem.Get, "search path %s must define GET", pair.Key())
+		for _, p := range pathItem.Get.Parameters {
+			if p.In == "query" && p.Name != "cursor" {
+				queryParams[p.Name] = struct{}{}
+			}
+		}
+		require.NotNil(t, pathItem.Post, "search path %s must define POST", pair.Key())
+		mt, ok := pathItem.Post.RequestBody.Content.Get("application/x-www-form-urlencoded")
+		require.True(t, ok, "search path %s POST must accept form-urlencoded", pair.Key())
+		schemaName := strings.TrimPrefix(mt.Schema.GetReference(), "#/components/schemas/")
+		schemaProxy, ok := components.Schemas.Get(schemaName)
+		require.True(t, ok, "schema %s not found", schemaName)
+		for prop := schemaProxy.Schema().Properties.First(); prop != nil; prop = prop.Next() {
+			if prop.Key() != "cursor" {
+				postProps[prop.Key()] = struct{}{}
+			}
+		}
+	}
+
+	require.Positive(t, searchPaths)
+
+	got := slices.Clone(searchRequestParams)
+	slices.Sort(got)
+
+	wantQuery := slices.Sorted(maps.Keys(queryParams))
+	require.Equal(t, wantQuery, got, "searchRequestParams must match the non-cursor OpenAPI query parameters on /search/* endpoints")
+
+	wantPost := slices.Sorted(maps.Keys(postProps))
+	require.Equal(t, wantPost, got, "searchRequestParams must match the non-cursor OpenAPI POST form fields on /search/* endpoints")
 }

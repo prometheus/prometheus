@@ -809,7 +809,7 @@ transport failure or server shutdown) and must ignore unknown fields in the
 trailer for forward compatibility.
 
 When `has_more` is `true`, the trailer also has a `next_cursor` string. To get
-the next page, send it back as the `cursor` parameter, with no other
+the next page, send it back as the `cursor` parameter, with no other search
 parameters:
 
 ```bash
@@ -826,8 +826,8 @@ search can be on a later page. A
 value that appears after a page and sorts before its last result is not on a
 later page. With `sort_by=score`, the results sort by score, highest first,
 and then by name or value, so the cursor resumes after the score and the value
-of the last result. A request that sends `cursor` with any
-other parameter fails with HTTP 400. The cursor is opaque and unsigned: the
+of the last result. A request that sends `cursor` with any other search
+parameter fails with HTTP 400. The cursor is opaque and unsigned: the
 server parses each field again with the same validation as a fresh request, so
 a cursor fails if the operator lowered `--web.search.max-limit` below its
 `limit` after the server returned it. Cursors are limited to 16384 bytes. If a proxy limits the URL
@@ -869,7 +869,8 @@ Common URL query parameters:
 - `batch_size=<number>`: Preferred number of results per NDJSON batch.
   Optional. Default is 100. Clamped to 1000 and the effective result limit.
 - `cursor=<string>`: The `next_cursor` of the previous page. Optional. It must
-  be the only parameter.
+  not be combined with any other search parameter, including `label`. Unknown
+  parameters are ignored.
 
 The `start` and `end` parameters narrow results to the selected time window.
 Results may include values from series active slightly outside that window,

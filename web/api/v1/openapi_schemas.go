@@ -912,7 +912,7 @@ func (b *OpenAPIBuilder) commonSearchPostProps() []schemaProp {
 		{"end", stringSchemaWithDescriptionAndExample("Form field: The end time of the query.", "2026-01-02T13:37:00.000Z")},
 		{"limit", integerSchemaWithDescriptionDefaultAndExample("Form field: The maximum number of results to return.", b.searchDefaultLimit(), 20)},
 		{"batch_size", integerSchemaWithDescriptionDefaultAndExample("Form field: Preferred number of results per NDJSON batch. Clamped to 1000 and the effective result limit.", defaultSearchBatchSize, 20)},
-		{"cursor", stringSchemaWithDescription("Form field: The next_cursor from the trailer of the previous page. It must be the only field, and it is only valid for the search that returned it.")},
+		{"cursor", stringSchemaWithDescription("Form field: The next_cursor from the trailer of the previous page. It must not be combined with other search fields, and it is only valid for the search that returned it.")},
 	}
 }
 
