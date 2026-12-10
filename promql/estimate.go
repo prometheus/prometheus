@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -140,6 +141,7 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 		numSteps             int64
 		isRange              bool
 		skipHistogramBuckets bool
+		keepGaugeBuckets     bool
 	}
 	var (
 		selectors []selectorWindow
@@ -185,6 +187,7 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 				numSteps:             numSteps,
 				isRange:              isRange,
 				skipHistogramBuckets: n.SkipHistogramBuckets,
+				keepGaugeBuckets:     detectsCounterResets(path),
 			})
 			evalRange = 0
 		case *parser.MatrixSelector:
@@ -281,7 +284,7 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 			}
 			if err == nil {
 				var sca annotations.Annotations
-				avgPointCost, sca, err = sampleAvgPointCost(ctx, sampler, sel.mint, sel.maxt, series, scrapeInterval, sel.skipHistogramBuckets, sel.matchers)
+				avgPointCost, sca, err = sampleAvgPointCost(ctx, sampler, sel.mint, sel.maxt, series, scrapeInterval, sel.skipHistogramBuckets, sel.keepGaugeBuckets, sel.matchers)
 				annos = annos.Merge(sca)
 				if err != nil && !samplingUnsupported(err) {
 					return CostEstimate{}, annos, err
@@ -440,12 +443,25 @@ const chunkSampleLimit = 50
 // Density sampling must also bound series whose iterators contain no chunks.
 const densitySeriesSampleLimit = 50
 
+// detectsCounterResets reports whether the function applied to a selector with the
+// given path (from the root to the parent of the selector) is one of
+// counterResetFunctions.
+func detectsCounterResets(path []parser.Node) bool {
+	for _, node := range slices.Backward(path) {
+		if call, ok := node.(*parser.Call); ok {
+			_, ok := counterResetFunctions[call.Func.Name]
+			return ok
+		}
+	}
+	return false
+}
+
 // sampleAvgPointCost sizes the first usable point of at most histogramSampleLimit
 // series through an approved sampling source. Small populations use the selector's
 // real window; larger populations use a narrow window near its end.
-// Bucket decoding honors skipHistogramBuckets and sizing matches HPoint.size().
+// Bucket decoding honors skipHistogramBuckets and keepGaugeBuckets, and sizing matches HPoint.size().
 // Missing usable points return fallbackAvgPointCost; failures remain errors.
-func sampleAvgPointCost(ctx context.Context, q storage.Queryable, mint, maxt, series int64, scrapeInterval time.Duration, skipHistogramBuckets bool, matchers []*labels.Matcher) (avgPointCost float64, annos annotations.Annotations, err error) {
+func sampleAvgPointCost(ctx context.Context, q storage.Queryable, mint, maxt, series int64, scrapeInterval time.Duration, skipHistogramBuckets, keepGaugeBuckets bool, matchers []*labels.Matcher) (avgPointCost float64, annos annotations.Annotations, err error) {
 	defer func() { err = costEstimationError(ctx, err) }()
 	if err := ctx.Err(); err != nil {
 		return fallbackAvgPointCost, annos, err
@@ -487,7 +503,7 @@ func sampleAvgPointCost(ctx context.Context, q storage.Queryable, mint, maxt, se
 
 		s := set.At()
 		if skipHistogramBuckets {
-			s = newHistogramStatsSeries(s)
+			s = newHistogramStatsSeries(s, keepGaugeBuckets)
 		}
 		it := s.Iterator(nil)
 		cost, ok := firstPointCost(it)

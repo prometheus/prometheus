@@ -32,6 +32,14 @@ type HistogramStatsIterator struct {
 	current       *histogram.FloatHistogram
 	last          *histogram.FloatHistogram
 	lastIsCurrent bool
+
+	// keepGaugeBuckets makes the iterator return buckets from the first gauge
+	// histogram onwards. It is set for selectors whose function detects counter
+	// resets.
+	keepGaugeBuckets bool
+	// gaugeSeen is whether a gauge histogram has been returned since the last
+	// Reset. It is only maintained if keepGaugeBuckets is set.
+	gaugeSeen bool
 }
 
 // NewHistogramStatsIterator creates a new HistogramStatsIterator.
@@ -48,6 +56,7 @@ func (hsi *HistogramStatsIterator) Reset(it chunkenc.Iterator) {
 	hsi.Iterator = it
 	hsi.last = nil
 	hsi.lastIsCurrent = false
+	hsi.gaugeSeen = false
 }
 
 // Next mostly relays to the underlying iterator, but changes a ValHistogram
@@ -93,8 +102,28 @@ func (*HistogramStatsIterator) AtHistogram(*histogram.Histogram) (int64, *histog
 // subtracting custom bucket histograms with different boundaries allocate
 // intersected boundaries and emit an info annotation about reconciled buckets
 // that the query never uses.
+//
+// The exception is a series with gauge histograms below rate, increase, or irate.
+// The reset hint of a gauge histogram has to remain GaugeType, so these functions
+// detect the resets themselves and need the buckets. Everything from the first
+// gauge histogram onwards is then returned in full. This includes later counter
+// histograms, because comparing a histogram without buckets to one with buckets
+// looks like a counter reset. Counter histograms before the first gauge histogram
+// have already been returned without buckets, so a reset between the two that is
+// only visible in the buckets is missed.
 func (hsi *HistogramStatsIterator) AtFloatHistogram(fh *histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
 	populateFH := func(src *histogram.FloatHistogram, detectReset bool) {
+		if hsi.gaugeSeen && !value.IsStaleNaN(src.Sum) {
+			if fh == nil {
+				fh = src.Copy()
+			} else {
+				src.CopyTo(fh)
+			}
+			if detectReset {
+				fh.CounterResetHint = hsi.getResetHint(src.CounterResetHint)
+			}
+			return
+		}
 		h := histogram.FloatHistogram{
 			CounterResetHint: src.CounterResetHint,
 			Schema:           src.Schema,
@@ -128,6 +157,9 @@ func (hsi *HistogramStatsIterator) AtFloatHistogram(fh *histogram.FloatHistogram
 	if value.IsStaleNaN(hsi.current.Sum) {
 		populateFH(hsi.current, false)
 		return t, fh
+	}
+	if hsi.keepGaugeBuckets && hsi.current.CounterResetHint == histogram.GaugeType {
+		hsi.gaugeSeen = true
 	}
 	populateFH(hsi.current, true)
 	hsi.setLastFromCurrent(fh.CounterResetHint)
