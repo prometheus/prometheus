@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -166,4 +167,31 @@ func TestGroup_Equals(t *testing.T) {
 
 func pointerOf[T any](value T) *T {
 	return &value
+}
+
+func TestGroupKeepsEvaluationSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		var (
+			slot time.Time
+			got  []time.Duration
+		)
+		group := NewGroup(GroupOptions{
+			Interval: interval,
+			Opts:     &ManagerOptions{},
+			EvalIterationFunc: func(_ context.Context, g *Group, _ time.Time) {
+				got = append(got, time.Since(slot))
+				if len(got) == 3 {
+					g.stopAsync()
+				}
+			},
+		})
+		slot = group.EvalTimestamp(time.Now().UnixNano()).Add(interval)
+
+		// The group is late for its first slot, so it starts at the next one.
+		time.Sleep(time.Until(slot) + 12*time.Second)
+		group.runFrom(t.Context(), slot)
+
+		require.Equal(t, []time.Duration{interval, 2 * interval, 3 * interval}, got)
+	})
 }
