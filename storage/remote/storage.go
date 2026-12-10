@@ -25,12 +25,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
+	"go.uber.org/atomic"
 	"go.yaml.in/yaml/v2"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/logging"
 )
 
@@ -61,6 +63,10 @@ type Storage struct {
 	// For reads.
 	queryables             []storage.SampleAndChunkQueryable
 	localStartTimeCallback startTimeCallback
+	// floatEncoding is stored atomically so read queries never contend on mtx
+	// or block on ApplyConfig/Close. The queryables built by ApplyConfig read
+	// it through floatEncodingNow, so it may be set at any time.
+	floatEncoding atomic.Pointer[storage.FloatEncodingFunc]
 }
 
 var _ storage.Storage = &Storage{}
@@ -80,6 +86,31 @@ func NewStorage(l *slog.Logger, reg prometheus.Registerer, stCallback startTimeC
 	}
 	s.rws = NewWriteStorage(s.logger, reg, walDir, flushDeadline, sm, enableTypeAndUnitLabels, enableMetadataWALRecords, enableSTStorage)
 	return s
+}
+
+// SetFloatEncoding sets the encoding used for float chunks produced in memory
+// by chunk queries: both chunks encoded from samples read from the configured
+// remote read endpoints and chunks re-encoded when merging overlaps across
+// endpoints. See storage.FloatEncodingFunc. It takes effect on the queries that
+// follow, including on queryables that ApplyConfig has already built.
+func (s *Storage) SetFloatEncoding(f storage.FloatEncodingFunc) {
+	if f == nil {
+		s.floatEncoding.Store(nil)
+		return
+	}
+	s.floatEncoding.Store(&f)
+}
+
+// floatEncodingNow returns the encoding used for float chunks encoded from
+// remote read samples or re-encoded while merging overlapping remote read
+// chunks. It is a storage.FloatEncodingFunc, so that the read path follows
+// SetFloatEncoding instead of capturing whichever getter was set when
+// ApplyConfig built it.
+func (s *Storage) floatEncodingNow() chunkenc.Encoding {
+	if f := s.floatEncoding.Load(); f != nil {
+		return (*f)()
+	}
+	return chunkenc.EncXOR
 }
 
 func (s *Storage) Notify() {
@@ -133,12 +164,13 @@ func (s *Storage) ApplyConfig(conf *config.Config) error {
 		if !rrConf.FilterExternalLabels {
 			externalLabels = labels.EmptyLabels()
 		}
-		queryables = append(queryables, NewSampleAndChunkQueryableClient(
+		queryables = append(queryables, newSampleAndChunkQueryableClient(
 			c,
 			externalLabels,
 			labelsToEqualityMatchers(rrConf.RequiredMatchers),
 			rrConf.ReadRecent,
 			s.localStartTimeCallback,
+			s.floatEncodingNow,
 		))
 	}
 	s.queryables = queryables
@@ -186,15 +218,24 @@ func (s *Storage) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
 	queryables := s.queryables
 	s.mtx.Unlock()
 
+	enc := s.floatEncodingNow()
 	queriers := make([]storage.ChunkQuerier, 0, len(queryables))
 	for _, queryable := range queryables {
-		q, err := queryable.ChunkQuerier(mint, maxt)
+		var (
+			q   storage.ChunkQuerier
+			err error
+		)
+		if c, ok := queryable.(*sampleAndChunkQueryableClient); ok {
+			q, err = c.chunkQuerierWithEncoding(mint, maxt, enc)
+		} else {
+			q, err = queryable.ChunkQuerier(mint, maxt)
+		}
 		if err != nil {
 			return nil, err
 		}
 		queriers = append(queriers, q)
 	}
-	return storage.NewMergeChunkQuerier(nil, queriers, storage.NewCompactingChunkSeriesMerger(storage.ChainedSeriesMerge)), nil
+	return storage.NewMergeChunkQuerier(nil, queriers, storage.NewCompactingChunkSeriesMergerWithFloatEncoding(storage.ChainedSeriesMerge, func() chunkenc.Encoding { return enc })), nil
 }
 
 // Appender implements storage.Storage.

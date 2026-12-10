@@ -35,7 +35,10 @@ const (
 	// Content-Encoding: "snappy"
 	ReadRequest_SAMPLES ReadRequest_ResponseType = 0
 	// Server will stream a delimited ChunkedReadResponse message that
-	// contains XOR or HISTOGRAM(!) encoded chunks for a single series.
+	// contains XOR, XOR2, or HISTOGRAM(!) encoded chunks for a single series.
+	// The response type name is historical: the protocol does not negotiate
+	// chunk encodings, and the client must inspect each Chunk.type to choose
+	// the decoder.
 	// Each message is following varint size and fixed size bigendian
 	// uint32 for CRC32 Castagnoli checksum.
 	//

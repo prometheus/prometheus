@@ -20,6 +20,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
@@ -29,6 +30,7 @@ type sampleAndChunkQueryableClient struct {
 	requiredMatchers []*labels.Matcher
 	readRecent       bool
 	callback         startTimeCallback
+	floatEncoding    storage.FloatEncodingFunc
 }
 
 // NewSampleAndChunkQueryableClient returns a storage.SampleAndChunkQueryable which queries the given client to select series sets.
@@ -39,6 +41,17 @@ func NewSampleAndChunkQueryableClient(
 	readRecent bool,
 	callback startTimeCallback,
 ) storage.SampleAndChunkQueryable {
+	return newSampleAndChunkQueryableClient(c, externalLabels, requiredMatchers, readRecent, callback, nil)
+}
+
+func newSampleAndChunkQueryableClient(
+	c ReadClient,
+	externalLabels labels.Labels,
+	requiredMatchers []*labels.Matcher,
+	readRecent bool,
+	callback startTimeCallback,
+	floatEncoding storage.FloatEncodingFunc,
+) storage.SampleAndChunkQueryable {
 	return &sampleAndChunkQueryableClient{
 		client: c,
 
@@ -46,6 +59,7 @@ func NewSampleAndChunkQueryableClient(
 		requiredMatchers: requiredMatchers,
 		readRecent:       readRecent,
 		callback:         callback,
+		floatEncoding:    floatEncoding,
 	}
 }
 
@@ -76,6 +90,14 @@ func (c *sampleAndChunkQueryableClient) Querier(mint, maxt int64) (storage.Queri
 }
 
 func (c *sampleAndChunkQueryableClient) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
+	enc := chunkenc.EncXOR
+	if c.floatEncoding != nil {
+		enc = c.floatEncoding()
+	}
+	return c.chunkQuerierWithEncoding(mint, maxt, enc)
+}
+
+func (c *sampleAndChunkQueryableClient) chunkQuerierWithEncoding(mint, maxt int64, enc chunkenc.Encoding) (storage.ChunkQuerier, error) {
 	cq := &chunkQuerier{
 		querier: querier{
 			mint:             mint,
@@ -84,6 +106,7 @@ func (c *sampleAndChunkQueryableClient) ChunkQuerier(mint, maxt int64) (storage.
 			externalLabels:   c.externalLabels,
 			requiredMatchers: c.requiredMatchers,
 		},
+		floatEncoding: enc,
 	}
 	if c.readRecent {
 		return cq, nil
@@ -229,13 +252,15 @@ func (*querier) Close() error {
 // chunkQuerier is an adapter to make a client usable as a storage.ChunkQuerier.
 type chunkQuerier struct {
 	querier
+	// floatEncoding is snapshotted when the ChunkQuerier is opened.
+	floatEncoding chunkenc.Encoding
 }
 
 // Select implements storage.ChunkQuerier and uses the given matchers to read chunk series sets from the client.
 // It uses remote.querier.Select so it supports external labels and required matchers if specified.
 func (q *chunkQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.ChunkSeriesSet {
 	// TODO(bwplotka) Support remote read chunked and allow returning chunks directly (TODO ticket).
-	return storage.NewSeriesSetToChunkSet(q.querier.Select(ctx, sortSeries, hints, matchers...))
+	return storage.NewSeriesSetToChunkSetWithFloatEncoding(q.querier.Select(ctx, sortSeries, hints, matchers...), q.floatEncoding)
 }
 
 // Note strings in toFilter must be sorted.
