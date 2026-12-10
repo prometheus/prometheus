@@ -68,7 +68,16 @@ func RulesUnitTestResult(results io.Writer, queryOpts promqltest.LazyLoaderOpts,
 					break
 				}
 			}
-			fmt.Fprintln(os.Stderr, "  FAILED: invalid --run regular expression:", err)
+			err = fmt.Errorf("invalid --run regular expression: %w", err)
+			fmt.Fprintln(os.Stderr, "  FAILED:", err)
+			// No test file is run, so record the error against each of them
+			// to keep the JUnit report valid and consistent with other failures.
+			for _, f := range files {
+				junit.Suite(f).Abort(err)
+			}
+			if err := junit.WriteXML(results); err != nil {
+				fmt.Fprintf(os.Stderr, "failed to write JUnit XML: %s\n", err)
+			}
 			return failureExitCode
 		}
 	}

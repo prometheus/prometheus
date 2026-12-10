@@ -17,7 +17,9 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -319,15 +321,32 @@ func TestRulesUnitTestInvalidRun(t *testing.T) {
 	}
 	t.Parallel()
 
+	const (
+		testFile = "testdata/rules_run.yml"
+		// The offending pattern is named, not the joined expression.
+		wantErr = "invalid --run regular expression: error parsing regexp: missing closing ): `(`"
+	)
+	junitFile := filepath.Join(t.TempDir(), "junit.xml")
+
 	var stderr bytes.Buffer
-	tool := exec.Command(promtoolPath, "-test.main", "test", "rules", "--run", "correct", "--run", "(", "testdata/rules_run.yml")
+	tool := exec.Command(promtoolPath, "-test.main", "test", "rules", "--junit", junitFile, "--run", "correct", "--run", "(", testFile)
 	tool.Stderr = &stderr
 	err := tool.Run()
 
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, err, &exitErr)
 	require.Equal(t, failureExitCode, exitErr.ExitCode())
-	// The offending pattern is named, not the joined expression.
-	require.Contains(t, stderr.String(), "invalid --run regular expression: error parsing regexp: missing closing ): `(`")
+	require.Contains(t, stderr.String(), wantErr)
 	require.NotContains(t, stderr.String(), "panic")
+
+	// The JUnit report must stay valid and record the error for the test file.
+	b, err := os.ReadFile(junitFile)
+	require.NoError(t, err)
+	var report junitxml.JUnitXML
+	require.NoError(t, xml.Unmarshal(b, &report))
+	require.Len(t, report.Suites, 1)
+	require.Equal(t, testFile, report.Suites[0].Name)
+	require.Equal(t, 1, report.Suites[0].ErrorCount)
+	require.Len(t, report.Suites[0].Cases, 1)
+	require.Equal(t, wantErr, report.Suites[0].Cases[0].Error)
 }
