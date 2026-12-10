@@ -1815,14 +1815,14 @@ type EvalSeriesHelper struct {
 	// metric{job="a", instance="1", other="y"} -> sigOrdinal 0
 	// metric{job="a", instance="2", other="x"} -> sigOrdinal 1
 	sigOrdinal int
-	// 1-based identifier of this series within rangeEval, or 0 when unset.
-	seriesID int
+	// 1-based ordinal of this series within rangeEval, or 0 when unset.
+	seriesOrdinal int
 }
 
 type binopPairCacheEntry struct {
-	rhsID   int
-	outSlot int
-	metric  labels.Labels
+	rhsOrdinal int
+	outSlot    int
+	metric     labels.Labels
 }
 
 type outMetricSlotState struct {
@@ -1857,8 +1857,8 @@ type EvalNodeHelper struct {
 	lblResultBuf []byte
 
 	// For binary vector matching and rangeEval output series indexing.
-	rightSigs          []Sample
-	rightSeriesIDs     []int
+	rightSigs           []Sample
+	rightSeriesOrdinals []int
 	sigsPresent        []bool
 	matchedSigs        []map[uint64]struct{}
 	matchedSigsPresent []bool
@@ -1967,28 +1967,28 @@ func (enh *EvalNodeHelper) internOutMetric(metric labels.Labels) (labels.Labels,
 	return metric, slot
 }
 
-func (enh *EvalNodeHelper) appendInputSeriesSlot(seriesID int, metric labels.Labels) {
-	if seriesID <= 0 {
+func (enh *EvalNodeHelper) appendInputSeriesSlot(seriesOrd int, metric labels.Labels) {
+	if seriesOrd <= 0 {
 		return
 	}
-	if seriesID >= len(enh.selfSlotCache) {
-		enh.selfSlotCache = slices.Grow(enh.selfSlotCache, seriesID-len(enh.selfSlotCache)+1)[:seriesID+1]
+	if seriesOrd >= len(enh.selfSlotCache) {
+		enh.selfSlotCache = slices.Grow(enh.selfSlotCache, seriesOrd-len(enh.selfSlotCache)+1)[:seriesOrd+1]
 	}
-	slot := enh.selfSlotCache[seriesID] - 1
+	slot := enh.selfSlotCache[seriesOrd] - 1
 	if slot < 0 {
 		_, slot = enh.internOutMetric(metric)
-		enh.selfSlotCache[seriesID] = slot + 1
+		enh.selfSlotCache[seriesOrd] = slot + 1
 	}
 	enh.outSlots = append(enh.outSlots, slot)
 }
 
-func (enh *EvalNodeHelper) resetRightSeriesIDs() []int {
-	if enh.rightSeriesIDs == nil {
-		enh.rightSeriesIDs = make([]int, enh.numSigs)
+func (enh *EvalNodeHelper) resetRightSeriesOrdinals() []int {
+	if enh.rightSeriesOrdinals == nil {
+		enh.rightSeriesOrdinals = make([]int, enh.numSigs)
 	} else {
-		clear(enh.rightSeriesIDs)
+		clear(enh.rightSeriesOrdinals)
 	}
-	return enh.rightSeriesIDs
+	return enh.rightSeriesOrdinals
 }
 
 func (enh *EvalNodeHelper) resetSigsPresent() []bool {
@@ -2214,7 +2214,7 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		bufHelpers = make([][]EvalSeriesHelper, len(exprs))
 
 		signatureToOrdinal := make(map[string]int)
-		nextSeriesID := 1
+		nextSeriesOrdinal := 1
 		if isRange {
 			totalInputSeries := 0
 			for i := range exprs {
@@ -2230,20 +2230,20 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 			bufHelpers[i] = make([]EvalSeriesHelper, len(matrixes[i]))
 
 			for si := range matrixes[i] {
-				var sID int
+				var seriesOrd int
 				if isRange {
-					sID = nextSeriesID
-					nextSeriesID++
+					seriesOrd = nextSeriesOrdinal
+					nextSeriesOrdinal++
 				}
 				strSig := sigf(matrixes[i][si].Metric)
 
 				if sigOrd, ok := signatureToOrdinal[strSig]; ok {
-					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd, seriesID: sID}
+					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd, seriesOrdinal: seriesOrd}
 					continue
 				}
 
 				signatureToOrdinal[strSig] = enh.numSigs
-				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs, seriesID: sID}
+				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs, seriesOrdinal: seriesOrd}
 				enh.numSigs++
 			}
 		}
@@ -4201,7 +4201,7 @@ func (*evaluator) VectorAnd(lhs, rhs Vector, matching *parser.VectorMatching, lh
 		// If there's a matching entry in the right-hand side Vector, add the sample.
 		if rightSigOrdinalsPresent[lhsh[i].sigOrdinal] {
 			enh.Out = append(enh.Out, ls)
-			enh.appendInputSeriesSlot(lhsh[i].seriesID, ls.Metric)
+			enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, ls.Metric)
 		}
 	}
 	return enh.Out
@@ -4218,7 +4218,7 @@ func (*evaluator) VectorOr(lhs, rhs Vector, matching *parser.VectorMatching, lhs
 		enh.Out = append(enh.Out, rhs...)
 		if len(rhsh) == len(rhs) {
 			for j := range rhs {
-				enh.appendInputSeriesSlot(rhsh[j].seriesID, rhs[j].Metric)
+				enh.appendInputSeriesSlot(rhsh[j].seriesOrdinal, rhs[j].Metric)
 			}
 		}
 		return enh.Out
@@ -4226,7 +4226,7 @@ func (*evaluator) VectorOr(lhs, rhs Vector, matching *parser.VectorMatching, lhs
 		enh.Out = append(enh.Out, lhs...)
 		if len(lhsh) == len(lhs) {
 			for i := range lhs {
-				enh.appendInputSeriesSlot(lhsh[i].seriesID, lhs[i].Metric)
+				enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, lhs[i].Metric)
 			}
 		}
 		return enh.Out
@@ -4237,13 +4237,13 @@ func (*evaluator) VectorOr(lhs, rhs Vector, matching *parser.VectorMatching, lhs
 	for i, ls := range lhs {
 		leftSigOrdinalsPresent[lhsh[i].sigOrdinal] = true
 		enh.Out = append(enh.Out, ls)
-		enh.appendInputSeriesSlot(lhsh[i].seriesID, ls.Metric)
+		enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, ls.Metric)
 	}
 	// Add all right-hand side elements which have not been added from the left-hand side.
 	for j, rs := range rhs {
 		if !leftSigOrdinalsPresent[rhsh[j].sigOrdinal] {
 			enh.Out = append(enh.Out, rs)
-			enh.appendInputSeriesSlot(rhsh[j].seriesID, rs.Metric)
+			enh.appendInputSeriesSlot(rhsh[j].seriesOrdinal, rs.Metric)
 		}
 	}
 	return enh.Out
@@ -4262,7 +4262,7 @@ func (*evaluator) VectorUnless(lhs, rhs Vector, matching *parser.VectorMatching,
 		enh.Out = append(enh.Out, lhs...)
 		if len(lhsh) == len(lhs) {
 			for i := range lhs {
-				enh.appendInputSeriesSlot(lhsh[i].seriesID, lhs[i].Metric)
+				enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, lhs[i].Metric)
 			}
 		}
 		return enh.Out
@@ -4277,7 +4277,7 @@ func (*evaluator) VectorUnless(lhs, rhs Vector, matching *parser.VectorMatching,
 	for i, ls := range lhs {
 		if !rightSigOrdinalsPresent[lhsh[i].sigOrdinal] {
 			enh.Out = append(enh.Out, ls)
-			enh.appendInputSeriesSlot(lhsh[i].seriesID, ls.Metric)
+			enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, ls.Metric)
 		}
 	}
 	return enh.Out
@@ -4310,7 +4310,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 
 	// All samples from the rhs by their join signature ordinal.
 	rightSigs := enh.resetRightSigs()
-	rightSeriesIDs := enh.resetRightSeriesIDs()
+	rightSeriesOrdinals := enh.resetRightSeriesOrdinals()
 	rightSigsPresent := enh.resetSigsPresent()
 
 	// Add all rhs samples to a map so we can easily find matches later.
@@ -4335,7 +4335,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 				";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, dupl1, dupl2)
 		}
 		rightSigs[sigOrd] = rs
-		rightSeriesIDs[sigOrd] = rhsh[i].seriesID
+		rightSeriesOrdinals[sigOrd] = rhsh[i].seriesOrdinal
 		rightSigsPresent[sigOrd] = true
 	}
 
@@ -4350,19 +4350,19 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 
 	dropMetricName := !ev.enableDelayedNameRemoval && returnBool
 	const (
-		fillRHSCacheID = -1
-		fillLHSCacheID = -2
+		fillRHSOrdinal = -1
+		fillLHSOrdinal = -2
 	)
-	resolveFillMetric := func(ls, rs *Sample, rhsID int) {
-		switch rhsID {
-		case fillRHSCacheID:
+	resolveFillMetric := func(ls, rs *Sample, rhsOrd int) {
+		switch rhsOrd {
+		case fillRHSOrdinal:
 			rs.Metric = matchLabels(ls.Metric, matching.On, matching.MatchingLabels...)
-		case fillLHSCacheID:
+		case fillLHSOrdinal:
 			ls.Metric = matchLabels(rs.Metric, matching.On, matching.MatchingLabels...)
 		}
 	}
 
-	doBinOp := func(ls, rs Sample, cacheID, rhsID, sigOrd int) {
+	doBinOp := func(ls, rs Sample, primaryOrd, rhsOrd, sigOrd int) {
 		// Account for potentially swapped sidedness.
 		fl, fr := ls.F, rs.F
 		hl, hr := ls.H, rs.H
@@ -4391,21 +4391,21 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			metric  labels.Labels
 			outSlot int
 		)
-		if cacheID > 0 && rhsID != 0 {
-			if cacheID >= len(enh.binopPairCache) {
-				enh.binopPairCache = slices.Grow(enh.binopPairCache, cacheID-len(enh.binopPairCache)+1)[:cacheID+1]
+		if primaryOrd > 0 && rhsOrd != 0 {
+			if primaryOrd >= len(enh.binopPairCache) {
+				enh.binopPairCache = slices.Grow(enh.binopPairCache, primaryOrd-len(enh.binopPairCache)+1)[:primaryOrd+1]
 			}
-			entry := &enh.binopPairCache[cacheID]
-			if entry.rhsID == rhsID {
+			entry := &enh.binopPairCache[primaryOrd]
+			if entry.rhsOrdinal == rhsOrd {
 				metric = entry.metric
 				outSlot = entry.outSlot
 			} else {
-				resolveFillMetric(&ls, &rs, rhsID)
+				resolveFillMetric(&ls, &rs, rhsOrd)
 				metric, outSlot = resultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
-				*entry = binopPairCacheEntry{rhsID: rhsID, outSlot: outSlot, metric: metric}
+				*entry = binopPairCacheEntry{rhsOrdinal: rhsOrd, outSlot: outSlot, metric: metric}
 			}
 		} else {
-			resolveFillMetric(&ls, &rs, rhsID)
+			resolveFillMetric(&ls, &rs, rhsOrd)
 			metric, outSlot = resultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
 		}
 
@@ -4461,16 +4461,16 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 	// the binary operation.
 	for i, ls := range lhs {
 		sigOrd := lhsh[i].sigOrdinal
-		lID := lhsh[i].seriesID
+		lhsOrd := lhsh[i].seriesOrdinal
 
 		var (
-			rs  Sample
-			rID int
+			rs     Sample
+			rhsOrd int
 		)
 		if rightSigsPresent[sigOrd] {
 			// Found a match in the rhs.
 			rs = rightSigs[sigOrd]
-			rID = rightSeriesIDs[sigOrd]
+			rhsOrd = rightSeriesOrdinals[sigOrd]
 		} else {
 			// Have to fall back to the fill value.
 			fill := fillRHS
@@ -4478,10 +4478,10 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 				continue
 			}
 			rs = Sample{F: *fill}
-			rID = fillRHSCacheID
+			rhsOrd = fillRHSOrdinal
 		}
 
-		doBinOp(ls, rs, lID, rID, sigOrd)
+		doBinOp(ls, rs, lhsOrd, rhsOrd, sigOrd)
 	}
 
 	// For any rhs samples which have not been matched, check if we need to
@@ -4495,7 +4495,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			}
 			ls := Sample{F: *fill}
 
-			doBinOp(ls, rs, rhsh[i].seriesID, fillLHSCacheID, sigOrd)
+			doBinOp(ls, rs, rhsh[i].seriesOrdinal, fillLHSOrdinal, sigOrd)
 		}
 	}
 
