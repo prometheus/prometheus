@@ -1997,11 +1997,10 @@ func (a *headAppenderBase) releaseCreatedSeriesReservations() {
 	}
 }
 
-// publishOOOMaxTime raises the head's max out-of-order time right after an out-of-order sample was
-// inserted into a series, while the series lock is held. Commit() publishes the times of the whole
-// batch only after it has released the series' reservations. A GC that deletes the series in between
-// would read a max out-of-order time that doesn't include the sample yet, and Head.gc relies on it as
-// the bound for the sample that the WAL holds for the series.
+// publishOOOMaxTime updates the head's out-of-order time bounds to include t.
+// The maximum must cover the sample before GC can delete its series.
+//
+// Must be called with the series lock held.
 func (a *headAppenderBase) publishOOOMaxTime(t int64) {
 	a.head.updateMinOOOMaxOOOTime(t, t)
 }

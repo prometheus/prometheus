@@ -79,10 +79,9 @@ type Head struct {
 	numNativeHistogramSeries  atomic.Uint64
 	numNativeHistogramBuckets atomic.Uint64
 
-	// The min and max timestamps of the out-of-order samples that were ingested into the head.
-	// maxOOOTime must only ever grow, so don't lower or reset it after a garbage collection: Head.gc uses it
-	// as the bound for the WAL samples of the series that it deletes, including the out-of-order samples
-	// whose chunks an out-of-order compaction already removed, and nothing else remembers their timestamps.
+	// minOOOTime and maxOOOTime are min and max timestamps of ingested out-of-order samples.
+	// maxOOOTime must not decrease: Head.gc uses it to retain WAL series records after
+	// out-of-order chunks have been removed from the head.
 	minOOOTime, maxOOOTime   atomic.Int64 // TODO(jesusvazquez) minOOOTime should be updated after garbage collection.
 	minTime, maxTime         atomic.Int64 // Current min and max of the samples included in the head. minTime != math.MaxInt64 is used to determine whether the head has been initialized, so care must be taken that the initialized state only changes after maxTime is already updated.
 	minValidTime             atomic.Int64 // Mint allowed to be added to the head. It shouldn't be lower than the maxt of the last persisted block.
@@ -179,9 +178,8 @@ type Head struct {
 	// series is locked. Tests use it to race GC against a resolved pointer.
 	testAfterSeriesLookup func(*memSeries)
 	// TODO: find a better solution than this test hook in production code.
-	// testAfterSeriesCommit is invoked by Commit() after it committed the samples of a series, released the
-	// series' reservations and unlocked it, and before it publishes the times of the whole batch. Tests use it
-	// to run a GC in that window.
+	// testAfterSeriesCommit runs after processing a sample and unlocking its series,
+	// before Commit's final timestamp update.
 	testAfterSeriesCommit func(*memSeries)
 	// TODO: find a better solution than this test hook in production code.
 	// testAfterWaitingForReadersToEvictSeries is invoked by truncateSeries after it has waited for
@@ -2241,28 +2239,15 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 	h.tombstones.TruncateBefore(mint)
 
 	if h.wal != nil {
-		// The WAL may still hold samples of the deleted series, and a checkpoint that drops a series record
-		// while the WAL keeps its samples makes the replay report them as unknown series references.
-		// Keep the series records through the newest of these bounds:
-		//   - actualInOrderMint: the oldest in-order sample left in the head. This was the only bound before.
-		//     It is MinInt64 while any series in the head has only out-of-order data, and it can be below mint.
-		//   - mint: every in-order sample of a deleted series is older than it, so it is a sound lower bound
-		//     when actualInOrderMint is not. math.MinInt64 is harmless, as it doesn't raise the maximum.
-		//   - h.MaxOOOTime(): the newest out-of-order sample ingested so far. The out-of-order samples of a
-		//     deleted series can be newer than every in-order bound, and nothing in the head remembers their
-		//     timestamps once an out-of-order compaction removed their chunks, for example when a series
-		//     stays in the head for its in-order data and is deleted by a later GC. It is MinInt64 as long as
-		//     no out-of-order sample was ingested, so heads without out-of-order data keep the previous
-		//     retention. It is rebuilt from the WBL after a restart, which doesn't hold out-of-order
-		//     samples that were compacted before it.
-		//
-		// The head's max time would also bound them, but it is newer than any out-of-order sample by at least
-		// half a chunk range, and would retain the series records of every deleted series for that long.
+		// Keep deleted series records while the WAL may still contain their samples.
+		// mint bounds their in-order timestamps. MaxOOOTime also covers out-of-order
+		// samples whose chunks were removed by earlier compactions. Include
+		// actualInOrderMint to preserve the existing retention.
 		keepUntil := max(actualInOrderMint, mint, h.MaxOOOTime())
 		h.walExpiriesMtx.Lock()
 		for ref := range deleted {
 			hRef := chunks.HeadSeriesRef(ref)
-			// Never lower an expiry that is already there. A missing entry is not an expiry of 0.
+			// Preserve any later expiry without treating a missing entry as zero.
 			if existing, ok := h.walExpiries[hRef]; ok {
 				h.walExpiries[hRef] = max(keepUntil, existing)
 			} else {
