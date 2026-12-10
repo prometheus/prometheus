@@ -48,6 +48,8 @@ const (
 	FormatV2 = 2
 	// FormatV3 represents version 3 of index.
 	FormatV3 = 3
+	// FormatV4 represents version 4, with paged postings offsets, 64-bit symbol framing, and persisted symbol samples.
+	FormatV4 = 4
 
 	indexFilename = "index"
 
@@ -106,7 +108,9 @@ func (s indexWriterStage) String() string {
 // would exceed 4 bytes (table would exceed the 4GB limit).
 var ErrPostingsOffsetTableTooLarge = errors.New("length size exceeds 4 bytes")
 
-// ErrIndexExceeds64GiB is returned when the index file would exceed the 64GiB limit.
+// ErrIndexExceeds64GiB is returned when a V2 index file would exceed the 64GiB
+// limit or when a V4 series record starts past the 64GiB - 16 byte addressable
+// series-reference limit.
 var ErrIndexExceeds64GiB = errors.New("exceeding max size of 64GiB")
 
 // ErrSymbolTableTooLarge is returned when the symbol table size exceeds 4 bytes (4GiB limit).
@@ -134,7 +138,8 @@ type PostingsDecoder func(encoding.Decbuf) (int, Postings, error)
 // Writer implements the IndexWriter interface for the standard
 // serialization format.
 type Writer struct {
-	ctx context.Context
+	ctx     context.Context
+	version int
 
 	// For the main index file.
 	f *FileWriter
@@ -160,6 +165,9 @@ type Writer struct {
 	lastSymbol  string
 	symbolCache map[string]uint32 // From symbol to index in table.
 
+	symbolDirectory  encoding.Encbuf
+	lastSymbolOffset uint64
+
 	labelNames map[string]uint64 // Label names, and their usage.
 
 	// Hold last series to validate that clients insert new series in order.
@@ -173,7 +181,8 @@ type Writer struct {
 
 	Version int
 
-	postingsEncoder PostingsEncoder
+	postingsEncoder   PostingsEncoder
+	postingsPageLimit int
 }
 
 // TOC represents the index Table Of Contents that states where each section of the index starts.
@@ -215,6 +224,31 @@ func NewTOCFromByteSlice(bs ByteSlice) (*TOC, error) {
 // serializes data in format version 2. It uses the given encoder to encode each
 // postings list.
 func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncoder) (*Writer, error) {
+	return NewWriterWithOptions(ctx, fn, WriterOptions{PostingsEncoder: encoder})
+}
+
+// WriterOptions configures the index serialization format and postings encoder.
+type WriterOptions struct {
+	// FormatVersion selects V2 or V4. Zero selects V2 for backward compatibility.
+	FormatVersion int
+	// PostingsEncoder defaults to EncodePostingsRaw when nil.
+	PostingsEncoder PostingsEncoder
+}
+
+// NewWriterWithOptions creates an index writer with an explicitly selected format.
+// V4 output requires V4-capable readers; existing constructors keep writing V2.
+func NewWriterWithOptions(ctx context.Context, fn string, opts WriterOptions) (*Writer, error) {
+	version := opts.FormatVersion
+	if version == 0 {
+		version = FormatV2
+	}
+	if version != FormatV2 && version != FormatV4 {
+		return nil, fmt.Errorf("unsupported index write version %d", version)
+	}
+	encoder := opts.PostingsEncoder
+	if encoder == nil {
+		encoder = EncodePostingsRaw
+	}
 	dir := filepath.Dir(fn)
 
 	df, err := fileutil.OpenDir(dir)
@@ -228,17 +262,17 @@ func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncode
 	}
 
 	// Main index file we are building.
-	f, err := NewFileWriter(fn)
+	f, err := newFileWriter(fn, version)
 	if err != nil {
 		return nil, err
 	}
 	// Temporary file for postings.
-	fP, err := NewFileWriter(fn + "_tmp_p")
+	fP, err := newFileWriter(fn+"_tmp_p", version)
 	if err != nil {
 		return nil, errors.Join(err, closeAndRemoveFileWriters(f))
 	}
 	// Temporary file for posting offset table.
-	fPO, err := NewFileWriter(fn + "_tmp_po")
+	fPO, err := newFileWriter(fn+"_tmp_po", version)
 	if err != nil {
 		return nil, errors.Join(err, closeAndRemoveFileWriters(f, fP))
 	}
@@ -247,20 +281,22 @@ func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncode
 	}
 
 	iw := &Writer{
-		ctx:   ctx,
-		f:     f,
-		fP:    fP,
-		fPO:   fPO,
-		stage: idxStageNone,
+		ctx:     ctx,
+		version: version,
+		f:       f,
+		fP:      fP,
+		fPO:     fPO,
+		stage:   idxStageNone,
 
 		// Reusable memory.
 		buf1: encoding.Encbuf{B: make([]byte, 0, 1<<22)},
 		buf2: encoding.Encbuf{B: make([]byte, 0, 1<<22)},
 
-		symbolCache:     make(map[string]uint32, 1<<16),
-		labelNames:      make(map[string]uint64, 1<<8),
-		crc32:           newCRC32(),
-		postingsEncoder: encoder,
+		symbolCache:       make(map[string]uint32, 1<<16),
+		labelNames:        make(map[string]uint64, 1<<8),
+		crc32:             newCRC32(),
+		postingsEncoder:   encoder,
+		postingsPageLimit: defaultPostingsPageLimit,
 	}
 	if err := iw.writeMeta(); err != nil {
 		return nil, errors.Join(err, iw.Abort())
@@ -287,22 +323,28 @@ func (w *Writer) addPadding(size int) error {
 }
 
 type FileWriter struct {
-	f    *os.File
-	fbuf *bufio.Writer
-	pos  uint64
-	name string
+	f          *os.File
+	fbuf       *bufio.Writer
+	pos        uint64
+	name       string
+	allowLarge bool // V4 bounds series starts independently of the final file size.
 }
 
 func NewFileWriter(name string) (*FileWriter, error) {
+	return newFileWriter(name, FormatV2)
+}
+
+func newFileWriter(name string, version int) (*FileWriter, error) {
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o666)
 	if err != nil {
 		return nil, err
 	}
 	return &FileWriter{
-		f:    f,
-		fbuf: bufio.NewWriterSize(f, 1<<22),
-		pos:  0,
-		name: name,
+		f:          f,
+		fbuf:       bufio.NewWriterSize(f, 1<<22),
+		pos:        0,
+		name:       name,
+		allowLarge: version == FormatV4,
 	}, nil
 }
 
@@ -314,19 +356,45 @@ func (fw *FileWriter) Write(bufs ...[]byte) error {
 	if fw.f == nil {
 		return os.ErrClosed
 	}
+	var total uint64
+	for _, b := range bufs {
+		n := uint64(len(b))
+		if n > math.MaxUint64-total {
+			return fw.sizeLimitError()
+		}
+		total += n
+	}
+	if err := fw.checkAdd(total); err != nil {
+		return err
+	}
 	for _, b := range bufs {
 		n, err := fw.fbuf.Write(b)
 		fw.pos += uint64(n)
 		if err != nil {
 			return err
 		}
-		// For now the index file must not grow beyond 64GiB. Some of the fixed-sized
-		// offset references in v1 are only 4 bytes large.
-		// Once we move to compressed/varint representations in those areas, this limitation
-		// can be lifted.
-		if fw.pos > 16*math.MaxUint32 {
-			return fmt.Errorf("%q %w", fw.name, ErrIndexExceeds64GiB)
-		}
+	}
+	return nil
+}
+
+func (fw *FileWriter) maxSize() uint64 {
+	if fw.allowLarge {
+		return math.MaxInt
+	}
+	return seriesByteAlign * math.MaxUint32
+}
+
+func (fw *FileWriter) sizeLimitError() error {
+	if fw.allowLarge {
+		return fmt.Errorf("%q exceeds addressable index size", fw.name)
+	}
+	return fmt.Errorf("%q %w", fw.name, ErrIndexExceeds64GiB)
+}
+
+func (fw *FileWriter) checkAdd(n uint64) error {
+	limit := fw.maxSize()
+	if fw.pos > limit || n > limit-fw.pos {
+		return fw.sizeLimitError()
 	}
 	return nil
 }
@@ -483,9 +551,28 @@ func (w *Writer) ensureStage(s indexWriterStage) error {
 func (w *Writer) writeMeta() error {
 	w.buf1.Reset()
 	w.buf1.PutBE32(MagicIndex)
-	w.buf1.PutByte(FormatV2)
+	w.buf1.PutByte(byte(w.version))
 
 	return w.write(w.buf1.Get())
+}
+
+// alignSeriesOffset rounds pos up to the next seriesByteAlign-byte boundary.
+func alignSeriesOffset(pos uint64) uint64 {
+	if rem := pos % seriesByteAlign; rem != 0 {
+		return pos + (seriesByteAlign - rem)
+	}
+	return pos
+}
+
+// seriesRefForOffset converts an absolute, aligned series start into a postings reference.
+func seriesRefForOffset(start uint64) (uint32, error) {
+	if start%seriesByteAlign != 0 {
+		return 0, fmt.Errorf("series not %d-byte aligned at %d", seriesByteAlign, start)
+	}
+	if start/seriesByteAlign > math.MaxUint32 {
+		return 0, fmt.Errorf("series start %d exceeds maximum representable offset %d: %w", start, uint64(seriesByteAlign)*math.MaxUint32, ErrIndexExceeds64GiB)
+	}
+	return uint32(start / seriesByteAlign), nil
 }
 
 // AddSeries adds the series one at a time along with its chunks.
@@ -520,12 +607,11 @@ func (w *Writer) AddSeries(ref storage.SeriesRef, lset labels.Labels, chunks ...
 
 	// We add padding to 16 bytes to increase the addressable space we get through 4 byte
 	// series references.
+	if _, err := seriesRefForOffset(alignSeriesOffset(w.f.pos)); err != nil {
+		return err
+	}
 	if err := w.addPadding(seriesByteAlign); err != nil {
 		return fmt.Errorf("failed to write padding bytes: %w", err)
-	}
-
-	if w.f.pos%seriesByteAlign != 0 {
-		return fmt.Errorf("series write not 16-byte aligned at %d", w.f.pos)
 	}
 
 	w.buf2.Reset()
@@ -587,8 +673,12 @@ func (w *Writer) AddSeries(ref storage.SeriesRef, lset labels.Labels, chunks ...
 
 func (w *Writer) startSymbols() error {
 	// We are at w.toc.Symbols.
-	// Leave 4 bytes of space for the length, and another 4 for the number of symbols
+	// Leave space for the length, and another 4 bytes for the number of symbols
 	// which will both be calculated later.
+	if w.version == FormatV4 {
+		w.symbolDirectory.PutBE32(symbolFactor)
+		return w.write(make([]byte, 12))
+	}
 	return w.write([]byte("alenblen"))
 }
 
@@ -599,6 +689,14 @@ func (w *Writer) AddSymbol(sym string) error {
 	if w.numSymbols != 0 && sym <= w.lastSymbol {
 		return fmt.Errorf("symbol %q out-of-order", sym)
 	}
+	if uint64(w.numSymbols) >= math.MaxUint32 {
+		return errors.New("too many symbols")
+	}
+	if w.version == FormatV4 && w.numSymbols%symbolFactor == 0 {
+		offset := w.f.pos - w.toc.Symbols
+		w.symbolDirectory.PutUvarint64(offset - w.lastSymbolOffset)
+		w.lastSymbolOffset = offset
+	}
 	w.lastSymbol = sym
 	w.symbolCache[sym] = uint32(w.numSymbols)
 	w.numSymbols++
@@ -608,15 +706,23 @@ func (w *Writer) AddSymbol(sym string) error {
 }
 
 func (w *Writer) finishSymbols() error {
-	symbolTableSize := w.f.pos - w.toc.Symbols - 4
-	// The symbol table's <len> part is 4 bytes. So the total symbol table size must be less than or equal to 2^32-1
-	if symbolTableSize > math.MaxUint32 {
+	lengthSize := uint64(4)
+	if w.version == FormatV4 {
+		lengthSize = 8
+	}
+	symbolTableSize := w.f.pos - w.toc.Symbols - lengthSize
+	// Legacy symbol tables have a four-byte length and cannot exceed 2^32-1 bytes.
+	if w.version != FormatV4 && symbolTableSize > math.MaxUint32 {
 		return fmt.Errorf("%w: %d", ErrSymbolTableTooLarge, symbolTableSize)
 	}
 
 	// Write out the length and symbol count.
 	w.buf1.Reset()
-	w.buf1.PutBE32int(int(symbolTableSize))
+	if w.version == FormatV4 {
+		w.buf1.PutBE64(symbolTableSize)
+	} else {
+		w.buf1.PutBE32int(int(symbolTableSize))
+	}
 	w.buf1.PutBE32int(w.numSymbols)
 	if err := w.writeAt(w.buf1.Get(), w.toc.Symbols); err != nil {
 		return err
@@ -628,6 +734,16 @@ func (w *Writer) finishSymbols() error {
 	if err := w.write([]byte("hash")); err != nil {
 		return err
 	}
+	if w.version == FormatV4 {
+		w.buf1.Reset()
+		w.buf1.PutBE32int(w.symbolDirectory.Len())
+		w.buf2.Reset()
+		w.buf2.PutBE32(crc32.Checksum(w.symbolDirectory.Get(), castagnoliTable))
+		if err := w.write(w.buf1.Get(), w.symbolDirectory.Get(), w.buf2.Get()); err != nil {
+			return err
+		}
+		w.symbolDirectory = encoding.Encbuf{}
+	}
 	if err := w.f.Flush(); err != nil {
 		return err
 	}
@@ -637,7 +753,7 @@ func (w *Writer) finishSymbols() error {
 		return err
 	}
 	w.symbolFile = sf
-	hash := crc32.Checksum(w.symbolFile.Bytes()[w.toc.Symbols+4:hashPos], castagnoliTable)
+	hash := crc32.Checksum(w.symbolFile.Bytes()[w.toc.Symbols+lengthSize:hashPos], castagnoliTable)
 	w.buf1.Reset()
 	w.buf1.PutBE32(hash)
 	if err := w.writeAt(w.buf1.Get(), hashPos); err != nil {
@@ -645,7 +761,7 @@ func (w *Writer) finishSymbols() error {
 	}
 
 	// Load in the symbol table efficiently for the rest of the index writing.
-	w.symbols, err = NewSymbols(realByteSlice(w.symbolFile.Bytes()), FormatV2, int(w.toc.Symbols))
+	w.symbols, err = NewSymbols(realByteSlice(w.symbolFile.Bytes()), w.version, int(w.toc.Symbols))
 	if err != nil {
 		return fmt.Errorf("read symbols: %w", err)
 	}
@@ -654,6 +770,9 @@ func (w *Writer) finishSymbols() error {
 
 // writePostingsOffsetTable writes the postings offset table.
 func (w *Writer) writePostingsOffsetTable() error {
+	if w.version == FormatV4 {
+		return w.writePagedPostingsOffsetTable()
+	}
 	// Ensure everything is in the temporary file.
 	if err := w.fPO.Flush(); err != nil {
 		return err
@@ -784,10 +903,11 @@ func (w *Writer) writePostingsToTmpFiles() error {
 	for d.Len() > 0 {
 		d.ConsumePadding()
 		startPos := w.toc.LabelIndices - uint64(d.Len())
-		if startPos%seriesByteAlign != 0 {
-			return fmt.Errorf("series not 16-byte aligned at %d", startPos)
+		ref, err := seriesRefForOffset(startPos)
+		if err != nil {
+			return err
 		}
-		offsets = append(offsets, uint32(startPos/seriesByteAlign))
+		offsets = append(offsets, ref)
 		// Skip to next series.
 		x := d.Uvarint()
 		d.Skip(x + crc32.Size)
@@ -833,6 +953,10 @@ func (w *Writer) writePostingsToTmpFiles() error {
 		for d.Len() > 0 {
 			d.ConsumePadding()
 			startPos := w.toc.LabelIndices - uint64(d.Len())
+			ref, err := seriesRefForOffset(startPos)
+			if err != nil {
+				return err
+			}
 			l := d.Uvarint() // Length of this series in bytes.
 			startLen := d.Len()
 
@@ -846,7 +970,7 @@ func (w *Writer) writePostingsToTmpFiles() error {
 					if _, ok := postings[lno]; !ok {
 						postings[lno] = map[uint32][]uint32{}
 					}
-					postings[lno][lvo] = append(postings[lno][lvo], uint32(startPos/seriesByteAlign))
+					postings[lno][lvo] = append(postings[lno][lvo], ref)
 				}
 			}
 			// Skip to next series.
@@ -940,6 +1064,11 @@ func (w *Writer) writePostings() error {
 		return err
 	}
 	w.postingsStart = w.f.pos
+
+	// The direct copy below bypasses FileWriter.Write. Check its final size first.
+	if err := w.f.checkAdd(w.fP.pos); err != nil {
+		return err
+	}
 
 	// Copy temporary file into main index.
 	if err := w.fP.Flush(); err != nil {
@@ -1062,6 +1191,7 @@ type Reader struct {
 	postings map[string][]postingOffset
 	// For the v1 format, labelname -> labelvalue -> offset.
 	postingsV1 map[string]map[string]uint64
+	paged      *pagedPostingsTable
 
 	symbols     *Symbols
 	nameSymbols map[uint32]string // Cache of the label name symbol lookups,
@@ -1139,7 +1269,7 @@ func newReader(b ByteSlice, c io.Closer, postingsDecoder PostingsDecoder) (*Read
 	r.version = int(r.b.Range(4, 5)[0])
 
 	switch r.version {
-	case FormatV1, FormatV2, FormatV3:
+	case FormatV1, FormatV2, FormatV3, FormatV4:
 	default:
 		return nil, fmt.Errorf("unknown index file version %d", r.version)
 	}
@@ -1150,6 +1280,27 @@ func newReader(b ByteSlice, c io.Closer, postingsDecoder PostingsDecoder) (*Read
 		return nil, fmt.Errorf("read TOC: %w", err)
 	}
 
+	if r.version == FormatV4 {
+		end := uint64(r.b.Len() - indexTOCLen)
+		if r.toc.Symbols < HeaderLen || r.toc.Symbols > r.toc.Series || r.toc.Series > r.toc.Postings || r.toc.Postings > r.toc.PostingsTable || r.toc.PostingsTable > end {
+			return nil, errors.New("invalid V4 section bounds")
+		}
+		// V4 omits the legacy label-index sections while retaining the six-offset TOC;
+		// aliasing the following section keeps section spans unambiguous and matches V2 writers.
+		if r.toc.LabelIndices != r.toc.Postings {
+			return nil, errors.New("invalid V4 label indices offset")
+		}
+		if r.toc.LabelIndicesTable != r.toc.PostingsTable {
+			return nil, errors.New("invalid V4 label indices table offset")
+		}
+		h, err := checkedRange(r.b, r.toc.Symbols, 8)
+		if err != nil {
+			return nil, err
+		}
+		if r.toc.Series-r.toc.Symbols < 12 || binary.BigEndian.Uint64(h) > r.toc.Series-r.toc.Symbols-12 {
+			return nil, errors.New("symbols overlap series")
+		}
+	}
 	symbolsOff, err := checkedOffset(r.toc.Symbols)
 	if err != nil {
 		return nil, fmt.Errorf("read symbols: %w", err)
@@ -1158,8 +1309,20 @@ func newReader(b ByteSlice, c io.Closer, postingsDecoder PostingsDecoder) (*Read
 	if err != nil {
 		return nil, fmt.Errorf("read symbols: %w", err)
 	}
+	if r.version == FormatV4 && uint64(r.symbols.end) != r.toc.Series {
+		return nil, errors.New("invalid symbol directory bounds")
+	}
 
-	if r.version == FormatV1 {
+	switch r.version {
+	case FormatV4:
+		r.paged, err = readPagedPostingsTable(r.b, r.toc.PostingsTable, uint64(r.b.Len()-indexTOCLen), r.toc.Postings)
+		if err != nil {
+			return nil, fmt.Errorf("read paged postings: %w", err)
+		}
+		for name := range r.paged.groups {
+			r.postings[name] = nil
+		}
+	case FormatV1:
 		// Earlier V1 formats don't have a sorted postings offset table, so
 		// load the whole offset table into memory.
 		r.postingsV1 = map[string]map[string]uint64{}
@@ -1173,7 +1336,7 @@ func newReader(b ByteSlice, c io.Closer, postingsDecoder PostingsDecoder) (*Read
 		}); err != nil {
 			return nil, fmt.Errorf("read postings table: %w", err)
 		}
-	} else {
+	default:
 		var lastName, lastValue []byte
 		lastOff := 0
 		valueCount := 0
@@ -1243,6 +1406,24 @@ type Range struct {
 // for all postings lists.
 func (r *Reader) PostingsRanges() (map[labels.Label]Range, error) {
 	m := map[labels.Label]Range{}
+	if r.paged != nil {
+		for name := range r.paged.groups {
+			if err := r.paged.traverse(context.Background(), name, func(value string, off, end uint64, _ int) (bool, error) {
+				d := r.pagedPostingsDecbuf(off, end)
+				if d.Err() != nil {
+					return false, d.Err()
+				}
+				m[labels.Label{Name: name, Value: value}] = Range{
+					Start: int64(off) + 4,
+					End:   int64(off) + 4 + int64(d.Len()),
+				}
+				return true, nil
+			}); err != nil {
+				return nil, fmt.Errorf("read postings table: %w", err)
+			}
+		}
+		return m, nil
+	}
 	if err := ReadPostingsOffsetTable(r.b, r.toc.PostingsTable, func(name, value []byte, off uint64, _ int) error {
 		postingsOff, err := checkedOffset(off)
 		if err != nil {
@@ -1267,6 +1448,8 @@ type Symbols struct {
 	bs      ByteSlice
 	version int
 	off     int
+	dataEnd int
+	end     int
 
 	offsets []int
 	seen    int
@@ -1276,12 +1459,15 @@ const symbolFactor = 32
 
 // NewSymbols returns a Symbols object for symbol lookups.
 func NewSymbols(bs ByteSlice, version, off int) (*Symbols, error) {
+	if version == FormatV4 {
+		return newSymbolsV4(bs, off)
+	}
 	s := &Symbols{
 		bs:      bs,
 		version: version,
 		off:     off,
 	}
-	d := encoding.NewDecbufAt(bs, off, castagnoliTable)
+	d := symbolDecbuf(bs, version, off)
 	origLen := d.Len()
 	cnt := d.Be32()
 	if d.Err() != nil {
@@ -1299,7 +1485,7 @@ func NewSymbols(bs ByteSlice, version, off int) (*Symbols, error) {
 		if s.seen%symbolFactor == 0 {
 			s.offsets = append(s.offsets, basePos+origLen-d.Len())
 		}
-		d.UvarintBytes() // The symbol.
+		d.UvarintBytes()
 		s.seen++
 	}
 	if d.Err() != nil {
@@ -1308,9 +1494,16 @@ func NewSymbols(bs ByteSlice, version, off int) (*Symbols, error) {
 	return s, nil
 }
 
+func (s Symbols) bytes() []byte {
+	if s.version == FormatV4 {
+		return s.bs.Range(0, s.dataEnd)
+	}
+	return s.bs.Range(0, s.bs.Len())
+}
+
 func (s Symbols) Lookup(o uint32) (string, error) {
 	d := encoding.Decbuf{
-		B: s.bs.Range(0, s.bs.Len()),
+		B: s.bytes(),
 	}
 
 	if s.version == FormatV1 {
@@ -1337,16 +1530,15 @@ func (s Symbols) ReverseLookup(sym string) (uint32, error) {
 		return 0, fmt.Errorf("unknown symbol %q - no symbols", sym)
 	}
 	i := sort.Search(len(s.offsets), func(i int) bool {
-		// Any decoding errors here will be lost, however
-		// we already read through all of this at startup.
+		// Sampled symbols were validated at startup.
 		d := encoding.Decbuf{
-			B: s.bs.Range(0, s.bs.Len()),
+			B: s.bytes(),
 		}
 		d.Skip(s.offsets[i])
 		return yoloString(d.UvarintBytes()) > sym
 	})
 	d := encoding.Decbuf{
-		B: s.bs.Range(0, s.bs.Len()),
+		B: s.bytes(),
 	}
 	if i > 0 {
 		i--
@@ -1381,7 +1573,7 @@ func (s Symbols) Size() int {
 }
 
 func (s Symbols) Iter() StringIter {
-	d := encoding.NewDecbufAt(s.bs, s.off, castagnoliTable)
+	d := symbolDecbuf(s.bs, s.version, s.off)
 	cnt := d.Be32()
 	err := d.Err()
 	if err == nil && uint64(cnt) > uint64(d.Len()) {
@@ -1428,6 +1620,40 @@ func (s symbolsIter) Err() error { return s.err }
 // so they shouldn't be persisted without previously copying them.
 // If f returns an error it stops decoding and returns the received error.
 func ReadPostingsOffsetTable(bs ByteSlice, off uint64, f func(name, value []byte, postingsOffset uint64, labelOffset int) error) error {
+	version := FormatV2
+	if off >= HeaderLen && bs.Len() >= HeaderLen && binary.BigEndian.Uint32(bs.Range(0, 4)) == MagicIndex {
+		version = int(bs.Range(4, 5)[0])
+	}
+	return ReadPostingsOffsetTableWithVersion(bs, off, version, f)
+}
+
+// ReadPostingsOffsetTableWithVersion reads a table using the specified index version.
+// Use it for extracted tables without an index header. V4 labelOffset identifies
+// the value-offset field relative to the table start, not a V2 encoded entry.
+// Callback name and value bytes borrow bs and must be copied before retaining them.
+func ReadPostingsOffsetTableWithVersion(bs ByteSlice, off uint64, version int, f func(name, value []byte, postingsOffset uint64, labelOffset int) error) error {
+	if version == FormatV4 {
+		table, err := readPagedPostingsTable(bs, off, uint64(bs.Len()), 0)
+		if err != nil {
+			return err
+		}
+		names := make([]string, 0, len(table.groups))
+		for name := range table.groups {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if err := table.traverse(context.Background(), name, func(value string, offset, _ uint64, pos int) (bool, error) {
+				return true, f([]byte(name), []byte(value), offset, pos)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if version != FormatV1 && version != FormatV2 && version != FormatV3 {
+		return fmt.Errorf("unknown index version %d", version)
+	}
 	intOff, err := checkedOffset(off)
 	if err != nil {
 		return err
@@ -1496,6 +1722,10 @@ func (r *Reader) SortedLabelValues(ctx context.Context, name string, hints *stor
 func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
 	if len(matchers) > 0 {
 		return nil, fmt.Errorf("matchers parameter is not implemented: %+v", matchers)
+	}
+
+	if r.paged != nil {
+		return r.pagedLabelValues(ctx, name, hints)
 	}
 
 	if r.version == FormatV1 {
@@ -1715,6 +1945,9 @@ func (r *Reader) traversePostingOffsets(ctx context.Context, off int, cb func(st
 }
 
 func (r *Reader) Postings(ctx context.Context, name string, values ...string) (Postings, error) {
+	if r.paged != nil {
+		return r.pagedPostings(ctx, name, values...)
+	}
 	if r.version == FormatV1 {
 		e, ok := r.postingsV1[name]
 		if !ok {
@@ -1804,6 +2037,9 @@ func (r *Reader) PostingsForAllLabelValues(ctx context.Context, name string) Pos
 
 // postingsForLabelMatching implements PostingsForLabelMatching if match is non-nil, and PostingsForAllLabelValues otherwise.
 func (r *Reader) postingsForLabelMatching(ctx context.Context, name string, match func(string) bool) Postings {
+	if r.paged != nil {
+		return r.pagedPostingsMatching(ctx, name, match)
+	}
 	if r.version == FormatV1 {
 		return r.postingsForLabelMatchingV1(ctx, name, match)
 	}
