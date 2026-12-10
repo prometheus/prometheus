@@ -29,8 +29,8 @@ import (
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
+// Make entries ~50B in size, to emulate real-world high cardinality.
 const (
-	// Make entries ~50B in size, to emulate real-world high cardinality.
 	postingsBenchSuffix = "aaaaaaaaaabbbbbbbbbbccccccccccdddddddddd"
 )
 
