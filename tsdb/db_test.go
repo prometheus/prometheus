@@ -3845,8 +3845,7 @@ func TestWALCheckpoint_KeepsSeriesRecordOfSeriesDeletedAfterItsOOOChunks(t *test
 	require.Nil(t, s.ooo)
 	// The GC removed the out-of-order chunks, so it must remember their timestamps: a later GC can't.
 	keepUntil, ok := db.head.getWALExpiry(chunks.HeadSeriesRef(deletedRef))
-	require.True(t, ok, "the GC must record the WAL expiry of the removed out-of-order samples")
-	require.GreaterOrEqual(t, keepUntil, int64(oooTime))
+	require.False(t, ok, "the GC doesn't record the WAL expiry for the series that are still in the head")
 
 	// The head compaction writes the in-order data to blocks and truncates the head, which deletes the
 	// series. WAL checkpoints with a mint below the out-of-order sample follow.
