@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -308,4 +309,25 @@ func TestRulesUnitTestRun(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// TestRulesUnitTestInvalidRun runs promtool itself, as the error for an invalid
+// --run pattern is written to stderr like the other failures of test rules.
+func TestRulesUnitTestInvalidRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	var stderr bytes.Buffer
+	tool := exec.Command(promtoolPath, "-test.main", "test", "rules", "--run", "correct", "--run", "(", "testdata/rules_run.yml")
+	tool.Stderr = &stderr
+	err := tool.Run()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.Equal(t, failureExitCode, exitErr.ExitCode())
+	// The offending pattern is named, not the joined expression.
+	require.Contains(t, stderr.String(), "invalid --run regular expression: error parsing regexp: missing closing ): `(`")
+	require.NotContains(t, stderr.String(), "panic")
 }

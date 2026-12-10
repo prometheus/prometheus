@@ -60,6 +60,14 @@ func RulesUnitTestResult(results io.Writer, queryOpts promqltest.LazyLoaderOpts,
 		var err error
 		run, err = regexp.Compile(strings.Join(runStrings, "|"))
 		if err != nil {
+			// Report the offending pattern rather than the joined expression,
+			// which is not something the user typed.
+			for _, s := range runStrings {
+				if _, perr := regexp.Compile(s); perr != nil {
+					err = perr
+					break
+				}
+			}
 			fmt.Fprintln(os.Stderr, "  FAILED: invalid --run regular expression:", err)
 			return failureExitCode
 		}
