@@ -1951,6 +1951,14 @@ func (s *floatWinScan) appendEvent(seq int) {
 	s.eventSeqs = append(s.eventSeqs, seq)
 }
 
+// growSliceToIndex extends s with zero values when index is past its current length.
+func growSliceToIndex[S ~[]E, E any](s S, index int) S {
+	if index < len(s) {
+		return s
+	}
+	return slices.Grow(s, index-len(s)+1)[:index+1]
+}
+
 func (enh *EvalNodeHelper) internOutMetric(metric labels.Labels) (labels.Labels, int) {
 	if enh.outMetricByHash == nil {
 		initCap := max(cap(enh.Out), 16)
@@ -1974,9 +1982,7 @@ func (enh *EvalNodeHelper) appendPassthroughOutSlot(seriesOrd int, metric labels
 	if seriesOrd <= 0 {
 		return
 	}
-	if seriesOrd >= len(enh.selfSlotCache) {
-		enh.selfSlotCache = slices.Grow(enh.selfSlotCache, seriesOrd-len(enh.selfSlotCache)+1)[:seriesOrd+1]
-	}
+	enh.selfSlotCache = growSliceToIndex(enh.selfSlotCache, seriesOrd)
 	slot := enh.selfSlotCache[seriesOrd] - 1
 	if slot < 0 {
 		_, slot = enh.internOutMetric(metric)
@@ -2318,9 +2324,7 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 			} else {
 				_, slot = enh.internOutMetric(sample.Metric)
 			}
-			if slot >= len(outSeries) {
-				outSeries = slices.Grow(outSeries, slot-len(outSeries)+1)[:slot+1]
-			}
+			outSeries = growSliceToIndex(outSeries, slot)
 			ss := &outSeries[slot]
 			if len(ss.Floats) > 0 || len(ss.Histograms) > 0 {
 				if ss.ts == ts { // If we've seen this output series before at this timestamp, it's a duplicate.
@@ -4395,9 +4399,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			outSlot int
 		)
 		if primaryOrd > 0 && rhsOrd != 0 {
-			if primaryOrd >= len(enh.binopPairCache) {
-				enh.binopPairCache = slices.Grow(enh.binopPairCache, primaryOrd-len(enh.binopPairCache)+1)[:primaryOrd+1]
-			}
+			enh.binopPairCache = growSliceToIndex(enh.binopPairCache, primaryOrd)
 			entry := &enh.binopPairCache[primaryOrd]
 			if entry.rhsOrdinal == rhsOrd {
 				metric = entry.metric
