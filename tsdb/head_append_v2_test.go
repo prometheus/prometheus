@@ -3961,11 +3961,18 @@ func TestWALSampleAndExemplarOrder_AppenderV2(t *testing.T) {
 
 func TestHeadAppenderV2_Append_FloatWithSameTimestampAsPreviousHistogram(t *testing.T) {
 	staleNaN := math.Float64frombits(value.StaleNaN)
+	// The OTLP translator keeps the bucket layout of stale histograms.
+	otlpStaleH := tsdbutil.GenerateTestHistogram(1)
+	otlpStaleH.Sum, otlpStaleH.Count = staleNaN, value.StaleNaN
+	otlpStaleFH := tsdbutil.GenerateTestFloatHistogram(1)
+	otlpStaleFH.Sum, otlpStaleFH.Count = staleNaN, staleNaN
 	for _, tc := range []struct {
-		name    string
-		h       *histogram.Histogram
-		fh      *histogram.FloatHistogram
-		v       float64
+		name string
+		h    *histogram.Histogram
+		fh   *histogram.FloatHistogram
+		v    float64
+		// appH, if set, is appended instead of v.
+		appH    *histogram.Histogram
 		wantErr bool
 	}{
 		{name: "float on histogram", h: tsdbutil.GenerateTestHistogram(1), v: 10.0, wantErr: true},
@@ -3976,9 +3983,15 @@ func TestHeadAppenderV2_Append_FloatWithSameTimestampAsPreviousHistogram(t *test
 		{name: "float on stale float histogram", fh: &histogram.FloatHistogram{Sum: staleNaN}, v: 10.0, wantErr: true},
 		{name: "stale float on stale histogram", h: &histogram.Histogram{Sum: staleNaN}, v: staleNaN},
 		{name: "stale float on stale float histogram", fh: &histogram.FloatHistogram{Sum: staleNaN}, v: staleNaN},
+		{name: "stale float on stale histogram with layout", h: otlpStaleH, v: staleNaN},
+		{name: "stale float on stale float histogram with layout", fh: otlpStaleFH, v: staleNaN},
+		{name: "stale histogram on stale histogram with layout", h: otlpStaleH, appH: &histogram.Histogram{Sum: staleNaN}},
+		{name: "stale histogram with layout on stale histogram", h: &histogram.Histogram{Sum: staleNaN}, appH: otlpStaleH},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			head, _ := newTestHead(t, DefaultBlockDuration, compression.None, false)
+			opts := newTestHeadDefaultOptions(DefaultBlockDuration, false)
+			opts.EnableCommitStats = true
+			head, _ := newTestHeadWithOptions(t, compression.None, opts)
 
 			ls := labels.FromStrings(model.MetricNameLabel, "test")
 
@@ -3999,7 +4012,7 @@ func TestHeadAppenderV2_Append_FloatWithSameTimestampAsPreviousHistogram(t *test
 			}
 
 			app := head.AppenderV2(context.Background())
-			_, err := app.Append(0, ls, 0, 2_000, tc.v, nil, nil, storage.AOptions{})
+			_, err := app.Append(0, ls, 0, 2_000, tc.v, tc.appH, nil, storage.AOptions{})
 			if tc.wantErr {
 				// The error holds tc.v, which can be NaN, so compare the message rather than the value.
 				require.ErrorIs(t, err, storage.ErrDuplicateSampleForTimestamp)
@@ -4009,6 +4022,9 @@ func TestHeadAppenderV2_Append_FloatWithSameTimestampAsPreviousHistogram(t *test
 			}
 			require.NoError(t, err)
 			require.NoError(t, app.Commit())
+			stats := app.(storage.CommitStatsReporter).CommitStats().DiscardedSamples
+			require.Equal(t, 1, stats.TotalSameValue())
+			require.Equal(t, 0, stats.TotalDifferentValue())
 
 			// The staleness marker is dropped as an exact duplicate of the histogram one.
 			q, err := NewBlockQuerier(head, head.MinTime(), head.MaxTime())

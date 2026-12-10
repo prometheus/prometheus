@@ -825,7 +825,10 @@ func (s *memSeries) appendableHistogram(t int64, h *histogram.Histogram, headMax
 				// like federation and erroring out at that time would be extremely noisy.
 				// This only checks against the latest in-order sample.
 				// The OOO headchunk has its own method to detect these duplicates.
-				if !h.Equals(lastHistogramValue) {
+				// Staleness markers are duplicates regardless of their other
+				// fields, which the chunk discards.
+				if !h.Equals(lastHistogramValue) &&
+					(!value.IsStaleNaN(h.Sum) || lastHistogramValue == nil || !value.IsStaleNaN(lastHistogramValue.Sum)) {
 					return false, 0, storage.ErrDuplicateSampleForTimestamp
 				}
 				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.
@@ -872,7 +875,10 @@ func (s *memSeries) appendableFloatHistogram(t int64, fh *histogram.FloatHistogr
 				// like federation and erroring out at that time would be extremely noisy.
 				// This only checks against the latest in-order sample.
 				// The OOO headchunk has its own method to detect these duplicates.
-				if !fh.Equals(lastFloatHistogramValue) {
+				// Staleness markers are duplicates regardless of their other
+				// fields, which the chunk discards.
+				if !fh.Equals(lastFloatHistogramValue) &&
+					(!value.IsStaleNaN(fh.Sum) || lastFloatHistogramValue == nil || !value.IsStaleNaN(lastFloatHistogramValue.Sum)) {
 					return false, 0, storage.ErrDuplicateSampleForTimestamp
 				}
 				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.
