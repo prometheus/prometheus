@@ -110,6 +110,17 @@ func TestHistogramStatsDecoding(t *testing.T) {
 				histogram.CounterReset,
 			},
 		},
+		{
+			name: "gauge histograms keep buckets for downstream reset detection",
+			histograms: []*histogram.Histogram{
+				tsdbutil.GenerateTestHistogramWithHint(2, histogram.GaugeType),
+				tsdbutil.GenerateTestHistogramWithHint(1, histogram.GaugeType),
+			},
+			expectedHints: []histogram.CounterResetHint{
+				histogram.GaugeType,
+				histogram.GaugeType,
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -135,6 +146,14 @@ func TestHistogramStatsDecoding(t *testing.T) {
 					} else {
 						require.Equal(t, fh.Count, decodedStats[i].Count)
 						require.Equal(t, fh.Sum, decodedStats[i].Sum)
+						if tc.expectedHints[i] == histogram.GaugeType {
+							require.True(t, fh.Equals(decodedStats[i]))
+						} else {
+							require.Empty(t, decodedStats[i].PositiveSpans)
+							require.Empty(t, decodedStats[i].PositiveBuckets)
+							require.Empty(t, decodedStats[i].NegativeSpans)
+							require.Empty(t, decodedStats[i].NegativeBuckets)
+						}
 					}
 				}
 			}
