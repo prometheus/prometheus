@@ -495,3 +495,61 @@ load 1m
 
 eval range from 0m to 2m step 1m info(metric, {__name__=~".+_info"})
 	expect fail regex: conflicting label
+
+clear
+
+# Same-timestamp duplicate info series sharing an identity (e.g. pod- and container-level
+# resources sharing a service.instance.id).
+load 1m
+	metric{instance="a", job="1"} 1 2 3
+	target_info{instance="a", job="1", node="n1", extra="one"} 1 1 1
+	target_info{instance="a", job="1", node="n1", extra="two"} 1 1 1
+
+# Duplicates that agree on the requested data label enrich unambiguously.
+eval range from 0m to 2m step 1m info(metric, {node=~".*"})
+	metric{instance="a", job="1", node="n1"} 1 2 3
+
+# Duplicates that disagree on any requested data label still fail.
+eval range from 0m to 2m step 1m info(metric, {node=~".*", extra=~".*"})
+	expect fail regex: found duplicate series for info metric
+
+# Without a data label selector every data label is requested, so duplicates still fail.
+eval range from 0m to 2m step 1m info(metric)
+	expect fail regex: found duplicate series for info metric
+
+# A selector with only __name__ requests every data label too, so duplicates still fail.
+eval range from 0m to 2m step 1m info(metric, {__name__="target_info"})
+	expect fail regex: found duplicate series for info metric
+
+# A selector with only non-__name__ metadata matchers specifies no data labels, so duplicates still fail.
+eval range from 0m to 2m step 1m info(metric, {__unit__=~".*"})
+	expect fail regex: found duplicate series for info metric
+
+# Combining a metadata matcher with an agreeing data label still enriches unambiguously.
+eval range from 0m to 2m step 1m info(metric, {__unit__=~".*", node=~".*"})
+	metric{instance="a", job="1", node="n1"} 1 2 3
+
+clear
+
+# Same-timestamp duplicates where one series carries a requested label and the other omits
+# it disagree on that label and must fail.
+load 1m
+	metric{instance="a", job="1"} 1 2 3
+	target_info{instance="a", job="1", node="n1", extra="one"} 1 1 1
+	target_info{instance="a", job="1", extra="two"} 1 1 1
+
+eval range from 0m to 2m step 1m info(metric, {node=~".*"})
+	expect fail regex: found duplicate series for info metric
+
+clear
+
+# With three same-timestamp duplicates, agreement between the first two must not mask
+# a third series that disagrees on a requested data label.
+load 1m
+	metric{instance="a", job="1"} 1 2 3
+	target_info{instance="a", job="1", node="n1", extra="1"} 1 1 1
+	target_info{instance="a", job="1", node="n1", extra="2"} 1 1 1
+	target_info{instance="a", job="1", node="n2", extra="3"} 1 1 1
+
+eval range from 0m to 2m step 1m info(metric, {node=~".*"})
+	expect fail regex: found duplicate series for info metric

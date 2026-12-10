@@ -553,9 +553,13 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[u
 				// Keep this info sample, since it's newer.
 				enh.rightStrSigs[sig] = s
 			default:
-				// The two info samples have the same timestamp - conflict.
-				ev.errorf("found duplicate series for info metric: existing %s @ %d, new %s @ %d",
-					existing.Metric.String(), existingOrigT, s.Metric.String(), origT)
+				// The two info samples have the same timestamp. When a data label selector
+				// was provided and both series agree on every requested label, keeping the
+				// existing sample produces the same enriched result without ambiguity.
+				if !infoSeriesAgreeOnDataLabels(existing.Metric, s.Metric, dataLabelMatchers) {
+					ev.errorf("found duplicate series for info metric: existing %s @ %d, new %s @ %d",
+						existing.Metric.String(), existingOrigT, s.Metric.String(), origT)
+				}
 			}
 		} else {
 			enh.rightStrSigs[sig] = s
@@ -648,4 +652,22 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[u
 		})
 	}
 	return enh.Out, nil
+}
+
+// infoSeriesAgreeOnDataLabels reports whether dataLabelMatchers requests at
+// least one non-metadata label and a and b have the same value for every such
+// label. When no data labels are requested (an empty or metadata-only
+// selector), distinct series are never treated as agreeing.
+func infoSeriesAgreeOnDataLabels(a, b labels.Labels, dataLabelMatchers map[string][]*labels.Matcher) bool {
+	hasDataLabel := false
+	for name := range dataLabelMatchers {
+		if schema.IsMetadataLabel(name) {
+			continue
+		}
+		hasDataLabel = true
+		if a.Get(name) != b.Get(name) {
+			return false
+		}
+	}
+	return hasDataLabel
 }
