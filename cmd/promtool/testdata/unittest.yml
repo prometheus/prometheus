@@ -31,6 +31,9 @@ tests:
       - series: test_missing
         values: "0 _ _ _ _ _ _ 0"
 
+      - series: test_nan
+        values: "NaN"
+
     promql_expr_test:
       # Ensure the sample is evaluated at the time we expect it to be.
       - expr: timestamp(test_full)
@@ -95,6 +98,13 @@ tests:
       - expr: timestamp(test_missing)
         eval_time: 5m
         exp_samples: []
+
+      # NaN values match an expected NaN.
+      - expr: test_nan
+        eval_time: 0m
+        exp_samples:
+          - value: .nan
+            labels: "test_nan"
 
   # Minimal test case to check edge case of a single sample.
   - input_series:
