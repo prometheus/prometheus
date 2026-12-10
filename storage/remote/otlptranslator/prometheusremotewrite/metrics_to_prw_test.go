@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -976,6 +978,197 @@ func TestFromMetrics(t *testing.T) {
 				M:  targetInfoMeta,
 			},
 		}, got[len(got)-4:])
+	})
+
+	t.Run("target_info samples are only generated within lookback delta of a metric sample", func(t *testing.T) {
+		const delta = defaultLookbackDelta
+		for _, tc := range []struct {
+			name string
+			// metricOffsets has the data point offsets from the start time, one slice per metric.
+			metricOffsets [][]time.Duration
+			// want has the expected target_info offsets from the start time.
+			want []time.Duration
+		}{
+			{
+				name:          "single sample",
+				metricOffsets: [][]time.Duration{{0}},
+				want:          []time.Duration{0},
+			},
+			{
+				name:          "samples within twice the lookback delta fill the whole range",
+				metricOffsets: [][]time.Duration{{0, 2 * delta, 4 * delta}},
+				want:          []time.Duration{0, delta / 2, delta, 3 * delta / 2, 2 * delta, 5 * delta / 2, 3 * delta, 7 * delta / 2, 4 * delta},
+			},
+			{
+				name:          "gap longer than twice the lookback delta",
+				metricOffsets: [][]time.Duration{{0, 4*delta + delta/4}},
+				want:          []time.Duration{0, delta / 2, delta, 7 * delta / 2, 4 * delta, 4*delta + delta/4},
+			},
+			{
+				name:          "90 day gap",
+				metricOffsets: [][]time.Duration{{0, 90 * 24 * time.Hour}},
+				want:          []time.Duration{0, delta / 2, delta, 90*24*time.Hour - delta, 90*24*time.Hour - delta/2, 90 * 24 * time.Hour},
+			},
+			{
+				name:          "one year gap",
+				metricOffsets: [][]time.Duration{{0, 365 * 24 * time.Hour}},
+				want:          []time.Duration{0, delta / 2, delta, 365*24*time.Hour - delta, 365*24*time.Hour - delta/2, 365 * 24 * time.Hour},
+			},
+			{
+				name:          "unsorted samples across metrics over one year",
+				metricOffsets: [][]time.Duration{{365 * 24 * time.Hour, 0}, {45 * 24 * time.Hour}},
+				want: []time.Duration{
+					0, delta / 2, delta,
+					45*24*time.Hour - delta, 45*24*time.Hour - delta/2, 45 * 24 * time.Hour, 45*24*time.Hour + delta/2, 45*24*time.Hour + delta,
+					365*24*time.Hour - delta, 365*24*time.Hour - delta/2, 365 * 24 * time.Hour,
+				},
+			},
+			{
+				name:          "unsorted samples across metrics",
+				metricOffsets: [][]time.Duration{{90 * 24 * time.Hour, 0}, {45 * 24 * time.Hour}},
+				want: []time.Duration{
+					0, delta / 2, delta,
+					45*24*time.Hour - delta, 45*24*time.Hour - delta/2, 45 * 24 * time.Hour, 45*24*time.Hour + delta/2, 45*24*time.Hour + delta,
+					90*24*time.Hour - delta, 90*24*time.Hour - delta/2, 90 * 24 * time.Hour,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				request := pmetricotlp.NewExportRequest()
+				rm := request.Metrics().ResourceMetrics().AppendEmpty()
+				rm.Resource().Attributes().PutStr("service.name", "test-service")
+				rm.Resource().Attributes().PutStr("service.instance.id", "id1234")
+				generateAttributes(rm.Resource().Attributes(), "resource", 1)
+				metrics := rm.ScopeMetrics().AppendEmpty().Metrics()
+				for i, offsets := range tc.metricOffsets {
+					m := metrics.AppendEmpty()
+					m.SetName(fmt.Sprintf("gauge-%d", i))
+					m.SetEmptyGauge()
+					for _, offset := range offsets {
+						point := m.Gauge().DataPoints().AppendEmpty()
+						point.SetTimestamp(pcommon.NewTimestampFromTime(start.Add(offset)))
+						point.SetDoubleValue(1)
+					}
+				}
+
+				appTest := teststorage.NewAppendable()
+				app := appTest.AppenderV2(t.Context())
+				converter := NewPrometheusConverter(app)
+				annots, err := converter.FromMetrics(context.Background(), request.Metrics(), Settings{LookbackDelta: delta})
+				require.NoError(t, err)
+				require.Empty(t, annots)
+				require.NoError(t, app.Commit())
+
+				var got []int64
+				for _, s := range appTest.ResultSamples() {
+					if s.L.Get(labels.MetricName) == "target_info" {
+						got = append(got, s.T)
+					}
+				}
+				want := make([]int64, 0, len(tc.want))
+				for _, offset := range tc.want {
+					want = append(want, start.Add(offset).UnixMilli())
+				}
+				require.Equal(t, want, got)
+			})
+		}
+	})
+
+	t.Run("target_info sample is within lookback delta of any time a metric sample is", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(1, 2))
+		for _, delta := range []time.Duration{defaultLookbackDelta, time.Minute, 333 * time.Millisecond} {
+			for range 200 {
+				// Use a start time that is not a whole millisecond.
+				start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(rng.Int64N(int64(time.Millisecond))))
+				var offsets []time.Duration
+				var offset time.Duration
+				// In a third of the runs, no gap is longer than twice the lookback delta.
+				// In another third, some gaps are long enough for more than 1<<16 grid points.
+				mode := rng.IntN(3)
+				shortGapsOnly := mode == 0
+				for range 1 + rng.IntN(20) {
+					offsets = append(offsets, offset)
+					// Mix short gaps, gaps around twice the lookback delta, and long gaps.
+					switch {
+					case shortGapsOnly:
+						offset += time.Duration(rng.Int64N(int64(2*delta) + 1))
+					case rng.IntN(3) == 0:
+						offset += time.Duration(rng.Int64N(int64(delta)))
+					case rng.IntN(2) == 0:
+						offset += delta + time.Duration(rng.Int64N(int64(2*delta)))
+					case mode == 1:
+						offset += time.Duration(rng.Int64N(int64(100000 * delta)))
+					default:
+						offset += time.Duration(rng.Int64N(int64(100 * delta)))
+					}
+				}
+				rng.Shuffle(len(offsets), func(i, j int) { offsets[i], offsets[j] = offsets[j], offsets[i] })
+
+				request := pmetricotlp.NewExportRequest()
+				rm := request.Metrics().ResourceMetrics().AppendEmpty()
+				rm.Resource().Attributes().PutStr("service.name", "test-service")
+				rm.Resource().Attributes().PutStr("service.instance.id", "id1234")
+				generateAttributes(rm.Resource().Attributes(), "resource", 1)
+				m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+				m.SetName("gauge")
+				m.SetEmptyGauge()
+				for _, offset := range offsets {
+					point := m.Gauge().DataPoints().AppendEmpty()
+					point.SetTimestamp(pcommon.NewTimestampFromTime(start.Add(offset)))
+					point.SetDoubleValue(1)
+				}
+
+				appTest := teststorage.NewAppendable()
+				app := appTest.AppenderV2(t.Context())
+				converter := NewPrometheusConverter(app)
+				_, err := converter.FromMetrics(context.Background(), request.Metrics(), Settings{LookbackDelta: delta})
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+
+				var metricTimestamps, targetInfoTimestamps []int64
+				for _, s := range appTest.ResultSamples() {
+					if s.L.Get(labels.MetricName) == "target_info" {
+						targetInfoTimestamps = append(targetInfoTimestamps, s.T)
+					} else {
+						metricTimestamps = append(metricTimestamps, s.T)
+					}
+				}
+				require.True(t, slices.IsSorted(targetInfoTimestamps))
+				require.LessOrEqual(t, len(targetInfoTimestamps), 5*len(offsets)+1)
+
+				// Without gaps longer than twice the lookback delta, the samples are the
+				// same as filling the whole range every half lookback delta.
+				sorted := slices.Sorted(slices.Values(offsets))
+				noLongGaps := true
+				for i := 1; i < len(sorted); i++ {
+					noLongGaps = noLongGaps && sorted[i]-sorted[i-1] <= 2*delta
+				}
+				require.True(t, noLongGaps || !shortGapsOnly)
+				if noLongGaps {
+					var filled []int64
+					earliest, latest := start.Add(sorted[0]), start.Add(sorted[len(sorted)-1])
+					for ts := earliest; ts.Before(latest); ts = ts.Add(delta / 2) {
+						filled = append(filled, ts.UnixMilli())
+					}
+					filled = append(filled, latest.UnixMilli())
+					require.Equal(t, slices.Compact(filled), targetInfoTimestamps)
+				}
+
+				// A query at time T finds a metric sample at s if s is in (T-delta, T].
+				// At each such T, a target_info sample must be in (T-delta, T] too.
+				deltaMs := delta.Milliseconds()
+				for _, s := range metricTimestamps {
+					for queryTime := s; queryTime < s+deltaMs; queryTime += max(deltaMs/50, 1) {
+						for _, q := range []int64{queryTime, min(queryTime+deltaMs/50, s+deltaMs) - 1} {
+							i, _ := slices.BinarySearch(targetInfoTimestamps, q+1)
+							require.Positive(t, i, "no target_info sample at or before %d", q)
+							require.Greater(t, targetInfoTimestamps[i-1], q-deltaMs, "no target_info sample within lookback delta of %d", q)
+						}
+					}
+				}
+			}
+		}
 	})
 
 	t.Run("target_info deduplication across multiple resources with same labels", func(t *testing.T) {
@@ -2558,6 +2751,50 @@ func BenchmarkFromMetrics_LabelCaching_MultipleResources(b *testing.B) {
 					app := &noOpAppender{}
 					converter := NewPrometheusConverter(app)
 					_, err := converter.FromMetrics(context.Background(), payload.Metrics(), settings)
+					require.NoError(b, err)
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkFromMetrics_TargetInfo(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		// gap is the time between the data points of a series.
+		gap time.Duration
+	}{
+		{name: "continuous", gap: 15 * time.Second},
+		{name: "gap=1d", gap: 24 * time.Hour},
+		{name: "gap=90d", gap: 90 * 24 * time.Hour},
+	} {
+		for _, pointsPerSeries := range []int{2, 100} {
+			b.Run(fmt.Sprintf("%s/points=%d", tc.name, pointsPerSeries), func(b *testing.B) {
+				request := pmetricotlp.NewExportRequest()
+				rm := request.Metrics().ResourceMetrics().AppendEmpty()
+				rm.Resource().Attributes().PutStr("service.name", "test-service")
+				rm.Resource().Attributes().PutStr("service.instance.id", "id1234")
+				generateAttributes(rm.Resource().Attributes(), "resource", 5)
+				metrics := rm.ScopeMetrics().AppendEmpty().Metrics()
+				start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				for i := range 10 {
+					m := metrics.AppendEmpty()
+					m.SetName(fmt.Sprintf("gauge_%d", i))
+					m.SetEmptyGauge()
+					for j := range pointsPerSeries {
+						point := m.Gauge().DataPoints().AppendEmpty()
+						point.SetTimestamp(pcommon.NewTimestampFromTime(start.Add(time.Duration(j) * tc.gap)))
+						point.SetDoubleValue(1)
+					}
+				}
+				settings := Settings{LookbackDelta: defaultLookbackDelta}
+				b.ReportAllocs()
+				b.ResetTimer()
+
+				for b.Loop() {
+					app := &noOpAppender{}
+					converter := NewPrometheusConverter(app)
+					_, err := converter.FromMetrics(context.Background(), request.Metrics(), settings)
 					require.NoError(b, err)
 				}
 			})
