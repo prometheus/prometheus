@@ -57,7 +57,12 @@ func RulesUnitTestResult(results io.Writer, queryOpts promqltest.LazyLoaderOpts,
 
 	var run *regexp.Regexp
 	if runStrings != nil {
-		run = regexp.MustCompile(strings.Join(runStrings, "|"))
+		var err error
+		run, err = regexp.Compile(strings.Join(runStrings, "|"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "  FAILED: invalid --run regular expression:", err)
+			return failureExitCode
+		}
 	}
 
 	for _, f := range files {
