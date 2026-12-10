@@ -179,6 +179,11 @@ type Head struct {
 	// series is locked. Tests use it to race GC against a resolved pointer.
 	testAfterSeriesLookup func(*memSeries)
 	// TODO: find a better solution than this test hook in production code.
+	// testAfterSeriesCommit is invoked by Commit() after it committed the samples of a series, released the
+	// series' reservations and unlocked it, and before it publishes the times of the whole batch. Tests use it
+	// to run a GC in that window.
+	testAfterSeriesCommit func(*memSeries)
+	// TODO: find a better solution than this test hook in production code.
 	// testAfterWaitingForReadersToEvictSeries is invoked by truncateSeries after it has waited for
 	// the open readers, and before it removes the series. Tests use it to open a reader at the point
 	// where a reader would otherwise not be waited for.

@@ -1518,6 +1518,58 @@ func BenchmarkHead_Truncate(b *testing.B) {
 	}
 }
 
+// TestHead_MaxOOOTimeIsPublishedBeforeTheCommittedSeriesCanBeCollected checks that the head's max
+// out-of-order time already includes a sample when Commit() lets go of the series that holds it. Head.gc
+// uses that time as the bound for the WAL samples of the series that it deletes, and an out-of-order
+// compaction can empty the series, so that the GC deletes it, before Commit() has published the times of
+// its whole batch.
+func TestHead_MaxOOOTimeIsPublishedBeforeTheCommittedSeriesCanBeCollected(t *testing.T) {
+	const oooTime = 7000
+	for name, sample := range map[string]struct {
+		h  *histogram.Histogram
+		fh *histogram.FloatHistogram
+	}{
+		"float":           {},
+		"histogram":       {h: tsdbutil.GenerateTestHistogram(0)},
+		"float histogram": {fh: tsdbutil.GenerateTestFloatHistogram(0)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := newTestHeadDefaultOptions(1000, true)
+			opts.OutOfOrderTimeWindow.Store(10000)
+			head, _ := newTestHeadWithOptions(t, compression.None, opts)
+			require.NoError(t, head.Init(0))
+			ctx := context.Background()
+
+			// An in-order sample moves the head's max time ahead.
+			app := head.AppenderV2(ctx)
+			_, err := app.Append(0, labels.FromStrings("series", "other"), 0, 10000, 1, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+			require.Equal(t, int64(math.MinInt64), head.MaxOOOTime())
+
+			var seen bool
+			maxOOOTimeAfterCommitOfSeries := int64(math.MinInt64)
+			head.testAfterSeriesCommit = func(series *memSeries) {
+				if series.lset.Get("series") == "ooo" {
+					seen = true
+					maxOOOTimeAfterCommitOfSeries = head.MaxOOOTime()
+				}
+			}
+
+			// A sample of a new series below the appendable window of the head is out of order.
+			app = head.AppenderV2(ctx)
+			_, err = app.Append(0, labels.FromStrings("series", "ooo"), 0, oooTime, 1, sample.h, sample.fh, storage.AOptions{})
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			require.True(t, seen, "the hook must run for the series")
+			require.GreaterOrEqual(t, maxOOOTimeAfterCommitOfSeries, int64(oooTime),
+				"the sample must be reflected in the max out-of-order time when the series is released")
+			require.Equal(t, int64(oooTime), head.MaxOOOTime())
+		})
+	}
+}
+
 func TestHead_Truncate(t *testing.T) {
 	h, _ := newTestHead(t, 1000, compression.None, false)
 

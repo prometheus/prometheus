@@ -1713,6 +1713,7 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 				if s.T > acc.oooMaxT {
 					acc.oooMaxT = s.T
 				}
+				a.publishOOOMaxTime(s.T)
 				acc.oooFloatsAccepted++
 			} else {
 				// The timestamp already exists, so the sample is dropped.
@@ -1749,6 +1750,9 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		if hook := a.head.testAfterSeriesCommit; hook != nil {
+			hook(series)
+		}
 	}
 }
 
@@ -1819,6 +1823,7 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 				if s.T > acc.oooMaxT {
 					acc.oooMaxT = s.T
 				}
+				a.publishOOOMaxTime(s.T)
 				acc.oooHistogramAccepted++
 			} else {
 				// The timestamp already exists, so the sample is dropped.
@@ -1854,6 +1859,9 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		if hook := a.head.testAfterSeriesCommit; hook != nil {
+			hook(series)
+		}
 	}
 }
 
@@ -1924,6 +1932,7 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 				if s.T > acc.oooMaxT {
 					acc.oooMaxT = s.T
 				}
+				a.publishOOOMaxTime(s.T)
 				acc.oooHistogramAccepted++
 			} else {
 				// The timestamp already exists, so the sample is dropped.
@@ -1959,6 +1968,9 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		if hook := a.head.testAfterSeriesCommit; hook != nil {
+			hook(series)
+		}
 	}
 }
 
@@ -1983,6 +1995,15 @@ func (a *headAppenderBase) releaseCreatedSeriesReservations() {
 		a.releasePendingCommit(s)
 		s.Unlock()
 	}
+}
+
+// publishOOOMaxTime raises the head's max out-of-order time right after an out-of-order sample was
+// inserted into a series, while the series lock is held. Commit() publishes the times of the whole
+// batch only after it has released the series' reservations. A GC that deletes the series in between
+// would read a max out-of-order time that doesn't include the sample yet, and Head.gc relies on it as
+// the bound for the sample that the WAL holds for the series.
+func (a *headAppenderBase) publishOOOMaxTime(t int64) {
+	a.head.updateMinOOOMaxOOOTime(t, t)
 }
 
 // releasePendingCommit releases one of the series' pending-sample reservations.
