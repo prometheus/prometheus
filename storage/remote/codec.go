@@ -441,12 +441,6 @@ func (c *concreteSeriesIterator) Seek(t int64) chunkenc.ValueType {
 	if c.err != nil {
 		return chunkenc.ValNone
 	}
-	if c.floatsCur == -1 {
-		c.floatsCur = 0
-	}
-	if c.histogramsCur == -1 {
-		c.histogramsCur = 0
-	}
 	if c.floatsCur >= len(c.series.floats) && c.histogramsCur >= len(c.series.histograms) {
 		return chunkenc.ValNone
 	}
@@ -460,6 +454,8 @@ func (c *concreteSeriesIterator) Seek(t int64) chunkenc.ValueType {
 	c.curValType = chunkenc.ValNone
 
 	// Binary search between current position and end for both float and histograms samples.
+	c.floatsCur = max(c.floatsCur, 0)
+	c.histogramsCur = max(c.histogramsCur, 0)
 	c.floatsCur += sort.Search(len(c.series.floats)-c.floatsCur, func(n int) bool {
 		return c.series.floats[n+c.floatsCur].Timestamp >= t
 	})
