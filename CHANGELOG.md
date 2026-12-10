@@ -2,6 +2,8 @@
 
 ## main / unreleased
 
+- [FEATURE] Remote write / OTLP: Add experimental `remote_write_receiver.metric_relabel_configs` and `otlp.metric_relabel_configs`, applied to samples ingested via the remote-write and OTLP receivers before they reach storage. Hidden behind the `receive-relabel-configs` feature flag.
+
 ## 3.17.0-rc.0 / 2026-11-30
 - [SECURITY] Build: Bump Go to 1.26.10 (CVE-2026-111943). #20156
 - [SECURITY] Dependencies: Bump `golang.org/x/net` to v0.62.0 (CVE-2026-78661 / GO-2026-6860, CVE-2026-97045 / GO-2026-6866). #20211
