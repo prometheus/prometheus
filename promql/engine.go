@@ -1967,7 +1967,10 @@ func (enh *EvalNodeHelper) internOutMetric(metric labels.Labels) (labels.Labels,
 	return metric, slot
 }
 
-func (enh *EvalNodeHelper) appendInputSeriesSlot(seriesOrd int, metric labels.Labels) {
+// appendPassthroughOutSlot interns an input metric emitted verbatim as an output
+// sample, caches its output slot by 1-based seriesOrdinal, and appends that slot
+// to outSlots alongside the matching entry in Out.
+func (enh *EvalNodeHelper) appendPassthroughOutSlot(seriesOrd int, metric labels.Labels) {
 	if seriesOrd <= 0 {
 		return
 	}
@@ -4201,7 +4204,7 @@ func (*evaluator) VectorAnd(lhs, rhs Vector, matching *parser.VectorMatching, lh
 		// If there's a matching entry in the right-hand side Vector, add the sample.
 		if rightSigOrdinalsPresent[lhsh[i].sigOrdinal] {
 			enh.Out = append(enh.Out, ls)
-			enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, ls.Metric)
+			enh.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, ls.Metric)
 		}
 	}
 	return enh.Out
@@ -4218,7 +4221,7 @@ func (*evaluator) VectorOr(lhs, rhs Vector, matching *parser.VectorMatching, lhs
 		enh.Out = append(enh.Out, rhs...)
 		if len(rhsh) == len(rhs) {
 			for j := range rhs {
-				enh.appendInputSeriesSlot(rhsh[j].seriesOrdinal, rhs[j].Metric)
+				enh.appendPassthroughOutSlot(rhsh[j].seriesOrdinal, rhs[j].Metric)
 			}
 		}
 		return enh.Out
@@ -4226,7 +4229,7 @@ func (*evaluator) VectorOr(lhs, rhs Vector, matching *parser.VectorMatching, lhs
 		enh.Out = append(enh.Out, lhs...)
 		if len(lhsh) == len(lhs) {
 			for i := range lhs {
-				enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, lhs[i].Metric)
+				enh.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, lhs[i].Metric)
 			}
 		}
 		return enh.Out
@@ -4237,13 +4240,13 @@ func (*evaluator) VectorOr(lhs, rhs Vector, matching *parser.VectorMatching, lhs
 	for i, ls := range lhs {
 		leftSigOrdinalsPresent[lhsh[i].sigOrdinal] = true
 		enh.Out = append(enh.Out, ls)
-		enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, ls.Metric)
+		enh.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, ls.Metric)
 	}
 	// Add all right-hand side elements which have not been added from the left-hand side.
 	for j, rs := range rhs {
 		if !leftSigOrdinalsPresent[rhsh[j].sigOrdinal] {
 			enh.Out = append(enh.Out, rs)
-			enh.appendInputSeriesSlot(rhsh[j].seriesOrdinal, rs.Metric)
+			enh.appendPassthroughOutSlot(rhsh[j].seriesOrdinal, rs.Metric)
 		}
 	}
 	return enh.Out
@@ -4262,7 +4265,7 @@ func (*evaluator) VectorUnless(lhs, rhs Vector, matching *parser.VectorMatching,
 		enh.Out = append(enh.Out, lhs...)
 		if len(lhsh) == len(lhs) {
 			for i := range lhs {
-				enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, lhs[i].Metric)
+				enh.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, lhs[i].Metric)
 			}
 		}
 		return enh.Out
@@ -4277,7 +4280,7 @@ func (*evaluator) VectorUnless(lhs, rhs Vector, matching *parser.VectorMatching,
 	for i, ls := range lhs {
 		if !rightSigOrdinalsPresent[lhsh[i].sigOrdinal] {
 			enh.Out = append(enh.Out, ls)
-			enh.appendInputSeriesSlot(lhsh[i].seriesOrdinal, ls.Metric)
+			enh.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, ls.Metric)
 		}
 	}
 	return enh.Out
