@@ -39,6 +39,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/storage/remote/azuread"
@@ -137,6 +138,7 @@ type ClientConfig struct {
 	RetryOnRateLimit      bool
 	WriteProtoMsg         remoteapi.WriteMessageType
 	WriteMode             remoteapi.WriteMode
+	WriteCompression      remoteapi.Compression
 	ChunkedReadLimit      uint64
 	RoundRobinDNS         bool
 	AcceptedResponseTypes []prompb.ReadRequest_ResponseType
@@ -222,6 +224,13 @@ func NewWriteClient(name string, conf *ClientConfig) (WriteClient, error) {
 	if conf.WriteProtoMsg != "" {
 		writeProtoMsg = conf.WriteProtoMsg
 	}
+	writeCompression := config.RemoteWriteSnappyCompression
+	if conf.WriteCompression != "" {
+		if conf.WriteCompression != config.RemoteWriteSnappyCompression && writeProtoMsg != remoteapi.WriteV2MessageType {
+			return nil, fmt.Errorf("compression %q is only supported with protobuf_message %q, got %q", conf.WriteCompression, remoteapi.WriteV2MessageType, writeProtoMsg)
+		}
+		writeCompression = conf.WriteCompression
+	}
 	httpClient.Transport = otelhttp.NewTransport(
 		t,
 		otelhttp.WithClientTrace(func(ctx context.Context) *httptrace.ClientTrace {
@@ -237,7 +246,7 @@ func NewWriteClient(name string, conf *ClientConfig) (WriteClient, error) {
 		timeout:          time.Duration(conf.Timeout),
 		writeProtoMsg:    writeProtoMsg,
 		writeMode:        conf.WriteMode,
-		writeCompression: remoteapi.SnappyBlockCompression,
+		writeCompression: writeCompression,
 	}, nil
 }
 
@@ -264,17 +273,53 @@ type RecoverableError struct {
 	retryAfter model.Duration
 }
 
+// unsupportedEncodingError is returned when the receiver replies with HTTP 415
+// to a gzip or zstd request and an unsupported Content-Encoding may be a cause.
+type unsupportedEncodingError struct {
+	err               error
+	acceptedEncodings map[remoteapi.Compression]bool
+	hasAcceptEncoding bool
+}
+
+func (e unsupportedEncodingError) Error() string { return e.err.Error() }
+func (e unsupportedEncodingError) Unwrap() error { return e.err }
+
+// storeWithEncodingClient is optionally implemented by WriteClient implementations
+// that support per-request Content-Encoding selection and Accept-Encoding negotiation.
+type storeWithEncodingClient interface {
+	storeWithEncoding(ctx context.Context, req []byte, enc remoteapi.Compression, attempt int) (WriteResponseStats, map[remoteapi.Compression]bool, error)
+}
+
+var _ storeWithEncodingClient = (*Client)(nil)
+
+func hasNonEmptyHeaderValue(values []string) bool {
+	for _, v := range values {
+		if strings.Trim(v, " \t,") != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // Store sends a batch of samples to the HTTP endpoint, the request is the proto marshalled
 // and encoded bytes from codec.go.
 func (c *Client) Store(ctx context.Context, req []byte, attempt int) (WriteResponseStats, error) {
+	rs, _, err := c.storeWithEncoding(ctx, req, c.writeCompression, attempt)
+	return rs, err
+}
+
+func (c *Client) storeWithEncoding(ctx context.Context, req []byte, enc remoteapi.Compression, attempt int) (WriteResponseStats, map[remoteapi.Compression]bool, error) {
+	if enc == "" {
+		enc = config.RemoteWriteSnappyCompression
+	}
 	httpReq, err := http.NewRequest(http.MethodPost, c.urlString, bytes.NewReader(req))
 	if err != nil {
 		// Errors from NewRequest are from unparsable URLs, so are not
 		// recoverable.
-		return WriteResponseStats{}, err
+		return WriteResponseStats{}, nil, err
 	}
 
-	httpReq.Header.Add("Content-Encoding", string(c.writeCompression))
+	httpReq.Header.Set("Content-Encoding", string(enc))
 	httpReq.Header.Set("Content-Type", remoteapi.ContentTypeHeader(c.writeProtoMsg, c.writeMode))
 	httpReq.Header.Set("User-Agent", UserAgent)
 	if c.writeProtoMsg == remoteapi.WriteV1MessageType {
@@ -298,7 +343,7 @@ func (c *Client) Store(ctx context.Context, req []byte, attempt int) (WriteRespo
 	if err != nil {
 		// Errors from Client.Do are from (for example) network errors, so are
 		// recoverable.
-		return WriteResponseStats{}, RecoverableError{err, defaultBackoff}
+		return WriteResponseStats{}, nil, RecoverableError{err, defaultBackoff}
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, httpResp.Body)
@@ -314,7 +359,11 @@ func (c *Client) Store(ctx context.Context, req []byte, attempt int) (WriteRespo
 	rs, _ := ParseWriteResponseStats(httpResp)
 
 	if httpResp.StatusCode/100 == 2 {
-		return rs, nil
+		var advertised map[remoteapi.Compression]bool
+		if vals := httpResp.Header.Values("Accept-Encoding"); len(vals) > 0 {
+			advertised, _ = parseAcceptEncodings(vals)
+		}
+		return rs, advertised, nil
 	}
 
 	// Handling errors e.g. read potential error in the body.
@@ -322,11 +371,25 @@ func (c *Client) Store(ctx context.Context, req []byte, attempt int) (WriteRespo
 	body, _ := io.ReadAll(io.LimitReader(httpResp.Body, maxErrMsgLen))
 	err = fmt.Errorf("server returned HTTP status %s: %s", httpResp.Status, body)
 
+	if httpResp.StatusCode == http.StatusUnsupportedMediaType && enc != config.RemoteWriteSnappyCompression {
+		// Per RW2 2.0-rc.7, retry with a fallback encoding unless the 415 carries
+		// Accept and no Accept-Encoding (indicating a Content-Type/mode rejection).
+		hasAccept := hasNonEmptyHeaderValue(httpResp.Header.Values("Accept"))
+		acceptedEncs, hasAcceptEncoding := parseAcceptEncodings(httpResp.Header.Values("Accept-Encoding"))
+		if !hasAccept || hasAcceptEncoding {
+			return rs, nil, unsupportedEncodingError{
+				err:               err,
+				acceptedEncodings: acceptedEncs,
+				hasAcceptEncoding: hasAcceptEncoding,
+			}
+		}
+	}
+
 	if httpResp.StatusCode/100 == 5 ||
 		(c.retryOnRateLimit && httpResp.StatusCode == http.StatusTooManyRequests) {
-		return rs, RecoverableError{err, retryAfterDuration(httpResp.Header.Get("Retry-After"))}
+		return rs, nil, RecoverableError{err, retryAfterDuration(httpResp.Header.Get("Retry-After"))}
 	}
-	return rs, err
+	return rs, nil, err
 }
 
 // retryAfterDuration returns the duration for the Retry-After header. In case of any errors, it

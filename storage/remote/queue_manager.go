@@ -482,11 +482,13 @@ type QueueManager struct {
 	watcher                 *wlog.Watcher
 	metadataWatcher         *MetadataWatcher
 
-	clientMtx   sync.RWMutex
-	storeClient WriteClient
-	protoMsg    remoteapi.WriteMessageType
-	mode        remoteapi.WriteMode
-	compr       compression.Type
+	clientMtx       sync.RWMutex
+	storeClient     WriteClient
+	protoMsg        remoteapi.WriteMessageType
+	mode            remoteapi.WriteMode
+	compr           compression.Type      // Used by RW 1.0 (always snappy).
+	configuredCompr remoteapi.Compression // Configured RW 2.0 compression.
+	activeCompr     atomic.Uint32         // Active RW 2.0 compression (may fall back on 415).
 
 	shardByLabels   []string // Sorted, deduplicated label names for custom sharding; empty uses series ref.
 	shardBucketSize int      // Maximum series per label-group bucket before striping to a new bucket.
@@ -546,6 +548,7 @@ func NewQueueManager(
 	enableTypeAndUnitLabels bool,
 	protoMsg remoteapi.WriteMessageType,
 	mode remoteapi.WriteMode,
+	compr remoteapi.Compression,
 	recordBuf *record.BuffersPool,
 	failedRequestLogging bool,
 	convertNHCBToClassic bool,
@@ -624,12 +627,14 @@ func NewQueueManager(
 		interner:             interner,
 		highestRecvTimestamp: highestRecvTimestamp,
 
-		protoMsg: protoMsg,
-		mode:     mode,
-		compr:    compression.Snappy, // Hardcoded for now, but scaffolding exists for likely future use.
+		protoMsg:        protoMsg,
+		mode:            mode,
+		compr:           compression.Snappy, // RW 1.0 remains snappy only.
+		configuredCompr: normalizeRW2Compression(compr),
 
 		convertNHCBToClassic: convertNHCBToClassic,
 	}
+	t.setActiveCompression(t.configuredCompr)
 
 	walMetadata := t.protoMsg != remoteapi.WriteV1MessageType
 
@@ -2137,10 +2142,12 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 	var (
 		maxCount = s.qm.cfg.MaxSamplesPerSend
 
-		pBuf    = proto.NewBuffer(nil)
-		pBufRaw []byte
-		encBuf  = compression.NewSyncEncodeBuffer()
+		pBuf     = proto.NewBuffer(nil)
+		pBufRaw  []byte
+		encBuf   = compression.NewSyncEncodeBuffer()
+		encBufV2 = newRemoteWriteEncodeBuffer()
 	)
+	defer encBufV2.Close()
 	// TODO(@tpaschalis) Should we also raise the max if we have WAL metadata?
 	if s.qm.sendExemplars {
 		maxCount += int(float64(maxCount) * 0.1)
@@ -2175,7 +2182,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 	}
 	defer stop()
 
-	sendBatch := func(batch []timeSeries, protoMsg remoteapi.WriteMessageType, compr compression.Type, timer bool) {
+	sendBatch := func(batch []timeSeries, protoMsg remoteapi.WriteMessageType, timer bool) {
 		switch protoMsg {
 		case remoteapi.WriteV1MessageType:
 			nPendingSamples, nPendingExemplars, nPendingHistograms := populateTimeSeries(batch, pendingData, s.qm.sendExemplars, s.qm.sendNativeHistograms)
@@ -2184,7 +2191,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 				s.qm.logger.Debug("runShard timer ticked, sending buffered data", "samples", nPendingSamples,
 					"exemplars", nPendingExemplars, "shard", shardNum, "histograms", nPendingHistograms)
 			}
-			_ = s.sendSamples(ctx, pendingData[:n], nPendingSamples, nPendingExemplars, nPendingHistograms, pBuf, encBuf, compr)
+			_ = s.sendSamples(ctx, pendingData[:n], nPendingSamples, nPendingExemplars, nPendingHistograms, pBuf, encBuf, s.qm.compr)
 		case remoteapi.WriteV2MessageType:
 			nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars := populateV2TimeSeries(&symbolTable, batch, pendingDataV2, seriesIdx, s.qm.sendExemplars, s.qm.sendNativeHistograms, s.qm.enableTypeAndUnitLabels, s.qm.mode)
 			if nUnexpectedMetadata > 0 {
@@ -2198,7 +2205,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 				s.qm.logger.Debug("Dropped detached exemplars; remote_write mode requires exemplars to be attached to a series with samples or histograms in the same batch", "mode", s.qm.mode, "count", nDroppedExemplars)
 			}
 			if nSeries > 0 {
-				_ = s.sendV2Samples(ctx, pendingDataV2[:nSeries], symbolTable.Symbols(), nPendingSamples, nPendingExemplars, nPendingHistograms, &pBufRaw, encBuf, compr)
+				_ = s.sendV2Samples(ctx, pendingDataV2[:nSeries], symbolTable.Symbols(), nPendingSamples, nPendingExemplars, nPendingHistograms, &pBufRaw, encBufV2, s.qm.activeCompression())
 			}
 			symbolTable.Reset()
 		}
@@ -2228,7 +2235,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 				return
 			}
 
-			sendBatch(batch, s.qm.protoMsg, s.qm.compr, false)
+			sendBatch(batch, s.qm.protoMsg, false)
 			// TODO(bwplotka): Previously the return was between popular and send.
 			// Consider this when DRY-ing https://github.com/prometheus/prometheus/issues/14409
 			queue.ReturnForReuse(batch)
@@ -2239,7 +2246,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 		case <-timer.C:
 			batch := queue.Batch()
 			if len(batch) > 0 {
-				sendBatch(batch, s.qm.protoMsg, s.qm.compr, true)
+				sendBatch(batch, s.qm.protoMsg, true)
 			}
 			queue.ReturnForReuse(batch)
 			timer.Reset(time.Duration(s.qm.cfg.BatchSendDeadline))
@@ -2297,7 +2304,7 @@ func (s *shards) sendSamples(ctx context.Context, samples []prompb.TimeSeries, s
 
 // TODO(bwplotka): DRY this (have one logic for both v1 and v2).
 // See https://github.com/prometheus/prometheus/issues/14409
-func (s *shards) sendV2Samples(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) error {
+func (s *shards) sendV2Samples(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf *remoteWriteEncodeBuffer, compr remoteapi.Compression) error {
 	begin := time.Now()
 	rs, err := s.sendV2SamplesWithBackoff(ctx, samples, labels, sampleCount, exemplarCount, histogramCount, pBuf, buf, compr)
 	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, rs, time.Since(begin))
@@ -2451,7 +2458,11 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 }
 
 // sendV2SamplesWithBackoff to the remote storage with backoff for recoverable errors.
-func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
+func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf *remoteWriteEncodeBuffer, compr remoteapi.Compression) (WriteResponseStats, error) {
+	if pBuf == nil {
+		pBuf = &[]byte{}
+	}
+	compr = normalizeRW2Compression(compr)
 	// Build the WriteRequest with no metadata.
 	req, v2Req, highest, lowest, err := buildV2WriteRequest(s.qm.logger, samples, labels, pBuf, nil, buf, compr)
 	s.qm.buildRequestLimitTimestamp.Store(lowest)
@@ -2485,6 +2496,9 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		accumulatedStatsMu.Unlock()
 	}
 
+	// Track encodings tried for this request so 415 fallback never loops.
+	var triedEncodings map[remoteapi.Compression]bool
+
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
 	// parameters for sendSamplesWithBackoff/3.
@@ -2507,6 +2521,8 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 				return err
 			}
 			req = req2
+			reqSize = len(req)
+			sc.reqSize = reqSize
 			v2Req = v2Req2
 			samples = v2Req2.Timeseries
 		}
@@ -2518,13 +2534,55 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		begin := time.Now()
 		metricsUpdater.recordBatchAttempt(sc)
 		metricsUpdater.recordV2WithMetadataAttempt(withMetadataCounts)
-		rs, err := cl.Store(ctx, req, try)
+
+		var (
+			rs         WriteResponseStats
+			advertised map[remoteapi.Compression]bool
+			err        error
+		)
+		if encCl, ok := cl.(storeWithEncodingClient); ok {
+			for fallbackAttempt := 0; ; fallbackAttempt++ {
+				rs, advertised, err = encCl.storeWithEncoding(ctx, req, compr, try+fallbackAttempt)
+				var encErr unsupportedEncodingError
+				if !errors.As(err, &encErr) {
+					break
+				}
+				if triedEncodings == nil {
+					triedEncodings = make(map[remoteapi.Compression]bool, len(allowedRW2Compressions))
+				}
+				triedEncodings[compr] = true
+				nextCompr, ok := selectFallbackEncoding(triedEncodings, encErr.acceptedEncodings, encErr.hasAcceptEncoding)
+				if !ok {
+					err = encErr.err
+					break
+				}
+				prevCompr := compr
+				compr = nextCompr
+				if s.qm.setActiveCompression(nextCompr) {
+					s.qm.logger.Warn("Remote write receiver rejected Content-Encoding with HTTP 415; falling back", "rejected", prevCompr, "fallback", nextCompr, "err", encErr.err)
+				}
+				req, err = encodeRemoteWritePayload(compr, *pBuf, buf)
+				if err != nil {
+					break
+				}
+				reqSize = len(req)
+				sc.reqSize = reqSize
+			}
+		} else {
+			rs, err = cl.Store(ctx, req, try)
+		}
+
 		metricsUpdater.recordLatency(begin)
 		// TODO(bwplotka): Revisit this once we have Receivers doing retriable partial error
 		// so far we don't have those, so it's ok to potentially skew statistics.
 		addStats(rs)
 
 		if err == nil {
+			if compr != s.qm.configuredCompr && advertised[s.qm.configuredCompr] {
+				if s.qm.setActiveCompression(s.qm.configuredCompr) {
+					s.qm.logger.Info("Remote write receiver advertised configured Content-Encoding; restoring", "compression", s.qm.configuredCompr)
+				}
+			}
 			// Check the case mentioned in PRW 2.0
 			// https://prometheus.io/docs/specs/remote_write_spec_2_0/#required-written-response-headers.
 			if sampleCount+histogramCount+exemplarCount > 0 && rs.NoDataWritten() {
@@ -2926,7 +2984,7 @@ func buildWriteRequest(logger *slog.Logger, timeSeries []prompb.TimeSeries, meta
 	return compressed, stats.highest, stats.lowest, nil
 }
 
-func buildV2WriteRequest(logger *slog.Logger, samples []writev2.TimeSeries, labels []string, pBuf *[]byte, filter func(*writev2.TimeSeries) bool, buf compression.EncodeBuffer, compr compression.Type) (compressed []byte, req *writev2.Request, highest, lowest int64, _ error) {
+func buildV2WriteRequest(logger *slog.Logger, samples []writev2.TimeSeries, labels []string, pBuf *[]byte, filter func(*writev2.TimeSeries) bool, buf *remoteWriteEncodeBuffer, compr remoteapi.Compression) (compressed []byte, req *writev2.Request, highest, lowest int64, _ error) {
 	timeSeries, stats := buildV2TimeSeries(samples, filter)
 
 	if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
@@ -2948,11 +3006,51 @@ func buildV2WriteRequest(logger *slog.Logger, samples []writev2.TimeSeries, labe
 	}
 	*pBuf = data
 
-	compressed, err = compression.Encode(compr, *pBuf, buf)
+	compressed, err = encodeRemoteWritePayload(compr, *pBuf, buf)
 	if err != nil {
 		return nil, req, stats.highest, stats.lowest, err
 	}
 	return compressed, req, stats.highest, stats.lowest, nil
+}
+
+const (
+	activeComprSnappy uint32 = iota
+	activeComprGzip
+	activeComprZstd
+)
+
+func normalizeRW2Compression(c remoteapi.Compression) remoteapi.Compression {
+	switch c {
+	case config.RemoteWriteGzipCompression, config.RemoteWriteZstdCompression:
+		return c
+	default:
+		return config.RemoteWriteSnappyCompression
+	}
+}
+
+func (t *QueueManager) activeCompression() remoteapi.Compression {
+	switch t.activeCompr.Load() {
+	case activeComprGzip:
+		return config.RemoteWriteGzipCompression
+	case activeComprZstd:
+		return config.RemoteWriteZstdCompression
+	default:
+		return config.RemoteWriteSnappyCompression
+	}
+}
+
+// setActiveCompression updates the active RW2 compression and reports whether it changed.
+func (t *QueueManager) setActiveCompression(c remoteapi.Compression) bool {
+	var v uint32
+	switch c {
+	case config.RemoteWriteGzipCompression:
+		v = activeComprGzip
+	case config.RemoteWriteZstdCompression:
+		v = activeComprZstd
+	default:
+		v = activeComprSnappy
+	}
+	return t.activeCompr.Swap(v) != v
 }
 
 func buildV2TimeSeries(timeSeries []writev2.TimeSeries, filter func(*writev2.TimeSeries) bool) ([]writev2.TimeSeries, *timeSeriesStats) {
