@@ -295,6 +295,24 @@ func BenchmarkMergedStringIter(b *testing.B) {
 	b.ReportAllocs()
 }
 
+// commitIfBatchIsFullV2 commits at a batch boundary and returns the appender
+// to use for subsequent appends. n is the current one-based batch position.
+func commitIfBatchIsFullV2(
+	tb testing.TB,
+	db storage.AppendableV2,
+	app storage.AppenderV2,
+	n, batchSize int64,
+) (storage.AppenderV2, bool) {
+	tb.Helper()
+
+	if n == 0 || n%batchSize != 0 {
+		return app, false
+	}
+
+	require.NoError(tb, app.Commit())
+	return db.AppenderV2(context.Background()), true
+}
+
 func createHeadForBenchmarkSelect(b *testing.B, numSeries int, addSeries func(app storage.AppenderV2, i int)) (*Head, *DB) {
 	dir := b.TempDir()
 	opts := DefaultOptions()
@@ -310,10 +328,7 @@ func createHeadForBenchmarkSelect(b *testing.B, numSeries int, addSeries func(ap
 	app := h.AppenderV2(context.Background())
 	for i := range numSeries {
 		addSeries(app, i)
-		if i%1000 == 999 { // Commit every so often, so the appender doesn't get too big.
-			require.NoError(b, app.Commit())
-			app = h.AppenderV2(context.Background())
-		}
+		app, _ = commitIfBatchIsFullV2(b, h, app, int64(i)+1, 1000)
 	}
 	require.NoError(b, app.Commit())
 	return h, db
