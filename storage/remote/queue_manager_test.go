@@ -4533,10 +4533,124 @@ func TestAppendToConvertNHCBToClassic(t *testing.T) {
 		require.NotContains(t, m.nhcbSeriesBounds, other.Ref)
 		require.Equal(t, int64(1), m.activeNHCBSeries.Load())
 
+		// Evict a second cross-stripe, cross-page NHCB series while baseSeries survives on segment 1.
+		evicted := record.RefSeries{Ref: seriesPageSize*numSeriesStripes + seriesPageSize + 2, Labels: labels.FromStrings("__name__", "latency", "job", "batch")}
+		m.StoreSeries([]record.RefSeries{evicted}, 0)
+		m.UpdateSeriesSegment([]record.RefSeries{baseSeries}, 1)
+		appendTo(evicted.Ref, newHistogram(), 3500)
+		require.Equal(t, 2, shared.refs)
+		require.Equal(t, int64(2), m.activeNHCBSeries.Load())
+
 		m.SeriesReset(1)
+		require.NotContains(t, m.nhcbSeriesBounds, evicted.Ref)
+		require.Contains(t, m.nhcbSeriesBounds, baseSeries.Ref)
+		require.Equal(t, 1, shared.refs)
+		require.Equal(t, int64(1), m.activeNHCBSeries.Load())
+
+		m.SeriesReset(2)
 		require.Empty(t, m.nhcbSeriesBounds)
 		require.Empty(t, m.nhcbLayouts, "garbage collection must release the last reference")
 		require.Zero(t, m.activeNHCBSeries.Load())
+	})
+
+	t.Run("reset during NHCB conversion", func(t *testing.T) {
+		changed := newHistogram()
+		changed.CustomValues = []float64{1, 3}
+		require.NoError(t, changed.Validate())
+
+		for _, tc := range []struct {
+			name      string
+			seedFirst bool
+			next      *histogram.Histogram
+		}{
+			{name: "inactive ref", next: newHistogram()},
+			{name: "active same bounds", seedFirst: true, next: newHistogram()},
+			{name: "active changed bounds", seedFirst: true, next: changed},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m, stop := newTestNHCBQueueManager(t, NewNopWriteClient(), nhcbQueueTestOptions{protoMsg: remoteapi.WriteV2MessageType})
+				defer stop()
+				m.StoreSeries([]record.RefSeries{baseSeries}, 0)
+				if tc.seedFirst {
+					appendHistogram(t, m, newHistogram(), 1000, false)
+					require.Equal(t, int64(1), m.activeNHCBSeries.Load())
+				}
+				// Drop the ref from seriesStore without sweeping nhcbSeriesBounds to mirror the
+				// window between lookup in AppendHistograms and locking nhcbMtx.
+				m.series.reset(1, nil)
+				m.nhcbMtx.Lock()
+				require.True(t, m.convertAndEnqueueNHCB(baseSeries.Ref, uint64(baseSeries.Ref), 0, 2000, tc.next, tc.next.CustomValues, false, baseSeries.Labels, unique.Handle[metadata.Metadata]{}, nil))
+				require.Empty(t, m.nhcbSeriesBounds)
+				require.Empty(t, m.nhcbLayouts)
+				require.Zero(t, m.activeNHCBSeries.Load())
+			})
+		}
+
+		for _, sendNative := range []bool{false, true} {
+			t.Run(fmt.Sprintf("concurrent/send_native=%t", sendNative), func(t *testing.T) {
+				cfg := testDefaultQueueConfig()
+				cfg.ShardByLabels = model.LabelNames{"job"}
+				cfg.MinShards = 2
+				cfg.MaxShards = 2
+				m := newTestShardLabelsQueueManager(t, cfg, labels.EmptyLabels(), nil, NewNopWriteClient(), remoteapi.WriteV2MessageType, true, sendNative, true)
+				m.shards.start(cfg.MinShards)
+				t.Cleanup(sync.OnceFunc(m.shards.stop))
+
+				nhcb := newHistogram()
+				fnhcb := nhcb.ToFloat(nil)
+				exp := newHistogram()
+				exp.Schema = 0
+				exp.CustomValues = nil
+				require.NoError(t, exp.Validate())
+				fexp := exp.ToFloat(nil)
+
+				refs := []record.RefSeries{
+					{Ref: 1, Labels: labels.FromStrings("__name__", "latency", "job", "api")},
+					{Ref: seriesPageSize + 3, Labels: labels.FromStrings("__name__", "latency", "job", "web")},
+					{Ref: seriesPageSize*numSeriesStripes*65 + 7, Labels: labels.FromStrings("__name__", "latency", "job", "worker")},
+				}
+				meta := []record.RefMetadata{
+					{Ref: refs[0].Ref, Type: record.GetMetricType(model.MetricTypeHistogram), Help: "latency"},
+				}
+
+				for round := range 40 {
+					m.StoreSeries(refs, round)
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func(ts int64) {
+						defer wg.Done()
+						m.StoreMetadata(meta)
+						m.AppendHistograms([]record.RefHistogramSample{
+							{Ref: refs[0].Ref, T: ts, H: nhcb},
+							{Ref: refs[0].Ref, T: ts + 1, H: exp},
+						})
+						m.AppendFloatHistograms([]record.RefFloatHistogramSample{
+							{Ref: refs[1].Ref, T: ts, FH: fnhcb},
+							{Ref: refs[1].Ref, T: ts + 1, FH: fexp},
+						})
+						m.Append([]record.RefSample{
+							{Ref: refs[0].Ref, T: ts + 2, V: 1},
+							{Ref: refs[2].Ref, T: ts + 2, V: 2},
+						})
+						m.AppendExemplars([]record.RefExemplar{
+							{Ref: refs[1].Ref, T: ts + 2, V: 1.5, Labels: labels.FromStrings("trace_id", "t1")},
+						})
+					}(int64(round*10 + 1000))
+					go func(seg int) {
+						defer wg.Done()
+						m.UpdateSeriesSegment(refs[2:], seg)
+						m.SeriesReset(seg + 1)
+					}(round)
+					wg.Wait()
+					require.Zero(t, m.series.activeLen())
+					require.Empty(t, m.nhcbSeriesBounds)
+					require.Empty(t, m.nhcbLayouts)
+					require.Zero(t, m.activeNHCBSeries.Load())
+					require.Empty(t, m.seriesShardKeys)
+					require.Empty(t, m.shardGroups)
+				}
+			})
+		}
 	})
 
 	t.Run("exemplars", func(t *testing.T) {

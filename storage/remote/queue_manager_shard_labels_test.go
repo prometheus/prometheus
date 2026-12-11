@@ -331,6 +331,10 @@ func TestQueueManagerShardByLabelsRelabelAndExternalLabels(t *testing.T) {
 	require.NotEqual(t, m.seriesShardKeys[10], m.seriesShardKeys[30])
 	_, exists := m.seriesShardKeys[40]
 	require.False(t, exists, "dropped series must not retain a shard key")
+
+	m.SeriesReset(1)
+	require.Empty(t, m.seriesShardKeys)
+	require.Empty(t, m.shardGroups)
 }
 
 func TestQueueManagerShardByLabelsSeriesReset(t *testing.T) {
