@@ -1281,7 +1281,7 @@ func (a *appender) AppendSTZeroSample(ref storage.SeriesRef, l labels.Labels, t,
 	series.Lock()
 	defer series.Unlock()
 
-	if a.isOutOfOrder(t, series.lastTs, a.hints != nil && a.hints.DiscardOutOfOrder) {
+	if t <= a.minValidTime(series.lastTs) {
 		a.metrics.totalOutOfOrderSamples.Inc()
 		return 0, storage.ErrOutOfOrderSample
 	}

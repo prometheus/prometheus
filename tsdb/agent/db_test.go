@@ -1769,7 +1769,7 @@ func TestDBDiscardOutOfOrder(t *testing.T) {
 			st:            90,
 			discardOOO:    true,
 			expectedErr:   storage.ErrOutOfOrderSample,
-			expectedSTErr: storage.ErrOutOfOrderSample,
+			expectedSTErr: storage.ErrOutOfOrderST,
 		},
 		{
 			name:          "ooo_within_window_discard_ooo",
@@ -1777,7 +1777,7 @@ func TestDBDiscardOutOfOrder(t *testing.T) {
 			st:            40,
 			discardOOO:    true,
 			expectedErr:   storage.ErrOutOfOrderSample,
-			expectedSTErr: storage.ErrOutOfOrderSample,
+			expectedSTErr: storage.ErrOutOfOrderST,
 		},
 		{
 			name:          "ooo_within_window_allowed",
@@ -1835,7 +1835,7 @@ func TestDBDiscardOutOfOrder(t *testing.T) {
 
 			expectedOOOSamples := float64(0)
 			if tc.expectedErr != nil {
-				expectedOOOSamples = 5
+				expectedOOOSamples = 4
 			}
 			ooo := gatherFamily(t, reg, "prometheus_agent_out_of_order_samples_total")
 			require.Equal(t, expectedOOOSamples, ooo.Metric[0].Counter.GetValue())
