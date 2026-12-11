@@ -44,6 +44,7 @@ type writeHandler struct {
 	appendableV2 storage.AppendableV2
 
 	samplesWithInvalidLabelsTotal  prometheus.Counter
+	samplesWithUnsortedLabelsTotal prometheus.Counter
 	samplesAppendedWithoutMetadata prometheus.Counter
 
 	enableTypeAndUnitLabels bool
@@ -68,6 +69,12 @@ func NewWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appendableV
 			Name:      "remote_write_invalid_labels_samples_total",
 			Help:      "The total number of received remote write samples and histogram samples which were rejected due to invalid labels.",
 		}),
+		samplesWithUnsortedLabelsTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
+			Namespace: "prometheus",
+			Subsystem: "api",
+			Name:      "remote_write_unsorted_labels_samples_total",
+			Help:      "The total number of received remote write 1.0 samples and histogram samples whose labels were not sorted.",
+		}),
 		samplesAppendedWithoutMetadata: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Namespace: "prometheus",
 			Subsystem: "api",
@@ -85,6 +92,27 @@ func NewWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appendableV
 func isHistogramValidationError(err error) bool {
 	var e histogram.Error
 	return errors.As(err, &e)
+}
+
+func labelProtosOutOfOrder(lbls []prompb.Label) (current, previous string, ok bool) {
+	for i, lbl := range lbls {
+		if i > 0 && lbl.Name < previous {
+			return lbl.Name, previous, true
+		}
+		previous = lbl.Name
+	}
+	return "", "", false
+}
+
+func labelRefsOutOfOrder(labelRefs []uint32, symbols []string) (current, previous string, ok bool) {
+	for i := 0; i < len(labelRefs); i += 2 {
+		name := symbols[labelRefs[i]]
+		if i > 0 && name < previous {
+			return name, previous, true
+		}
+		previous = name
+	}
+	return "", "", false
 }
 
 // Store implements remoteapi.writeStorage interface.
@@ -152,6 +180,7 @@ func (h *writeHandler) Store(r *http.Request, msgType remoteapi.WriteMessageType
 func (h *writeHandler) write(ctx context.Context, req *prompb.WriteRequest) (err error) {
 	outOfOrderExemplarErrs := 0
 	samplesWithInvalidLabels := 0
+	samplesWithUnsortedLabels := 0
 	samplesAppended := 0
 
 	appV2 := h.appendableV2.AppenderV2(ctx)
@@ -163,6 +192,7 @@ func (h *writeHandler) write(ctx context.Context, req *prompb.WriteRequest) (err
 		err = appV2.Commit()
 		if err == nil {
 			h.samplesAppendedWithoutMetadata.Add(float64(samplesAppended))
+			h.samplesWithUnsortedLabelsTotal.Add(float64(samplesWithUnsortedLabels))
 		}
 	}()
 
@@ -175,6 +205,11 @@ func (h *writeHandler) write(ctx context.Context, req *prompb.WriteRequest) (err
 	b := labels.NewScratchBuilder(0)
 	exemplars := make([]exemplar.Exemplar, 0, 1)
 	for _, ts := range req.Timeseries {
+		if _, _, outOfOrder := labelProtosOutOfOrder(ts.Labels); outOfOrder {
+			// Remote write 1.0 receivers have historically normalized these
+			// labels. Preserve that behavior while exposing non-compliant senders.
+			samplesWithUnsortedLabels += len(ts.Samples) + len(ts.Histograms)
+		}
 		ls := ts.ToLabels(&b, nil)
 
 		// TODO(bwplotka): Even as per 1.0 spec, this should be a 400 error, while other samples are
@@ -330,6 +365,16 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 		ls, err := ts.ToLabels(&b, req.Symbols)
 		if err != nil {
 			badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing labels for series %v: %w", ts.LabelsRefs, err))
+			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
+			continue
+		}
+		// Safe only after ts.ToLabels above: that rejects odd-length refs,
+		// out-of-range symbol indexes, and duplicate names. Reordering these
+		// checks could turn a malformed request into an index panic instead of a 400.
+		// Remote write 2.0 rejects unsorted labels rather than normalizing them
+		// (unlike the 1.0 path, which historically sorts and counts).
+		if current, previous, outOfOrder := labelRefsOutOfOrder(ts.LabelsRefs, req.Symbols); outOfOrder {
+			badRequestErrs = append(badRequestErrs, fmt.Errorf("labels are not sorted lexicographically: label name %q is not after %q", current, previous))
 			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
 			continue
 		}

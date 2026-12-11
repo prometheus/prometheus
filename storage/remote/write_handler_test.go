@@ -397,6 +397,76 @@ func TestRemoteWriteHandler_V1Message(t *testing.T) {
 			k++
 		}
 	}
+
+	t.Run("unsorted labels are normalized and counted", func(t *testing.T) {
+		payload, _, _, err := buildWriteRequest(nil, []prompb.TimeSeries{{
+			Labels: []prompb.Label{
+				{Name: "__name__", Value: "test_metric"},
+				{Name: "z", Value: "last"},
+				{Name: "a", Value: "first"},
+			},
+			Samples: []prompb.Sample{{Value: 1, Timestamp: 1}},
+		}}, nil, nil, nil, nil, "snappy")
+		require.NoError(t, err)
+
+		req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
+		require.NoError(t, err)
+
+		reg := prometheus.NewPedanticRegistry()
+		appendable := &mockAppendable{}
+		handler := NewWriteHandler(promslog.NewNopLogger(), reg, appendable, []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType}, false, false)
+
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+
+		require.Equal(t, http.StatusNoContent, recorder.Result().StatusCode)
+		require.Len(t, appendable.samples, 1)
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "test_metric", "a", "first", "z", "last"), appendable.samples[0].l)
+		require.NoError(t, prom_testutil.GatherAndCompare(
+			reg,
+			strings.NewReader(`
+# HELP prometheus_api_remote_write_unsorted_labels_samples_total The total number of received remote write 1.0 samples and histogram samples whose labels were not sorted.
+# TYPE prometheus_api_remote_write_unsorted_labels_samples_total counter
+prometheus_api_remote_write_unsorted_labels_samples_total 1
+`),
+			"prometheus_api_remote_write_unsorted_labels_samples_total",
+		))
+	})
+
+	t.Run("unsorted labels on histogram series are normalized and counted", func(t *testing.T) {
+		payload, _, _, err := buildWriteRequest(nil, []prompb.TimeSeries{{
+			Labels: []prompb.Label{
+				{Name: "__name__", Value: "test_metric"},
+				{Name: "z", Value: "last"},
+				{Name: "a", Value: "first"},
+			},
+			Histograms: []prompb.Histogram{prompb.FromIntHistogram(1, &testHistogram)},
+		}}, nil, nil, nil, nil, "snappy")
+		require.NoError(t, err)
+
+		req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
+		require.NoError(t, err)
+
+		reg := prometheus.NewPedanticRegistry()
+		appendable := &mockAppendable{}
+		handler := NewWriteHandler(promslog.NewNopLogger(), reg, appendable, []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType}, false, false)
+
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+
+		require.Equal(t, http.StatusNoContent, recorder.Result().StatusCode)
+		require.Len(t, appendable.histograms, 1)
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "test_metric", "a", "first", "z", "last"), appendable.histograms[0].l)
+		require.NoError(t, prom_testutil.GatherAndCompare(
+			reg,
+			strings.NewReader(`
+# HELP prometheus_api_remote_write_unsorted_labels_samples_total The total number of received remote write 1.0 samples and histogram samples whose labels were not sorted.
+# TYPE prometheus_api_remote_write_unsorted_labels_samples_total counter
+prometheus_api_remote_write_unsorted_labels_samples_total 1
+`),
+			"prometheus_api_remote_write_unsorted_labels_samples_total",
+		))
+	})
 }
 
 func expectHeaderValue(t testing.TB, expected int, got string) {
@@ -469,6 +539,16 @@ func TestRemoteWriteHandler_V2Message(t *testing.T) {
 			),
 			expectedCode:     http.StatusBadRequest,
 			expectedRespBody: "invalid labels for series, labels {__name__=\"test_metric1\", test_metric1=\"test_metric1\", test_metric1=\"test_metric1\"}, duplicated label test_metric1\n",
+		},
+		{
+			desc: "Partial write; first series with unsorted labels",
+			input: append(
+				// Series with __name__, foo, baz labels. Symbol indexes are not label ordering.
+				[]writev2.TimeSeries{{LabelsRefs: []uint32{1, 2, 9, 10, 5, 6}, Samples: []writev2.Sample{{Value: 1, Timestamp: 1}}}},
+				writeV2RequestFixture.Timeseries...,
+			),
+			expectedCode:     http.StatusBadRequest,
+			expectedRespBody: "labels are not sorted lexicographically: label name \"baz\" is not after \"foo\"\n",
 		},
 		{
 			desc: "Partial write; first series with odd number of label refs",
