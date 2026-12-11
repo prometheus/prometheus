@@ -1,0 +1,3 @@
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    remote_timeout: 0s
