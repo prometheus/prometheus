@@ -1558,11 +1558,12 @@ func (t *QueueManager) Stop() {
 
 // StoreSeries keeps track of which series we know about for lookups when sending samples to remote.
 func (t *QueueManager) StoreSeries(series []record.RefSeries, index int) {
-	var onKeep func(chunks.HeadSeriesRef, labels.Labels)
+	var onKeep, onDelete func(chunks.HeadSeriesRef, labels.Labels)
 	if t.seriesShardKeys != nil {
 		onKeep = t.assignShardKey
+		onDelete = t.deleteShardKey
 	}
-	t.series.storeSeries(series, index, t.externalLabels, t.relabelConfigs, onKeep)
+	t.series.storeSeries(series, index, t.externalLabels, t.relabelConfigs, onKeep, onDelete)
 }
 
 // assignShardKey caches the shard bucket for a newly kept series while holding
