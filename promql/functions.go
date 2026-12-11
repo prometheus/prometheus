@@ -1684,7 +1684,7 @@ func funcMadOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 		annos.Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(samples.Metric), args[0].PositionRange()))
 	}
 	return aggrOverTime(matrixVal, enh, func(s Series) float64 {
-		values := make([]float64, 0, len(s.Floats))
+		values := enh.quantileValues[:0]
 		for _, f := range s.Floats {
 			// A NaN sample makes the median, and therefore the deviation,
 			// undefined, so propagate NaN rather than silently dropping it.
@@ -1693,6 +1693,7 @@ func funcMadOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 			}
 			values = append(values, f.F)
 		}
+		enh.quantileValues = values
 		median := quantile(0.5, values)
 		for i := range values {
 			values[i] = math.Abs(values[i] - median)
