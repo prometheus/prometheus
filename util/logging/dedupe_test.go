@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/common/promslog"
@@ -25,36 +26,41 @@ import (
 )
 
 func TestDedupe(t *testing.T) {
-	var buf bytes.Buffer
-	d := Dedupe(promslog.New(&promslog.Config{Writer: &buf}), 100*time.Millisecond)
-	dlog := slog.New(d)
-	defer d.Stop()
+	// The dedupe window is measured with time.Now, so run on the fake clock of a
+	// synctest bubble. On a loaded runner the ten calls below can otherwise take
+	// longer than the window.
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		d := Dedupe(promslog.New(&promslog.Config{Writer: &buf}), 100*time.Millisecond)
+		dlog := slog.New(d)
+		defer d.Stop()
 
-	// Log 10 times quickly, ensure they are deduped.
-	for range 10 {
+		// Log 10 times quickly, ensure they are deduped.
+		for range 10 {
+			dlog.Info("test", "hello", "world")
+		}
+
+		// Trim empty lines
+		lines := []string{}
+		for line := range strings.SplitSeq(buf.String(), "\n") {
+			if line != "" {
+				lines = append(lines, line)
+			}
+		}
+		require.Len(t, lines, 1)
+
+		// Wait, then log again, make sure it is logged.
+		time.Sleep(200 * time.Millisecond)
 		dlog.Info("test", "hello", "world")
-	}
-
-	// Trim empty lines
-	lines := []string{}
-	for line := range strings.SplitSeq(buf.String(), "\n") {
-		if line != "" {
-			lines = append(lines, line)
+		// Trim empty lines
+		lines = []string{}
+		for line := range strings.SplitSeq(buf.String(), "\n") {
+			if line != "" {
+				lines = append(lines, line)
+			}
 		}
-	}
-	require.Len(t, lines, 1)
-
-	// Wait, then log again, make sure it is logged.
-	time.Sleep(200 * time.Millisecond)
-	dlog.Info("test", "hello", "world")
-	// Trim empty lines
-	lines = []string{}
-	for line := range strings.SplitSeq(buf.String(), "\n") {
-		if line != "" {
-			lines = append(lines, line)
-		}
-	}
-	require.Len(t, lines, 2)
+		require.Len(t, lines, 2)
+	})
 }
 
 func TestDedupeConcurrent(t *testing.T) {
