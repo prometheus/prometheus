@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,7 @@ type SDConfig struct {
 	Region           string                  `yaml:"region"`
 	Server           string                  `yaml:"server"`
 	TagSeparator     string                  `yaml:"tag_separator,omitempty"`
+	Token            config.Secret           `yaml:"token,omitempty"`
 }
 
 // NewDiscovererMetrics implements discovery.Config.
@@ -102,7 +104,35 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if strings.TrimSpace(c.Server) == "" {
 		return errors.New("nomad SD configuration requires a server address")
 	}
-	return c.HTTPClientConfig.Validate()
+	_, err = c.validate()
+	return err
+}
+
+// validate parses the server address and validates the configuration.
+func (c *SDConfig) validate() (*url.URL, error) {
+	serverURL, err := parseServer(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	if serverURL.Scheme == "unix" && c.Token == "" {
+		return nil, errors.New("nomad SD configuration requires a token when using a Unix socket")
+	}
+	if c.Token != "" && (c.HTTPClientConfig.Authorization != nil || c.HTTPClientConfig.OAuth2 != nil) {
+		return nil, errors.New("nomad SD configuration: at most one of token, authorization, or oauth2 can be configured")
+	}
+	return serverURL, c.HTTPClientConfig.Validate()
+}
+
+// parseServer parses and validates the Nomad server address.
+func parseServer(server string) (*url.URL, error) {
+	u, err := url.Parse(server)
+	if err != nil {
+		return nil, fmt.Errorf("invalid nomad server address %q: %w", server, err)
+	}
+	if u.Scheme == "unix" && (u.Host != "" || u.Path == "") {
+		return nil, fmt.Errorf("invalid nomad server address %q: unix socket addresses must use the form unix:///path/to/socket", server)
+	}
+	return u, nil
 }
 
 // Discovery periodically performs nomad requests. It implements
@@ -136,19 +166,30 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*Discovery,
 		metrics:         m,
 	}
 
-	HTTPClient, err := config.NewClientFromConfig(conf.HTTPClientConfig, "nomad_sd")
+	serverURL, err := conf.validate()
 	if err != nil {
 		return nil, err
 	}
 
-	config := nomad.Config{
-		Address:    conf.Server,
-		HttpClient: HTTPClient,
-		Namespace:  conf.Namespace,
-		Region:     conf.Region,
+	nomadConfig := nomad.Config{
+		Address:   conf.Server,
+		Namespace: conf.Namespace,
+		Region:    conf.Region,
+		SecretID:  string(conf.Token),
 	}
 
-	client, err := nomad.NewClient(&config)
+	// The nomad/api package handles unix:// addresses natively. Using the
+	// Prometheus HTTP client would also send OAuth2 and proxy requests to the
+	// socket.
+	if serverURL.Scheme != "unix" {
+		HTTPClient, err := config.NewClientFromConfig(conf.HTTPClientConfig, "nomad_sd")
+		if err != nil {
+			return nil, err
+		}
+		nomadConfig.HttpClient = HTTPClient
+	}
+
+	client, err := nomad.NewClient(&nomadConfig)
 	if err != nil {
 		return nil, err
 	}
