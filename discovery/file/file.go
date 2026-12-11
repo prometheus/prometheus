@@ -373,15 +373,18 @@ func (d *Discovery) refresh(ctx context.Context, ch chan<- []*targetgroup.Group)
 	// Send empty updates for sources that disappeared.
 	for f, n := range d.lastRefresh {
 		m, ok := ref[f]
-		if !ok || n > m {
+		if ok && n <= m {
+			continue
+		}
+		if !ok {
 			d.logger.Debug("file_sd refresh found file that should be removed", "file", f)
 			d.deleteTimestamp(f)
-			for i := m; i < n; i++ {
-				select {
-				case ch <- []*targetgroup.Group{{Source: fileSource(f, i)}}:
-				case <-ctx.Done():
-					return
-				}
+		}
+		for i := m; i < n; i++ {
+			select {
+			case ch <- []*targetgroup.Group{{Source: fileSource(f, i)}}:
+			case <-ctx.Done():
+				return
 			}
 		}
 	}
