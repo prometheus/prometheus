@@ -902,6 +902,67 @@ func TestSeriesEviction_RecreationIsDeclaredAfterTombstone(t *testing.T) {
 	}
 }
 
+// TestSeriesEviction_ConcurrentCreationWhileWaitingOnTombstone verifies that a
+// series creator waiting on a pending eviction tombstone releases
+// seriesCreationMtx during the wait and assigns a fresh, ordered ID when it
+// retries after another series is created concurrently.
+func TestSeriesEviction_ConcurrentCreationWhileWaitingOnTombstone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		testDB := newSeriesEvictionTestDB(t)
+		db := testDB.db
+		oldRef := testDB.evictedRefs[0]
+		lset := evictionTestLabels(0)
+		otherLset := labels.FromStrings("__name__", "other", "id", "concurrent")
+
+		var newRef, otherRef storage.SeriesRef
+		recreated := make(chan error, 1)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+
+		db.head.series.seriesLifecycleCallback = seriesEvictionPostDeletionCallback{
+			postDeletion: func(deleted map[chunks.HeadSeriesRef]labels.Labels) {
+				if _, ok := deleted[chunks.HeadSeriesRef(oldRef)]; !ok {
+					return
+				}
+				// The old series is unlinked and marked pending, but its WAL tombstone is not
+				// written until postDeletion returns. Recreate lset in a goroutine so it blocks
+				// on <-pending while this goroutine creates another series and finishes eviction.
+				wg.Go(func() {
+					app := db.Appender(t.Context())
+					var err error
+					newRef, err = app.Append(0, lset, 400, 42)
+					if err == nil {
+						err = app.Commit()
+					} else {
+						_ = app.Rollback()
+					}
+					recreated <- err
+				})
+				// Wait until the creator has assigned an initial ID, seen the pending
+				// tombstone, released seriesCreationMtx, and blocked on <-pending.
+				synctest.Wait()
+				require.Empty(t, recreated, "the creator must wait for the tombstone")
+
+				// Creating an unrelated series while the first creator waits advances
+				// the postings maximum and verifies seriesCreationMtx is not held.
+				otherApp := db.Appender(t.Context())
+				var err error
+				otherRef, err = otherApp.Append(0, otherLset, 400, 1)
+				if err != nil {
+					_ = otherApp.Rollback()
+				}
+				require.NoError(t, err)
+				require.NoError(t, otherApp.Commit())
+			},
+		}
+
+		require.NoError(t, db.CompactSelectedSeries(testDB.evictedRefs))
+		require.NoError(t, <-recreated)
+		require.NotZero(t, otherRef)
+		require.Greater(t, newRef, otherRef, "retrying creator must assign an ID above concurrently created series")
+	})
+}
+
 // TestHead_GCSeriesDoesNotBlockRecreation verifies that calling gcSeries directly writes the tombstones and releases
 // pendingTombstones, and that calling stripeSeries.gcSeries without reserve does not mark hashes as pending.
 func TestHead_GCSeriesDoesNotBlockRecreation(t *testing.T) {
