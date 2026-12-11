@@ -1122,6 +1122,80 @@ eval instant at 55s avg_over_time(metric11[1m])
 eval instant at 55s sum_over_time(metric11[1m])/count_over_time(metric11[1m])
   {} NaN
 
+# Tests for scalar comparison and arithmetic on range vectors (#10399).
+# NOTE: no clear here — the section below reuses the avg_over_time load
+# (metric12/metric13), so clearing would wipe the series it needs.
+load 10s
+  probe 0 2 12 0 4
+  probe2 5 5 5 5 5
+
+# Comparison without bool drops non-matching samples before the range function.
+eval instant at 45s avg_over_time(probe[50s] != 0)
+  {} 6
+
+eval instant at 45s count_over_time(probe[50s] != 0)
+  {} 3
+
+eval instant at 45s sum_over_time(probe[50s] != 0)
+  {} 18
+
+eval instant at 45s min_over_time(probe[50s] != 0)
+  {} 2
+
+eval instant at 45s max_over_time(probe[50s] != 0)
+  {} 12
+
+eval instant at 45s first_over_time(probe[50s] != 0)
+  probe 2
+
+eval instant at 45s last_over_time(probe[50s] != 0)
+  probe 4
+
+# Comparison with bool keeps every sample as 0/1.
+eval instant at 45s avg_over_time(probe[50s] != bool 0)
+  {} 0.6
+
+# Scalar on the left.
+eval instant at 45s avg_over_time(0 < probe[50s])
+  {} 6
+
+# Chained comparisons apply left to right.
+eval instant at 45s avg_over_time(probe[50s] > 0 < 10)
+  {} 3
+
+# Arithmetic maps every sample.
+eval instant at 45s avg_over_time(probe[50s] + 1)
+  {} 4.6
+
+eval instant at 45s avg_over_time(2 * probe[50s])
+  {} 7.2
+
+eval instant at 45s avg_over_time(10 - probe[50s])
+  {} 6.4
+
+# Nested binary expressions: arithmetic inside, comparison outside.
+eval instant at 45s avg_over_time(probe[50s] + 1 != 5)
+  {} 4.5
+
+# A series with no matching samples disappears from the result.
+eval instant at 45s avg_over_time(probe2[50s] == 0)
+
+eval instant at 45s sum_over_time(probe2[50s] != 0)
+  {} 25
+
+# A range-vector binary expression on its own returns the filtered samples.
+eval instant at 45s probe[50s] != 0
+  expect range vector from 10s to 40s step 10s
+  probe 2 12 _ 4
+
+eval instant at 45s probe[50s] > 0 < 10
+  expect range vector from 10s to 40s step 10s
+  probe 2 _ _ 4
+
+eval instant at 45s probe[50s] + 1
+  expect range vector from 0s to 40s step 10s
+  {} 1 3 13 1 5
+
 # Tests for samples with mix of floats and histograms.
 eval instant at 55s sum_over_time(metric12[1m])
 	expect warn
