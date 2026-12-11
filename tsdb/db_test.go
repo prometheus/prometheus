@@ -991,6 +991,75 @@ func TestDBReadOnlyClosing(t *testing.T) {
 	require.Equal(t, err, ErrClosed)
 }
 
+// TestDBReadOnlyWithoutWAL ensures that a directory that has blocks but no WAL,
+// like a snapshot or the output of "promtool tsdb create-blocks-from", can be
+// queried in read-only mode without creating a WAL, and that a directory that
+// is not a valid TSDB one still returns an error.
+func TestDBReadOnlyWithoutWAL(t *testing.T) {
+	t.Parallel()
+
+	matchAll := labels.MustNewMatcher(labels.MatchEqual, "", "")
+	createTestBlock := func(t *testing.T, dir string) {
+		createBlock(t, dir, []storage.Series{storage.NewListSeries(
+			labels.FromStrings("foo", "bar"),
+			[]chunks.Sample{sample{t: 10, f: 1}, sample{t: 20, f: 2}},
+		)})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		setup     func(t *testing.T, dir string)
+		expSeries map[string][]chunks.Sample
+		expErr    string
+	}{
+		{
+			name:  "blocks without a WAL",
+			setup: createTestBlock,
+			expSeries: map[string][]chunks.Sample{
+				`{foo="bar"}`: {sample{t: 10, f: 1}, sample{t: 20, f: 2}},
+			},
+		},
+		{
+			name:   "no blocks and no WAL",
+			setup:  func(*testing.T, string) {},
+			expErr: "read WAL",
+		},
+		{
+			name: "blocks and a WAL that cannot be read",
+			setup: func(t *testing.T, dir string) {
+				createTestBlock(t, dir)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "wal"), nil, 0o666))
+			},
+			expErr: "read WAL",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			tc.setup(t, dir)
+
+			db, err := OpenDBReadOnly(dir, t.TempDir(), nil)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, db.Close()) }()
+
+			q, err := db.Querier(math.MinInt64, math.MaxInt64)
+			if tc.expErr != "" {
+				require.ErrorContains(t, err, tc.expErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expSeries, query(t, q, matchAll))
+
+			cq, err := db.ChunkQuerier(math.MinInt64, math.MaxInt64)
+			require.NoError(t, err)
+			require.NoError(t, cq.Close())
+
+			// A read-only DB must not create the WAL.
+			require.NoDirExists(t, filepath.Join(dir, "wal"))
+		})
+	}
+}
+
 func assureChunkFromSamples(t *testing.T, samples []chunks.Sample) chunks.Meta {
 	chks, err := chunks.ChunkFromSamples(samples)
 	require.NoError(t, err)
