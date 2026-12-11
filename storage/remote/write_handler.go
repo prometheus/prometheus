@@ -66,8 +66,12 @@ const (
 	// rwZstdMaxWindowSize bounds zstd decoder window allocation per RFC 8878/9659.
 	rwZstdMaxWindowSize = 8 << 20
 
-	rw1AcceptEncodingHeader = "snappy"
-	rw2AcceptEncodingHeader = "snappy, gzip, zstd"
+	// TODO(bwplotka): Move gzip and zstd compression constants into client_golang/exp/api/remote.
+	gzipCompression remoteapi.Compression = "gzip"
+	zstdCompression remoteapi.Compression = "zstd"
+
+	rw1AcceptEncodingHeader = string(remoteapi.SnappyBlockCompression)
+	rw2AcceptEncodingHeader = string(remoteapi.SnappyBlockCompression) + ", " + string(gzipCompression) + ", " + string(zstdCompression)
 )
 
 type pooledGzipReader struct {
@@ -175,18 +179,18 @@ func remoteWriteDecodeMiddleware(logger *slog.Logger, acceptedMsgs remoteapi.Mes
 			}
 
 			encodings := parseContentEncodings(r.Header.Values("Content-Encoding"))
-			enc := "snappy"
+			enc := remoteapi.SnappyBlockCompression
 			if len(encodings) > 1 {
 				writeUnsupportedEncoding(w, logger, msgType, strings.Join(encodings, ", "))
 				return
 			}
 			if len(encodings) == 1 {
-				enc = strings.ToLower(encodings[0])
+				enc = remoteapi.Compression(strings.ToLower(encodings[0]))
 			}
 
 			switch enc {
-			case "snappy":
-			case "gzip", "zstd":
+			case remoteapi.SnappyBlockCompression:
+			case gzipCompression, zstdCompression:
 				if msgType != remoteapi.WriteV2MessageType {
 					writeUnsupportedEncoding(w, logger, msgType, encodings[0])
 					return
@@ -210,11 +214,11 @@ func remoteWriteDecodeMiddleware(logger *slog.Logger, acceptedMsgs remoteapi.Mes
 
 			var decompressed []byte
 			switch enc {
-			case "snappy":
+			case remoteapi.SnappyBlockCompression:
 				decompressed, err = decodeSnappyBody(bodyBytes, maxRemoteWriteDecodedSize)
-			case "gzip":
+			case gzipCompression:
 				decompressed, err = decodeGzipBody(bodyBytes, maxRemoteWriteDecodedSize)
-			case "zstd":
+			case zstdCompression:
 				decompressed, err = decodeZstdBody(bodyBytes, maxRemoteWriteDecodedSize)
 			}
 			if err != nil {
