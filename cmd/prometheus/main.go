@@ -188,6 +188,7 @@ type flagConfig struct {
 
 	agentStoragePath             string
 	serverStoragePath            string
+	allowUnsupportedFS           bool
 	notifier                     notifier.Options
 	forGracePeriod               model.Duration
 	outageTolerance              model.Duration
@@ -561,6 +562,9 @@ func main() {
 
 	serverOnlyFlag(a, "storage.tsdb.no-lockfile", "Do not create lockfile in data directory.").
 		Default("false").BoolVar(&cfg.tsdb.NoLockfile)
+
+	serverOnlyFlag(a, "storage.tsdb.allow-unsupported-fs", "Allow starting when storage.tsdb.path is on an unsupported filesystem (for example NFS). If false, Prometheus exits before opening the TSDB. Default true keeps the historical Warn-and-continue behaviour.").
+		Default("true").BoolVar(&cfg.allowUnsupportedFS)
 
 	serverOnlyFlag(a, "storage.tsdb.allow-overlapping-compaction", "Allow compaction of overlapping blocks. If set to false, TSDB stops vertical compaction and leaves overlapping blocks there. The use case is to let another component handle the compaction of overlapping blocks.").
 		Default("true").Hidden().BoolVar(&cfg.tsdb.EnableOverlappingCompaction)
@@ -1077,6 +1081,11 @@ func main() {
 		queryEngine *promql.Engine
 		ruleManager *rules.Manager
 	)
+
+	if err := checkStorageFilesystem(localStoragePath, logger, cfg.allowUnsupportedFS); err != nil {
+		logger.Error("unsupported filesystem", "err", err)
+		os.Exit(1)
+	}
 
 	if !agentMode {
 		activeQueryTracker, err := promql.NewActiveQueryTracker(localStoragePath, cfg.queryConcurrency, logger.With("component", "activeQueryTracker"))
@@ -1596,13 +1605,6 @@ func main() {
 					return fmt.Errorf("opening storage failed: %w", err)
 				}
 
-				switch fsType := prom_runtime.FsType(localStoragePath); fsType {
-				case "NFS_SUPER_MAGIC":
-					logger.Warn("This filesystem is not supported and may lead to data corruption and data loss. Please carefully read https://prometheus.io/docs/prometheus/latest/storage/ to learn more about supported filesystems.", "fs_type", fsType)
-				default:
-					logger.Info("filesystem information", "fs_type", fsType)
-				}
-
 				logger.Info("TSDB started")
 				logger.Debug("TSDB options",
 					"MinBlockDuration", cfg.tsdb.MinBlockDuration,
@@ -1657,13 +1659,6 @@ func main() {
 				)
 				if err != nil {
 					return fmt.Errorf("opening storage failed: %w", err)
-				}
-
-				switch fsType := prom_runtime.FsType(localStoragePath); fsType {
-				case "NFS_SUPER_MAGIC":
-					logger.Warn(fsType, "msg", "This filesystem is not supported and may lead to data corruption and data loss. Please carefully read https://prometheus.io/docs/prometheus/latest/storage/ to learn more about supported filesystems.")
-				default:
-					logger.Info(fsType)
 				}
 
 				logger.Info("Agent WAL storage started")
@@ -1743,6 +1738,48 @@ func main() {
 		}
 	}()
 	logger.Info("See you next time!")
+}
+
+const unsupportedFSWarning = "This filesystem is not supported and may lead to data corruption and data loss. Please carefully read https://prometheus.io/docs/prometheus/latest/storage/ to learn more about supported filesystems."
+
+// fsTypeForPath returns the filesystem type of path, or of the nearest existing parent
+// so the check can run before the TSDB directory is created.
+func fsTypeForPath(path string) string {
+	p, err := filepath.Abs(path)
+	if err != nil {
+		p = path
+	}
+	for {
+		t := prom_runtime.FsType(p)
+		if t != "0" {
+			return t
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return t
+		}
+		p = parent
+	}
+}
+
+func errorForUnsupportedFS(fsType string, allowUnsupported bool) error {
+	if fsType == "NFS_SUPER_MAGIC" && !allowUnsupported {
+		return fmt.Errorf("%s: fs_type=%s (set --storage.tsdb.allow-unsupported-fs=true to start anyway)", unsupportedFSWarning, fsType)
+	}
+	return nil
+}
+
+func checkStorageFilesystem(path string, logger *slog.Logger, allowUnsupported bool) error {
+	fsType := fsTypeForPath(path)
+	if err := errorForUnsupportedFS(fsType, allowUnsupported); err != nil {
+		return err
+	}
+	if fsType == "NFS_SUPER_MAGIC" {
+		logger.Warn(unsupportedFSWarning, "fs_type", fsType)
+	} else {
+		logger.Info("filesystem information", "fs_type", fsType)
+	}
+	return nil
 }
 
 func openDBWithMetrics(dir string, logger *slog.Logger, reg prometheus.Registerer, opts *tsdb.Options, stats *tsdb.DBStats) (*tsdb.DB, error) {
