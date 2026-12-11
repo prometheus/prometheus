@@ -2623,6 +2623,8 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 			wantErr string
 		}{
 			{name: "snappy corrupt", enc: "snappy", body: []byte("not-snappy")},
+			{name: "snappy empty body", enc: "snappy", body: nil},
+			{name: "snappy truncated varint header", enc: "snappy", body: []byte{0xff, 0xff, 0xff, 0xff}},
 			{name: "snappy framed format rejected", enc: "snappy", body: framedSnappy.Bytes()},
 			{name: "gzip corrupt", enc: "gzip", body: []byte("not-gzip")},
 			{name: "gzip truncated", enc: "gzip", body: gzipV2[:len(gzipV2)/2]},
