@@ -79,6 +79,11 @@ type pooledGzipReader struct {
 	gr gzip.Reader
 }
 
+type pooledZstdReader struct {
+	br  bytes.Reader
+	dec *zstd.Decoder
+}
+
 var (
 	rwGzipReaderPool = sync.Pool{
 		New: func() any {
@@ -88,6 +93,7 @@ var (
 	rwZstdDecoderPool = sync.Pool{
 		New: func() any {
 			// RW2 2.0-rc.7 forbids zstd dictionaries; omitting WithDecoderDicts rejects dictionary frames.
+			// WithDecoderConcurrency(1) keeps Reset on *bytes.Reader synchronous with no background goroutines.
 			dec, err := zstd.NewReader(
 				nil,
 				zstd.WithDecoderConcurrency(1),
@@ -97,7 +103,7 @@ var (
 			if err != nil {
 				panic(err)
 			}
-			return dec
+			return &pooledZstdReader{dec: dec}
 		},
 	}
 )
@@ -257,6 +263,17 @@ func decodeSnappyBody(src []byte, maxSize int) ([]byte, error) {
 	return snappy.Decode(nil, src)
 }
 
+func readLimited(r io.Reader, maxSize int) ([]byte, error) {
+	decompressed, err := io.ReadAll(io.LimitReader(r, int64(maxSize)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(decompressed) > maxSize {
+		return nil, fmt.Errorf("decoded size exceeds the %d bytes limit", maxSize)
+	}
+	return decompressed, nil
+}
+
 func decodeGzipBody(src []byte, maxSize int) ([]byte, error) {
 	entry := rwGzipReaderPool.Get().(*pooledGzipReader)
 	entry.br.Reset(src)
@@ -270,14 +287,10 @@ func decodeGzipBody(src []byte, maxSize int) ([]byte, error) {
 		return nil, err
 	}
 
-	decompressed, err := io.ReadAll(io.LimitReader(&entry.gr, int64(maxSize)+1))
+	decompressed, err := readLimited(&entry.gr, maxSize)
 	if err != nil {
 		_ = entry.gr.Close()
 		return nil, err
-	}
-	if len(decompressed) > maxSize {
-		_ = entry.gr.Close()
-		return nil, fmt.Errorf("decoded size exceeds the %d bytes limit", maxSize)
 	}
 	if err := entry.gr.Close(); err != nil {
 		return nil, err
@@ -285,21 +298,27 @@ func decodeGzipBody(src []byte, maxSize int) ([]byte, error) {
 	return decompressed, nil
 }
 
-func decodeZstdBody(src []byte, maxSize int) ([]byte, error) {
+// decodeZstdBody decodes zstd input via the synchronous streaming Reader path rather than
+// DecodeAll, which enforces WithDecoderMaxMemory per frame when Frame_Content_Size is omitted.
+func decodeZstdBody(src []byte, maxSize int) (_ []byte, err error) {
 	if len(src) == 0 {
 		return nil, io.ErrUnexpectedEOF
 	}
-	dec := rwZstdDecoderPool.Get().(*zstd.Decoder)
-	defer rwZstdDecoderPool.Put(dec)
+	entry := rwZstdDecoderPool.Get().(*pooledZstdReader)
+	entry.br.Reset(src)
+	defer func() {
+		// Release src before pooling, and drop decoders after errors so oversized window rings are not retained.
+		_ = entry.dec.Reset(nil)
+		entry.br.Reset(nil)
+		if err == nil {
+			rwZstdDecoderPool.Put(entry)
+		}
+	}()
 
-	decompressed, err := dec.DecodeAll(src, nil)
-	if err != nil {
+	if err = entry.dec.Reset(&entry.br); err != nil {
 		return nil, err
 	}
-	if len(decompressed) > maxSize {
-		return nil, fmt.Errorf("decoded size exceeds the %d bytes limit", maxSize)
-	}
-	return decompressed, nil
+	return readLimited(entry.dec, maxSize)
 }
 
 // isHistogramValidationError checks if the error is a native histogram validation error.
