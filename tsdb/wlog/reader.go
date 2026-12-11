@@ -35,28 +35,67 @@ type Reader struct {
 	buf         [pageSize]byte
 	total       int64   // Total bytes processed.
 	curRecTyp   recType // Used for checking that the last record is not torn.
+
+	lenient            bool  // lenient skips corrupted records instead of aborting.
+	corruptionsSkipped int64 // Number of corruptions skipped in lenient mode.
+}
+
+type ReaderOption func(*Reader)
+
+func Lenient(lenient bool) ReaderOption {
+	return func(r *Reader) {
+		r.lenient = lenient
+	}
 }
 
 // NewReader returns a new reader.
-func NewReader(r io.Reader) *Reader {
-	return &Reader{rdr: r, decBuf: compression.NewSyncDecodeBuffer()}
+func NewReader(r io.Reader, opts ...ReaderOption) *Reader {
+	rd := &Reader{
+		rdr:    r,
+		decBuf: compression.NewSyncDecodeBuffer(),
+	}
+	for _, opt := range opts {
+		opt(rd)
+	}
+	return rd
 }
 
 // Next advances the reader to the next records and returns true if it exists.
 // It must not be called again after it returned false.
 func (r *Reader) Next() bool {
-	err := r.nextNew()
-	if err != nil && errors.Is(err, io.EOF) {
-		// The last WAL segment record shouldn't be torn(should be full or last).
-		// The last record would be torn after a crash just before
-		// the last record part could be persisted to disk.
-		if r.curRecTyp == recFirst || r.curRecTyp == recMiddle {
-			r.err = errors.New("last record is torn")
+	for {
+		err := r.nextNew()
+		if err == nil {
+			return true
 		}
-		return false
+
+		if errors.Is(err, io.EOF) {
+			// The last WAL segment record shouldn't be torn (should be full or last).
+			// The last record would be torn after a crash just before
+			// the last record part could be persisted to disk.
+			if !r.lenient && (r.curRecTyp == recFirst || r.curRecTyp == recMiddle) {
+				r.err = errors.New("last record is torn")
+			}
+			return false
+		}
+
+		cerr, ok := errors.AsType[*WLCorruptionErr](err)
+		if !r.lenient || !ok {
+			r.err = err
+			return false
+		}
+
+		if err := r.skipToNextPage(); err != nil {
+			if errors.Is(err, io.EOF) {
+				r.corruptionsSkipped++
+			} else {
+				r.err = fmt.Errorf("corruption recovery failed: %w, corruption error: %w", err, cerr)
+			}
+			return false
+		}
+		// Position is reliable, just retry from here.
+		r.corruptionsSkipped++
 	}
-	r.err = err
-	return r.err == nil
 }
 
 func (r *Reader) nextNew() (err error) {
@@ -89,8 +128,7 @@ func (r *Reader) nextNew() (err error) {
 			// needs to be resized to fit pageSize-1 bytes.
 			buf = r.buf[1:]
 
-			// We are pedantic and check whether the zeros are actually up
-			// to a page boundary.
+			// We are pedantic and check whether the zeros are actually up to a page boundary.
 			// It's not strictly necessary but may catch sketchy state early.
 			k := pageSize - (r.total % pageSize)
 			if k == pageSize {
@@ -104,7 +142,7 @@ func (r *Reader) nextNew() (err error) {
 
 			for _, c := range buf[:k] {
 				if c != 0 {
-					return errors.New("unexpected non-zero byte in padded page")
+					return r.WrapCorruptionErr(errors.New("unexpected non-zero byte in padded page"))
 				}
 			}
 			continue
@@ -119,21 +157,29 @@ func (r *Reader) nextNew() (err error) {
 			length = binary.BigEndian.Uint16(hdr[1:])
 			crc    = binary.BigEndian.Uint32(hdr[3:])
 		)
-
 		if length > pageSize-recordHeaderSize {
-			return fmt.Errorf("invalid record size %d", length)
+			return r.WrapCorruptionErr(fmt.Errorf("invalid record size %d", length))
 		}
 		n, err = io.ReadFull(r.rdr, buf[:length])
 		if err != nil {
-			return err
+			return fmt.Errorf("read record data: %w", err)
 		}
 		r.total += int64(n)
 
 		if c := crc32.Checksum(buf[:length], castagnoliTable); c != crc {
-			return fmt.Errorf("unexpected checksum %x, expected %x", c, crc)
+			return r.WrapCorruptionErr(fmt.Errorf("unexpected checksum %x, expected %x", c, crc))
 		}
-		if err := validateRecord(r.curRecTyp, i); err != nil {
-			return err
+		action, err := validateRecord(r.curRecTyp, i)
+		if action != acceptRec {
+			if !r.lenient {
+				return r.WrapCorruptionErr(err)
+			}
+			r.corruptionsSkipped++
+			r.precomprBuf = r.precomprBuf[:0]
+			i = 0
+			if action != resetRec {
+				continue
+			}
 		}
 
 		r.precomprBuf = append(r.precomprBuf, buf[:length]...)
@@ -155,19 +201,10 @@ func (r *Reader) Err() error {
 	if r.err == nil {
 		return nil
 	}
-	if b, ok := r.rdr.(*segmentBufReader); ok {
-		return &WLCorruptionErr{
-			Err:     r.err,
-			Dir:     b.segs[b.cur].Dir(),
-			Segment: b.segs[b.cur].Index(),
-			Offset:  int64(b.off),
-		}
+	if _, ok := errors.AsType[*WLCorruptionErr](r.err); ok {
+		return r.err
 	}
-	return &WLCorruptionErr{
-		Err:     r.err,
-		Segment: -1,
-		Offset:  r.total,
-	}
+	return r.WrapCorruptionErr(r.err)
 }
 
 // Record returns the current record. The returned byte slice is only
@@ -190,4 +227,45 @@ func (r *Reader) Offset() int64 {
 		return int64(b.off)
 	}
 	return r.total
+}
+
+// skipToNextPage discards bytes until the reader is aligned to the next
+// page boundary.
+func (r *Reader) skipToNextPage() error {
+	skip := pageSize - (r.total % pageSize)
+	if skip == pageSize {
+		return nil
+	}
+
+	n, err := io.CopyN(io.Discard, r.rdr, skip)
+	r.total += n
+	if err != nil {
+		return fmt.Errorf("skip to next page: %w", err)
+	}
+	return nil
+}
+
+func (r *Reader) WrapCorruptionErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if b, ok := r.rdr.(*segmentBufReader); ok {
+		return &WLCorruptionErr{
+			Err:     err,
+			Dir:     b.segs[b.cur].Dir(),
+			Segment: b.segs[b.cur].Index(),
+			Offset:  int64(b.off),
+		}
+	}
+	return &WLCorruptionErr{
+		Err:     err,
+		Segment: -1,
+		Offset:  r.total,
+	}
+}
+
+// CorruptionsSkipped returns the number of corruptions that have been
+// skipped so far.
+func (r *Reader) CorruptionsSkipped() int64 {
+	return r.corruptionsSkipped
 }

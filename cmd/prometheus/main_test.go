@@ -54,6 +54,9 @@ import (
 	"github.com/prometheus/prometheus/rules"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/storage/remote"
+	"github.com/prometheus/prometheus/tsdb/record"
+	"github.com/prometheus/prometheus/tsdb/wlog"
+	"github.com/prometheus/prometheus/util/compression"
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
@@ -1546,6 +1549,99 @@ remote_write:
 		return true
 		// 3*shardUpdateDuration to allow for the resharding logic to run.
 	}, 30*time.Second, time.Second)
+}
+
+func TestFeatureFlag_wal_lenient_reader(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	port := testutil.RandomUnprivilegedPort(t)
+	dataDir := filepath.Join(tmpDir, "data")
+
+	configFile := filepath.Join(tmpDir, "prometheus.yml")
+	require.NoError(t, os.WriteFile(configFile, []byte("{}\n"), 0o777))
+
+	baseArgs := []string{fmt.Sprintf("--storage.tsdb.path=%s", dataDir)}
+
+	readMetrics := func() []byte {
+		t.Helper()
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", port))
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		return body
+	}
+
+	t.Run("write corrupt WAL", func(t *testing.T) {
+		walDir := filepath.Join(dataDir, "wal")
+		require.NoError(t, os.MkdirAll(walDir, 0o777))
+
+		w, err := wlog.New(nil, nil, walDir, compression.None)
+		require.NoError(t, err)
+		var enc record.Encoder
+		now := time.Now().UnixMilli()
+		require.NoError(t, w.Log(enc.Series([]record.RefSeries{
+			{Ref: 1, Labels: labels.FromStrings("__name__", "test_metric")},
+		}, nil)))
+		require.NoError(t, w.Log(enc.Samples([]record.RefSample{{Ref: 1, T: now, V: 1}}, nil)))
+		require.NoError(t, w.Log(enc.Samples([]record.RefSample{{Ref: 1, T: now + 1, V: 2}}, nil)))
+		require.NoError(t, w.Close())
+
+		// Poke the type byte of the first Samples record.
+		p := wlog.SegmentName(walDir, 0)
+		b, err := os.ReadFile(p)
+		require.NoError(t, err)
+		r := wlog.NewReader(bytes.NewReader(b))
+		require.True(t, r.Next())
+		b[r.Offset()] = 0xFF
+		require.NoError(t, os.WriteFile(p, b, 0o644))
+	})
+
+	// Check that the corruption was skipped and the later
+	// Samples kept the series, then enable scraping and check that new
+	// WAL writes succeed.
+	t.Run("restart with lenient reader", func(t *testing.T) {
+		args := append(baseArgs,
+			"--enable-feature=wal-lenient-reader",
+			"--web.enable-lifecycle",
+			"--scrape.discovery-reload-interval=100ms",
+		)
+		prom := prometheusCommandWithLogging(t, configFile, port, args...)
+		require.NoError(t, prom.Start())
+		waitForPrometheusReady(t, port)
+		metrics := readMetrics()
+
+		skipped, err := getMetricValue(t, bytes.NewReader(metrics), model.MetricTypeCounter, "prometheus_tsdb_corruptions_skipped_total")
+		require.NoError(t, err)
+		require.Equal(t, 1.0, skipped)
+
+		headSeries, err := getMetricValue(t, bytes.NewReader(metrics), model.MetricTypeGauge, "prometheus_tsdb_head_series")
+		require.NoError(t, err)
+		require.Greater(t, headSeries, 0.0)
+
+		require.NoError(t, os.WriteFile(configFile, fmt.Appendf(nil, `
+global:
+  scrape_interval: 100ms
+scrape_configs:
+  - job_name: self
+    static_configs:
+      - targets: ['127.0.0.1:%d']
+`, port), 0o777))
+		reloadPrometheusConfig(t, fmt.Sprintf("http://127.0.0.1:%d/-/reload", port))
+
+		require.Eventually(t, func() bool {
+			v, err := getMetricValue(t, bytes.NewReader(readMetrics()), model.MetricTypeCounter, "prometheus_tsdb_wal_page_flushes_total")
+			return err == nil && v >= 1
+		}, 30*time.Second, 200*time.Millisecond)
+
+		writesFailed, err := getMetricValue(t, bytes.NewReader(readMetrics()), model.MetricTypeCounter, "prometheus_tsdb_wal_writes_failed_total")
+		require.NoError(t, err)
+		require.Equal(t, 0.0, writesFailed)
+	})
 }
 
 // TestFeatureFlagsDocumented ensures the --enable-feature help text in main.go

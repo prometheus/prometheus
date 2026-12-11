@@ -570,3 +570,43 @@ Every reader of the resulting blocks must support V4 before enabling this flag.
 Older Prometheus releases reject V4 blocks. Disabling the flag does not convert
 existing blocks; oversized tables or indexes exceeding 64 GiB cannot be
 rewritten as V2 without splitting the data. See the [V4 format description](https://github.com/prometheus/prometheus/blob/main/tsdb/docs/format/index.md#version-4).
+
+## Lenient WAL reader
+
+`--enable-feature=wal-lenient-reader`
+
+When enabled, Prometheus skips over corrupted entries in the WAL.
+
+By default, if Prometheus encounters corruption in the WAL, it truncates the
+corrupted file and deletes all WAL data written after it. A single corrupted
+byte in an early WAL segment can destroy hours of recent metric data.
+
+With the lenient reader, the amount of data lost is limited to
+the corruption itself rather than everything that follows it.
+
+Each skipped corruption increments the `prometheus_tsdb_corruptions_skipped_total`
+metric, labeled by `operation` (for example `wal_replay`).
+
+### Known tradeoffs
+
+Preserving more data means some effects of the corruption remain visible.
+The tradeoffs below can be considered minor compared to the data loss they
+prevent. The default behaviour avoids or obscures some of them by
+discarding everything after the corrupted point.
+
+- Data gaps: The corrupted entry is lost, which may produce a gap in
+  the data. Queries over that period may behave unexpectedly.
+- Less atomicity: For example, a single scrape target can have different
+  metric types written to the WAL together (e.g. counters and histograms)
+  and stored as separate entries. Corruption may lose one type while
+  preserving others.
+- Previously deleted data may reappear: If a tombstone marker is among the
+  corrupted entries, the samples it covered may become queryable again. The
+  default behaviour is also prone to this resurrection effect, but the
+  lenient reader may resurrect more data.
+
+### Current scope
+
+This flag currently applies to WAL replay at startup. Other read paths
+(WBL, agent mode, checkpoint replay, checkpoint creation) still use the default reader
+and will be covered by this flag as support is added.

@@ -87,53 +87,57 @@ func TestDataAvailableOnlyAfterCommit_AppendV2(t *testing.T) {
 // TestNoPanicAfterWALCorruption_AppendV2 ensures that querying the db after a WAL corruption doesn't cause a panic.
 // https://github.com/prometheus/prometheus/issues/7548
 func TestNoPanicAfterWALCorruption_AppendV2(t *testing.T) {
-	db := newTestDB(t, withOpts(&Options{WALSegmentSize: 32 * 1024}))
+	for _, walLenientReader := range []bool{false, true} {
+		t.Run(fmt.Sprintf("walLenientReader=%t", walLenientReader), func(t *testing.T) {
+			db := newTestDB(t, withOpts(&Options{WALSegmentSize: 32 * 1024, EnableWALLenientReader: walLenientReader}))
 
-	// Append until the first mmapped head chunk.
-	// This is to ensure that all samples can be read from the mmapped chunks when the WAL is corrupted.
-	var expSamples []chunks.Sample
-	var maxt int64
-	ctx := context.Background()
-	{
-		// Appending 121 samples because on the 121st a new chunk will be created.
-		for range 121 {
-			app := db.AppenderV2(ctx)
-			_, err := app.Append(0, labels.FromStrings("foo", "bar"), 0, maxt, 0, nil, nil, storage.AOptions{})
-			expSamples = append(expSamples, sample{t: maxt, f: 0})
-			require.NoError(t, err)
-			require.NoError(t, app.Commit())
-			maxt++
-		}
-		require.NoError(t, db.Close())
-	}
+			// Append until the first mmapped head chunk.
+			// This is to ensure that all samples can be read from the mmapped chunks when the WAL is corrupted.
+			var expSamples []chunks.Sample
+			var maxt int64
+			ctx := context.Background()
+			{
+				// Appending 121 samples because on the 121st a new chunk will be created.
+				for range 121 {
+					app := db.AppenderV2(ctx)
+					_, err := app.Append(0, labels.FromStrings("foo", "bar"), 0, maxt, 0, nil, nil, storage.AOptions{})
+					expSamples = append(expSamples, sample{t: maxt, f: 0})
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+					maxt++
+				}
+				require.NoError(t, db.Close())
+			}
 
-	// Corrupt the WAL after the first sample of the series so that it has at least one sample and
-	// it is not garbage collected.
-	// The repair deletes all WAL records after the corrupted record and these are read from the mmapped chunk.
-	{
-		walFiles, err := os.ReadDir(path.Join(db.Dir(), "wal"))
-		require.NoError(t, err)
-		f, err := os.OpenFile(path.Join(db.Dir(), "wal", walFiles[0].Name()), os.O_RDWR, 0o666)
-		require.NoError(t, err)
-		r := wlog.NewReader(bufio.NewReader(f))
-		require.True(t, r.Next(), "reading the series record")
-		require.True(t, r.Next(), "reading the first sample record")
-		// Write an invalid record header to corrupt everything after the first wal sample.
-		_, err = f.WriteAt([]byte{99}, r.Offset())
-		require.NoError(t, err)
-		f.Close()
-	}
+			// Corrupt the WAL after the first sample of the series so that it has at least one sample and
+			// it is not garbage collected.
+			// The repair deletes all WAL records after the corrupted record and these are read from the mmapped chunk.
+			{
+				walFiles, err := os.ReadDir(path.Join(db.Dir(), "wal"))
+				require.NoError(t, err)
+				f, err := os.OpenFile(path.Join(db.Dir(), "wal", walFiles[0].Name()), os.O_RDWR, 0o666)
+				require.NoError(t, err)
+				r := wlog.NewReader(bufio.NewReader(f))
+				require.True(t, r.Next(), "reading the series record")
+				require.True(t, r.Next(), "reading the first sample record")
+				// Write an invalid record header to corrupt everything after the first wal sample.
+				_, err = f.WriteAt([]byte{99}, r.Offset())
+				require.NoError(t, err)
+				f.Close()
+			}
 
-	// Query the data.
-	{
-		db := newTestDB(t, withDir(db.Dir()))
-		require.Equal(t, 1.0, prom_testutil.ToFloat64(db.head.metrics.walCorruptionsTotal), "WAL corruption count mismatch")
+			// Query the data.
+			{
+				db := newTestDB(t, withDir(db.Dir()), withOpts(&Options{EnableWALLenientReader: walLenientReader}))
+				require.Equal(t, 1.0, prom_testutil.ToFloat64(db.head.metrics.walCorruptionsTotal), "WAL corruption count mismatch")
 
-		querier, err := db.Querier(0, maxt)
-		require.NoError(t, err)
-		seriesSet := query(t, querier, labels.MustNewMatcher(labels.MatchEqual, "", ""))
-		// The last sample should be missing as it was after the WAL segment corruption.
-		require.Equal(t, map[string][]chunks.Sample{`{foo="bar"}`: expSamples[0 : len(expSamples)-1]}, seriesSet)
+				querier, err := db.Querier(0, maxt)
+				require.NoError(t, err)
+				seriesSet := query(t, querier, labels.MustNewMatcher(labels.MatchEqual, "", ""))
+				// The last sample should be missing as it was after the WAL segment corruption.
+				require.Equal(t, map[string][]chunks.Sample{`{foo="bar"}`: expSamples[0 : len(expSamples)-1]}, seriesSet)
+			}
+		})
 	}
 }
 

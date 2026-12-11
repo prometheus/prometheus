@@ -37,6 +37,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unique"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
@@ -51,6 +52,7 @@ import (
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/prometheus/prometheus/storage"
@@ -5578,4 +5580,197 @@ func TestCompactionSurvivesLateAppendWithErasedWatermarkEvidence(t *testing.T) {
 			require.Len(t, got[sel.String()], 3, "The sample at 400 must survive restart.")
 		})
 	}
+}
+
+// TestWALLenientReader_WalReplay_Tradeoffs demonstrates four causality effects
+// of the lenient reader:
+//
+//	tombstone_resurrection: tombstone corrupted -> deleted samples reappear.
+//	orphaned_samples: Series B corrupted -> B samples dropped as unknown refs.
+//	lost_histograms: HistogramSamples corrupted -> histogram lost, float survives.
+//	lost_metadata: Metadata corrupted -> type/help/unit lost, samples survive.
+func TestWALLenientReader_WalReplay_Tradeoffs(t *testing.T) {
+	lblA := labels.FromStrings("__name__", "metric_a")
+	lblB := labels.FromStrings("__name__", "metric_b")
+
+	// writeData creates a DB with 5 WAL records:
+	//   0: Series(A)        1: Samples(A, t=0..4)
+	//   2: Tombstone(A, [2,3])
+	//   3: Series(B)        4: Samples(B, t=0..4)
+	writeData := func(t *testing.T) string {
+		t.Helper()
+		db := newTestDB(t)
+		db.DisableCompactions()
+		ctx := context.Background()
+
+		app := db.Appender(ctx)
+		for i := range 5 {
+			_, err := app.Append(0, lblA, int64(i), float64(i))
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+
+		require.NoError(t, db.Delete(ctx, 2, 3,
+			labels.MustNewMatcher(labels.MatchEqual, "__name__", "metric_a")))
+
+		app = db.Appender(ctx)
+		for i := range 5 {
+			_, err := app.Append(0, lblB, int64(i), float64(i))
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+
+		require.NoError(t, db.Close())
+		return db.Dir()
+	}
+
+	// corruptRecord overwrites the first byte of the N-th WAL record with 99.
+	// 99 produces an invalid record type, the record will be skipped
+	// without discarding the rest of the page.
+	corruptRecord := func(t *testing.T, dir string, n int) {
+		t.Helper()
+		walFiles, err := os.ReadDir(path.Join(dir, "wal"))
+		require.NoError(t, err)
+		f, err := os.OpenFile(path.Join(dir, "wal", walFiles[0].Name()), os.O_RDWR, 0o666)
+		require.NoError(t, err)
+		r := wlog.NewReader(bufio.NewReader(f))
+		for i := range n {
+			require.True(t, r.Next(), "reading WAL record %d", i)
+		}
+		_, err = f.WriteAt([]byte{99}, r.Offset())
+		require.NoError(t, err)
+		f.Close()
+	}
+
+	t.Run("tombstone_resurrection", func(t *testing.T) {
+		dir := writeData(t)
+		// Corrupt record 2: Tombstone.
+		corruptRecord(t, dir, 2)
+
+		opts := DefaultOptions()
+		opts.EnableWALLenientReader = true
+		reopened := newTestDB(t, withDir(dir), withOpts(opts))
+
+		querier, err := reopened.Querier(0, math.MaxInt64)
+		require.NoError(t, err)
+		result := query(t, querier, labels.MustNewMatcher(labels.MatchEqual, "__name__", "metric_a"))
+		aSamples := result[lblA.String()]
+
+		require.Len(t, aSamples, 5)
+		tsSet := make(map[int64]bool, len(aSamples))
+		for _, s := range aSamples {
+			tsSet[s.T()] = true
+		}
+		require.True(t, tsSet[2])
+		require.True(t, tsSet[3])
+
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(reopened.Head().metrics.corruptionsSkippedTotal.WithLabelValues("wal_replay")))
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(reopened.Head().metrics.walReplayUnknownRefsTotal.WithLabelValues("series")))
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(reopened.Head().metrics.walReplayUnknownRefsTotal.WithLabelValues("samples")))
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(reopened.Head().metrics.walCorruptionsTotal))
+	})
+
+	t.Run("orphaned_samples", func(t *testing.T) {
+		dir := writeData(t)
+		// Corrupt record 3: Series(B).
+		corruptRecord(t, dir, 3)
+
+		opts := DefaultOptions()
+		opts.EnableWALLenientReader = true
+		reopened := newTestDB(t, withDir(dir), withOpts(opts))
+
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(reopened.Head().metrics.corruptionsSkippedTotal.WithLabelValues("wal_replay")))
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(reopened.Head().metrics.walReplayUnknownRefsTotal.WithLabelValues("series")))
+		require.Equal(t, float64(5), prom_testutil.ToFloat64(reopened.Head().metrics.walReplayUnknownRefsTotal.WithLabelValues("samples")))
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(reopened.Head().metrics.walCorruptionsTotal))
+
+		querier, err := reopened.Querier(0, math.MaxInt64)
+		require.NoError(t, err)
+		result := query(t, querier, labels.MustNewMatcher(labels.MatchRegexp, "__name__", "metric_.*"))
+
+		require.Len(t, result[lblA.String()], 3)
+		// Series B definition corrupted -> Samples B dropped as unknown refs.
+		require.Empty(t, result[lblB.String()])
+	})
+
+	t.Run("lost_histograms", func(t *testing.T) {
+		dir := t.TempDir()
+		db := newTestDB(t, withDir(dir), withOpts(DefaultOptions()))
+
+		app := db.AppenderV2(context.Background())
+		app.Append(0, lblA, 0, 100, 1.0, nil, nil, storage.AOptions{})
+		app.Append(0, lblB, 0, 100, 0, &histogram.Histogram{
+			Schema: 1, Count: 1, Sum: 1,
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+			PositiveBuckets: []int64{1},
+		}, nil, storage.AOptions{})
+		require.NoError(t, app.Commit())
+
+		// Verify both series are queryable before corruption.
+		q, err := db.Querier(0, math.MaxInt64)
+		require.NoError(t, err)
+		pre := query(t, q, labels.MustNewMatcher(labels.MatchRegexp, "__name__", "metric_.*"))
+		require.Len(t, pre[lblA.String()], 1)
+		require.Len(t, pre[lblB.String()], 1)
+
+		dir = db.Dir()
+		require.NoError(t, db.Close())
+		corruptRecord(t, dir, 2)
+
+		opts := DefaultOptions()
+		opts.EnableWALLenientReader = true
+		reopened := newTestDB(t, withDir(dir), withOpts(opts))
+
+		q, err = reopened.Querier(0, math.MaxInt64)
+		require.NoError(t, err)
+		result := query(t, q, labels.MustNewMatcher(labels.MatchRegexp, "__name__", "metric_.*"))
+
+		// metric_a (float) survives. metric_b (histogram) lost.
+		require.Len(t, result[lblA.String()], 1)
+		require.Empty(t, result[lblB.String()])
+
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(reopened.Head().metrics.corruptionsSkippedTotal.WithLabelValues("wal_replay")))
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(reopened.Head().metrics.walCorruptionsTotal))
+	})
+
+	t.Run("lost_metadata", func(t *testing.T) {
+		dir := t.TempDir()
+		db := newTestDB(t, withDir(dir), withOpts(DefaultOptions()))
+
+		app := db.Appender(context.Background())
+		ref, err := app.Append(0, lblA, 100, 1.0)
+		require.NoError(t, err)
+		_, err = app.UpdateMetadata(ref, lblA, metadata.Metadata{
+			Type: "counter", Help: "help text", Unit: "",
+		})
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+
+		var zeroMeta unique.Handle[metadata.Metadata]
+		ms := db.Head().series.getByID(chunks.HeadSeriesRef(ref))
+		require.NotNil(t, ms)
+		require.NotEqual(t, zeroMeta, ms.meta, "metadata present before corruption")
+
+		dir = db.Dir()
+		require.NoError(t, db.Close())
+		corruptRecord(t, dir, 1)
+
+		opts := DefaultOptions()
+		opts.EnableWALLenientReader = true
+		reopened := newTestDB(t, withDir(dir), withOpts(opts))
+
+		// Samples survive.
+		q, err := reopened.Querier(0, math.MaxInt64)
+		require.NoError(t, err)
+		result := query(t, q, labels.MustNewMatcher(labels.MatchEqual, "__name__", "metric_a"))
+		require.Len(t, result[lblA.String()], 1, "samples survive")
+
+		// Metadata absent.
+		ms = reopened.Head().series.getByID(chunks.HeadSeriesRef(ref))
+		require.NotNil(t, ms)
+		require.Equal(t, zeroMeta, ms.meta, "metadata lost")
+
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(reopened.Head().metrics.corruptionsSkippedTotal.WithLabelValues("wal_replay")))
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(reopened.Head().metrics.walCorruptionsTotal))
+	})
 }
