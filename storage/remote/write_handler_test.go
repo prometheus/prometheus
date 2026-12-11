@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2699,5 +2700,109 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 
 		require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	})
+
+	t.Run("pooled decoders recover after errors and handle concurrent requests", func(t *testing.T) {
+		zeros := make([]byte, maxRemoteWriteDecodedSize+1024)
+		for _, tc := range []struct {
+			enc   string
+			bomb  []byte
+			valid []byte
+		}{
+			{enc: "gzip", bomb: compressGzipForTest(t, zeros), valid: gzipV2},
+			{enc: "zstd", bomb: compressZstdStreamForTest(t, zeros), valid: zstdV2},
+		} {
+			t.Run(tc.enc+" sequential reuse after error", func(t *testing.T) {
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+				for _, bad := range [][]byte{[]byte("corrupt"), tc.bomb} {
+					req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(bad))
+					req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+					req.Header.Set("Content-Encoding", tc.enc)
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					require.Equal(t, http.StatusBadRequest, rec.Code)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.valid))
+				req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+				req.Header.Set("Content-Encoding", tc.enc)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusNoContent, rec.Code)
+				require.Equal(t, rw2AcceptEncodingHeader, rec.Header().Get("Accept-Encoding"))
+				requireV2FixtureAppended(t, appendable, false, true, false)
+			})
+		}
+
+		t.Run("concurrent gzip and zstd decoding", func(t *testing.T) {
+			const workers = 16
+			errs := make(chan error, workers)
+			var wg sync.WaitGroup
+			for i := range workers {
+				wg.Go(func() {
+					st := writev2.NewSymbolTable()
+					name := fmt.Sprintf("concurrent_metric_%d", i)
+					refs := st.SymbolizeLabels(labels.FromStrings(labels.MetricName, name), nil)
+					raw, err := (&writev2.Request{
+						Symbols:    st.Symbols(),
+						Timeseries: []writev2.TimeSeries{{LabelsRefs: refs, Samples: []writev2.Sample{{Value: float64(i), Timestamp: 1000}}}},
+					}).Marshal()
+					if err != nil {
+						errs <- err
+						return
+					}
+					enc := "gzip"
+					var body []byte
+					if i%2 == 0 {
+						var buf bytes.Buffer
+						gw := gzip.NewWriter(&buf)
+						if _, err = gw.Write(raw); err != nil {
+							errs <- err
+							return
+						}
+						if err = gw.Close(); err != nil {
+							errs <- err
+							return
+						}
+						body = buf.Bytes()
+					} else {
+						enc = "zstd"
+						zw, err := zstd.NewWriter(nil)
+						if err != nil {
+							errs <- err
+							return
+						}
+						body = zw.EncodeAll(raw, nil)
+						if err = zw.Close(); err != nil {
+							errs <- err
+							return
+						}
+					}
+					appendable := &mockAppendable{}
+					handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+					req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(body))
+					req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+					req.Header.Set("Content-Encoding", enc)
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					if rec.Code != http.StatusNoContent {
+						errs <- fmt.Errorf("worker %d (%s): status %d: %s", i, enc, rec.Code, rec.Body.String())
+						return
+					}
+					if got := rec.Header().Get("Accept-Encoding"); got != rw2AcceptEncodingHeader {
+						errs <- fmt.Errorf("worker %d (%s): Accept-Encoding=%q", i, enc, got)
+						return
+					}
+					if len(appendable.samples) != 1 || appendable.samples[0].l.Get(labels.MetricName) != name || appendable.samples[0].v != float64(i) {
+						errs <- fmt.Errorf("worker %d (%s): unexpected samples %+v", i, enc, appendable.samples)
+					}
+				})
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err)
+			}
+		})
 	})
 }
