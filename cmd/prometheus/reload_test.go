@@ -285,3 +285,118 @@ func waitForPrometheusReady(t testing.TB, port int) {
 		return resp.StatusCode == http.StatusOK
 	}, readyTimeout, 100*time.Millisecond, "Prometheus didn't become ready in time")
 }
+
+const validReloadRules = `
+groups:
+  - name: alpha
+    rules:
+      - record: alpha:up
+        expr: up
+`
+
+// brokenReloadRules is the same rule set with a PromQL syntax error, which is
+// only detected while parsing the rule files.
+const brokenReloadRules = `
+groups:
+  - name: alpha
+    rules:
+      - record: alpha:up
+        expr: up +
+`
+
+func reloadTestConfig(jobName string) string {
+	return `
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+rule_files:
+  - rules.yml
+scrape_configs:
+  - job_name: ` + jobName
+}
+
+// TestReloadConfig_InvalidRuleFilesLeavesRunningConfigUntouched verifies that a
+// reload rejected while parsing the rule files does not apply the rest of the
+// new configuration. Before the pre-apply validation, the scrape configuration
+// was replaced before the rule files were parsed, so the running instance ended
+// up with the new scrape targets, the old rule set and a failed reload.
+func TestReloadConfig_InvalidRuleFilesLeavesRunningConfigUntouched(t *testing.T) {
+	configDir := t.TempDir()
+	configFilePath := filepath.Join(configDir, "prometheus.yml")
+	rulesFilePath := filepath.Join(configDir, "rules.yml")
+
+	require.NoError(t, os.WriteFile(rulesFilePath, []byte(validReloadRules), 0o644))
+	require.NoError(t, os.WriteFile(configFilePath, []byte(reloadTestConfig("old_job")), 0o644))
+
+	port := testutil.RandomUnprivilegedPort(t)
+	prom := prometheusCommandWithLogging(t, configFilePath, port, "--web.enable-lifecycle")
+	require.NoError(t, prom.Start())
+
+	baseURL := "http://localhost:" + strconv.Itoa(port)
+	waitForPrometheusReady(t, port)
+
+	require.Eventually(t, func() bool {
+		return verifyScrapeInterval(t, baseURL, "30s") && verifyConfigReloadMetric(t, baseURL, 1)
+	}, 10*time.Second, 100*time.Millisecond, "initial configuration was not applied")
+
+	// The new configuration is valid apart from the rule files, so applying it
+	// would mix the new scrape configuration with the previous rule set.
+	require.NoError(t, os.WriteFile(rulesFilePath, []byte(brokenReloadRules), 0o644))
+	require.NoError(t, os.WriteFile(configFilePath, []byte(reloadTestConfig("new_job")), 0o644))
+
+	require.Equal(t, http.StatusInternalServerError, postConfigReload(t, baseURL))
+
+	runningConfig := runtimeConfigYAML(t, baseURL)
+	require.Contains(t, runningConfig, "job_name: old_job")
+	require.NotContains(t, runningConfig, "job_name: new_job")
+	require.False(t, verifyConfigReloadMetric(t, baseURL, 1))
+
+	// Once the rule files parse again, the same configuration is applied.
+	require.NoError(t, os.WriteFile(rulesFilePath, []byte(validReloadRules), 0o644))
+	require.Equal(t, http.StatusOK, postConfigReload(t, baseURL))
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(runtimeConfigYAML(t, baseURL), "job_name: new_job") &&
+			verifyConfigReloadMetric(t, baseURL, 1)
+	}, 10*time.Second, 100*time.Millisecond, "fixed configuration was not applied")
+}
+
+// postConfigReload triggers a configuration reload through the lifecycle API
+// and returns the status code of the response.
+func postConfigReload(t *testing.T, baseURL string) int {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/-/reload", http.NoBody)
+	require.NoError(t, err)
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+
+	return resp.StatusCode
+}
+
+// runtimeConfigYAML returns the configuration the running instance reports
+// through the status API.
+func runtimeConfigYAML(t *testing.T, baseURL string) string {
+	t.Helper()
+
+	resp, err := http.Get(baseURL + "/api/v1/status/config")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	config := struct {
+		Data struct {
+			YAML string `json:"yaml"`
+		} `json:"data"`
+	}{}
+	require.NoError(t, json.Unmarshal(body, &config))
+
+	return config.Data.YAML
+}
