@@ -557,6 +557,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -591,6 +595,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   ceil: (
@@ -907,6 +946,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -941,6 +984,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   day_of_month: (
@@ -1237,6 +1315,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -1271,6 +1353,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   floor: (
@@ -2111,6 +2228,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -2145,6 +2266,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   ln: (
@@ -2261,6 +2417,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -2295,6 +2455,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   max_of: (
@@ -2391,6 +2586,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -2425,6 +2624,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   min_of: (
@@ -2521,6 +2755,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -2555,6 +2793,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   minute: (
@@ -2736,6 +3009,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -2770,6 +3047,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   quantile_over_time: (
@@ -2845,6 +3157,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -2879,6 +3195,189 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
+    </>
+  ),
+  quantile_rank_over_time: (
+    <>
+      <p>
+        The following functions allow aggregating each series of a given range vector over time and return an instant
+        vector with per-series aggregation results:
+      </p>
+
+      <ul>
+        <li>
+          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
+          interval (see details below).
+        </li>
+        <li>
+          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
+          (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
+        </li>
+        <li>
+          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          specified interval.
+        </li>
+        <li>
+          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          specified interval.
+        </li>
+        <li>
+          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+        </li>
+      </ul>
+
+      <p>
+        If the <a href="../feature_flags.md#experimental-promql-functions">feature flag</a>
+        <code>--enable-feature=promql-experimental-functions</code> is set, the following additional functions are
+        available:
+      </p>
+
+      <ul>
+        <li>
+          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
+          value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
+          value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+        </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
+      </ul>
+
+      <p>
+        Note that all values in the specified interval have the same weight in the aggregation even if the values are
+        not equally spaced throughout the interval.
+      </p>
+
+      <p>These functions act on histograms in the following way:</p>
+
+      <ul>
+        <li>
+          <code>count_over_time</code>, <code>first_over_time</code>, <code>last_over_time</code>, and
+          <code>present_over_time()</code> act on float and histogram samples in the same way.
+        </li>
+        <li>
+          <code>avg_over_time()</code> and <code>sum_over_time()</code> act on histogram samples in a way that
+          corresponds to the respective aggregation operators. If a series contains a mix of float samples and histogram
+          samples within the range, the corresponding result is removed entirely from the output vector. Such a removal
+          is flagged by a warn-level annotation.
+        </li>
+        <li>
+          All other functions ignore histogram samples in the following way: Input ranges containing only histogram
+          samples are silently removed from the output. For ranges with a mix of histogram and float samples, only the
+          float samples are processed and the omission of the histogram samples is flagged by an info-level annotation.
+        </li>
+      </ul>
+
+      <p>
+        <code>first_over_time(m[1m])</code> differs from <code>m offset 1m</code> in that the former will select the
+        first sample of <code>m</code> <em>within</em> the 1m range, where <code>m offset 1m</code> will select the most
+        recent sample within the lookback interval <em>outside and prior to</em> the 1m offset. This is particularly
+        useful with <code>first_over_time(m[step()])</code>
+        in range queries to ensure that the sample selected is within the range step.
+      </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   rad: (
@@ -3373,6 +3872,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -3407,6 +3910,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   stdvar_over_time: (
@@ -3482,6 +4020,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -3516,6 +4058,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   step: (
@@ -3607,6 +4184,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -3641,6 +4222,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   tan: (
@@ -3872,6 +4488,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -3906,6 +4526,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   ts_of_last_over_time: (
@@ -3981,6 +4636,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -4015,6 +4674,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   ts_of_max_over_time: (
@@ -4090,6 +4784,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -4124,6 +4822,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   ts_of_min_over_time: (
@@ -4199,6 +4932,10 @@ const funcDocs: Record<string, React.ReactNode> = {
         <li>
           <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
         </li>
+        <li>
+          <code>quantile_rank_over_time(range-vector)</code>: the quantile rank (0 &lt; r ≤ 1) of the most recent float
+          sample relative to all float samples in the specified interval (see details below).
+        </li>
       </ul>
 
       <p>
@@ -4233,6 +4970,41 @@ const funcDocs: Record<string, React.ReactNode> = {
         useful with <code>first_over_time(m[step()])</code>
         in range queries to ensure that the sample selected is within the range step.
       </p>
+
+      <p>
+        <code>quantile_rank_over_time(m[d])</code> is the inverse of <code>quantile_over_time</code>: instead of
+        returning the value at a given quantile, it returns at what quantile the current value sits within its own
+        history. For each series, it takes the most recent float sample in the range and returns the fraction of float
+        samples in the range (including the most recent one) whose value is less than or equal to it. A result of{" "}
+        <code>1</code> means the most recent value is the highest in the range, a result close to <code>0</code> means
+        it is among the lowest. Because every series is ranked against its own samples, a single expression works for
+        many series with very different baselines, where a static threshold or a ratio would not. For example, to alert
+        on any queue whose current message rate is higher than 99% of the rates seen over the past week:
+      </p>
+
+      <pre>
+        <code>quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) &gt; 0.99</code>
+      </pre>
+
+      <p>
+        Details of <code>quantile_rank_over_time</code>:
+      </p>
+
+      <ul>
+        <li>
+          The ranked value is the most recent float sample in the range, which is not necessarily the current value of
+          the series if the range ends before the evaluation time (for example when using <code>offset</code>).
+        </li>
+        <li>
+          Samples with equal values count as less than or equal, so a series whose samples all have the same value
+          returns <code>1</code>.
+        </li>
+        <li>NaN samples are excluded from the ranking. If the most recent float sample is NaN, the result is NaN.</li>
+        <li>
+          The rank is not interpolated, so its resolution depends on the number of samples in the range. Use a long
+          enough range (or a subquery with a fine enough resolution) to get a meaningful result.
+        </li>
+      </ul>
     </>
   ),
   vector: (

@@ -1007,6 +1007,9 @@ additional functions are available:
   specified interval.
 * `ts_of_first_over_time(range-vector)`: the timestamp of earliest sample in the
   specified interval.
+* `quantile_rank_over_time(range-vector)`: the quantile rank (0 < r ≤ 1) of the
+  most recent float sample relative to all float samples in the specified
+  interval (see details below).
 
 Note that all values in the specified interval have the same weight in the
 aggregation even if the values are not equally spaced throughout the interval.
@@ -1031,6 +1034,35 @@ select the first sample of `m` _within_ the 1m range, where `m offset 1m` will
 select the most recent sample within the lookback interval _outside and prior
 to_ the 1m offset. This is particularly useful with `first_over_time(m[step()])`
 in range queries to ensure that the sample selected is within the range step.
+
+`quantile_rank_over_time(m[d])` is the inverse of `quantile_over_time`: instead
+of returning the value at a given quantile, it returns at what quantile the
+current value sits within its own history. For each series, it takes the most
+recent float sample in the range and returns the fraction of float samples in
+the range (including the most recent one) whose value is less than or equal to
+it. A result of `1` means the most recent value is the highest in the range, a
+result close to `0` means it is among the lowest. Because every series is
+ranked against its own samples, a single expression works for many series with
+very different baselines, where a static threshold or a ratio would not. For
+example, to alert on any queue whose current message rate is higher than 99%
+of the rates seen over the past week:
+
+```
+quantile_rank_over_time(rate(queue_messages_total[5m])[7d:1m]) > 0.99
+```
+
+Details of `quantile_rank_over_time`:
+
+- The ranked value is the most recent float sample in the range, which is not
+  necessarily the current value of the series if the range ends before the
+  evaluation time (for example when using `offset`).
+- Samples with equal values count as less than or equal, so a series whose
+  samples all have the same value returns `1`.
+- NaN samples are excluded from the ranking. If the most recent float sample
+  is NaN, the result is NaN.
+- The rank is not interpolated, so its resolution depends on the number of
+  samples in the range. Use a long enough range (or a subquery with a fine
+  enough resolution) to get a meaningful result.
 
 ## Trigonometric Functions
 

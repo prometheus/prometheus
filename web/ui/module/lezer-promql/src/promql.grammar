@@ -203,6 +203,7 @@ FunctionIdentifier {
   PredictLinear |
   PresentOverTime |
   QuantileOverTime |
+  QuantileRankOverTime |
   Rad |
   Rate |
   Resets |
@@ -510,6 +511,7 @@ durationPrimary[@inline] {
   PredictLinear { condFn<"predict_linear"> }
   PresentOverTime { condFn<"present_over_time"> }
   QuantileOverTime { condFn<"quantile_over_time"> }
+  QuantileRankOverTime { condFn<"quantile_rank_over_time"> }
   Rad { condFn<"rad"> }
   Rate { condFn<"rate"> }
   Resets { condFn<"resets"> }
