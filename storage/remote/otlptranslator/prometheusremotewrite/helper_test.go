@@ -121,6 +121,8 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 		promoteResourceAttributes            []string
 		promoteScope                         bool
 		ignoreResourceAttributes             []string
+		resourceConstantLabels               *config.OTLPResourceConstantLabels
+		allowUTF8                            bool
 		ignoreAttrs                          []string
 		labelNameUnderscoreSanitization      bool
 		labelNamePreserveMultipleUnderscores bool
@@ -299,6 +301,223 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 				"otel_scope_version", defaultScope.version,
 				"otel_scope_attr1", "value1",
 				"otel_scope_attr2", "value2",
+			),
+		},
+		// ResourceConstantLabels test cases.
+		{
+			name:                   "ResourceConstantLabels empty block promotes no resource attributes",
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels exact and wildcard included with excluded precedence",
+			resource: func() pcommon.Resource {
+				r := pcommon.NewResource()
+				r.Attributes().PutStr("service.name", "service name")
+				r.Attributes().PutStr("service.instance.id", "service ID")
+				r.Attributes().PutStr("k8s.cluster.name", "prod")
+				r.Attributes().PutStr("k8s.namespace.name", "payments")
+				r.Attributes().PutStr("k8s.pod.uid", "uid-1")
+				r.Attributes().PutStr("k8s.pod.name", "pod-1")
+				r.Attributes().PutStr("K8s.upper", "ignored-case")
+				r.Attributes().PutStr("env.a", "one-char")
+				r.Attributes().PutStr("env.é", "utf8-char")
+				r.Attributes().PutStr("env.ab", "two-chars")
+				r.Attributes().PutStr("host.name", "node-1")
+				r.Attributes().PutStr("other.attr", "ignored")
+				return r
+			}(),
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"host.name", "k8s.*", "env.?"},
+				Excluded: []string{"k8s.pod.*"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"env_", "utf8-char",
+				"env_a", "one-char",
+				"host_name", "node-1",
+				"instance", "service ID",
+				"job", "service name",
+				"k8s_cluster_name", "prod",
+				"k8s_namespace_name", "payments",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels matches original keys before label sanitization",
+			resource: func() pcommon.Resource {
+				r := pcommon.NewResource()
+				r.Attributes().PutStr("service.name", "service name")
+				r.Attributes().PutStr("service.instance.id", "service ID")
+				r.Attributes().PutStr("k8s.cluster.name", "prod")
+				return r
+			}(),
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"k8s_*"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels with UTF-8 enabled preserves original label names",
+			resource: func() pcommon.Resource {
+				r := pcommon.NewResource()
+				r.Attributes().PutStr("service.name", "service name")
+				r.Attributes().PutStr("service.instance.id", "service ID")
+				r.Attributes().PutStr("k8s.cluster.name", "prod")
+				r.Attributes().PutStr("k8s.pod.uid", "uid-1")
+				return r
+			}(),
+			allowUTF8: true,
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"k8s.*"},
+				Excluded: []string{"*.uid"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"k8s.cluster.name", "prod",
+				"metric-attr", "metric value",
+				"metric-attr-other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels included star with excluded promotes all non-excluded",
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"*"},
+				Excluded: []string{"service.*"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"existent_attr", "resource value",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels excluded only promotes all non-excluded",
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Excluded: []string{"service.*"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"existent_attr", "resource value",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels excluded star overrides included star",
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"*"},
+				Excluded: []string{"*"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels exact overlap prefers excluded",
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"existent-attr"},
+				Excluded: []string{"existent-attr"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels multi-star included matches all non-excluded",
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"existent-attr", "**"},
+				Excluded: []string{"service.*"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"existent_attr", "resource value",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "ResourceConstantLabels excluded multi-star overrides included",
+			resourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"*"},
+				Excluded: []string{"**"},
+			},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "Legacy promote_resource_attributes does not expand wildcards",
+			resource: func() pcommon.Resource {
+				r := pcommon.NewResource()
+				r.Attributes().PutStr("service.name", "service name")
+				r.Attributes().PutStr("service.instance.id", "service ID")
+				r.Attributes().PutStr("k8s.cluster.name", "prod")
+				return r
+			}(),
+			promoteResourceAttributes: []string{"k8s.*"},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+			),
+		},
+		{
+			name: "Legacy ignore_resource_attributes does not expand wildcards",
+			resource: func() pcommon.Resource {
+				r := pcommon.NewResource()
+				r.Attributes().PutStr("service.name", "service name")
+				r.Attributes().PutStr("service.instance.id", "service ID")
+				r.Attributes().PutStr("k8s.cluster.name", "prod")
+				return r
+			}(),
+			promoteAllResourceAttributes: true,
+			ignoreResourceAttributes:     []string{"k8s.*"},
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"k8s_cluster_name", "prod",
+				"metric_attr", "metric value",
+				"metric_attr_other", "metric value other",
+				"service_instance_id", "service ID",
+				"service_name", "service name",
 			),
 		},
 		// Label sanitization test cases
@@ -488,10 +707,12 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewPrometheusConverter(teststorage.NewAppendable().AppenderV2(t.Context()))
 			settings := Settings{
+				AllowUTF8: tc.allowUTF8,
 				PromoteResourceAttributes: NewPromoteResourceAttributes(config.OTLPConfig{
 					PromoteAllResourceAttributes: tc.promoteAllResourceAttributes,
 					PromoteResourceAttributes:    tc.promoteResourceAttributes,
 					IgnoreResourceAttributes:     tc.ignoreResourceAttributes,
+					ResourceConstantLabels:       tc.resourceConstantLabels,
 				}),
 				PromoteScopeMetadata:                 tc.promoteScope,
 				LabelNameUnderscoreSanitization:      tc.labelNameUnderscoreSanitization,
@@ -1937,4 +2158,18 @@ func addTypeAndUnitLabels(labels []prompb.Label, metadata prompb.MetricMetadata,
 	labels = append(labels, prompb.Label{Name: "__unit__", Value: unitNamer.Build(metadata.Unit)})
 
 	return labels
+}
+
+func TestNewPromoteResourceAttributes_InvalidUTF8(t *testing.T) {
+	// Invalid UTF-8 patterns are skipped instead of panicking in NewPromoteResourceAttributes.
+	require.NotPanics(t, func() {
+		p := NewPromoteResourceAttributes(config.OTLPConfig{
+			ResourceConstantLabels: &config.OTLPResourceConstantLabels{
+				Included: []string{"\x80*", "k8s.*"},
+				Excluded: []string{"\x80?"},
+			},
+		})
+		require.True(t, p.shouldPromote("k8s.cluster.name"))
+		require.False(t, p.shouldPromote("\x80foo"))
+	})
 }

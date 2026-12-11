@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alecthomas/units"
 	"github.com/grafana/regexp"
@@ -38,6 +39,7 @@ import (
 	"go.yaml.in/yaml/v2"
 
 	"github.com/prometheus/prometheus/discovery"
+	"github.com/prometheus/prometheus/internal/otlpglob"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/storage/remote/azuread"
@@ -122,6 +124,11 @@ func Load(s string, logger *slog.Logger) (*Config, error) {
 		}
 	default:
 		return nil, fmt.Errorf("unsupported OTLP translation strategy %q", cfg.OTLPConfig.TranslationStrategy)
+	}
+	if rcl := cfg.OTLPConfig.ResourceConstantLabels; rcl != nil &&
+		len(rcl.Included) == 0 && len(rcl.Excluded) > 0 &&
+		!slices.ContainsFunc(rcl.Excluded, otlpglob.IsMatchAllWildcard) {
+		logger.Warn("otlp.resource_constant_labels configures 'excluded' without 'included', which promotes all non-excluded resource attributes to metric labels; set 'included: [\"*\"]' explicitly to silence this warning or specify an allowlist to avoid series churn")
 	}
 	cfg.loaded = true
 	return cfg, nil
@@ -1843,11 +1850,28 @@ func getGoGC() int {
 	return DefaultGoGCPercentage
 }
 
+// OTLPResourceConstantLabels configures which OTLP resource attributes are
+// promoted to Prometheus metric labels using OpenTelemetry included/excluded
+// wildcard patterns.
+type OTLPResourceConstantLabels struct {
+	// Included is a list of case-sensitive patterns (supporting '*' and '?' wildcards)
+	// of OTLP resource attribute keys to promote to metric labels.
+	// When Included is omitted or empty and Excluded is non-empty, all non-excluded
+	// resource attributes are promoted. When both are empty, no resource attributes
+	// are promoted.
+	Included []string `yaml:"included,omitempty"`
+	// Excluded is a list of case-sensitive patterns (supporting '*' and '?' wildcards)
+	// of OTLP resource attribute keys to exclude from promotion. Excluded takes
+	// precedence over Included.
+	Excluded []string `yaml:"excluded,omitempty"`
+}
+
 // OTLPConfig is the configuration for writing to the OTLP endpoint.
 type OTLPConfig struct {
 	PromoteAllResourceAttributes      bool                                     `yaml:"promote_all_resource_attributes,omitempty"`
 	PromoteResourceAttributes         []string                                 `yaml:"promote_resource_attributes,omitempty"`
 	IgnoreResourceAttributes          []string                                 `yaml:"ignore_resource_attributes,omitempty"`
+	ResourceConstantLabels            *OTLPResourceConstantLabels              `yaml:"resource_constant_labels,omitempty"`
 	TranslationStrategy               otlptranslator.TranslationStrategyOption `yaml:"translation_strategy,omitempty"`
 	KeepIdentifyingResourceAttributes bool                                     `yaml:"keep_identifying_resource_attributes,omitempty"`
 	ConvertHistogramsToNHCB           bool                                     `yaml:"convert_histograms_to_nhcb,omitempty"`
@@ -1870,6 +1894,30 @@ func (c *OTLPConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	type plain OTLPConfig
 	if err := unmarshal((*plain)(c)); err != nil {
 		return err
+	}
+
+	hasLegacyPromotion := c.PromoteAllResourceAttributes || len(c.PromoteResourceAttributes) > 0 || len(c.IgnoreResourceAttributes) > 0
+	if c.ResourceConstantLabels != nil {
+		if hasLegacyPromotion {
+			return errors.New("'resource_constant_labels' cannot be configured simultaneously with 'promote_resource_attributes', 'promote_all_resource_attributes', or 'ignore_resource_attributes'")
+		}
+		var err error
+		if incErr := validateResourceConstantLabelPatterns(c.ResourceConstantLabels.Included, "included"); incErr != nil {
+			err = errors.Join(err, fmt.Errorf("invalid 'resource_constant_labels.included': %w", incErr))
+		}
+		if excErr := validateResourceConstantLabelPatterns(c.ResourceConstantLabels.Excluded, "excluded"); excErr != nil {
+			err = errors.Join(err, fmt.Errorf("invalid 'resource_constant_labels.excluded': %w", excErr))
+		}
+		if err != nil {
+			return err
+		}
+		if len(c.ResourceConstantLabels.Included) == 0 {
+			c.ResourceConstantLabels.Included = nil
+		}
+		if len(c.ResourceConstantLabels.Excluded) == 0 {
+			c.ResourceConstantLabels.Excluded = nil
+		}
+		return nil
 	}
 
 	if c.PromoteAllResourceAttributes {
@@ -1907,6 +1955,32 @@ func sanitizeAttributes(attributes []string, adjective string) error {
 
 		seen[attr] = struct{}{}
 		attributes[i] = attr
+	}
+	return err
+}
+
+func validateResourceConstantLabelPatterns(patterns []string, adjective string) error {
+	seen := make(map[string]struct{}, len(patterns))
+	var err error
+	for _, pattern := range patterns {
+		if pattern == "" {
+			err = errors.Join(err, fmt.Errorf("empty %s OTel resource attribute pattern", adjective))
+			continue
+		}
+		if !utf8.ValidString(pattern) {
+			err = errors.Join(err, fmt.Errorf("invalid UTF-8 in %s OTel resource attribute pattern %q", adjective, pattern))
+			continue
+		}
+		if _, exists := seen[pattern]; exists {
+			err = errors.Join(err, fmt.Errorf("duplicated %s OTel resource attribute pattern %q", adjective, pattern))
+			continue
+		}
+		seen[pattern] = struct{}{}
+		if strings.ContainsAny(pattern, "*?") {
+			if _, compileErr := otlpglob.GlobToRegexp(pattern); compileErr != nil {
+				err = errors.Join(err, fmt.Errorf("invalid %s OTel resource attribute pattern %q: %w", adjective, pattern, compileErr))
+			}
+		}
 	}
 	return err
 }

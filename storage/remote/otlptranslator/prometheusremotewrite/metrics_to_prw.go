@@ -20,14 +20,17 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"time"
 
+	"github.com/grafana/regexp"
 	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 
 	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/internal/otlpglob"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/storage"
@@ -35,8 +38,11 @@ import (
 )
 
 type PromoteResourceAttributes struct {
-	promoteAll bool
-	attrs      map[string]struct{}
+	promoteAll       bool
+	includedExact    map[string]struct{}
+	includedPatterns []*regexp.Regexp
+	excludedExact    map[string]struct{}
+	excludedPatterns []*regexp.Regexp
 }
 
 type Settings struct {
@@ -434,18 +440,95 @@ func (c *PrometheusConverter) FromMetrics(ctx context.Context, md pmetric.Metric
 }
 
 func NewPromoteResourceAttributes(otlpCfg config.OTLPConfig) *PromoteResourceAttributes {
-	attrs := otlpCfg.PromoteResourceAttributes
+	p := &PromoteResourceAttributes{}
+	if rcl := otlpCfg.ResourceConstantLabels; rcl != nil {
+		if len(rcl.Included) == 0 && len(rcl.Excluded) == 0 {
+			return p
+		}
+		if len(rcl.Included) == 0 {
+			// When Included is empty and Excluded is non-empty, include all
+			// non-excluded resource attributes per OTel IncludeExclude semantics.
+			p.promoteAll = true
+		} else {
+			for _, pattern := range rcl.Included {
+				if otlpglob.IsMatchAllWildcard(pattern) {
+					p.promoteAll = true
+					p.includedExact = nil
+					p.includedPatterns = nil
+					break
+				}
+				if strings.ContainsAny(pattern, "*?") {
+					if re, err := otlpglob.GlobToRegexp(pattern); err == nil {
+						p.includedPatterns = append(p.includedPatterns, re)
+					}
+				} else {
+					if p.includedExact == nil {
+						p.includedExact = make(map[string]struct{}, len(rcl.Included))
+					}
+					p.includedExact[pattern] = struct{}{}
+				}
+			}
+		}
+		for _, pattern := range rcl.Excluded {
+			if otlpglob.IsMatchAllWildcard(pattern) {
+				// All attributes are excluded; promote nothing.
+				return &PromoteResourceAttributes{}
+			}
+			if strings.ContainsAny(pattern, "*?") {
+				if re, err := otlpglob.GlobToRegexp(pattern); err == nil {
+					p.excludedPatterns = append(p.excludedPatterns, re)
+				}
+			} else {
+				if p.excludedExact == nil {
+					p.excludedExact = make(map[string]struct{}, len(rcl.Excluded))
+				}
+				p.excludedExact[pattern] = struct{}{}
+			}
+		}
+		return p
+	}
+
 	if otlpCfg.PromoteAllResourceAttributes {
-		attrs = otlpCfg.IgnoreResourceAttributes
+		p.promoteAll = true
+		if len(otlpCfg.IgnoreResourceAttributes) > 0 {
+			p.excludedExact = make(map[string]struct{}, len(otlpCfg.IgnoreResourceAttributes))
+			for _, s := range otlpCfg.IgnoreResourceAttributes {
+				p.excludedExact[s] = struct{}{}
+			}
+		}
+		return p
 	}
-	attrsMap := make(map[string]struct{}, len(attrs))
-	for _, s := range attrs {
-		attrsMap[s] = struct{}{}
+
+	if len(otlpCfg.PromoteResourceAttributes) > 0 {
+		p.includedExact = make(map[string]struct{}, len(otlpCfg.PromoteResourceAttributes))
+		for _, s := range otlpCfg.PromoteResourceAttributes {
+			p.includedExact[s] = struct{}{}
+		}
 	}
-	return &PromoteResourceAttributes{
-		promoteAll: otlpCfg.PromoteAllResourceAttributes,
-		attrs:      attrsMap,
+	return p
+}
+
+func (s *PromoteResourceAttributes) shouldPromote(name string) bool {
+	if _, exists := s.excludedExact[name]; exists {
+		return false
 	}
+	for _, re := range s.excludedPatterns {
+		if re.MatchString(name) {
+			return false
+		}
+	}
+	if s.promoteAll {
+		return true
+	}
+	if _, exists := s.includedExact[name]; exists {
+		return true
+	}
+	for _, re := range s.includedPatterns {
+		if re.MatchString(name) {
+			return true
+		}
+	}
+	return false
 }
 
 // LabelNameBuilder is a function that builds/sanitizes label names.
@@ -453,28 +536,13 @@ type LabelNameBuilder func(string) (string, error)
 
 // addPromotedAttributes adds labels for promoted resourceAttributes to the builder.
 func (s *PromoteResourceAttributes) addPromotedAttributes(builder *labels.Builder, resourceAttributes pcommon.Map, buildLabelName LabelNameBuilder) error {
-	if s == nil {
+	if s == nil || (!s.promoteAll && len(s.includedExact) == 0 && len(s.includedPatterns) == 0) {
 		return nil
 	}
 
-	if s.promoteAll {
-		var err error
-		resourceAttributes.Range(func(name string, value pcommon.Value) bool {
-			if _, exists := s.attrs[name]; !exists {
-				var normalized string
-				normalized, err = buildLabelName(name)
-				if err != nil {
-					return false
-				}
-				builder.Set(normalized, value.AsString())
-			}
-			return true
-		})
-		return err
-	}
 	var err error
 	resourceAttributes.Range(func(name string, value pcommon.Value) bool {
-		if _, exists := s.attrs[name]; exists {
+		if s.shouldPromote(name) {
 			var normalized string
 			normalized, err = buildLabelName(name)
 			if err != nil {
