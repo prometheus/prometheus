@@ -611,6 +611,188 @@ func BenchmarkNativeHistogramsCustomBuckets(b *testing.B) {
 	}
 }
 
+// BenchmarkNHCBAsClassic compares equivalent queries over stored classic
+// histograms, native custom-bucket histograms, and NHCB converted to classic.
+func BenchmarkNHCBAsClassic(b *testing.B) {
+	const (
+		numSeries  = 1000
+		numBuckets = 30
+		numSamples = 70
+	)
+	testStorage := newClassicAndNHCBStorage(b, numSeries, numBuckets, numSamples)
+	opts := promql.EngineOpts{
+		MaxSamples: 500000000,
+		Timeout:    100 * time.Second,
+	}
+	ng := promqltest.NewTestEngineWithOpts(b, opts)
+	opts.EnableNativeHistogramsAsClassic = true
+	compatEngine := promqltest.NewTestEngineWithOpts(b, opts)
+
+	end := time.UnixMilli(int64(numSamples-1) * time.Minute.Milliseconds())
+	rangeStart := end.Add(-30 * time.Minute)
+
+	cases := []struct {
+		name          string
+		classic       string
+		nhcb          string
+		nhcbAsClassic string
+	}{
+		{
+			name:          "count",
+			classic:       `sum(rate(bench_classic_seconds_count[5m]))`,
+			nhcb:          `sum(histogram_count(rate(bench_nhcb_seconds[5m])))`,
+			nhcbAsClassic: `sum(rate(bench_nhcb_seconds_count[5m]))`,
+		},
+		{
+			name:          "sum",
+			classic:       `sum(rate(bench_classic_seconds_sum[5m]))`,
+			nhcb:          `sum(histogram_sum(rate(bench_nhcb_seconds[5m])))`,
+			nhcbAsClassic: `sum(rate(bench_nhcb_seconds_sum[5m]))`,
+		},
+		{
+			name:          "quantile",
+			classic:       `histogram_quantile(0.99, sum by (le) (rate(bench_classic_seconds_bucket[5m])))`,
+			nhcb:          `histogram_quantile(0.99, sum(rate(bench_nhcb_seconds[5m])))`,
+			nhcbAsClassic: `histogram_quantile(0.99, sum by (le) (rate(bench_nhcb_seconds_bucket[5m])))`,
+		},
+	}
+	ctx := context.Background()
+	for _, tc := range cases {
+		// Check that conversion returns the same value as stored classic histograms
+		// so the timings compare equivalent queries.
+		classic := instantQueryValue(b, ng, testStorage, tc.classic, end)
+		converted := instantQueryValue(b, compatEngine, testStorage, tc.nhcbAsClassic, end)
+		require.InDelta(b, classic, converted, 1e-6*classic, tc.name)
+
+		modes := []struct {
+			name   string
+			engine *promql.Engine
+			query  string
+		}{
+			{"classic", ng, tc.classic},
+			{"nhcb", ng, tc.nhcb},
+			{"nhcb_as_classic", compatEngine, tc.nhcbAsClassic},
+		}
+		for _, shape := range []string{"instant", "range_30m"} {
+			for _, m := range modes {
+				b.Run(tc.name+"/"+shape+"/"+m.name, func(b *testing.B) {
+					newQuery := func() (promql.Query, error) {
+						return m.engine.NewInstantQuery(ctx, testStorage, nil, m.query, end)
+					}
+					if shape == "range_30m" {
+						newQuery = func() (promql.Query, error) {
+							return m.engine.NewRangeQuery(ctx, testStorage, nil, m.query, rangeStart, end, time.Minute)
+						}
+					}
+					b.ReportAllocs()
+					for b.Loop() {
+						qry, err := newQuery()
+						require.NoError(b, err)
+						res := qry.Exec(ctx)
+						qry.Close()
+						require.NoError(b, res.Err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func instantQueryValue(tb testing.TB, ng *promql.Engine, q storage.Queryable, query string, ts time.Time) float64 {
+	tb.Helper()
+
+	ctx := context.Background()
+	qry, err := ng.NewInstantQuery(ctx, q, nil, query, ts)
+	require.NoError(tb, err)
+	defer qry.Close()
+
+	v, err := qry.Exec(ctx).Vector()
+	require.NoError(tb, err, query)
+	require.Len(tb, v, 1, query)
+	return v[0].F
+}
+
+// newClassicAndNHCBStorage returns a storage holding numSeries synthetic
+// latency histograms with numBuckets buckets and numSamples samples taken one
+// minute apart. Each histogram is stored twice: as classic histograms
+// (bench_classic_seconds_{bucket,count,sum}) and as NHCB (bench_nhcb_seconds).
+func newClassicAndNHCBStorage(tb testing.TB, numSeries, numBuckets, numSamples int) *teststorage.TestStorage {
+	tb.Helper()
+
+	bounds := make([]float64, numBuckets)
+	for i := range bounds {
+		bounds[i] = float64(i + 1)
+	}
+
+	testStorage := teststorage.New(tb)
+	app := testStorage.AppenderV2(context.Background())
+	for s := range numSeries {
+		appendClassicAndNHCBSeries(tb, app, s, bounds, numSamples)
+	}
+	require.NoError(tb, app.Commit())
+	return testStorage
+}
+
+// appendClassicAndNHCBSeries appends one latency histogram, identified by id,
+// as classic series and as an NHCB series. Counters grow linearly over time.
+func appendClassicAndNHCBSeries(tb testing.TB, app storage.AppenderV2, id int, bounds []float64, numSamples int) {
+	tb.Helper()
+
+	common := []string{
+		"tenant", "tenant-" + strconv.Itoa(id%100),
+		"handler", "/api/" + strconv.Itoa(id%50),
+		"method", []string{"GET", "POST"}[id%2],
+		"status", []string{"200", "400", "500"}[id%3],
+		"series", strconv.Itoa(id),
+	}
+	lsetFor := func(name string, extra ...string) labels.Labels {
+		return labels.FromStrings(append(append([]string{labels.MetricName, name}, common...), extra...)...)
+	}
+	appendFloat := func(lset labels.Labels, ts int64, v float64) {
+		_, err := app.Append(0, lset, 0, ts, v, nil, nil, storage.AOptions{})
+		require.NoError(tb, err)
+	}
+
+	bucketLabels := make([]labels.Labels, len(bounds))
+	for i, bound := range bounds {
+		bucketLabels[i] = lsetFor("bench_classic_seconds_bucket", "le", labels.FormatOpenMetricsFloat(bound))
+	}
+	infLabels := lsetFor("bench_classic_seconds_bucket", "le", "+Inf")
+	countLabels := lsetFor("bench_classic_seconds_count")
+	sumLabels := lsetFor("bench_classic_seconds_sum")
+	nhcbLabels := lsetFor("bench_nhcb_seconds")
+
+	for j := range numSamples {
+		ts := int64(j) * time.Minute.Milliseconds()
+
+		// Classic buckets store cumulative counts. NHCB buckets store deltas
+		// between successive non-cumulative bucket counts.
+		deltas := make([]int64, len(bounds))
+		var total, prev int64
+		for k, lset := range bucketLabels {
+			count := int64(j+1) * int64(k%5+1)
+			total += count
+			appendFloat(lset, ts, float64(total))
+			deltas[k] = count - prev
+			prev = count
+		}
+		sum := float64(total) * 1.5
+		appendFloat(infLabels, ts, float64(total))
+		appendFloat(countLabels, ts, float64(total))
+		appendFloat(sumLabels, ts, sum)
+
+		_, err := app.Append(0, nhcbLabels, 0, ts, 0, &histogram.Histogram{
+			Schema:          histogram.CustomBucketsSchema,
+			Count:           uint64(total),
+			Sum:             sum,
+			CustomValues:    bounds,
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: uint32(len(bounds))}},
+			PositiveBuckets: deltas,
+		}, nil, storage.AOptions{})
+		require.NoError(tb, err)
+	}
+}
+
 func BenchmarkInfoFunction(b *testing.B) {
 	// Initialize test storage and generate test series data.
 	testStorage := teststorage.New(b)
