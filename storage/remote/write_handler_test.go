@@ -156,6 +156,10 @@ func TestRemoteWriteHandlerHeadersHandling_V1Message(t *testing.T) {
 			require.NoError(t, err)
 			_ = resp.Body.Close()
 			require.Equal(t, tc.expectedCode, resp.StatusCode, string(out))
+			if tc.expectedCode/100 == 2 {
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
+			}
 		})
 	}
 }
@@ -320,6 +324,8 @@ func TestRemoteWriteHandlerHeadersHandling_V2Message(t *testing.T) {
 			_ = resp.Body.Close()
 			require.Equal(t, tc.expectedCode, resp.StatusCode, string(out))
 			if tc.expectedCode/100 == 2 {
+				require.Equal(t, rw2AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
 				return
 			}
 
@@ -918,6 +924,12 @@ func TestRemoteWriteHandler_V2Message(t *testing.T) {
 			respBody, err := io.ReadAll(resp.Body)
 			require.NoError(t, err)
 			require.Equal(t, tc.expectedRespBody, string(respBody))
+			if tc.expectedCode/100 == 2 {
+				require.Equal(t, rw2AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
+			} else {
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+			}
+			require.Empty(t, resp.Header.Get("Accept"))
 
 			if tc.expectedCode == http.StatusInternalServerError {
 				// We don't expect writes for partial writes with retry-able code.
@@ -2582,6 +2594,7 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 
 		require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 		require.Empty(t, rec.Header().Get("Accept-Encoding"))
+		require.Empty(t, rec.Header().Get("Accept"))
 	})
 
 	t.Run("malformed compressed bodies return 400 without Accept-Encoding", func(t *testing.T) {
@@ -2700,6 +2713,9 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 
 		require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+		require.Empty(t, rec.Header().Get("Accept-Encoding"))
+		require.Empty(t, rec.Header().Get("Accept"))
+		require.Empty(t, appendable.samples)
 	})
 
 	t.Run("pooled decoders recover after errors and handle concurrent requests", func(t *testing.T) {
