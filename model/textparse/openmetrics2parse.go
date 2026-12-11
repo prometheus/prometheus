@@ -466,6 +466,16 @@ func (p *openMetrics2Parser) parseError(exp string, got token) error {
 // Next advances the parser to the next entry.
 // It returns (EntryInvalid, io.EOF) when there are no more entries.
 func (p *openMetrics2Parser) Next() (Entry, error) {
+	for {
+		e, err := p.next()
+		if e != EntryInvalid || err != nil {
+			return e, err
+		}
+	}
+}
+
+// next returns EntryInvalid without an error for skipped samples.
+func (p *openMetrics2Parser) next() (Entry, error) {
 	// Drain pending composite-value entries.
 	if p.pendingIdx < len(p.pending) {
 		p.pendingIdx++
@@ -1076,6 +1086,9 @@ func (p *openMetrics2Parser) parseHistogramComposite() (Entry, error) {
 	// schema is mandatory for native histograms and absent from classic
 	// ones, so its presence is the sole reliable signal.
 	isNative := cf.has(compFieldSchema)
+	if isNative && p.ignoreNativeHistograms && !cf.has(compFieldBucket) {
+		return EntryInvalid, nil
+	}
 
 	if isNative && !p.ignoreNativeHistograms {
 		h, fh, err := buildNativeHistogram(cf, isGauge)
@@ -1088,7 +1101,7 @@ func (p *openMetrics2Parser) parseHistogramComposite() (Entry, error) {
 		// caller asked to keep it, queue the classic flat series so that
 		// subsequent Next() calls drain them after the EntryHistogram.
 		if cf.has(compFieldBucket) && p.keepClassicOnNativeHist {
-			pending, err := p.buildClassicHistogramPending(cf, false)
+			pending, err := p.buildClassicHistogramPending(cf)
 			if err != nil {
 				return EntryInvalid, fmt.Errorf("error parsing classic histogram composite: %w", err)
 			}
@@ -1099,14 +1112,14 @@ func (p *openMetrics2Parser) parseHistogramComposite() (Entry, error) {
 	}
 
 	if p.convertClassicHistToNHCB {
-		h, fh, err := p.buildNHCBHistogram(cf, isNative)
+		h, fh, err := p.buildNHCBHistogram(cf)
 		if err != nil {
 			return EntryInvalid, fmt.Errorf("error parsing classic histogram composite: %w", err)
 		}
 		p.h = h
 		p.fh = fh
 		if p.keepClassicOnNativeHist {
-			pending, err := p.buildClassicHistogramPending(cf, isNative)
+			pending, err := p.buildClassicHistogramPending(cf)
 			if err != nil {
 				return EntryInvalid, fmt.Errorf("error parsing classic histogram composite: %w", err)
 			}
@@ -1116,8 +1129,8 @@ func (p *openMetrics2Parser) parseHistogramComposite() (Entry, error) {
 		return EntryHistogram, nil
 	}
 
-	// Classic histogram (or native histogram with ignoreNativeHistograms): explode into flat pending entries.
-	pending, err := p.buildClassicHistogramPending(cf, isNative)
+	// Explode the classic histogram into flat pending entries.
+	pending, err := p.buildClassicHistogramPending(cf)
 	if err != nil {
 		return EntryInvalid, fmt.Errorf("error parsing classic histogram composite: %w", err)
 	}
@@ -1433,10 +1446,7 @@ func parseFloatBuckets(b []byte) ([]float64, error) {
 	return buckets, nil
 }
 
-func (p *openMetrics2Parser) buildClassicHistogramPending(
-	cf compositeFields,
-	isNative bool,
-) ([]pendingEntry, error) {
+func (p *openMetrics2Parser) buildClassicHistogramPending(cf compositeFields) ([]pendingEntry, error) {
 	// p.pending and p.seriesBuf have been reset to [:0] by Next() before any
 	// parsing begins, so we reuse their backing arrays across composite parses.
 	p.acquireCompositeScratch()
@@ -1481,13 +1491,7 @@ func (p *openMetrics2Parser) buildClassicHistogramPending(
 	// +Inf threshold.
 	bv, ok := cf.get(compFieldBucket)
 	if !ok {
-		if !isNative {
-			return nil, errors.New("missing required field: bucket")
-		}
-		// When IgnoreNativeHistograms is enabled on a native-only histogram,
-		// emit the +Inf bucket with the total count.
-		pending = append(pending, p.appendPendingSeriesBytes("_bucket", "le", math.Inf(1), countVal))
-		return pending, nil
+		return nil, errors.New("missing required field: bucket")
 	}
 	hasPosInf := false
 	var prevCount float64
@@ -1519,7 +1523,7 @@ func (p *openMetrics2Parser) buildClassicHistogramPending(
 	return pending, nil
 }
 
-func (p *openMetrics2Parser) buildNHCBHistogram(cf compositeFields, isNative bool) (*histogram.Histogram, *histogram.FloatHistogram, error) {
+func (p *openMetrics2Parser) buildNHCBHistogram(cf compositeFields) (*histogram.Histogram, *histogram.FloatHistogram, error) {
 	isGauge := p.mtype == model.MetricTypeGaugeHistogram
 	countField, sumField := compFieldCount, compFieldSum
 	countKey, sumKey := "count", "sum"
@@ -1556,25 +1560,22 @@ func (p *openMetrics2Parser) buildNHCBHistogram(cf compositeFields, isNative boo
 
 	bv, ok := cf.get(compFieldBucket)
 	if !ok {
-		if !isNative {
-			return nil, nil, errors.New("missing required field: bucket")
+		return nil, nil, errors.New("missing required field: bucket")
+	}
+	hasPosInf := false
+	for b, err := range parseBuckets(yoloString(bv)) {
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid bucket: %w", err)
 		}
-	} else {
-		hasPosInf := false
-		for b, err := range parseBuckets(yoloString(bv)) {
-			if err != nil {
-				return nil, nil, fmt.Errorf("invalid bucket: %w", err)
-			}
-			if math.IsInf(b.lef, 1) {
-				hasPosInf = true
-			}
-			if err := p.tmpNHCB.SetBucketCount(b.lef, b.count); err != nil {
-				return nil, nil, err
-			}
+		if math.IsInf(b.lef, 1) {
+			hasPosInf = true
 		}
-		if !hasPosInf {
-			return nil, nil, errors.New("classic histogram buckets must include a +Inf threshold")
+		if err := p.tmpNHCB.SetBucketCount(b.lef, b.count); err != nil {
+			return nil, nil, err
 		}
+	}
+	if !hasPosInf {
+		return nil, nil, errors.New("classic histogram buckets must include a +Inf threshold")
 	}
 
 	h, fh, err := p.tmpNHCB.Convert()

@@ -2015,7 +2015,7 @@ req_duration {count:5,sum:10.0,bucket:[-Inf:1,1.0:3,2.5:4,+Inf:5]} # {id="inf-ex
 # TYPE queue_size gaugehistogram
 queue_size {gcount:2,gsum:3.0,bucket:[1.0:1,+Inf:2]} # {id="g-ex"} 0.9 9999999.0
 # TYPE native_ignored histogram
-native_ignored {count:2,sum:4.0,schema:0,zero_threshold:0.001,zero_count:0,positive_spans:[0:1],positive_buckets:[2]} # {id="ni-ex"} 1.5 9999999.0
+native_ignored {count:2,sum:4.0,schema:0,zero_threshold:0.001,zero_count:0,positive_spans:[0:1],positive_buckets:[2],bucket:[+Inf:2]} # {id="ni-ex"} 1.5 9999999.0
 # EOF
 `
 	exp := []parsedEntry{
@@ -2251,7 +2251,7 @@ func TestOpenMetrics2ParseExemplarEscapedLabelNamesAndNullBytes(t *testing.T) {
 }
 
 func TestOpenMetrics2ParseIgnoreNativeHistograms(t *testing.T) {
-	t.Run("native-only histogram emits count sum and +Inf bucket", func(t *testing.T) {
+	t.Run("native-only histogram emits metadata only", func(t *testing.T) {
 		input := `# TYPE req_seconds histogram
 req_seconds{service="api"} {count:12,sum:5.5,schema:0,zero_threshold:0.001,zero_count:2,positive_spans:[0:2],positive_buckets:[3,7]} 1700000000.0
 # EOF
@@ -2262,24 +2262,6 @@ req_seconds{service="api"} {count:12,sum:5.5,schema:0,zero_threshold:0.001,zero_
 		got := testParse(t, p)
 		exp := []parsedEntry{
 			{m: "req_seconds", typ: model.MetricTypeHistogram},
-			{
-				m:    "req_seconds_count\xffservice\xffapi",
-				v:    12,
-				t:    int64p(1700000000000),
-				lset: labels.FromStrings("__name__", "req_seconds_count", "service", "api"),
-			},
-			{
-				m:    "req_seconds_sum\xffservice\xffapi",
-				v:    5.5,
-				t:    int64p(1700000000000),
-				lset: labels.FromStrings("__name__", "req_seconds_sum", "service", "api"),
-			},
-			{
-				m:    "req_seconds_bucket\xffservice\xffapi\xffle\xff+Inf",
-				v:    12,
-				t:    int64p(1700000000000),
-				lset: labels.FromStrings("__name__", "req_seconds_bucket", "le", "+Inf", "service", "api"),
-			},
 		}
 		requireEntries(t, exp, got)
 	})
@@ -2324,7 +2306,7 @@ req_seconds {count:12,sum:5.5,schema:0,zero_threshold:0.001,zero_count:2,positiv
 		requireEntries(t, exp, got)
 	})
 
-	t.Run("native-only histogram with NHCB conversion emits single +Inf custom bucket", func(t *testing.T) {
+	t.Run("native-only histogram with NHCB conversion emits metadata only", func(t *testing.T) {
 		input := `# TYPE req_seconds histogram
 req_seconds{service="api"} {count:12,sum:5.5,schema:0,zero_threshold:0.001,zero_count:2,positive_spans:[0:2],positive_buckets:[3,7]} 1700000000.0
 # EOF
@@ -2336,18 +2318,6 @@ req_seconds{service="api"} {count:12,sum:5.5,schema:0,zero_threshold:0.001,zero_
 		got := testParse(t, p)
 		exp := []parsedEntry{
 			{m: "req_seconds", typ: model.MetricTypeHistogram},
-			{
-				m:    `req_seconds{service="api"}`,
-				t:    int64p(1700000000000),
-				lset: labels.FromStrings("__name__", "req_seconds", "service", "api"),
-				shs: &histogram.Histogram{
-					Schema:          histogram.CustomBucketsSchema,
-					Count:           12,
-					Sum:             5.5,
-					PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
-					PositiveBuckets: []int64{12},
-				},
-			},
 		}
 		requireEntries(t, exp, got)
 	})

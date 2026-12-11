@@ -151,15 +151,10 @@ type ParserOptions struct {
 	// in the parsed metrics.
 	EnableTypeAndUnitLabels bool
 
-	// IgnoreNativeHistograms causes the parser to completely ignore all
-	// parts of native histograms, but to keep the ability to convert
-	// classic histograms to NHCB. This has the implication that even a
-	// histogram that has some native parts but not a single classic bucket
-	// will be parsed as a classic histogram (with only the +Inf bucket and
-	// count and sum). Setting this also allows converting a classic
-	// histogram that already has a native representation to an NHCB. This
-	// option has no effect on parsers for formats that do not support
-	// native histograms.
+	// IgnoreNativeHistograms skips native histogram samples without classic
+	// buckets. When classic buckets are present, the classic representation
+	// can still be parsed or converted to NHCB. This option has no effect on
+	// parsers for formats that do not support native histograms.
 	IgnoreNativeHistograms bool
 
 	// ConvertClassicHistogramsToNHCB enables conversion of classic histograms
