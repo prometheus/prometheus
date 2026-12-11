@@ -4161,6 +4161,44 @@ func testScrapeLoopScrapeAndReport(t *testing.T, appV2 bool) {
 	require.Len(t, appTest.ResultMetadata(), 1862)
 }
 
+func TestScrapeLoopScrapeAndReportPhaseDurationLogs(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		testScrapeLoopScrapeAndReportPhaseDurationLogs(t, appV2)
+	})
+}
+
+func testScrapeLoopScrapeAndReportPhaseDurationLogs(t *testing.T, appV2 bool) {
+	var logBuf bytes.Buffer
+	level := promslog.NewLevel()
+	require.NoError(t, level.Set("debug"))
+	format := promslog.NewFormat()
+	require.NoError(t, format.Set("json"))
+
+	appTest := teststorage.NewAppendable()
+	sl, scraper := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
+		sl.fallbackScrapeProtocol = "text/plain"
+		sl.l = promslog.New(&promslog.Config{
+			Level:  level,
+			Format: format,
+			Writer: &logBuf,
+		})
+	})
+	scraper.scrapeFunc = func(_ context.Context, w io.Writer) error {
+		_, err := w.Write([]byte("metric_a 1\nmetric_b 2\n"))
+		return err
+	}
+
+	sl.scrapeAndReport(time.Time{}, time.Time{}, nil)
+	require.NoError(t, scraper.lastError)
+
+	logOutput := logBuf.String()
+	require.Contains(t, logOutput, `"msg":"Scrape HTTP request completed"`)
+	require.Contains(t, logOutput, `"msg":"Scrape parse completed"`)
+	require.Contains(t, logOutput, `"msg":"Scrape ingest completed"`)
+	require.Contains(t, logOutput, `"duration":`)
+	require.Contains(t, logOutput, `"bytes":`)
+}
+
 // Recommended CLI invocation:
 /*
 	export bench=scrapeAndReport && go test ./scrape/... \
