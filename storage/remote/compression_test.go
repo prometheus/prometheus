@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -690,4 +691,81 @@ func TestWriteStorage_ApplyConfigCompressionReload(t *testing.T) {
 	require.NotSame(t, firstQueue, secondQueue)
 	require.Equal(t, config.RemoteWriteGzipCompression, secondQueue.activeCompression())
 	require.Equal(t, []remoteapi.Compression{config.RemoteWriteZstdCompression, config.RemoteWriteGzipCompression}, gotCompressions)
+}
+
+// Recommended CLI invocation:
+/*
+	export bench=rw2Encode && go test ./storage/remote/... \
+		-run '^$' -bench '^BenchmarkRemoteWriteEncode' \
+		-benchtime 1s -count 6 -cpu 2 -timeout 999m -benchmem \
+		| tee ${bench}.txt
+*/
+func BenchmarkRemoteWriteEncode(b *testing.B) {
+	noopLogger := promslog.NewNopLogger()
+	perInstance := len(createDummyTimeSeries(1))
+	for _, seriesCount := range []int{2000, 10000} {
+		batch := createDummyTimeSeries((seriesCount + perInstance - 1) / perInstance)[:seriesCount]
+		symbolTable := writev2.NewSymbolTable()
+		seriesBuf := make([]writev2.TimeSeries, len(batch))
+		for i := range seriesBuf {
+			seriesBuf[i].Samples = []writev2.Sample{{}}
+		}
+		seriesIdx := make(map[uint64]exemplarTarget, len(batch))
+		nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuf, seriesIdx, false, false, false, remoteapi.WriteModeNone)
+		var raw []byte
+		if _, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuf[:nSeries], symbolTable.Symbols(), &raw, nil, nil, config.RemoteWriteSnappyCompression); err != nil {
+			b.Fatal(err)
+		}
+
+		for _, compr := range allowedRW2Compressions {
+			name := "series=" + strconv.Itoa(seriesCount) + "/compr=" + string(compr)
+			b.Run(name, func(b *testing.B) {
+				enc := newRemoteWriteEncodeBuffer()
+				defer enc.Close()
+
+				// Warm lazily allocated encoder state and output buffers.
+				out, err := enc.encode(compr, raw)
+				if err != nil {
+					b.Fatal(err)
+				}
+				compressedLen := len(out)
+
+				b.SetBytes(int64(len(raw)))
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					if _, err := enc.encode(compr, raw); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StopTimer()
+
+				b.ReportMetric(float64(len(raw)), "raw-B/op")
+				b.ReportMetric(float64(compressedLen), "compressed-B/op")
+				b.ReportMetric(float64(compressedLen)/float64(len(raw)), "ratio")
+
+				const sampleEncoders = 20
+				bufs := make([]*remoteWriteEncodeBuffer, sampleEncoders)
+				runtime.GC()
+				runtime.GC()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				for i := range bufs {
+					bufs[i] = newRemoteWriteEncodeBuffer()
+					if _, err := bufs[i].encode(compr, raw); err != nil {
+						b.Fatal(err)
+					}
+				}
+				runtime.GC()
+				runtime.GC()
+				runtime.ReadMemStats(&after)
+				if after.HeapAlloc > before.HeapAlloc {
+					b.ReportMetric(float64(after.HeapAlloc-before.HeapAlloc)/sampleEncoders, "retained-B/shard")
+				}
+				for _, buf := range bufs {
+					buf.Close()
+				}
+			})
+		}
+	}
 }

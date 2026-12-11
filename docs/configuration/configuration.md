@@ -4166,9 +4166,9 @@ url: <string>
 
 # Compression algorithm to use for remote write HTTP request bodies.
 #
-# * `snappy`: Google Snappy block format. Supported by Remote Write 1.0 and 2.0.
-# * `gzip`: RFC 1952 gzip compression. Only supported when `protobuf_message` is `io.prometheus.write.v2.Request`.
-# * `zstd`: RFC 8878/9659 Zstandard compression (without dictionaries). Only supported when `protobuf_message` is `io.prometheus.write.v2.Request`.
+# * `snappy`: Google Snappy block format. Supported by Remote Write 1.0 and 2.0. Lowest sender CPU cost and largest payloads.
+# * `gzip`: RFC 1952 gzip compression using the best-speed level. Only supported when `protobuf_message` is `io.prometheus.write.v2.Request`. Roughly 2.5-3x the encode CPU of `snappy` with smaller payloads (~38% vs ~44% of raw protobuf in `BenchmarkRemoteWriteEncode`).
+# * `zstd`: RFC 8878/9659 Zstandard compression at its fastest level (without dictionaries). Only supported when `protobuf_message` is `io.prometheus.write.v2.Request`. Roughly 2.5-3x the encode CPU of `snappy` with the smallest payloads (~29% vs ~44% of raw protobuf in `BenchmarkRemoteWriteEncode`). Actual ratios depend on batch size and data entropy.
 #
 # When `gzip` or `zstd` is configured and the receiver returns HTTP 415 for an unsupported `Content-Encoding`,
 # Prometheus automatically retries the request with `snappy` (or another encoding advertised in the receiver's
