@@ -869,6 +869,46 @@ func TestDecodeWriteV2Request(t *testing.T) {
 	require.Equal(t, writeV2RequestFixture, actual)
 }
 
+func TestDecodeWriteRequestSizeBaseline(t *testing.T) {
+	// Baseline documenting that the exported DecodeWriteRequest and
+	// DecodeWriteV2Request helpers currently accept highly compressible snappy
+	// payloads whose decompressed protobuf size exceeds decodeReadLimit (32 MiB),
+	// unlike DecodeReadRequest and DecodeOTLPWriteRequest.
+	oversizedValue := strings.Repeat("a", decodeReadLimit+1)
+
+	t.Run("v1", func(t *testing.T) {
+		ts := []prompb.TimeSeries{{
+			Labels:  []prompb.Label{{Name: model.MetricNameLabel, Value: oversizedValue}},
+			Samples: []prompb.Sample{{Value: 1, Timestamp: 1000}},
+		}}
+		buf, _, _, err := buildWriteRequest(nil, ts, nil, nil, nil, nil, "snappy")
+		require.NoError(t, err)
+		require.Less(t, len(buf), decodeReadLimit)
+
+		actual, err := DecodeWriteRequest(bytes.NewReader(buf))
+		require.NoError(t, err)
+		require.Len(t, actual.Timeseries, 1)
+		require.Len(t, actual.Timeseries[0].Labels[0].Value, decodeReadLimit+1)
+	})
+
+	t.Run("v2", func(t *testing.T) {
+		symbols := []string{"", model.MetricNameLabel, oversizedValue}
+		ts := []writev2.TimeSeries{{
+			Metadata:   writev2.Metadata{Type: writev2.Metadata_METRIC_TYPE_GAUGE},
+			LabelsRefs: []uint32{1, 2},
+			Samples:    []writev2.Sample{{Value: 1, Timestamp: 1000}},
+		}}
+		buf, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), ts, symbols, nil, nil, nil, "snappy")
+		require.NoError(t, err)
+		require.Less(t, len(buf), decodeReadLimit)
+
+		actual, err := DecodeWriteV2Request(bytes.NewReader(buf))
+		require.NoError(t, err)
+		require.Len(t, actual.Timeseries, 1)
+		require.Len(t, actual.Symbols[2], decodeReadLimit+1)
+	})
+}
+
 func TestStreamResponse(t *testing.T) {
 	chunk := prompb.Chunk{
 		Type: prompb.Chunk_XOR,
