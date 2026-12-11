@@ -439,57 +439,55 @@ func TestMemoizingFilter_ByteCap(t *testing.T) {
 }
 
 func TestBuildSearchFilter_MemoOnlyForExpensiveChain(t *testing.T) {
-	expr, err := searchexpr.Parse("prom AND NOT node")
-	require.NoError(t, err)
 	for _, tc := range []struct {
-		name          string
-		fuzzThreshold int
-		fuzzAlg       string
-		wantMemo      bool
+		name      string
+		threshold int
+		algorithm string
+		wantMemo  bool
 	}{
 		{
-			// Substring-only chain: jaro-winkler with no fuzz threshold. Memo is
+			// Substring-only chain: jaro-winkler with no threshold. Memo is
 			// not added because substring scoring is already O(L).
-			name:     "jarowinkler without threshold",
-			fuzzAlg:  "jarowinkler",
-			wantMemo: false,
+			name:      "jarowinkler without threshold",
+			algorithm: "jarowinkler",
+			wantMemo:  false,
 		},
 		{
 			// Subsequence: always memoized.
-			name:     "subsequence",
-			fuzzAlg:  "subsequence",
-			wantMemo: true,
+			name:      "subsequence",
+			algorithm: "subsequence",
+			wantMemo:  true,
 		},
 		{
-			// Jaro-Winkler with a non-zero fuzz threshold: memoized.
-			name:          "jarowinkler with threshold",
-			fuzzThreshold: 80,
-			fuzzAlg:       "jarowinkler",
-			wantMemo:      true,
+			// Jaro-Winkler with a non-zero threshold: memoized.
+			name:      "jarowinkler with threshold",
+			threshold: 80,
+			algorithm: "jarowinkler",
+			wantMemo:  true,
 		},
 		{
-			// Substring-only chains at any fuzz threshold: no memo.
-			name:          "substring with threshold",
-			fuzzThreshold: 80,
-			fuzzAlg:       "substring",
-			wantMemo:      false,
+			// Substring-only chains at any threshold: no memo.
+			name:      "substring with threshold",
+			threshold: 80,
+			algorithm: "substring",
+			wantMemo:  false,
 		},
 		{
-			name:          "substring_left with threshold",
-			fuzzThreshold: 80,
-			fuzzAlg:       "substring_left",
-			wantMemo:      false,
+			name:      "substring_left with threshold",
+			threshold: 80,
+			algorithm: "substring_left",
+			wantMemo:  false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildSearchFilter([]string{"prom"}, tc.fuzzThreshold, tc.fuzzAlg, true)
-			_, isMemo := got.(*memoizingFilter)
-			require.Equal(t, tc.wantMemo, isMemo, "search[]")
-
-			got, err := buildSearchExprFilter(expr, tc.fuzzThreshold, tc.fuzzAlg, true)
-			require.NoError(t, err)
-			_, isMemo = got.(*memoizingFilter)
-			require.Equal(t, tc.wantMemo, isMemo, "search_expr")
+			for _, search := range []string{"prom", "prom AND NOT node"} {
+				expr, err := searchexpr.Parse(search)
+				require.NoError(t, err)
+				got, err := buildSearchFilter(expr, tc.threshold, tc.algorithm, true)
+				require.NoError(t, err)
+				_, isMemo := got.(*memoizingFilter)
+				require.Equal(t, tc.wantMemo, isMemo, search)
+			}
 		})
 	}
 }

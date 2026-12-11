@@ -70,8 +70,8 @@ import (
 	"github.com/prometheus/prometheus/util/searchexpr"
 )
 
-// defaultFuzzAlg is the algorithm assumed when fuzz_alg is not specified.
-const defaultFuzzAlg = "subsequence"
+// defaultSearchAlgorithm is the algorithm assumed when algorithm is not specified.
+const defaultSearchAlgorithm = "subsequence"
 
 // defaultSearchLimit is the default value for the limit parameter when the client omits it.
 const defaultSearchLimit = 100
@@ -82,21 +82,16 @@ const defaultSearchBatchSize = 100
 // maxSearchBatchSize bounds batch allocations even when the result limit is uncapped.
 const maxSearchBatchSize = 1000
 
-// maxSearchTermsPerRequest caps the number of search[] query parameters
-// accepted in one request. Per-value filter cost grows with the number of
-// terms (each term adds at least one substring filter, optionally a fuzzy
-// filter), so an unbounded count is a DoS surface. 32 is comfortably above
-// realistic autocomplete usage (typically 1–3 terms) and tight enough that
-// worst-case per-value evaluation stays bounded.
-const maxSearchTermsPerRequest = 32
-
 // searchCursorVersion is the version of the cursor payload. A server rejects
-// any other version, so a change to the payload must bump it.
+// any other version. decodeSearchCursor also rejects unknown fields, so a
+// renamed or removed field fails an old cursor without a bump. A new field
+// whose zero value changes the search, or a field whose meaning changes, must
+// bump it.
 const searchCursorVersion = 1
 
 // maxSearchCursorBytes caps the encoded cursor, which bounds the work to
-// decode one. The cursor holds every match[] selector, search[] term and
-// search_expr of the request, so the server omits next_cursor for a request
+// decode one. The cursor holds every match[] selector and the search
+// expression of the request, so the server omits next_cursor for a request
 // whose cursor would be longer. The cap is far below the 1 MB default header
 // limit of net/http, so a GET request to the Prometheus server can carry the
 // cursor.
@@ -110,10 +105,9 @@ var searchRequestParams = []string{
 	"start",
 	"end",
 	"match[]",
-	"search[]",
-	"search_expr",
-	"fuzz_threshold",
-	"fuzz_alg",
+	"search",
+	"threshold",
+	"algorithm",
 	"case_sensitive",
 	"sort_by",
 	"sort_dir",
@@ -125,30 +119,29 @@ var searchRequestParams = []string{
 }
 
 var (
-	errSearchCursorTooLarge   = fmt.Errorf("next_cursor omitted: the cursor for this search exceeds %d bytes; narrow match[], search[] or search_expr to paginate", maxSearchCursorBytes)
-	errSearchCursorNotUTF8    = errors.New("next_cursor omitted: a matcher, search term, search expression, label or result of this search is not valid UTF-8")
+	errSearchCursorTooLarge   = fmt.Errorf("next_cursor omitted: the cursor for this search exceeds %d bytes; narrow match[] or search to paginate", maxSearchCursorBytes)
+	errSearchCursorNotUTF8    = errors.New("next_cursor omitted: a matcher, search expression, label or result of this search is not valid UTF-8")
 	errSearchCursorEmptyValue = errors.New("next_cursor omitted: the last result of this page is an empty string")
 )
 
-// fuzzAlgorithms is the canonical list of supported fuzzy matching algorithms,
+// searchAlgorithms is the canonical list of supported matching algorithms,
 // used by validation, feature registration, and API documentation. It is kept
-// unexported so it cannot be mutated by external packages; use FuzzAlgorithms()
+// unexported so it cannot be mutated by external packages; use SearchAlgorithms()
 // to obtain a defensive copy.
-var fuzzAlgorithms = []string{defaultFuzzAlg, "jarowinkler", "substring", "substring_left"}
+var searchAlgorithms = []string{defaultSearchAlgorithm, "jarowinkler", "substring", "substring_left"}
 
-// FuzzAlgorithms returns the canonical list of supported fuzzy matching
+// SearchAlgorithms returns the canonical list of supported matching
 // algorithms. The returned slice is a copy and may be modified safely.
-func FuzzAlgorithms() []string {
-	return slices.Clone(fuzzAlgorithms)
+func SearchAlgorithms() []string {
+	return slices.Clone(searchAlgorithms)
 }
 
 // searchParams holds the common parsed parameters for all search endpoints.
 type searchParams struct {
 	matcherSets   [][]*labels.Matcher
-	searches      []string
-	searchExpr    searchexpr.Expr // Nil when search_expr is absent or empty.
-	fuzzThreshold int             // 0-100, default 0 (lowest fuzzy threshold).
-	fuzzAlg       string          // "subsequence" (default), "jarowinkler", "substring" or "substring_left".
+	search        searchexpr.Expr // Nil when search is absent or empty.
+	threshold     int             // 0-100, default 0 (lowest fuzzy threshold).
+	algorithm     string          // "subsequence" (default), "jarowinkler", "substring" or "substring_left".
 	caseSensitive bool            // Default true.
 	sortBy        string
 	sortDir       string // "asc" (default) or "dsc".
@@ -276,42 +269,30 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 		sp.matcherSets = matcherSets
 	}
 
-	sp.searches = r.Form["search[]"]
-	if len(sp.searches) > maxSearchTermsPerRequest {
-		return sp, &apiError{errorBadData, fmt.Errorf(
-			"too many search[] terms: got %d, maximum is %d",
-			len(sp.searches), maxSearchTermsPerRequest,
-		)}
-	}
-
-	if v := r.FormValue("search_expr"); v != "" {
-		// buildSearchFilter skips empty search[] terms, so they do not conflict.
-		if slices.ContainsFunc(sp.searches, func(s string) bool { return s != "" }) {
-			return sp, &apiError{errorBadData, errors.New("search[] and search_expr are mutually exclusive")}
-		}
+	if v := r.FormValue("search"); v != "" {
 		expr, err := searchexpr.Parse(v)
 		if err != nil {
-			return sp, &apiError{errorBadData, fmt.Errorf("invalid search_expr: %w", err)}
+			return sp, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}
 		}
-		sp.searchExpr = expr
+		sp.search = expr
 	}
 
-	sp.fuzzThreshold = 0
-	if v := r.FormValue("fuzz_threshold"); v != "" {
-		ft, err := strconv.Atoi(v)
-		if err != nil || ft < 0 || ft > 100 {
-			return sp, &apiError{errorBadData, fmt.Errorf("invalid fuzz_threshold %q: must be 0-100", v)}
+	sp.threshold = 0
+	if v := r.FormValue("threshold"); v != "" {
+		threshold, err := strconv.Atoi(v)
+		if err != nil || threshold < 0 || threshold > 100 {
+			return sp, &apiError{errorBadData, fmt.Errorf("invalid threshold %q: must be 0-100", v)}
 		}
-		sp.fuzzThreshold = ft
+		sp.threshold = threshold
 	}
 
-	// Validate fuzz_alg if provided; fuzzAlgorithms lists all supported values.
-	sp.fuzzAlg = defaultFuzzAlg
-	if v := r.FormValue("fuzz_alg"); v != "" {
-		if !slices.Contains(fuzzAlgorithms, v) {
-			return sp, &apiError{errorBadData, fmt.Errorf("unsupported fuzz_alg %q: must be one of %v", v, fuzzAlgorithms)}
+	// Validate algorithm if provided; searchAlgorithms lists all supported values.
+	sp.algorithm = defaultSearchAlgorithm
+	if v := r.FormValue("algorithm"); v != "" {
+		if !slices.Contains(searchAlgorithms, v) {
+			return sp, &apiError{errorBadData, fmt.Errorf("unsupported algorithm %q: must be one of %v", v, searchAlgorithms)}
 		}
-		sp.fuzzAlg = v
+		sp.algorithm = v
 	}
 
 	caseSensitive, apiErr := parseSearchBoolParam(r, "case_sensitive", true)
@@ -340,8 +321,8 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 	if sp.sortDir != "asc" && sp.sortDir != "dsc" {
 		return sp, &apiError{errorBadData, fmt.Errorf("invalid sort_dir %q: must be \"asc\" or \"dsc\"", sp.sortDir)}
 	}
-	if sp.sortBy == "score" && len(sp.searches) == 0 && sp.searchExpr == nil {
-		return sp, &apiError{errorBadData, errors.New("sort_by=score requires search[] or search_expr to be set")}
+	if sp.sortBy == "score" && sp.search == nil {
+		return sp, &apiError{errorBadData, errors.New("sort_by=score requires search to be set")}
 	}
 
 	// Default limit is shrunk to maxSearchLimit when the operator configured
@@ -395,10 +376,9 @@ type searchCursor struct {
 	Version         int      `json:"v"`
 	Endpoint        string   `json:"endpoint"`
 	Match           []string `json:"match,omitempty"`
-	Search          []string `json:"search,omitempty"`
-	SearchExpr      string   `json:"search_expr,omitempty"`
-	FuzzThreshold   int      `json:"fuzz_threshold"`
-	FuzzAlg         string   `json:"fuzz_alg"`
+	Search          string   `json:"search,omitempty"`
+	Threshold       int      `json:"threshold"`
+	Algorithm       string   `json:"algorithm"`
 	CaseSensitive   bool     `json:"case_sensitive"`
 	SortBy          string   `json:"sort_by,omitempty"` // Empty or "score".
 	SortDir         string   `json:"sort_dir"`          // Empty for sort_by=score.
@@ -485,8 +465,8 @@ func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error)
 // values.
 func (c *searchCursor) formValues() url.Values {
 	v := url.Values{
-		"fuzz_threshold": {strconv.Itoa(c.FuzzThreshold)},
-		"fuzz_alg":       {c.FuzzAlg},
+		"threshold":      {strconv.Itoa(c.Threshold)},
+		"algorithm":      {c.Algorithm},
 		"case_sensitive": {strconv.FormatBool(c.CaseSensitive)},
 		"include_score":  {strconv.FormatBool(c.IncludeScore)},
 		"limit":          {strconv.Itoa(c.Limit)},
@@ -501,11 +481,8 @@ func (c *searchCursor) formValues() url.Values {
 	if len(c.Match) > 0 {
 		v["match[]"] = c.Match
 	}
-	if len(c.Search) > 0 {
-		v["search[]"] = c.Search
-	}
-	if c.SearchExpr != "" {
-		v["search_expr"] = []string{c.SearchExpr}
+	if c.Search != "" {
+		v["search"] = []string{c.Search}
 	}
 	if c.IncludeMetadata {
 		v["include_metadata"] = []string{"true"}
@@ -529,7 +506,7 @@ func encodeSearchCursor(c searchCursor, resumeAfter string, scoreAfter float64) 
 	if c.SortBy == "score" {
 		c.ScoreAfter = &scoreAfter
 	}
-	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.SearchExpr) || !allValidUTF8(c.Match) || !allValidUTF8(c.Search) {
+	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.Search) || !allValidUTF8(c.Match) {
 		return "", errSearchCursorNotUTF8
 	}
 	var buf bytes.Buffer
@@ -970,50 +947,20 @@ func searchLabelNames(ctx context.Context, searcher storage.Searcher, matcherSet
 	return searcher.SearchLabelNames(ctx, hints, matchers...)
 }
 
-// buildSearchFilter builds a Filter for the given search terms and fuzzy settings.
-// When multiple search terms are given, results matching any term are accepted (OR logic).
-// Empty search terms are skipped. Returns nil when no usable search terms remain.
-// For case-insensitive search, the query is lowercased here and the chain is wrapped
-// with caseFoldingFilter so values are lowercased once at the top of the chain.
-// When the chain contains an expensive matcher (subsequence, or Jaro-Winkler with a
-// non-zero threshold) it is wrapped with memoizingFilter so values that reach the
-// chain multiple times in one search (e.g. once per TSDB block) are scored once.
-// Substring-only chains skip the memo: substring scoring is already O(L) and
-// the cache lookup would only add overhead.
-func buildSearchFilter(searches []string, fuzzThreshold int, fuzzAlg string, caseSensitive bool) storage.Filter {
-	terms := make([]string, 0, len(searches))
-	for _, s := range searches {
-		if s == "" {
-			continue
-		}
-		if !caseSensitive {
-			s = strings.ToLower(s)
-		}
-		terms = append(terms, s)
-	}
-	if len(terms) == 0 {
-		return nil
-	}
-	filters := make([]storage.Filter, 0, len(terms))
-	for _, s := range terms {
-		filters = append(filters, newSearchTermFilter(s, fuzzThreshold, fuzzAlg))
-	}
-	var combined storage.Filter
-	if len(filters) == 1 {
-		combined = filters[0]
-	} else {
-		combined = newOrSearchesFilter(filters...)
-	}
-	return wrapSearchFilter(combined, fuzzThreshold, fuzzAlg, caseSensitive)
-}
-
-// buildSearchExprFilter compiles a search_expr expression. Positive terms use
-// the same filter as a search[] term. Negated terms use a literal substring
-// match, because a fuzzy match would also exclude values that do not contain
-// the term. Compile ignores the score of a negated term, so the negated filter
-// does not compute one. The case folding and memoization rules of
-// buildSearchFilter apply.
-func buildSearchExprFilter(expr searchexpr.Expr, fuzzThreshold int, fuzzAlg string, caseSensitive bool) (storage.Filter, error) {
+// buildSearchFilter compiles a search expression. Positive terms use the
+// matching algorithm. Negated terms use a literal substring match, because a
+// fuzzy match would also exclude values that do not contain the term. Compile
+// ignores the score of a negated term, so the negated filter does not compute
+// one.
+// For case-insensitive search, the terms are lowercased here and the chain is
+// wrapped with caseFoldingFilter so values are lowercased once at the top of
+// the chain.
+// When the chain contains an expensive matcher (subsequence, or Jaro-Winkler
+// with a non-zero threshold) it is wrapped with memoizingFilter so values that
+// reach the chain multiple times in one search (e.g. once per TSDB block) are
+// scored once. Substring-only chains skip the memo: substring scoring is
+// already O(L) and the cache lookup would only add overhead.
+func buildSearchFilter(expr searchexpr.Expr, threshold int, algorithm string, caseSensitive bool) (storage.Filter, error) {
 	filter, err := searchexpr.Compile(expr, func(term string, negated bool) (storage.Filter, error) {
 		if !caseSensitive {
 			term = strings.ToLower(term)
@@ -1021,21 +968,27 @@ func buildSearchExprFilter(expr searchexpr.Expr, fuzzThreshold int, fuzzAlg stri
 		if negated {
 			return &containsFilter{query: term}, nil
 		}
-		return newSearchTermFilter(term, fuzzThreshold, fuzzAlg), nil
+		return newSearchTermFilter(term, threshold, algorithm), nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return wrapSearchFilter(filter, fuzzThreshold, fuzzAlg, caseSensitive), nil
+	if !caseSensitive {
+		filter = newCaseFoldingFilter(filter)
+	}
+	if filterChainHasExpensiveScoring(threshold, algorithm) {
+		filter = newMemoizingFilter(filter)
+	}
+	return filter, nil
 }
 
 // newSearchTermFilter returns the filter for one search term. The term must
 // already be lowercased for a case-insensitive search.
-func newSearchTermFilter(term string, fuzzThreshold int, fuzzAlg string) storage.Filter {
-	threshold := float64(fuzzThreshold) / 100.0
-	switch fuzzAlg {
+func newSearchTermFilter(term string, threshold int, algorithm string) storage.Filter {
+	ratio := float64(threshold) / 100.0
+	switch algorithm {
 	case "subsequence":
-		return NewSubsequenceFilter(term, threshold)
+		return NewSubsequenceFilter(term, ratio)
 	case "substring":
 		return &containsFilter{query: term}
 	case "substring_left":
@@ -1043,8 +996,8 @@ func newSearchTermFilter(term string, fuzzThreshold int, fuzzAlg string) storage
 	}
 	// Jaro-Winkler: substring OR Jaro-Winkler fuzzy.
 	var fuzzyFilter *FuzzyFilter
-	if fuzzThreshold > 0 {
-		fuzzyFilter = NewFuzzyFilter(term, threshold)
+	if threshold > 0 {
+		fuzzyFilter = NewFuzzyFilter(term, ratio)
 	}
 	return &orFilter{
 		substringFilter: NewSubstringFilter(term),
@@ -1052,32 +1005,20 @@ func newSearchTermFilter(term string, fuzzThreshold int, fuzzAlg string) storage
 	}
 }
 
-// wrapSearchFilter adds the case folding and memoization wrappers that
-// buildSearchFilter documents.
-func wrapSearchFilter(filter storage.Filter, fuzzThreshold int, fuzzAlg string, caseSensitive bool) storage.Filter {
-	if !caseSensitive {
-		filter = newCaseFoldingFilter(filter)
-	}
-	if filterChainHasExpensiveScoring(fuzzThreshold, fuzzAlg) {
-		filter = newMemoizingFilter(filter)
-	}
-	return filter
-}
-
 // filterChainHasExpensiveScoring reports whether the search filter chain built
-// by buildSearchFilter or buildSearchExprFilter will exercise a non-trivial
-// scoring path that justifies memoization across blocks.
-func filterChainHasExpensiveScoring(fuzzThreshold int, fuzzAlg string) bool {
-	switch fuzzAlg {
+// by buildSearchFilter will exercise a non-trivial scoring path that justifies
+// memoization across blocks.
+func filterChainHasExpensiveScoring(threshold int, algorithm string) bool {
+	switch algorithm {
 	case "subsequence":
 		return true
 	case "substring", "substring_left":
-		// These ignore fuzzThreshold and build no fuzzy matcher.
+		// These ignore threshold and build no fuzzy matcher.
 		return false
 	}
-	// Jaro-Winkler is only constructed when fuzzThreshold > 0; below that the
+	// Jaro-Winkler is only constructed when threshold > 0; below that the
 	// chain is substring-only and memoization is not worth its overhead.
-	return fuzzThreshold > 0
+	return threshold > 0
 }
 
 // searchRequest holds the common objects prepared by newSearchRequest for a search request.
@@ -1156,15 +1097,13 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 	}
 
 	var filter storage.Filter
-	if sp.searchExpr != nil {
+	if sp.search != nil {
 		var err error
-		filter, err = buildSearchExprFilter(sp.searchExpr, sp.fuzzThreshold, sp.fuzzAlg, sp.caseSensitive)
+		filter, err = buildSearchFilter(sp.search, sp.threshold, sp.algorithm, sp.caseSensitive)
 		if err != nil {
-			api.respondError(w, &apiError{errorBadData, fmt.Errorf("invalid search_expr: %w", err)}, nil)
+			api.respondError(w, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}, nil)
 			return nil
 		}
-	} else {
-		filter = buildSearchFilter(sp.searches, sp.fuzzThreshold, sp.fuzzAlg, sp.caseSensitive)
 	}
 
 	q, err := api.Queryable.Querier(timestamp.FromTime(sp.start), timestamp.FromTime(sp.end))
@@ -1193,10 +1132,9 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 		Version:       searchCursorVersion,
 		Endpoint:      endpoint,
 		Match:         r.Form["match[]"],
-		Search:        sp.searches,
-		SearchExpr:    r.FormValue("search_expr"),
-		FuzzThreshold: sp.fuzzThreshold,
-		FuzzAlg:       sp.fuzzAlg,
+		Search:        r.FormValue("search"),
+		Threshold:     sp.threshold,
+		Algorithm:     sp.algorithm,
 		CaseSensitive: sp.caseSensitive,
 		SortDir:       sp.sortDir,
 		IncludeScore:  sp.includeScore,
