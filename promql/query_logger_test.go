@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/grafana/regexp"
@@ -62,20 +63,25 @@ func (w *syncErrorQueryLogWriter) Sync() error {
 }
 
 func TestQueryLogging(t *testing.T) {
-	fileAsBytes := make([]byte, 4096)
+	fileAsBytes := make([]byte, 1+5*entrySize)
 	queryLogger := ActiveQueryTracker{
 		mmappedFile:  fileAsBytes,
 		logger:       nil,
-		getNextIndex: make(chan int, 4),
+		getNextIndex: make(chan int, 5),
 	}
 
-	queryLogger.generateIndices(4)
+	queryLogger.generateIndices(5)
 	veryLongString := "MassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybeMassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybeMassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybeMassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybeMassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybe"
+	// JSON encodes each &, < and > as six bytes, so this matcher takes several
+	// times entrySize bytes once encoded and has to be trimmed to fit.
+	urlRegexQuery := `http_requests_total{path=~"` + strings.Repeat("/s?a=1&b=2<c>|", 80) + `"}`
+	trimmedURLRegexQuery := `http_requests_total{path=~\"` + strings.Repeat(`/s?a=1\u0026b=2\u003cc\u003e|`, 32) + `/s?a`
 	queries := []string{
 		"TestQuery",
 		veryLongString,
 		"",
 		"SpecialCharQuery{host=\"2132132\", id=123123}",
+		urlRegexQuery,
 	}
 
 	want := []string{
@@ -83,10 +89,13 @@ func TestQueryLogging(t *testing.T) {
 		`^{"query":"` + trimStringByBytes(veryLongString, entrySize-40) + `","timestamp_sec":\d+}\x00*,$`,
 		`^{"query":"","timestamp_sec":\d+}\x00*,$`,
 		`^{"query":"SpecialCharQuery{host=\\"2132132\\", id=123123}","timestamp_sec":\d+}\x00*,$`,
+		// An entry has to end inside its own slot, whatever the query encodes
+		// to, or it overwrites the record of the next running query.
+		`^{"query":"` + regexp.QuoteMeta(trimmedURLRegexQuery) + `","timestamp_sec":\d+}\x00*,$`,
 	}
 
 	// Check for inserts of queries.
-	for i := range 4 {
+	for i := range queries {
 		start := 1 + i*entrySize
 		end := start + entrySize
 
@@ -98,10 +107,10 @@ func TestQueryLogging(t *testing.T) {
 	}
 
 	// Check if all queries have been deleted.
-	for i := range 4 {
+	for i := range queries {
 		queryLogger.Delete(1 + i*entrySize)
 	}
-	require.True(t, regexp.MustCompile(`^\x00+$`).Match(fileAsBytes[1:1+entrySize*4]),
+	require.True(t, regexp.MustCompile(`^\x00+$`).Match(fileAsBytes[1:1+entrySize*len(queries)]),
 		"All queries not deleted properly. Want only null bytes \\x00")
 }
 
