@@ -36,6 +36,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
@@ -3959,31 +3960,86 @@ func TestWALSampleAndExemplarOrder_AppenderV2(t *testing.T) {
 }
 
 func TestHeadAppenderV2_Append_FloatWithSameTimestampAsPreviousHistogram(t *testing.T) {
-	head, _ := newTestHead(t, DefaultBlockDuration, compression.None, false)
+	staleNaN := math.Float64frombits(value.StaleNaN)
+	// The OTLP translator keeps the bucket layout of stale histograms.
+	otlpStaleH := tsdbutil.GenerateTestHistogram(1)
+	otlpStaleH.Sum, otlpStaleH.Count = staleNaN, value.StaleNaN
+	otlpStaleFH := tsdbutil.GenerateTestFloatHistogram(1)
+	otlpStaleFH.Sum, otlpStaleFH.Count = staleNaN, staleNaN
+	for _, tc := range []struct {
+		name string
+		h    *histogram.Histogram
+		fh   *histogram.FloatHistogram
+		v    float64
+		// appH, if set, is appended instead of v.
+		appH    *histogram.Histogram
+		wantErr bool
+	}{
+		{name: "float on histogram", h: tsdbutil.GenerateTestHistogram(1), v: 10.0, wantErr: true},
+		{name: "float on float histogram", fh: tsdbutil.GenerateTestFloatHistogram(1), v: 10.0, wantErr: true},
+		{name: "stale float on histogram", h: tsdbutil.GenerateTestHistogram(1), v: staleNaN, wantErr: true},
+		{name: "stale float on float histogram", fh: tsdbutil.GenerateTestFloatHistogram(1), v: staleNaN, wantErr: true},
+		{name: "float on stale histogram", h: &histogram.Histogram{Sum: staleNaN}, v: 10.0, wantErr: true},
+		{name: "float on stale float histogram", fh: &histogram.FloatHistogram{Sum: staleNaN}, v: 10.0, wantErr: true},
+		{name: "stale float on stale histogram", h: &histogram.Histogram{Sum: staleNaN}, v: staleNaN},
+		{name: "stale float on stale float histogram", fh: &histogram.FloatHistogram{Sum: staleNaN}, v: staleNaN},
+		{name: "stale float on stale histogram with layout", h: otlpStaleH, v: staleNaN},
+		{name: "stale float on stale float histogram with layout", fh: otlpStaleFH, v: staleNaN},
+		{name: "stale histogram on stale histogram with layout", h: otlpStaleH, appH: &histogram.Histogram{Sum: staleNaN}},
+		{name: "stale histogram with layout on stale histogram", h: &histogram.Histogram{Sum: staleNaN}, appH: otlpStaleH},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := newTestHeadDefaultOptions(DefaultBlockDuration, false)
+			opts.EnableCommitStats = true
+			head, _ := newTestHeadWithOptions(t, compression.None, opts)
 
-	ls := labels.FromStrings(labels.MetricName, "test")
+			ls := labels.FromStrings(model.MetricNameLabel, "test")
 
-	{
-		// Append a float 10.0 @ 1_000
-		app := head.AppenderV2(context.Background())
-		_, err := app.Append(0, ls, 0, 1_000, 10.0, nil, nil, storage.AOptions{})
-		require.NoError(t, err)
-		require.NoError(t, app.Commit())
+			{
+				// Append a float 10.0 @ 1_000
+				app := head.AppenderV2(context.Background())
+				_, err := app.Append(0, ls, 0, 1_000, 10.0, nil, nil, storage.AOptions{})
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+			}
+
+			{
+				// Append a histogram @ 2_000
+				app := head.AppenderV2(context.Background())
+				_, err := app.Append(0, ls, 0, 2_000, 0, tc.h, tc.fh, storage.AOptions{})
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+			}
+
+			app := head.AppenderV2(context.Background())
+			_, err := app.Append(0, ls, 0, 2_000, tc.v, tc.appH, nil, storage.AOptions{})
+			if tc.wantErr {
+				// The error holds tc.v, which can be NaN, so compare the message rather than the value.
+				require.ErrorIs(t, err, storage.ErrDuplicateSampleForTimestamp)
+				require.EqualError(t, err, storage.NewDuplicateHistogramToFloatErr(2_000, tc.v).Error())
+				require.NoError(t, app.Rollback())
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+			stats := app.(storage.CommitStatsReporter).CommitStats().DiscardedSamples
+			require.Equal(t, 1, stats.TotalSameValue())
+			require.Equal(t, 0, stats.TotalDifferentValue())
+
+			// The staleness marker is dropped as an exact duplicate of the histogram one.
+			q, err := NewBlockQuerier(head, head.MinTime(), head.MaxTime())
+			require.NoError(t, err)
+			samples := query(t, q, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "test"))[ls.String()]
+			require.Len(t, samples, 2)
+			last := samples[1]
+			require.Equal(t, int64(2_000), last.T())
+			if tc.h != nil {
+				require.True(t, value.IsStaleNaN(last.H().Sum))
+			} else {
+				require.True(t, value.IsStaleNaN(last.FH().Sum))
+			}
+		})
 	}
-
-	{
-		// Append a float histogram @ 2_000
-		app := head.AppenderV2(context.Background())
-		h := tsdbutil.GenerateTestHistogram(1)
-		_, err := app.Append(0, ls, 0, 2_000, 0, h, nil, storage.AOptions{})
-		require.NoError(t, err)
-		require.NoError(t, app.Commit())
-	}
-
-	app := head.AppenderV2(context.Background())
-	_, err := app.Append(0, ls, 0, 2_000, 10.0, nil, nil, storage.AOptions{})
-	require.Error(t, err)
-	require.ErrorIs(t, err, storage.NewDuplicateHistogramToFloatErr(2_000, 10.0))
 }
 
 func TestHeadAppenderV2_Append_EnableSTAsZeroSample(t *testing.T) {
