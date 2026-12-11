@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/record"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
@@ -222,7 +223,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	}, 5, nil, nil, nil, nil)
 	require.NotNil(t, store.stripes[1].pages[0].slots)
 	require.Equal(t, seriesStateActive, store.lookup(stripe1Base).state)
-	require.Equal(t, labels.FromStrings("__name__", "keep_metric"), store.lookup(stripe1Base+1).labels)
+	testutil.RequireEqual(t, labels.FromStrings("__name__", "keep_metric"), store.lookup(stripe1Base+1).labels)
 
 	t.Run("callbacks and segment invariants", func(t *testing.T) {
 		t.Parallel()
