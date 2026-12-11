@@ -1674,9 +1674,11 @@ func (t *QueueManager) SeriesReset(index int) {
 		onDelete = t.deleteShardKey
 	}
 	t.series.reset(index, onDelete)
-	if !t.convertNHCBToClassic || t.activeNHCBSeries.Load() == 0 {
+	if !t.convertNHCBToClassic {
 		return
 	}
+	// Always serialize with nhcbMtx when NHCB conversion is enabled so a concurrent
+	// 0-to-1 activation cannot insert an already-evicted ref after reading activeNHCBSeries == 0.
 	t.nhcbMtx.Lock()
 	for k, layout := range t.nhcbSeriesBounds {
 		if t.series.lookup(k).state != seriesStateActive {
