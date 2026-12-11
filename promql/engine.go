@@ -1848,9 +1848,6 @@ type EvalNodeHelper struct {
 	resultMetric       map[string]labels.Labels
 	numSigs            int
 
-	// For info series matching.
-	rightStrSigs map[string]Sample
-
 	// Additional options for the evaluation.
 	enableDelayedNameRemoval bool
 
@@ -2810,6 +2807,15 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		// e.Param is the number k for topk/bottomk, or q for quantile.
 		fp, ws := newFParams(ctx, ev, e.Param)
 		warnings.Merge(ws)
+
+		if infoCall := fusedAggInfoCall(e); infoCall != nil {
+			result, ws := ev.evalAggInfo(ctx, e, sortedGrouping, fp, infoCall)
+			warnings.Merge(ws)
+			ev.currentSamples = originalNumSamples + result.TotalSamples()
+			ev.samplesStats.UpdatePeak(ev.currentSamples)
+			return result, warnings
+		}
+
 		// Now fetch the data to be aggregated.
 		val, ws := ev.eval(ctx, e.Expr)
 		warnings.Merge(ws)
@@ -4633,270 +4639,355 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 		if !ok {
 			continue
 		}
-
 		group := &groups[seriesToResult[si]]
-		// Initialize this group if it's the first time we've seen it.
-		if !group.seen {
-			*group = groupedAggregation{
-				seen:                   true,
-				floatValue:             f,
-				floatMean:              f,
-				incompatibleHistograms: false,
-				groupCount:             1,
-				dropName:               inputMatrix[si].DropName,
-			}
+		// Keep the common float paths for SUM, AVG, and COUNT inline so
+		// extracting accumulateGroupSample does not add per-sample call overhead.
+		if h == nil {
 			switch op {
-			case parser.AVG, parser.SUM:
-				if h == nil {
+			case parser.SUM:
+				if !group.seen {
+					*group = groupedAggregation{
+						seen:       true,
+						floatValue: f,
+						floatMean:  f,
+						hasFloat:   true,
+						groupCount: 1,
+						dropName:   inputMatrix[si].DropName,
+					}
+					continue
+				}
+				if !group.incompatibleHistograms {
+					if inputMatrix[si].DropName {
+						group.dropName = true
+					}
 					group.hasFloat = true
-				} else {
-					group.histogramValue = h.Copy()
-					group.hasHistogram = true
-					switch h.CounterResetHint {
-					case histogram.CounterReset:
-						group.counterResetSeen = true
-					case histogram.NotCounterReset:
-						group.notCounterResetSeen = true
-					}
+					group.floatValue, group.floatKahanC = kahansum.Inc(f, group.floatValue, group.floatKahanC)
 				}
-			case parser.STDVAR, parser.STDDEV:
-				switch {
-				case h != nil:
-					// Ignore histograms for STDVAR and STDDEV.
-					group.seen = false
-					if op == parser.STDVAR {
-						annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("stdvar", e.Expr.PositionRange()))
-					} else {
-						annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("stddev", e.Expr.PositionRange()))
+				continue
+			case parser.AVG:
+				if !group.seen {
+					*group = groupedAggregation{
+						seen:       true,
+						floatValue: f,
+						floatMean:  f,
+						hasFloat:   true,
+						groupCount: 1,
+						dropName:   inputMatrix[si].DropName,
 					}
-				case math.IsNaN(f), math.IsInf(f, 0):
-					group.floatValue = math.NaN()
-				default:
-					group.floatValue = 0
+					continue
 				}
-			case parser.QUANTILE:
-				if h != nil {
-					group.seen = false
-					annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("quantile", e.Expr.PositionRange()))
+				if group.incompatibleHistograms {
+					continue
 				}
-				group.quantileValues = []float64{f}
-			case parser.GROUP:
-				group.floatValue = 1
-			case parser.MIN, parser.MAX:
-				if h != nil {
-					group.seen = false
-					if op == parser.MIN {
-						annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("min", e.Expr.PositionRange()))
-					} else {
-						annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("max", e.Expr.PositionRange()))
-					}
-				}
-			}
-			continue
-		}
-
-		if group.incompatibleHistograms {
-			continue
-		}
-
-		if inputMatrix[si].DropName {
-			group.dropName = true
-		}
-
-		var (
-			nhcbBoundsReconciled bool
-			err                  error
-		)
-
-		switch op {
-		case parser.SUM:
-			if h != nil {
-				group.hasHistogram = true
-				if group.histogramValue != nil {
-					switch h.CounterResetHint {
-					case histogram.CounterReset:
-						group.counterResetSeen = true
-					case histogram.NotCounterReset:
-						group.notCounterResetSeen = true
-					}
-					group.histogramKahanC, _, nhcbBoundsReconciled, err = group.histogramValue.KahanAdd(h, group.histogramKahanC)
-					if err != nil {
-						handleAggregationError(err, e, inputMatrix[si].Metric.Get(model.MetricNameLabel), &annos)
-						group.incompatibleHistograms = true
-					}
-					if nhcbBoundsReconciled {
-						annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(e.Expr.PositionRange(), annotations.HistogramAgg))
-					}
-				}
-				// Otherwise the aggregation contained floats
-				// previously and will be invalid anyway. No
-				// point in copying the histogram in that case.
-			} else {
-				group.hasFloat = true
-				group.floatValue, group.floatKahanC = kahansum.Inc(f, group.floatValue, group.floatKahanC)
-			}
-
-		case parser.AVG:
-			// We improve the accuracy with the help of Kahan summation.
-			// For a while, we assumed that incremental mean calculation
-			// combined with Kahan summation (see
-			// https://stackoverflow.com/questions/61665473/is-it-beneficial-for-precision-to-calculate-the-incremental-mean-average
-			// for inspiration) is generally the preferred solution.
-			// However, it then turned out that direct mean
-			// calculation (still in combination with Kahan
-			// summation) is often more accurate. See discussion in
-			// https://github.com/prometheus/prometheus/issues/16714
-			// . The problem with the direct mean calculation is
-			// that it can overflow float64 for inputs on which the
-			// incremental mean calculation works just fine. Our
-			// current approach is therefore to use direct mean
-			// calculation as long as we do not overflow (or
-			// underflow) the running sum. Once the latter would
-			// happen, we switch to incremental mean calculation.
-			// This seems to work reasonably well, but note that a
-			// deeper understanding would be needed to find out if
-			// maybe an earlier switch to incremental mean
-			// calculation would be better in terms of accuracy.
-			// Also, we could apply a number of additional means to
-			// improve the accuracy, like processing the values in a
-			// particular order. For now, we decided that the
-			// current implementation is accurate enough for
-			// practical purposes, in particular given that changing
-			// the order of summation would be hard, given how the
-			// PromQL engine implements aggregations.
-			group.groupCount++
-			if h != nil {
-				group.hasHistogram = true
-				if group.histogramValue != nil {
-					switch h.CounterResetHint {
-					case histogram.CounterReset:
-						group.counterResetSeen = true
-					case histogram.NotCounterReset:
-						group.notCounterResetSeen = true
-					}
-					if !group.histogramIncrementalMean {
-						v := group.histogramValue.Copy()
-						var c *histogram.FloatHistogram
-						if group.histogramKahanC != nil {
-							c = group.histogramKahanC.Copy()
-						}
-						c, _, nhcbBoundsReconciled, err = v.KahanAdd(h, c)
-						if err != nil {
-							handleAggregationError(err, e, inputMatrix[si].Metric.Get(model.MetricNameLabel), &annos)
-							group.incompatibleHistograms = true
-							continue
-						}
-						if nhcbBoundsReconciled {
-							annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(e.Expr.PositionRange(), annotations.HistogramAgg))
-						}
-						if !v.HasOverflow() {
-							group.histogramValue, group.histogramKahanC = v, c
-							break
-						}
-						group.histogramIncrementalMean = true
-						group.histogramMean = group.histogramValue.Copy().Div(group.groupCount - 1)
-						if group.histogramKahanC != nil {
-							group.histogramKahanC.Div(group.groupCount - 1)
-						}
-					}
-					q := (group.groupCount - 1) / group.groupCount
-					if group.histogramKahanC != nil {
-						group.histogramKahanC.Mul(q)
-					}
-					toAdd := h.Copy().Div(group.groupCount)
-					group.histogramKahanC, _, nhcbBoundsReconciled, err = group.histogramMean.Mul(q).KahanAdd(toAdd, group.histogramKahanC)
-					if err != nil {
-						handleAggregationError(err, e, inputMatrix[si].Metric.Get(model.MetricNameLabel), &annos)
-						group.incompatibleHistograms = true
-						continue
-					}
-					if nhcbBoundsReconciled {
-						annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(e.Expr.PositionRange(), annotations.HistogramAgg))
-					}
-				}
-				// Otherwise the aggregation contained floats
-				// previously and will be invalid anyway. No
-				// point in copying the histogram in that case.
-			} else {
-				group.hasFloat = true
 				if !group.floatIncrementalMean {
 					newV, newC := kahansum.Inc(f, group.floatValue, group.floatKahanC)
 					if !math.IsInf(newV, 0) {
-						// The sum doesn't overflow, so we propagate it to the
-						// group struct and continue with the regular
-						// calculation of the mean value.
+						if inputMatrix[si].DropName {
+							group.dropName = true
+						}
+						group.groupCount++
+						group.hasFloat = true
 						group.floatValue, group.floatKahanC = newV, newC
-						break
+						continue
 					}
-					// If we are here, we know that the sum _would_ overflow. So
-					// instead of continue to sum up, we revert to incremental
-					// calculation of the mean value from here on.
-					group.floatIncrementalMean = true
-					group.floatMean = group.floatValue / (group.groupCount - 1)
-					group.floatKahanC /= group.groupCount - 1
 				}
-				q := (group.groupCount - 1) / group.groupCount
-				group.floatMean, group.floatKahanC = kahansum.Inc(
-					f/group.groupCount,
-					q*group.floatMean,
-					q*group.floatKahanC,
-				)
-			}
-
-		case parser.GROUP:
-			// Do nothing. Required to avoid the panic in `default:` below.
-
-		case parser.MAX:
-			if h != nil {
-				annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("max", e.Expr.PositionRange()))
+			case parser.COUNT:
+				if !group.seen {
+					*group = groupedAggregation{
+						seen:       true,
+						floatValue: f,
+						floatMean:  f,
+						groupCount: 1,
+						dropName:   inputMatrix[si].DropName,
+					}
+					continue
+				}
+				if !group.incompatibleHistograms {
+					if inputMatrix[si].DropName {
+						group.dropName = true
+					}
+					group.groupCount++
+				}
 				continue
 			}
-			if group.floatValue < f || math.IsNaN(group.floatValue) {
-				group.floatValue = f
-			}
+		}
+		accumulateGroupSample(e, group, f, h, &inputMatrix[si], &annos)
+	}
 
-		case parser.MIN:
-			if h != nil {
-				annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("min", e.Expr.PositionRange()))
-				continue
-			}
-			if group.floatValue > f || math.IsNaN(group.floatValue) {
-				group.floatValue = f
-			}
+	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
+	finalizeAggGroups(e, q, enh.Ts, numSteps, groups, outputMatrix, &annos)
+	return annos
+}
 
-		case parser.COUNT:
-			group.groupCount++
-
-		case parser.STDVAR, parser.STDDEV:
-			if h == nil { // Ignore native histograms.
-				group.groupCount++
-				delta := f - group.floatMean
-				group.floatMean += delta / group.groupCount
-				group.floatValue += delta * (f - group.floatMean)
+// accumulateGroupSample folds a single sample (f, h) from series into group for e.
+func accumulateGroupSample(e *parser.AggregateExpr, group *groupedAggregation, f float64, h *histogram.FloatHistogram, series *Series, annos *annotations.Annotations) {
+	op := e.Op
+	// Initialize this group if it's the first time we've seen it.
+	if !group.seen {
+		*group = groupedAggregation{
+			seen:                   true,
+			floatValue:             f,
+			floatMean:              f,
+			incompatibleHistograms: false,
+			groupCount:             1,
+			dropName:               series.DropName,
+		}
+		switch op {
+		case parser.AVG, parser.SUM:
+			if h == nil {
+				group.hasFloat = true
 			} else {
+				group.histogramValue = h.Copy()
+				group.hasHistogram = true
+				switch h.CounterResetHint {
+				case histogram.CounterReset:
+					group.counterResetSeen = true
+				case histogram.NotCounterReset:
+					group.notCounterResetSeen = true
+				}
+			}
+		case parser.STDVAR, parser.STDDEV:
+			switch {
+			case h != nil:
+				// Ignore histograms for STDVAR and STDDEV.
+				group.seen = false
 				if op == parser.STDVAR {
 					annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("stdvar", e.Expr.PositionRange()))
 				} else {
 					annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("stddev", e.Expr.PositionRange()))
 				}
+			case math.IsNaN(f), math.IsInf(f, 0):
+				group.floatValue = math.NaN()
+			default:
+				group.floatValue = 0
 			}
-
 		case parser.QUANTILE:
 			if h != nil {
+				group.seen = false
 				annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("quantile", e.Expr.PositionRange()))
-				continue
 			}
-			group.quantileValues = append(group.quantileValues, f)
-
-		default:
-			panic(fmt.Errorf("expected aggregation operator but got %q", op))
+			group.quantileValues = []float64{f}
+		case parser.GROUP:
+			group.floatValue = 1
+		case parser.MIN, parser.MAX:
+			if h != nil {
+				group.seen = false
+				if op == parser.MIN {
+					annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("min", e.Expr.PositionRange()))
+				} else {
+					annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("max", e.Expr.PositionRange()))
+				}
+			}
 		}
+		return
 	}
 
-	// Construct the output matrix from the aggregated groups.
-	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
+	if group.incompatibleHistograms {
+		return
+	}
 
-	for ri, aggr := range groups {
+	if series.DropName {
+		group.dropName = true
+	}
+
+	var (
+		nhcbBoundsReconciled bool
+		err                  error
+	)
+
+	switch op {
+	case parser.SUM:
+		if h != nil {
+			group.hasHistogram = true
+			if group.histogramValue != nil {
+				switch h.CounterResetHint {
+				case histogram.CounterReset:
+					group.counterResetSeen = true
+				case histogram.NotCounterReset:
+					group.notCounterResetSeen = true
+				}
+				group.histogramKahanC, _, nhcbBoundsReconciled, err = group.histogramValue.KahanAdd(h, group.histogramKahanC)
+				if err != nil {
+					handleAggregationError(err, e, series.Metric.Get(model.MetricNameLabel), annos)
+					group.incompatibleHistograms = true
+				}
+				if nhcbBoundsReconciled {
+					annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(e.Expr.PositionRange(), annotations.HistogramAgg))
+				}
+			}
+			// Otherwise the aggregation contained floats
+			// previously and will be invalid anyway. No
+			// point in copying the histogram in that case.
+		} else {
+			group.hasFloat = true
+			group.floatValue, group.floatKahanC = kahansum.Inc(f, group.floatValue, group.floatKahanC)
+		}
+
+	case parser.AVG:
+		// We improve the accuracy with the help of Kahan summation.
+		// For a while, we assumed that incremental mean calculation
+		// combined with Kahan summation (see
+		// https://stackoverflow.com/questions/61665473/is-it-beneficial-for-precision-to-calculate-the-incremental-mean-average
+		// for inspiration) is generally the preferred solution.
+		// However, it then turned out that direct mean
+		// calculation (still in combination with Kahan
+		// summation) is often more accurate. See discussion in
+		// https://github.com/prometheus/prometheus/issues/16714
+		// . The problem with the direct mean calculation is
+		// that it can overflow float64 for inputs on which the
+		// incremental mean calculation works just fine. Our
+		// current approach is therefore to use direct mean
+		// calculation as long as we do not overflow (or
+		// underflow) the running sum. Once the latter would
+		// happen, we switch to incremental mean calculation.
+		// This seems to work reasonably well, but note that a
+		// deeper understanding would be needed to find out if
+		// maybe an earlier switch to incremental mean
+		// calculation would be better in terms of accuracy.
+		// Also, we could apply a number of additional means to
+		// improve the accuracy, like processing the values in a
+		// particular order. For now, we decided that the
+		// current implementation is accurate enough for
+		// practical purposes, in particular given that changing
+		// the order of summation would be hard, given how the
+		// PromQL engine implements aggregations.
+		group.groupCount++
+		if h != nil {
+			group.hasHistogram = true
+			if group.histogramValue != nil {
+				switch h.CounterResetHint {
+				case histogram.CounterReset:
+					group.counterResetSeen = true
+				case histogram.NotCounterReset:
+					group.notCounterResetSeen = true
+				}
+				if !group.histogramIncrementalMean {
+					v := group.histogramValue.Copy()
+					var c *histogram.FloatHistogram
+					if group.histogramKahanC != nil {
+						c = group.histogramKahanC.Copy()
+					}
+					c, _, nhcbBoundsReconciled, err = v.KahanAdd(h, c)
+					if err != nil {
+						handleAggregationError(err, e, series.Metric.Get(model.MetricNameLabel), annos)
+						group.incompatibleHistograms = true
+						return
+					}
+					if nhcbBoundsReconciled {
+						annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(e.Expr.PositionRange(), annotations.HistogramAgg))
+					}
+					if !v.HasOverflow() {
+						group.histogramValue, group.histogramKahanC = v, c
+						break
+					}
+					group.histogramIncrementalMean = true
+					group.histogramMean = group.histogramValue.Copy().Div(group.groupCount - 1)
+					if group.histogramKahanC != nil {
+						group.histogramKahanC.Div(group.groupCount - 1)
+					}
+				}
+				q := (group.groupCount - 1) / group.groupCount
+				if group.histogramKahanC != nil {
+					group.histogramKahanC.Mul(q)
+				}
+				toAdd := h.Copy().Div(group.groupCount)
+				group.histogramKahanC, _, nhcbBoundsReconciled, err = group.histogramMean.Mul(q).KahanAdd(toAdd, group.histogramKahanC)
+				if err != nil {
+					handleAggregationError(err, e, series.Metric.Get(model.MetricNameLabel), annos)
+					group.incompatibleHistograms = true
+					return
+				}
+				if nhcbBoundsReconciled {
+					annos.Add(annotations.NewMismatchedCustomBucketsHistogramsInfo(e.Expr.PositionRange(), annotations.HistogramAgg))
+				}
+			}
+			// Otherwise the aggregation contained floats
+			// previously and will be invalid anyway. No
+			// point in copying the histogram in that case.
+		} else {
+			group.hasFloat = true
+			if !group.floatIncrementalMean {
+				newV, newC := kahansum.Inc(f, group.floatValue, group.floatKahanC)
+				if !math.IsInf(newV, 0) {
+					// The sum doesn't overflow, so we propagate it to the
+					// group struct and continue with the regular
+					// calculation of the mean value.
+					group.floatValue, group.floatKahanC = newV, newC
+					break
+				}
+				// If we are here, we know that the sum _would_ overflow. So
+				// instead of continue to sum up, we revert to incremental
+				// calculation of the mean value from here on.
+				group.floatIncrementalMean = true
+				group.floatMean = group.floatValue / (group.groupCount - 1)
+				group.floatKahanC /= group.groupCount - 1
+			}
+			q := (group.groupCount - 1) / group.groupCount
+			group.floatMean, group.floatKahanC = kahansum.Inc(
+				f/group.groupCount,
+				q*group.floatMean,
+				q*group.floatKahanC,
+			)
+		}
+
+	case parser.GROUP:
+		// Do nothing. Required to avoid the panic in `default:` below.
+
+	case parser.MAX:
+		if h != nil {
+			annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("max", e.Expr.PositionRange()))
+			return
+		}
+		if group.floatValue < f || math.IsNaN(group.floatValue) {
+			group.floatValue = f
+		}
+
+	case parser.MIN:
+		if h != nil {
+			annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("min", e.Expr.PositionRange()))
+			return
+		}
+		if group.floatValue > f || math.IsNaN(group.floatValue) {
+			group.floatValue = f
+		}
+
+	case parser.COUNT:
+		group.groupCount++
+
+	case parser.STDVAR, parser.STDDEV:
+		if h == nil { // Ignore native histograms.
+			group.groupCount++
+			delta := f - group.floatMean
+			group.floatMean += delta / group.groupCount
+			group.floatValue += delta * (f - group.floatMean)
+		} else {
+			if op == parser.STDVAR {
+				annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("stdvar", e.Expr.PositionRange()))
+			} else {
+				annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("stddev", e.Expr.PositionRange()))
+			}
+		}
+
+	case parser.QUANTILE:
+		if h != nil {
+			annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("quantile", e.Expr.PositionRange()))
+			return
+		}
+		group.quantileValues = append(group.quantileValues, f)
+
+	default:
+		panic(fmt.Errorf("expected aggregation operator but got %q", op))
+	}
+}
+
+// finalizeAggGroups writes the finalized values of all seen groups at ts into outputMatrix
+// and returns the sample weight emitted (1 per float, HPoint.size() per histogram).
+func finalizeAggGroups(e *parser.AggregateExpr, q float64, ts int64, numSteps int, groups []groupedAggregation, outputMatrix Matrix, annos *annotations.Annotations) int {
+	op := e.Op
+	emittedSamples := 0
+
+	for ri := range groups {
+		aggr := &groups[ri]
 		if !aggr.seen {
 			continue
 		}
@@ -4978,11 +5069,16 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 		}
 
 		ss := &outputMatrix[ri]
-		addToSeries(ss, enh.Ts, aggr.floatValue, aggr.histogramValue, numSteps)
+		addToSeries(ss, ts, aggr.floatValue, aggr.histogramValue, numSteps)
 		ss.DropName = aggr.dropName
+		if aggr.histogramValue == nil {
+			emittedSamples++
+		} else {
+			emittedSamples += HPoint{H: aggr.histogramValue}.size()
+		}
 	}
 
-	return annos
+	return emittedSamples
 }
 
 // aggregationK evaluates topk, bottomk, limitk, or limit_ratio at one timestep on inputMatrix.
