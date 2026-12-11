@@ -237,6 +237,16 @@ loop:
 		default:
 		}
 		total++
+		if sl.scrapedSampleLimit > 0 && total > sl.scrapedSampleLimit {
+			// Stop before the sample is relabeled or looked up in the cache, so that
+			// a response full of series that relabeling would drop cannot grow the
+			// cache of dropped series without bound.
+			sl.metrics.targetScrapeScrapedSampleLimit.Inc()
+			err = errScrapedSampleLimit
+			// This failure takes precedence, so do not also count the later limits.
+			sampleLimitErr, bucketLimitErr = nil, nil
+			break loop
+		}
 
 		t := defTime
 		if isHistogram {

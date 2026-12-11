@@ -78,6 +78,10 @@ var AlignScrapeTimestamps = true
 
 var errNameLabelMandatory = fmt.Errorf("missing metric name (%s label)", model.MetricNameLabel)
 
+// errScrapedSampleLimit is returned when a scrape response holds more samples
+// than the scraped_sample_limit, which is checked before metric relabeling.
+var errScrapedSampleLimit = errors.New("scraped sample limit exceeded")
+
 var _ FailureLogger = (*logging.JSONFileLogger)(nil)
 
 // FailureLogger is an interface that can be used to log all failed
@@ -1007,6 +1011,7 @@ type scrapeLoop struct {
 
 	// Options from config.ScrapeConfig.
 	sampleLimit                   int
+	scrapedSampleLimit            int
 	bucketLimit                   int
 	labelLimits                   *labelLimits
 	fallbackScrapeProtocol        string
@@ -2061,9 +2066,10 @@ func newScrapeLoop(opts scrapeLoopOptions) *scrapeLoop {
 		metrics:      opts.sp.metrics,
 
 		// config.ScrapeConfig.
-		sampleLimit: int(opts.sp.config.SampleLimit),
-		bucketLimit: int(opts.sp.config.NativeHistogramBucketLimit),
-		maxSchema:   pickSchema(opts.sp.config.NativeHistogramMinBucketFactor),
+		sampleLimit:        int(opts.sp.config.SampleLimit),
+		scrapedSampleLimit: int(opts.sp.config.ScrapedSampleLimit),
+		bucketLimit:        int(opts.sp.config.NativeHistogramBucketLimit),
+		maxSchema:          pickSchema(opts.sp.config.NativeHistogramMinBucketFactor),
 		labelLimits: &labelLimits{
 			labelLimit:            int(opts.sp.config.LabelLimit),
 			labelNameLengthLimit:  int(opts.sp.config.LabelNameLengthLimit),
@@ -2610,6 +2616,16 @@ loop:
 		default:
 		}
 		total++
+		if sl.scrapedSampleLimit > 0 && total > sl.scrapedSampleLimit {
+			// Stop before the sample is relabeled or looked up in the cache, so that
+			// a response full of series that relabeling would drop cannot grow the
+			// cache of dropped series without bound.
+			sl.metrics.targetScrapeScrapedSampleLimit.Inc()
+			err = errScrapedSampleLimit
+			// This failure takes precedence, so do not also count the later limits.
+			sampleLimitErr, bucketLimitErr = nil, nil
+			break loop
+		}
 
 		t := defTime
 		if isHistogram {

@@ -356,6 +356,7 @@ var expectedConf = &Config{
 			EnableCompression:              true,
 			BodySizeLimit:                  10 * units.MiB,
 			SampleLimit:                    1000,
+			ScrapedSampleLimit:             5000,
 			TargetLimit:                    35,
 			LabelLimit:                     35,
 			LabelNameLengthLimit:           210,
@@ -3478,6 +3479,67 @@ func TestGetScrapeConfigs(t *testing.T) {
 			require.Equal(t, tc.expectedResult, scfgs)
 		})
 	}
+}
+
+func TestScrapedSampleLimit(t *testing.T) {
+	tests := []struct {
+		name    string
+		file    string
+		global  uint
+		perJob  map[string]uint
+		wantErr string
+	}{
+		{
+			name:   "unset everywhere means no limit",
+			file:   "testdata/scraped_sample_limit_unset.good.yml",
+			global: 0,
+			perJob: map[string]uint{"plain": 0},
+		},
+		{
+			name:   "global value is inherited and a job can override it",
+			file:   "testdata/scraped_sample_limit.good.yml",
+			global: 100000,
+			perJob: map[string]uint{"inherits": 100000, "overrides": 250},
+		},
+		{
+			name:    "negative value is rejected",
+			file:    "testdata/scraped_sample_limit_negative.bad.yml",
+			wantErr: "scraped_sample_limit",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadFile(tc.file, false, promslog.NewNopLogger())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.global, cfg.GlobalConfig.ScrapedSampleLimit)
+			require.Len(t, cfg.ScrapeConfigs, len(tc.perJob))
+			for _, sc := range cfg.ScrapeConfigs {
+				require.Equal(t, tc.perJob[sc.JobName], sc.ScrapedSampleLimit, "job %q", sc.JobName)
+			}
+
+			// The limit must survive a round trip through the YAML encoder, as
+			// the config is also served on /api/v1/status/config.
+			out, err := yaml.Marshal(cfg)
+			require.NoError(t, err)
+			again, err := Load(string(out), promslog.NewNopLogger())
+			require.NoError(t, err)
+			require.Equal(t, tc.global, again.GlobalConfig.ScrapedSampleLimit)
+			for _, sc := range again.ScrapeConfigs {
+				require.Equal(t, tc.perJob[sc.JobName], sc.ScrapedSampleLimit, "job %q after round trip", sc.JobName)
+			}
+		})
+	}
+
+	t.Run("a global block that only sets the limit is not treated as empty", func(t *testing.T) {
+		cfg, err := Load("global:\n  scraped_sample_limit: 7\n", promslog.NewNopLogger())
+		require.NoError(t, err)
+		require.Equal(t, uint(7), cfg.GlobalConfig.ScrapedSampleLimit)
+		require.False(t, cfg.GlobalConfig.isZero())
+	})
 }
 
 func TestExtraScrapeMetrics(t *testing.T) {
