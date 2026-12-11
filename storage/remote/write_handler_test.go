@@ -2592,14 +2592,21 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 
 		dict := bytes.Repeat([]byte("prometheus_metric_label_"), 64)
 		zstdWithDict := compressZstdForTest(t, rawV2, zstd.WithEncoderDictRaw(1, dict))
+		zstdOversizedWindow := compressZstdForTest(
+			t,
+			make([]byte, rwZstdMaxWindowSize+1),
+			zstd.WithWindowSize(rwZstdMaxWindowSize*2),
+			zstd.WithSingleSegment(false),
+		)
 
 		gzipTrailingGarbage := append(append([]byte(nil), gzipV2...), []byte("garbage")...)
 		zstdTrailingGarbage := append(append([]byte(nil), zstdV2...), []byte("garbage")...)
 
 		for _, tc := range []struct {
-			name string
-			enc  string
-			body []byte
+			name    string
+			enc     string
+			body    []byte
+			wantErr string
 		}{
 			{name: "snappy corrupt", enc: "snappy", body: []byte("not-snappy")},
 			{name: "snappy framed format rejected", enc: "snappy", body: framedSnappy.Bytes()},
@@ -2610,7 +2617,8 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 			{name: "zstd corrupt", enc: "zstd", body: []byte("not-zstd")},
 			{name: "zstd truncated", enc: "zstd", body: zstdV2[:len(zstdV2)/2]},
 			{name: "zstd empty body", enc: "zstd", body: nil},
-			{name: "zstd with dictionary rejected", enc: "zstd", body: zstdWithDict},
+			{name: "zstd with dictionary rejected", enc: "zstd", body: zstdWithDict, wantErr: zstd.ErrUnknownDictionary.Error()},
+			{name: "zstd window exceeding 8 MiB rejected", enc: "zstd", body: zstdOversizedWindow, wantErr: zstd.ErrWindowSizeExceeded.Error()},
 			{name: "zstd trailing garbage", enc: "zstd", body: zstdTrailingGarbage},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2626,9 +2634,15 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 
 				resp := rec.Result()
 				t.Cleanup(func() { _ = resp.Body.Close() })
+				out, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
 				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				if tc.wantErr != "" {
+					require.Contains(t, string(out), tc.wantErr)
+				}
 				require.Empty(t, resp.Header.Get("Accept-Encoding"))
 				require.Empty(t, resp.Header.Get("Accept"))
+				require.Empty(t, appendable.samples)
 			})
 		}
 	})
