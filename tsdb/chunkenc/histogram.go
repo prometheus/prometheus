@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 
 	"github.com/prometheus/prometheus/model/histogram"
@@ -149,6 +150,9 @@ func (c *HistogramChunk) Appender() (Appender, error) {
 func countSpans(spans []histogram.Span) int {
 	var cnt int
 	for _, s := range spans {
+		if uint64(s.Length) > uint64(math.MaxInt-cnt) {
+			return -1
+		}
 		cnt += int(s.Length)
 	}
 	return cnt
@@ -1176,6 +1180,11 @@ func (it *histogramIterator) Next() ValueType {
 		it.pSpans, it.nSpans = posSpans, negSpans
 		it.customValues = customValues
 		numPBuckets, numNBuckets := countSpans(posSpans), countSpans(negSpans)
+		// Each bucket consumes at least 1 bit when read back.
+		if numPBuckets < 0 || numNBuckets < 0 || uint64(numPBuckets)+uint64(numNBuckets) > it.br.remainingBits() {
+			it.err = io.ErrUnexpectedEOF
+			return ValNone
+		}
 		// The code below recycles existing slices in case this iterator
 		// was reset and already has slices of a sufficient capacity.
 		if numPBuckets > 0 {
