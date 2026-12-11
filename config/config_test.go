@@ -126,6 +126,7 @@ var expectedConf = &Config{
 		{
 			URL:             mustParseURL("http://remote1/push"),
 			ProtobufMessage: remoteapi.WriteV1MessageType,
+			Compression:     RemoteWriteSnappyCompression,
 			RemoteTimeout:   model.Duration(30 * time.Second),
 			Name:            "drop_expensive",
 			WriteRelabelConfigs: []*relabel.Config{
@@ -157,6 +158,7 @@ var expectedConf = &Config{
 		{
 			URL:             mustParseURL("http://remote2/push"),
 			ProtobufMessage: remoteapi.WriteV2MessageType,
+			Compression:     RemoteWriteSnappyCompression,
 			RemoteTimeout:   model.Duration(30 * time.Second),
 			QueueConfig:     DefaultQueueConfig,
 			MetadataConfig:  DefaultMetadataConfig,
@@ -3942,6 +3944,113 @@ remote_write:
 			require.Len(t, cfg.RemoteWriteConfigs, 1)
 			require.Equal(t, tc.expectMode, cfg.RemoteWriteConfigs[0].Mode)
 			require.Equal(t, tc.expectSendNativeHistograms, cfg.RemoteWriteConfigs[0].SendNativeHistograms)
+		})
+	}
+}
+
+func TestRemoteWriteConfig_Compression(t *testing.T) {
+	tests := []struct {
+		name              string
+		yaml              string
+		expectCompression remoteapi.Compression
+		expectErr         string
+	}{
+		{
+			name: "default compression is snappy",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+`,
+			expectCompression: RemoteWriteSnappyCompression,
+		},
+		{
+			name: "explicit snappy with v1",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    protobuf_message: prometheus.WriteRequest
+    compression: snappy
+`,
+			expectCompression: RemoteWriteSnappyCompression,
+		},
+		{
+			name: "explicit snappy with v2",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    protobuf_message: io.prometheus.write.v2.Request
+    compression: snappy
+`,
+			expectCompression: RemoteWriteSnappyCompression,
+		},
+		{
+			name: "gzip with v2",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    protobuf_message: io.prometheus.write.v2.Request
+    compression: gzip
+`,
+			expectCompression: RemoteWriteGzipCompression,
+		},
+		{
+			name: "zstd with v2",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    protobuf_message: io.prometheus.write.v2.Request
+    compression: zstd
+`,
+			expectCompression: RemoteWriteZstdCompression,
+		},
+		{
+			name: "gzip rejected with default v1 protobuf_message",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    compression: gzip
+`,
+			expectErr: `compression "gzip" is only supported with protobuf_message "io.prometheus.write.v2.Request", got "prometheus.WriteRequest"`,
+		},
+		{
+			name: "zstd rejected with explicit v1 protobuf_message",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    protobuf_message: prometheus.WriteRequest
+    compression: zstd
+`,
+			expectErr: `compression "zstd" is only supported with protobuf_message "io.prometheus.write.v2.Request", got "prometheus.WriteRequest"`,
+		},
+		{
+			name: "unknown compression rejected",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    protobuf_message: io.prometheus.write.v2.Request
+    compression: deflate
+`,
+			expectErr: `unknown remote write compression "deflate", supported: snappy, gzip, zstd`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(tc.yaml, promslog.NewNopLogger())
+			if tc.expectErr != "" {
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, cfg.RemoteWriteConfigs, 1)
+			require.Equal(t, tc.expectCompression, cfg.RemoteWriteConfigs[0].Compression)
+
+			// Verify YAML round-trip preserves compression.
+			marshaled, err := yaml.Marshal(cfg)
+			require.NoError(t, err)
+			roundTripped, err := Load(string(marshaled), promslog.NewNopLogger())
+			require.NoError(t, err)
+			require.Equal(t, tc.expectCompression, roundTripped.RemoteWriteConfigs[0].Compression)
 		})
 	}
 }

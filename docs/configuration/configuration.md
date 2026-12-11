@@ -4164,6 +4164,22 @@ url: <string>
 # Read more on https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
 [ mode: <none | stateless | stateless-st> | default = none ]
 
+# Compression algorithm to use for remote write HTTP request bodies.
+#
+# * `snappy`: Google Snappy block format. Supported by Remote Write 1.0 and 2.0. Lowest sender CPU cost and largest payloads, retaining only the per-shard output buffer.
+# * `gzip`: RFC 1952 gzip compression using the best-speed level. Only supported when `protobuf_message` is `io.prometheus.write.v2.Request`. Roughly 2.5 to 3x the encode CPU of `snappy` with smaller payloads (~38% vs ~44% of raw protobuf in `BenchmarkRemoteWriteEncode`), retaining ~1 MiB per active shard.
+# * `zstd`: RFC 8878/9659 Zstandard compression at its fastest level with a 1 MiB window (without dictionaries). Only supported when `protobuf_message` is `io.prometheus.write.v2.Request`. Roughly 2.5 to 3x the encode CPU of `snappy` with the smallest payloads (~29% vs ~44% of raw protobuf in `BenchmarkRemoteWriteEncode`), retaining ~3 MiB per active shard. Actual ratios depend on batch size and data entropy.
+#
+# Per-shard encoder buffers stay allocated for the lifetime of each active shard (up to `queue_config.max_shards`,
+# default 50) per `remote_write` entry.
+#
+# When `gzip` or `zstd` is configured and the receiver returns HTTP 415 for an unsupported `Content-Encoding`,
+# Prometheus automatically retries the request with `snappy` (or another encoding advertised in the receiver's
+# `Accept-Encoding` response header) per Remote Write 2.0-rc.7.
+#
+# Read more on https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#content-encoding
+[ compression: <snappy | gzip | zstd> | default = snappy ]
+
 # Timeout for requests to the remote write endpoint.
 [ remote_timeout: <duration> | default = 30s ]
 
