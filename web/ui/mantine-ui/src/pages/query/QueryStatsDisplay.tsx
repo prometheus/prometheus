@@ -1,6 +1,7 @@
 import { FC } from "react";
 import { Box, Text, Tooltip, Table } from "@mantine/core";
 import { QueryStats } from "../../api/responseTypes/query";
+import { formatPrometheusDuration } from "../../lib/formatTime";
 
 const statsTable = (stats: Record<string, number>) => {
   return (
@@ -24,8 +25,9 @@ const statsTable = (stats: Record<string, number>) => {
 const QueryStatsDisplay: FC<{
   numResults: number;
   responseTime: number;
+  resolution?: number;
   stats: QueryStats;
-}> = ({ numResults, responseTime, stats }) => {
+}> = ({ numResults, responseTime, resolution, stats }) => {
   return (
     <Tooltip
       label={
@@ -40,7 +42,11 @@ const QueryStatsDisplay: FC<{
       }
     >
       <Text size="xs" c="gray">
-        Load time: {responseTime}ms &ensp; Result series: {numResults}
+        Load time: {responseTime}ms &ensp;
+        {resolution !== undefined && (
+          <>Resolution: {formatPrometheusDuration(resolution)} &ensp;</>
+        )}
+        Result series: {numResults}
       </Text>
     </Tooltip>
   );
