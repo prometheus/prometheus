@@ -177,7 +177,7 @@ const formatSelector = (
           <span className="promql-label-name">
             {maybeQuoteLabelName(m.name)}
           </span>
-          {m.type}
+          <span className="promql-operator">{m.type}</span>
           <span className="promql-string">"{escapeString(m.value)}"</span>
         </span>
       ))

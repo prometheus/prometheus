@@ -1079,12 +1079,58 @@ describe("serializeNode and formatNode", () => {
     tests.forEach((t) => {
       expect(serializeNode(t.node)).toBe(t.output);
       expect(serializeNode(t.node, 0, true)).toBe(
-        t.prettyOutput !== undefined ? t.prettyOutput : t.output
+        t.prettyOutput !== undefined ? t.prettyOutput : t.output,
       );
 
       const { container } = render(formatNode(t.node, true));
       expect(container.textContent).toBe(t.output);
     });
+  });
+
+  it("uses keyword and operator classes according to operator syntax", () => {
+    const binaryExpression = (op: binaryOperatorType): ASTNode => ({
+      type: nodeType.binaryExpr,
+      op,
+      lhs: { type: nodeType.numberLiteral, val: "1" },
+      rhs: { type: nodeType.numberLiteral, val: "2" },
+      matching: null,
+      bool: false,
+    });
+
+    const { container, rerender } = render(
+      formatNode(binaryExpression(binaryOperatorType.add), true),
+    );
+    expect(container.querySelector(".promql-operator")).toHaveTextContent("+");
+    expect(container.querySelector(".promql-keyword")).toBeNull();
+
+    rerender(formatNode(binaryExpression(binaryOperatorType.and), true));
+    expect(container.querySelector(".promql-keyword")).toHaveTextContent("and");
+    expect(container.querySelector(".promql-operator")).toBeNull();
+
+    rerender(
+      formatNode(
+        {
+          type: nodeType.vectorSelector,
+          name: "metric",
+          matchers: [
+            { type: matchType.equal, name: "job", value: "prometheus" },
+            { type: matchType.notEqual, name: "instance", value: "local" },
+          ],
+          offset: 0,
+          offsetExpr: null,
+          timestamp: null,
+          startOrEnd: null,
+          anchored: false,
+          smoothed: false,
+        },
+        true,
+      ),
+    );
+    expect(
+      Array.from(container.querySelectorAll(".promql-operator")).map(
+        (element) => element.textContent,
+      ),
+    ).toEqual(["=", "!="]);
   });
 
   it("should serialize duration expressions correctly", () => {
