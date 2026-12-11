@@ -29,6 +29,7 @@ Tooling for the Prometheus monitoring system.
 | test | Unit testing. |
 | tsdb | Run tsdb commands. |
 | promql | PromQL formatting and editing. Requires the --experimental flag. |
+| sd | Service discovery utilities. Requires the --experimental flag. |
 
 
 
@@ -771,5 +772,38 @@ Delete a label from the query.
 | --- | --- | --- |
 | query | PromQL query. | Yes |
 | name | Name of the label to delete. | Yes |
+
+
+
+
+### `promtool sd`
+
+Service discovery utilities. Requires the `--experimental` flag.
+
+
+
+##### `promtool sd serve`
+
+Run service discovery from a Prometheus config file and expose HTTP-SD compatible endpoints.
+
+
+
+###### Flags
+
+| Flag | Description | Default |
+| --- | --- | --- |
+| <code class="text-nowrap">--web.listen-address</code> | Address to listen on for HTTP-SD endpoints and telemetry. | `127.0.0.1:8080` |
+| <code class="text-nowrap">--web.config.file</code> | Path to configuration file that can enable TLS or authentication. |  |
+| <code class="text-nowrap">--web.enable-lifecycle</code> | Enable shutdown and reload via HTTP request. | `false` |
+| <code class="text-nowrap">--relabel</code> | Apply relabel_configs to discovered targets before serving, without forwarding unmodified config defaults. | `false` |
+
+
+
+
+###### Arguments
+
+| Argument | Description | Required |
+| --- | --- | --- |
+| config-file | The prometheus config file. | Yes |
 
 
