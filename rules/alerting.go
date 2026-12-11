@@ -233,9 +233,10 @@ func (r *AlertingRule) Labels() labels.Labels {
 	return r.labels
 }
 
-// Metadata returns the metric metadata associated with the alerting rule.
+// Metadata returns the metric metadata associated with the alerting rule's
+// synthetic ALERTS and ALERTS_FOR_STATE series.
 func (*AlertingRule) Metadata() metadata.Metadata {
-	return metadata.Metadata{}
+	return metadata.Metadata{Type: model.MetricTypeGauge}
 }
 
 // Annotations returns the annotations of the alerting rule.
