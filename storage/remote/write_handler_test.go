@@ -2718,6 +2718,51 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 		require.Empty(t, rec.Header().Get("Accept-Encoding"))
 		require.Empty(t, rec.Header().Get("Accept"))
 		require.Empty(t, appendable.samples)
+
+		exactCompressed := oversized[:maxRemoteWriteDecodedSize]
+		req = httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(exactCompressed))
+		req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+		req.Header.Set("Content-Encoding", "gzip")
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("exact maxRemoteWriteDecodedSize boundary", func(t *testing.T) {
+		buf := make([]byte, maxRemoteWriteDecodedSize+1)
+		exact := buf[:maxRemoteWriteDecodedSize]
+		for _, tc := range []struct {
+			name   string
+			encode func([]byte) []byte
+			decode func([]byte, int) ([]byte, error)
+		}{
+			{
+				name:   "snappy",
+				encode: func(b []byte) []byte { return snappy.Encode(nil, b) },
+				decode: decodeSnappyBody,
+			},
+			{
+				name:   "gzip",
+				encode: func(b []byte) []byte { return compressGzipForTest(t, b) },
+				decode: decodeGzipBody,
+			},
+			{
+				name: "zstd",
+				encode: func(b []byte) []byte {
+					return compressZstdStreamForTest(t, b, zstd.WithWindowSize(rwZstdMaxWindowSize))
+				},
+				decode: decodeZstdBody,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := tc.decode(tc.encode(exact), maxRemoteWriteDecodedSize)
+				require.NoError(t, err)
+				require.Len(t, got, maxRemoteWriteDecodedSize)
+
+				_, err = tc.decode(tc.encode(buf), maxRemoteWriteDecodedSize)
+				require.ErrorContains(t, err, "decoded size exceeds")
+			})
+		}
 	})
 
 	t.Run("pooled decoders recover after errors and handle concurrent requests", func(t *testing.T) {
