@@ -936,7 +936,11 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 	}
 
 	entriesBuf := lookupEntriesPool.Get().(*[lookupChunkSize]seriesEntry)
-	defer lookupEntriesPool.Put(entriesBuf)
+	usedEntries := min(len(samples), lookupChunkSize)
+	defer func() {
+		clear(entriesBuf[:usedEntries])
+		lookupEntriesPool.Put(entriesBuf)
+	}()
 
 	var shardKeys []uint64
 	if t.seriesShardKeys != nil {
