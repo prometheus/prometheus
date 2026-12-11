@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 
+	"github.com/prometheus/prometheus/internal/selectcap"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -135,15 +137,30 @@ func filterChunkQueriers(qs []ChunkQuerier) []ChunkQuerier {
 }
 
 // Select returns a set of series that matches the given label matchers.
-func (q *mergeGenericQuerier) Select(ctx context.Context, _ bool, hints *SelectHints, matchers ...*labels.Matcher) genericSeriesSet {
-	seriesSets := make([]genericSeriesSet, 0, len(q.queriers))
+func (q *mergeGenericQuerier) Select(ctx context.Context, sortSeries bool, hints *SelectHints, matchers ...*labels.Matcher) genericSeriesSet {
 	var limit int
 	if hints != nil {
 		limit = hints.Limit
 	}
+	if maxSeries := selectcap.MaxSeries(ctx); maxSeries > 0 && !q.concurrentSelect && limit <= 0 {
+		// Clone matchers and hints before deferring child Selects to Next so
+		// later caller mutations cannot alias them.
+		matchersCopy := slices.Clone(matchers)
+		var hintsCopy *SelectHints
+		if hints != nil {
+			h := *hints
+			hintsCopy = &h
+		}
+		return &lazyGenericSeriesSet{init: func() (genericSeriesSet, bool) {
+			s := q.selectBoundedUnsorted(ctx, sortSeries, hintsCopy, maxSeries, matchersCopy...)
+			return s, s.Next()
+		}}
+	}
+
+	seriesSets := make([]genericSeriesSet, 0, len(q.queriers))
 	if !q.concurrentSelect {
 		for _, querier := range q.queriers {
-			// We need to sort for merge  to work.
+			// We need to sort for merge to work.
 			seriesSets = append(seriesSets, querier.Select(ctx, true, hints, matchers...))
 		}
 		return &lazyGenericSeriesSet{init: func() (genericSeriesSet, bool) {
@@ -184,6 +201,172 @@ func (q *mergeGenericQuerier) Select(ctx context.Context, _ bool, hints *SelectH
 		return s, s.Next()
 	}}
 }
+
+// boundedSelectContextCheckInterval bounds how many series selectBoundedUnsorted
+// reads between context cancellation checks.
+const boundedSelectContextCheckInterval = 64
+
+type hashMergeEntry struct {
+	lset   labels.Labels
+	first  Labels
+	merged []Labels // Allocated lazily only when another series shares lset.
+}
+
+func (e *hashMergeEntry) add(s Labels) {
+	if e.merged == nil {
+		e.merged = []Labels{e.first, s}
+		return
+	}
+	e.merged = append(e.merged, s)
+}
+
+type boundedSeriesMerger struct {
+	maxSeries  int
+	entries    []hashMergeEntry
+	byHash     map[uint64]int
+	collisions map[uint64][]int
+}
+
+// add inserts s into the merger and reports whether distinct series now exceed maxSeries.
+func (m *boundedSeriesMerger) add(s Labels) bool {
+	lset := s.Labels()
+	if len(m.entries) == 0 {
+		m.entries = append(m.entries, hashMergeEntry{lset: lset, first: s})
+		return false
+	}
+	if m.byHash == nil {
+		if labels.Equal(m.entries[0].lset, lset) {
+			m.entries[0].add(s)
+			return false
+		}
+		if len(m.entries) == m.maxSeries {
+			m.entries = append(m.entries, hashMergeEntry{lset: lset, first: s})
+			return true
+		}
+		m.byHash = map[uint64]int{m.entries[0].lset.Hash(): 0}
+	}
+
+	h := lset.Hash()
+	idx, ok := m.byHash[h]
+	if !ok {
+		if len(m.entries) == m.maxSeries {
+			m.entries = append(m.entries, hashMergeEntry{lset: lset, first: s})
+			return true
+		}
+		m.byHash[h] = len(m.entries)
+		m.entries = append(m.entries, hashMergeEntry{lset: lset, first: s})
+		return false
+	}
+	if labels.Equal(m.entries[idx].lset, lset) {
+		m.entries[idx].add(s)
+		return false
+	}
+	for _, cidx := range m.collisions[h] {
+		if labels.Equal(m.entries[cidx].lset, lset) {
+			m.entries[cidx].add(s)
+			return false
+		}
+	}
+	if len(m.entries) == m.maxSeries {
+		m.entries = append(m.entries, hashMergeEntry{lset: lset, first: s})
+		return true
+	}
+	if m.collisions == nil {
+		m.collisions = make(map[uint64][]int)
+	}
+	m.collisions[h] = append(m.collisions[h], len(m.entries))
+	m.entries = append(m.entries, hashMergeEntry{lset: lset, first: s})
+	return false
+}
+
+// selectBoundedUnsorted merges child queriers sequentially without requesting
+// sorted series from them, deduplicating in a hash table bounded to maxSeries+1
+// distinct series. When distinct series exceed maxSeries, it stops immediately
+// without selecting remaining children and returns maxSeries+1 unmerged series
+// (sorted only when sortSeries is true) so the caller observes overflow.
+func (q *mergeGenericQuerier) selectBoundedUnsorted(ctx context.Context, sortSeries bool, hints *SelectHints, maxSeries int, matchers ...*labels.Matcher) genericSeriesSet {
+	merger := boundedSeriesMerger{maxSeries: maxSeries}
+	var (
+		ws       annotations.Annotations
+		overflow bool
+	)
+
+	for _, querier := range q.queriers {
+		if err := ctx.Err(); err != nil {
+			return &sliceGenericSeriesSet{idx: -1, warnings: ws, err: err}
+		}
+		// Clone matchers per child because some queriers alter the slice in place.
+		// See https://github.com/prometheus/prometheus/issues/14723.
+		set := querier.Select(ctx, false, hints, slices.Clone(matchers)...)
+		for i := 0; set.Next(); i++ {
+			if i%boundedSelectContextCheckInterval == 0 {
+				if err := ctx.Err(); err != nil {
+					ws.Merge(set.Warnings())
+					return &sliceGenericSeriesSet{idx: -1, warnings: ws, err: err}
+				}
+			}
+			if merger.add(set.At()) {
+				overflow = true
+				break
+			}
+		}
+
+		ws.Merge(set.Warnings())
+		if err := set.Err(); err != nil {
+			return &sliceGenericSeriesSet{idx: -1, warnings: ws, err: err}
+		}
+		if overflow {
+			break
+		}
+	}
+
+	if len(merger.entries) == 0 {
+		return &sliceGenericSeriesSet{idx: -1, warnings: ws}
+	}
+	// Preserve sorted output whenever the result is complete (<= maxSeries) or
+	// when an outer merger (such as Fanout) requires sorted input.
+	if (!overflow || sortSeries) && len(merger.entries) > 1 {
+		slices.SortFunc(merger.entries, func(a, b hashMergeEntry) int {
+			return labels.Compare(a.lset, b.lset)
+		})
+	}
+
+	res := make([]Labels, len(merger.entries))
+	for i := range merger.entries {
+		if !overflow && len(merger.entries[i].merged) > 0 {
+			res[i] = q.mergeFn(merger.entries[i].merged...)
+		} else {
+			res[i] = merger.entries[i].first
+		}
+	}
+	return &sliceGenericSeriesSet{series: res, idx: -1, warnings: ws}
+}
+
+type sliceGenericSeriesSet struct {
+	series   []Labels
+	idx      int
+	warnings annotations.Annotations
+	err      error
+}
+
+func (s *sliceGenericSeriesSet) Next() bool {
+	if s.err != nil || s.idx+1 >= len(s.series) {
+		return false
+	}
+	s.idx++
+	return true
+}
+
+func (s *sliceGenericSeriesSet) At() Labels {
+	if s.idx < 0 || s.idx >= len(s.series) {
+		return nil
+	}
+	return s.series[s.idx]
+}
+
+func (s *sliceGenericSeriesSet) Err() error { return s.err }
+
+func (s *sliceGenericSeriesSet) Warnings() annotations.Annotations { return s.warnings }
 
 type labelGenericQueriers []genericQuerier
 

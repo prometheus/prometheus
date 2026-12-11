@@ -24,6 +24,7 @@ import (
 	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -374,25 +375,25 @@ func (c *Client) ReadMultiple(ctx context.Context, queries []*prompb.Query, sort
 		AcceptedResponseTypes: c.acceptedResponseTypes,
 	}
 
-	httpResp, cancel, start, err := c.executeReadRequest(ctx, req)
+	reqCtx, httpResp, cancel, start, err := c.executeReadRequest(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 
-	return c.handleReadResponse(httpResp, req, queries, sortSeries, start, cancel)
+	return c.handleReadResponse(reqCtx, httpResp, req, queries, sortSeries, start, cancel)
 }
 
 // executeReadRequest creates and executes an HTTP request for reading data.
-func (c *Client) executeReadRequest(ctx context.Context, req *prompb.ReadRequest) (*http.Response, context.CancelFunc, time.Time, error) {
+func (c *Client) executeReadRequest(ctx context.Context, req *prompb.ReadRequest) (context.Context, *http.Response, context.CancelFunc, time.Time, error) {
 	data, err := proto.Marshal(req)
 	if err != nil {
-		return nil, nil, time.Time{}, fmt.Errorf("unable to marshal read request: %w", err)
+		return nil, nil, nil, time.Time{}, fmt.Errorf("unable to marshal read request: %w", err)
 	}
 
 	compressed := snappy.Encode(nil, data)
 	httpReq, err := http.NewRequest(http.MethodPost, c.urlString, bytes.NewReader(compressed))
 	if err != nil {
-		return nil, nil, time.Time{}, fmt.Errorf("unable to create request: %w", err)
+		return nil, nil, nil, time.Time{}, fmt.Errorf("unable to create request: %w", err)
 	}
 	httpReq.Header.Add("Content-Encoding", "snappy")
 	httpReq.Header.Add("Accept-Encoding", "snappy")
@@ -401,23 +402,23 @@ func (c *Client) executeReadRequest(ctx context.Context, req *prompb.ReadRequest
 	httpReq.Header.Set("X-Prometheus-Remote-Read-Version", "0.1.0")
 
 	errTimeout := fmt.Errorf("%w: request timed out after %s", context.DeadlineExceeded, c.timeout)
-	ctx, cancel := context.WithTimeoutCause(ctx, c.timeout, errTimeout)
+	reqCtx, cancel := context.WithTimeoutCause(ctx, c.timeout, errTimeout)
 
-	ctx, span := otel.Tracer("").Start(ctx, "Remote Read", trace.WithSpanKind(trace.SpanKindClient))
+	spanCtx, span := otel.Tracer("").Start(reqCtx, "Remote Read", trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
 
 	start := time.Now()
-	httpResp, err := c.Client.Do(httpReq.WithContext(ctx))
+	httpResp, err := c.Client.Do(httpReq.WithContext(spanCtx))
 	if err != nil {
 		cancel()
-		return nil, nil, time.Time{}, fmt.Errorf("error sending request: %w", err)
+		return nil, nil, nil, time.Time{}, fmt.Errorf("error sending request: %w", err)
 	}
 
-	return httpResp, cancel, start, nil
+	return reqCtx, httpResp, cancel, start, nil
 }
 
 // handleReadResponse processes the HTTP response and returns a SeriesSet.
-func (c *Client) handleReadResponse(httpResp *http.Response, req *prompb.ReadRequest, queries []*prompb.Query, sortSeries bool, start time.Time, cancel context.CancelFunc) (storage.SeriesSet, error) {
+func (c *Client) handleReadResponse(ctx context.Context, httpResp *http.Response, req *prompb.ReadRequest, queries []*prompb.Query, sortSeries bool, start time.Time, cancel context.CancelFunc) (storage.SeriesSet, error) {
 	if httpResp.StatusCode/100 != 2 {
 		// Make an attempt at getting an error message.
 		body, _ := io.ReadAll(httpResp.Body)
@@ -441,14 +442,29 @@ func (c *Client) handleReadResponse(httpResp *http.Response, req *prompb.ReadReq
 	case strings.HasPrefix(contentType, "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponse"):
 		c.readQueriesDuration.WithLabelValues("chunked").Observe(time.Since(start).Seconds())
 
-		s := NewChunkedReader(httpResp.Body, c.chunkedReadLimit, nil)
-		return c.handleChunkedResponseImpl(s, httpResp, queries, func(err error) {
-			code := strconv.Itoa(httpResp.StatusCode)
-			if !errors.Is(err, io.EOF) {
-				code = "aborted_stream"
-			}
-			c.readQueriesTotal.WithLabelValues("chunked", code).Inc()
-			cancel()
+		respBody := &onceReadCloser{ReadCloser: httpResp.Body}
+		s := NewChunkedReader(respBody, c.chunkedReadLimit, nil)
+		var closeOnce sync.Once
+		finish := func(err error) {
+			closeOnce.Do(func() {
+				code := strconv.Itoa(httpResp.StatusCode)
+				if !errors.Is(err, io.EOF) {
+					code = "aborted_stream"
+				}
+				c.readQueriesTotal.WithLabelValues("chunked", code).Inc()
+				cancel()
+				// Close after cancel so any in-flight Read unblocks before Close
+				// acquires net/http's body mutex, and so otelhttp ends its span.
+				_ = respBody.Close()
+			})
+		}
+		// Ensure metrics, timeout cleanup, and response body closure still run if ctx is canceled before Next reaches EOF or an error.
+		stop := context.AfterFunc(ctx, func() {
+			finish(context.Cause(ctx))
+		})
+		return c.handleChunkedResponseImpl(s, respBody, queries, func(err error) {
+			stop()
+			finish(err)
 		}), nil
 	default:
 		c.readQueriesDuration.WithLabelValues("unsupported").Observe(time.Since(start).Seconds())
@@ -527,8 +543,24 @@ func combineQueryResults(results []*prompb.QueryResult, sortSeries bool) (storag
 	return &concreteSeriesSet{series: allSeries, cur: 0}, nil
 }
 
+// onceReadCloser guards Close with a sync.Once so concurrent or repeated Close
+// calls from the chunked iterator and context cancellation only close the
+// underlying response body once.
+type onceReadCloser struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (c *onceReadCloser) Close() error {
+	c.once.Do(func() {
+		c.err = c.ReadCloser.Close()
+	})
+	return c.err
+}
+
 // handleChunkedResponseImpl handles chunked responses for both single and multiple queries.
-func (*Client) handleChunkedResponseImpl(s *ChunkedReader, httpResp *http.Response, queries []*prompb.Query, onClose func(error)) storage.SeriesSet {
+func (*Client) handleChunkedResponseImpl(s *ChunkedReader, respBody io.ReadCloser, queries []*prompb.Query, onClose func(error)) storage.SeriesSet {
 	// For multiple queries in chunked response, we'll still use the existing infrastructure
 	// but we need to provide the timestamp range that covers all queries
 	var minStartTs, maxEndTs int64 = math.MaxInt64, math.MinInt64
@@ -538,5 +570,5 @@ func (*Client) handleChunkedResponseImpl(s *ChunkedReader, httpResp *http.Respon
 		maxEndTs = max(maxEndTs, query.EndTimestampMs)
 	}
 
-	return NewChunkedSeriesSet(s, httpResp.Body, minStartTs, maxEndTs, onClose)
+	return NewChunkedSeriesSet(s, respBody, minStartTs, maxEndTs, onClose)
 }

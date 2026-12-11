@@ -234,7 +234,9 @@ func selectSeriesSet(ctx context.Context, sortSeries bool, hints *storage.Select
 		disableTrimming = hints.DisableTrimming
 		if hints.Func == "series" {
 			// When you're only looking up metadata (for example series API), you don't need to load any chunks.
-			return newBlockSeriesSet(index, newNopChunkReader(), tombstones, p, mint, maxt, disableTrimming)
+			set := newBlockSeriesSet(index, newNopChunkReader(), tombstones, p, mint, maxt, disableTrimming).(*blockSeriesSet)
+			set.skipChunks = true
+			return set
 		}
 	}
 
@@ -738,6 +740,10 @@ type blockBaseSeriesSet struct {
 
 	curr seriesData
 
+	// skipChunks is set for selects that only need series labels (Func "series"), so that
+	// the per-series chunk metadata copy and trimming are skipped.
+	skipChunks bool
+
 	bufChks []chunks.Meta
 	builder labels.ScratchBuilder
 	err     error
@@ -768,6 +774,29 @@ func (b *blockBaseSeriesSet) Next() bool {
 		// * block time range is half-open: [meta.MinTime, meta.MaxTime).
 		// * chunks are both closed: [chk.MinTime, chk.MaxTime].
 		// * requested time ranges are closed: [req.Start, req.End].
+
+		if b.skipChunks {
+			// Keep the same series selection as a sample select: series with no chunk in range,
+			// or with every in-range chunk deleted, are dropped. Chunk metadata is not copied.
+			keep := false
+			for _, chk := range b.bufChks {
+				if chk.MaxTime < b.mint || chk.MinTime > b.maxt {
+					continue
+				}
+				if (tombstones.Interval{Mint: chk.MinTime, Maxt: chk.MaxTime}).IsSubrange(intervals) {
+					continue
+				}
+				keep = true
+				break
+			}
+			if !keep {
+				continue
+			}
+			b.curr.labels = b.builder.Labels()
+			b.curr.chks = nil
+			b.curr.intervals = nil
+			return true
+		}
 
 		var trimFront, trimBack bool
 
