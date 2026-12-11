@@ -72,6 +72,9 @@ func (c *KumaSDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err != nil {
 		return err
 	}
+	if c.RefreshInterval <= 0 {
+		return fmt.Errorf("refresh_interval must be positive, got %s", c.RefreshInterval)
+	}
 
 	if c.Server == "" {
 		return fmt.Errorf("kuma SD server must not be empty: %s", c.Server)

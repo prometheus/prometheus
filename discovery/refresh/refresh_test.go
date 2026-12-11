@@ -14,8 +14,10 @@
 package refresh
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -125,4 +127,82 @@ func TestRefreshUpdateSetName(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, 0.0, testutil.ToFloat64(metrics.Instantiate("test", "old").Failures))
 	require.Equal(t, 1.0, testutil.ToFloat64(metrics.Instantiate("test", "new").Failures))
+}
+
+func TestNonPositiveIntervalDoesNotPanic(t *testing.T) {
+	for _, interval := range []time.Duration{0, -time.Second} {
+		t.Run(interval.String(), func(t *testing.T) {
+			metrics := discovery.NewRefreshMetrics(prometheus.NewRegistry())
+			require.NoError(t, metrics.Register())
+			defer metrics.Unregister()
+
+			refreshed := 0
+			var logs bytes.Buffer
+			d := NewDiscovery(
+				Options{
+					Logger:   slog.New(slog.NewTextHandler(&logs, nil)),
+					Mech:     "test",
+					SetName:  "nonpositive",
+					Interval: interval,
+					RefreshF: func(context.Context) ([]*targetgroup.Group, error) {
+						refreshed++
+						return []*targetgroup.Group{{Source: "unexpected"}}, nil
+					},
+					MetricsInstantiator: metrics,
+				},
+			)
+			ch := make(chan []*targetgroup.Group, 1)
+			require.NotPanics(t, func() {
+				d.Run(t.Context(), ch)
+			})
+			require.Zero(t, refreshed)
+			select {
+			case got, ok := <-ch:
+				t.Fatalf("unexpected target update: %v (channel open: %v)", got, ok)
+			default:
+			}
+			require.Contains(t, logs.String(), "Refresh interval must be positive")
+			require.Contains(t, logs.String(), "interval="+interval.String())
+			require.NotContains(t, logs.String(), "mech=")
+		})
+	}
+}
+
+func TestInitialRefreshErrorIsLoggedAndRetried(t *testing.T) {
+	metrics := discovery.NewRefreshMetrics(prometheus.NewRegistry())
+	require.NoError(t, metrics.Register())
+	defer metrics.Unregister()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var logs bytes.Buffer
+	refreshed := 0
+	d := NewDiscovery(Options{
+		Logger:   slog.New(slog.NewTextHandler(&logs, nil)),
+		Mech:     "test",
+		SetName:  "initial-error",
+		Interval: time.Millisecond,
+		RefreshF: func(context.Context) ([]*targetgroup.Group, error) {
+			refreshed++
+			if refreshed == 1 {
+				return nil, errors.New("initial refresh failed")
+			}
+			cancel()
+			return []*targetgroup.Group{{Source: "retried"}}, nil
+		},
+		MetricsInstantiator: metrics,
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.Run(ctx, make(chan []*targetgroup.Group, 1))
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("discovery did not stop after retrying")
+	}
+	require.Equal(t, 2, refreshed)
+	require.Contains(t, logs.String(), "Unable to refresh target groups")
+	require.Contains(t, logs.String(), "initial refresh failed")
 }
