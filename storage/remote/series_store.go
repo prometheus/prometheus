@@ -303,6 +303,24 @@ func (st *seriesStripe) writeEntryLocked(ref chunks.HeadSeriesRef, update func(p
 	}
 }
 
+func stripEmptyLabels(lbls labels.Labels) labels.Labels {
+	hasEmpty := false
+	lbls.Range(func(l labels.Label) {
+		if l.Value == "" {
+			hasEmpty = true
+		}
+	})
+	if !hasEmpty {
+		return lbls
+	}
+	b := seriesBuilderPool.Get().(*labels.Builder)
+	b.Reset(lbls)
+	out := b.Labels()
+	b.Reset(labels.EmptyLabels())
+	seriesBuilderPool.Put(b)
+	return out
+}
+
 func (s *seriesStore) storeSeries(series []record.RefSeries, index int, externalLabels []labels.Label, relabelConfigs []*relabel.Config, onKeep, onDelete func(chunks.HeadSeriesRef, labels.Labels)) {
 	if len(series) == 0 {
 		return
@@ -313,6 +331,7 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 		curStripe := -1
 		var stripe *seriesStripe
 		for _, rs := range series {
+			lbls := stripEmptyLabels(rs.Labels)
 			stIdx := stripeIndex(rs.Ref)
 			if stIdx != curStripe {
 				if stripe != nil {
@@ -322,7 +341,6 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 				stripe = &s.stripes[stIdx]
 				stripe.mtx.Lock()
 			}
-			lbls := rs.Labels
 			stripe.writeEntryLocked(rs.Ref, func(e seriesEntry) seriesEntry {
 				e.segment = seg
 				e.hasSegment = true
