@@ -1400,6 +1400,23 @@ func (c *scrapeCache) trackStaleness(metHash uint64) {
 	c.seriesCur = append(c.seriesCur, metHash)
 }
 
+// untrackStaleness removes live explicitly timestamped series that no longer
+// need synthesis from both iterations. Call only after stale marker appends
+// succeed, so a failed scrape can still mark previously tracked series stale.
+func (c *scrapeCache) untrackStaleness(hashes map[uint64]struct{}) {
+	if len(hashes) == 0 {
+		return
+	}
+	untracked := func(h uint64) bool {
+		_, ok := hashes[h]
+		return ok
+	}
+	c.seriesPrev = slices.DeleteFunc(c.seriesPrev, untracked)
+	c.seriesCur = slices.DeleteFunc(c.seriesCur, untracked)
+	c.seriesCurSet = nil
+	c.seriesCurIndexed = 0
+}
+
 func cmpStaleSeriesByRef(a, b staleSeries) int {
 	return cmp.Compare(a.ref, b.ref)
 }
