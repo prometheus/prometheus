@@ -290,7 +290,7 @@ loop:
 				}
 
 				// If any label limits is exceeded the scrape should fail.
-				if err = verifyLabelLimits(lset, sl.labelLimits); err != nil {
+				if err = VerifyLabelLimits(lset, sl.labelLimits); err != nil {
 					sl.metrics.targetScrapePoolExceededLabelLimits.Inc()
 					break loop
 				}
@@ -363,7 +363,7 @@ loop:
 				}
 
 				// If any label limits is exceeded the scrape should fail.
-				if err = verifyLabelLimits(lset, sl.labelLimits); err != nil {
+				if err = VerifyLabelLimits(lset, sl.labelLimits); err != nil {
 					sl.metrics.targetScrapePoolExceededLabelLimits.Inc()
 					break loop
 				}

@@ -634,7 +634,7 @@ func TestScrapeCacheMetadataInterning(t *testing.T) {
 				sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
 					sl.mrc = rc
 					sl.sampleMutator = func(l labels.Labels) labels.Labels {
-						return mutateSampleLabels(l, target, false, rc)
+						return MutateSampleLabels(l, target, false, rc)
 					}
 				})
 				return sl
@@ -1793,7 +1793,7 @@ func TestScrapeLoopMetricRelabelMetadata(t *testing.T) {
 		sl.mrc = rc
 		sl.sampleMutator = func(l labels.Labels) labels.Labels {
 			mutatorCalls++
-			return mutateSampleLabels(l, target, false, rc)
+			return MutateSampleLabels(l, target, false, rc)
 		}
 	})
 
@@ -2509,7 +2509,7 @@ func testScrapeLoopFailWithInvalidLabelsAfterRelabel(t *testing.T, appV2 bool) {
 	}}
 	sl, _ := newTestScrapeLoop(t, withAppendable(teststorage.NewAppendable(), appV2), func(sl *scrapeLoop) {
 		sl.sampleMutator = func(l labels.Labels) labels.Labels {
-			return mutateSampleLabels(l, target, true, relabelConfig)
+			return MutateSampleLabels(l, target, true, relabelConfig)
 		}
 	})
 
@@ -4523,7 +4523,7 @@ func BenchmarkScrapeLoopScrapeAndReportConcurrentSlow(b *testing.B) {
 				sl, scraper := newTestScrapeLoop(b, func(sl *scrapeLoop) {
 					sl.fallbackScrapeProtocol = "text/plain"
 					sl.sampleMutator = func(l labels.Labels) labels.Labels {
-						return mutateSampleLabels(l, targetLabels, false, nil)
+						return MutateSampleLabels(l, targetLabels, false, nil)
 					}
 					sl.reportSampleMutator = func(l labels.Labels) labels.Labels {
 						return mutateReportSampleLabels(l, targetLabels)
@@ -5233,7 +5233,7 @@ func TestScrapeLoopAppendLabelsFromStorage(t *testing.T) {
 									if hasMRC {
 										sl.mrc = mrc
 										sl.sampleMutator = func(l labels.Labels) labels.Labels {
-											return mutateSampleLabels(l, target, false, mrc)
+											return MutateSampleLabels(l, target, false, mrc)
 										}
 									}
 								})
@@ -5450,7 +5450,7 @@ func testScrapeLoopAppendHonorLabels(t *testing.T, appV2 bool) {
 			appTest := teststorage.NewAppendable()
 			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
 				sl.sampleMutator = func(l labels.Labels) labels.Labels {
-					return mutateSampleLabels(l, discoveryLabels, test.honorLabels, nil)
+					return MutateSampleLabels(l, discoveryLabels, test.honorLabels, nil)
 				}
 				sl.reportSampleMutator = func(l labels.Labels) labels.Labels {
 					return mutateReportSampleLabels(l, discoveryLabels)
@@ -5542,7 +5542,7 @@ func testScrapeLoopAppendForConflictingPrefixedLabels(t *testing.T, appV2 bool) 
 			appTest := teststorage.NewAppendable()
 			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
 				sl.sampleMutator = func(l labels.Labels) labels.Labels {
-					return mutateSampleLabels(l, &Target{labels: labels.FromStrings(tc.targetLabels...)}, false, nil)
+					return MutateSampleLabels(l, &Target{labels: labels.FromStrings(tc.targetLabels...)}, false, nil)
 				}
 			})
 
@@ -6557,7 +6557,7 @@ metric: <
 			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
 				sl.enableNativeHistogramScraping = test.enableNativeHistogramsIngestion
 				sl.sampleMutator = func(l labels.Labels) labels.Labels {
-					return mutateSampleLabels(l, discoveryLabels, false, nil)
+					return MutateSampleLabels(l, discoveryLabels, false, nil)
 				}
 				sl.reportSampleMutator = func(l labels.Labels) labels.Labels {
 					return mutateReportSampleLabels(l, discoveryLabels)
@@ -6658,7 +6658,7 @@ func testScrapeLoopAppendExemplarSeries(t *testing.T, appV2 bool) {
 	appTest := teststorage.NewAppendable()
 	sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
 		sl.sampleMutator = func(l labels.Labels) labels.Labels {
-			return mutateSampleLabels(l, discoveryLabels, false, nil)
+			return MutateSampleLabels(l, discoveryLabels, false, nil)
 		}
 		sl.reportSampleMutator = func(l labels.Labels) labels.Labels {
 			return mutateReportSampleLabels(l, discoveryLabels)
@@ -6908,7 +6908,7 @@ func TestAcceptHeader(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			header := acceptHeader(tc.scrapeProtocols, tc.scheme)
+			header := AcceptHeader(tc.scrapeProtocols, tc.scheme)
 			require.Equal(t, tc.expectedHeader, header)
 		})
 	}
@@ -7089,7 +7089,7 @@ func TestTargetScraperScrapeOK(t *testing.T) {
 		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
 			protobufParsing = tc.protobufParsing
 			allowUTF8 = tc.allowUTF8
-			runTest(t, acceptHeader(tc.scrapeProtocols, tc.scheme))
+			runTest(t, AcceptHeader(tc.scrapeProtocols, tc.scheme))
 		})
 	}
 }
@@ -7134,7 +7134,7 @@ func TestTargetScraperScrapeOverUnixSocket(t *testing.T) {
 		},
 		client:       client,
 		timeout:      1500 * time.Millisecond,
-		acceptHeader: acceptHeader(config.DefaultScrapeProtocols, model.UnderscoreEscaping),
+		acceptHeader: AcceptHeader(config.DefaultScrapeProtocols, model.UnderscoreEscaping),
 	}
 
 	var buf bytes.Buffer
@@ -7193,7 +7193,7 @@ func TestTargetScraperScrapeOverUnixSocketTLS(t *testing.T) {
 		},
 		client:       client,
 		timeout:      1500 * time.Millisecond,
-		acceptHeader: acceptHeader(config.DefaultScrapeProtocols, model.UnderscoreEscaping),
+		acceptHeader: AcceptHeader(config.DefaultScrapeProtocols, model.UnderscoreEscaping),
 	}
 
 	var buf bytes.Buffer
@@ -7301,7 +7301,7 @@ func TestTargetScrapeScrapeCancel(t *testing.T) {
 			scrapeConfig: &config.ScrapeConfig{},
 		},
 		client:       http.DefaultClient,
-		acceptHeader: acceptHeader(config.DefaultGlobalConfig.ScrapeProtocols, model.UnderscoreEscaping),
+		acceptHeader: AcceptHeader(config.DefaultGlobalConfig.ScrapeProtocols, model.UnderscoreEscaping),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -7357,7 +7357,7 @@ func TestTargetScrapeScrapeNotFound(t *testing.T) {
 			scrapeConfig: &config.ScrapeConfig{},
 		},
 		client:       http.DefaultClient,
-		acceptHeader: acceptHeader(config.DefaultGlobalConfig.ScrapeProtocols, model.UnderscoreEscaping),
+		acceptHeader: AcceptHeader(config.DefaultGlobalConfig.ScrapeProtocols, model.UnderscoreEscaping),
 	}
 
 	resp, err := ts.scrape(context.Background())
@@ -7407,7 +7407,7 @@ func TestTargetScraperBodySizeLimit(t *testing.T) {
 				},
 				client:        http.DefaultClient,
 				bodySizeLimit: bodySizeLimit,
-				acceptHeader:  acceptHeader(config.DefaultGlobalConfig.ScrapeProtocols, model.UnderscoreEscaping),
+				acceptHeader:  AcceptHeader(config.DefaultGlobalConfig.ScrapeProtocols, model.UnderscoreEscaping),
 				metrics:       newTestScrapeMetrics(t),
 				enableZstd:    true,
 				logger:        promslog.NewNopLogger(),
@@ -8225,62 +8225,62 @@ func testScrapeLoopLabelLimit(t *testing.T, appV2 bool) {
 		title           string
 		scrapeLabels    string
 		discoveryLabels []string
-		labelLimits     labelLimits
+		labelLimits     LabelLimits
 		expectErr       bool
 	}{
 		{
 			title:           "Valid number of labels",
 			scrapeLabels:    `metric{l1="1", l2="2"} 0`,
 			discoveryLabels: nil,
-			labelLimits:     labelLimits{labelLimit: 5},
+			labelLimits:     LabelLimits{LabelLimit: 5},
 			expectErr:       false,
 		}, {
 			title:           "Too many labels",
 			scrapeLabels:    `metric{l1="1", l2="2", l3="3", l4="4", l5="5", l6="6"} 0`,
 			discoveryLabels: nil,
-			labelLimits:     labelLimits{labelLimit: 5},
+			labelLimits:     LabelLimits{LabelLimit: 5},
 			expectErr:       true,
 		}, {
 			title:           "Too many labels including discovery labels",
 			scrapeLabels:    `metric{l1="1", l2="2", l3="3", l4="4"} 0`,
 			discoveryLabels: []string{"l5", "5", "l6", "6"},
-			labelLimits:     labelLimits{labelLimit: 5},
+			labelLimits:     LabelLimits{LabelLimit: 5},
 			expectErr:       true,
 		}, {
 			title:           "Valid labels name length",
 			scrapeLabels:    `metric{l1="1", l2="2"} 0`,
 			discoveryLabels: nil,
-			labelLimits:     labelLimits{labelNameLengthLimit: 10},
+			labelLimits:     LabelLimits{LabelNameLengthLimit: 10},
 			expectErr:       false,
 		}, {
 			title:           "Label name too long",
 			scrapeLabels:    `metric{label_name_too_long="0"} 0`,
 			discoveryLabels: nil,
-			labelLimits:     labelLimits{labelNameLengthLimit: 10},
+			labelLimits:     LabelLimits{LabelNameLengthLimit: 10},
 			expectErr:       true,
 		}, {
 			title:           "Discovery label name too long",
 			scrapeLabels:    `metric{l1="1", l2="2"} 0`,
 			discoveryLabels: []string{"label_name_too_long", "0"},
-			labelLimits:     labelLimits{labelNameLengthLimit: 10},
+			labelLimits:     LabelLimits{LabelNameLengthLimit: 10},
 			expectErr:       true,
 		}, {
 			title:           "Valid labels value length",
 			scrapeLabels:    `metric{l1="1", l2="2"} 0`,
 			discoveryLabels: nil,
-			labelLimits:     labelLimits{labelValueLengthLimit: 10},
+			labelLimits:     LabelLimits{LabelValueLengthLimit: 10},
 			expectErr:       false,
 		}, {
 			title:           "Label value too long",
 			scrapeLabels:    `metric{l1="label_value_too_long"} 0`,
 			discoveryLabels: nil,
-			labelLimits:     labelLimits{labelValueLengthLimit: 10},
+			labelLimits:     LabelLimits{LabelValueLengthLimit: 10},
 			expectErr:       true,
 		}, {
 			title:           "Discovery label value too long",
 			scrapeLabels:    `metric{l1="1", l2="2"} 0`,
 			discoveryLabels: []string{"l1", "label_value_too_long"},
-			labelLimits:     labelLimits{labelValueLengthLimit: 10},
+			labelLimits:     LabelLimits{LabelValueLengthLimit: 10},
 			expectErr:       true,
 		},
 	} {
@@ -8290,7 +8290,7 @@ func testScrapeLoopLabelLimit(t *testing.T, appV2 bool) {
 
 		sl, _ := newTestScrapeLoop(t, withAppendable(teststorage.NewAppendable(), appV2), func(sl *scrapeLoop) {
 			sl.sampleMutator = func(l labels.Labels) labels.Labels {
-				return mutateSampleLabels(l, discoveryLabels, false, nil)
+				return MutateSampleLabels(l, discoveryLabels, false, nil)
 			}
 			sl.reportSampleMutator = func(l labels.Labels) labels.Labels {
 				return mutateReportSampleLabels(l, discoveryLabels)
@@ -10466,7 +10466,7 @@ func testDropsSeriesFromMetricRelabeling(t *testing.T, appV2 bool) {
 	}
 	sl, _ := newTestScrapeLoop(t, withAppendable(teststorage.NewAppendable(), appV2), func(sl *scrapeLoop) {
 		sl.sampleMutator = func(l labels.Labels) labels.Labels {
-			return mutateSampleLabels(l, target, true, relabelConfig)
+			return MutateSampleLabels(l, target, true, relabelConfig)
 		}
 	})
 
@@ -10759,7 +10759,7 @@ func TestScrapeLoopStalenessSliceEdgeCases(t *testing.T) {
 			sl.enableTypeAndUnitLabels = true
 			sl.mrc = rc
 			sl.sampleMutator = func(l labels.Labels) labels.Labels {
-				return mutateSampleLabels(l, target, false, rc)
+				return MutateSampleLabels(l, target, false, rc)
 			}
 		})
 
@@ -10814,7 +10814,7 @@ func TestScrapeLoopStalenessSliceEdgeCases(t *testing.T) {
 			sl.enableTypeAndUnitLabels = true
 			sl.mrc = rc
 			sl.sampleMutator = func(l labels.Labels) labels.Labels {
-				return mutateSampleLabels(l, target, false, rc)
+				return MutateSampleLabels(l, target, false, rc)
 			}
 		})
 
@@ -10883,7 +10883,7 @@ func TestScrapeLoopStalenessSliceEdgeCases(t *testing.T) {
 			sl.trackTimestampsStaleness = true
 			sl.mrc = rc
 			sl.sampleMutator = func(l labels.Labels) labels.Labels {
-				return mutateSampleLabels(l, target, false, rc)
+				return MutateSampleLabels(l, target, false, rc)
 			}
 		})
 
