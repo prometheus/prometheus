@@ -34,11 +34,11 @@ import (
 )
 
 type benchWriteClient struct {
+	batchesSent atomic.Int64 // Keep first for 8-byte alignment on 32-bit targets.
 	baseLatency time.Duration
 	slowLatency time.Duration
 	slowEvery   int64
 	maxBatch    int
-	batchesSent atomic.Int64
 }
 
 func (c *benchWriteClient) Store(ctx context.Context, _ []byte, _ int) (WriteResponseStats, error) {
