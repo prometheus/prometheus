@@ -292,6 +292,22 @@ func TestRulesUnitTestRun(t *testing.T) {
 			},
 			want: 1,
 		},
+		{
+			name: "Test expected NaN with a finite result",
+			args: args{
+				run:   []string{"wrong nan expected"},
+				files: []string{"./testdata/rules_run_nan.yml"},
+			},
+			want: 1,
+		},
+		{
+			name: "Test expected finite value with a NaN result",
+			args: args{
+				run:   []string{"wrong nan result"},
+				files: []string{"./testdata/rules_run_nan.yml"},
+			},
+			want: 1,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
