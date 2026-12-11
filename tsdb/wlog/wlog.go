@@ -410,8 +410,11 @@ func (w *WL) Repair(origErr error) error {
 	if cerr.Segment < 0 {
 		return errors.New("corruption error does not specify position")
 	}
+	if cerr.Dir != "" && filepath.Clean(cerr.Dir) != filepath.Clean(w.Dir()) {
+		return fmt.Errorf("corruption error directory %q does not match WAL directory %q: %w", cerr.Dir, w.Dir(), origErr)
+	}
 	w.logger.Warn("Starting corruption repair",
-		"segment", cerr.Segment, "offset", cerr.Offset)
+		"dir", cerr.Dir, "segment", cerr.Segment, "offset", cerr.Offset)
 
 	// All segments behind the corruption can no longer be used.
 	segs, err := listSegments(w.Dir())
@@ -502,6 +505,96 @@ func (w *WL) Repair(origErr error) error {
 		return err
 	}
 	return w.setSegment(s)
+}
+
+// Reset deletes all segments and checkpoints from the write log and initializes
+// a fresh empty segment at index 0.
+// It must not be called concurrently with writes.
+func (w *WL) Reset() error {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+
+	if w.closed {
+		return errors.New("wlog is closed")
+	}
+	if w.segment == nil {
+		return errors.New("wlog has no active segment")
+	}
+
+	// Wait for any pending async segment sync/close operations to complete
+	// before deleting segment files.
+	if w.actorc != nil {
+		donec := make(chan struct{})
+		w.actorc <- func() { close(donec) }
+		<-donec
+	}
+
+	if w.page != nil {
+		w.page.reset()
+	}
+
+	// Hide every checkpoint before deleting any segment. Renaming a checkpoint
+	// to the temporary suffix is atomic and makes it invisible to
+	// LastCheckpoint. Deleting it in place is not atomic: if Reset is
+	// interrupted, or os.RemoveAll fails part way, a stale or partially
+	// deleted checkpoint.N would be left next to the fresh segments created
+	// below. The next replay would then start at segment N+1 and silently skip
+	// segments 0..N written after the reset.
+	if err := DeleteTempCheckpoints(w.logger, w.Dir()); err != nil {
+		return fmt.Errorf("delete temp checkpoints: %w", err)
+	}
+	checkpoints, err := listCheckpoints(w.Dir())
+	if err != nil {
+		return fmt.Errorf("list checkpoints: %w", err)
+	}
+	// Hide the oldest first so that an interruption can only leave the newest
+	// checkpoint visible, alongside the segments that follow it.
+	for _, cp := range checkpoints {
+		cpdir := filepath.Join(w.Dir(), cp.name)
+		if err := fileutil.Rename(cpdir, cpdir+CheckpointTempFileSuffix); err != nil {
+			return fmt.Errorf("hide checkpoint %d: %w", cp.index, err)
+		}
+	}
+
+	segs, err := listSegments(w.Dir())
+	if err != nil {
+		return fmt.Errorf("list segments: %w", err)
+	}
+
+	// Remove segments newest-first, closing the active segment before deleting it
+	// so removal succeeds on Windows. Keep w.segment non-nil until replaced by
+	// setSegment so a subsequent Close still stops the background actor goroutine.
+	activeClosed := false
+	for _, s := range slices.Backward(segs) {
+		if w.segment != nil && w.segment.Index() == s.index {
+			if err := w.segment.Close(); err != nil {
+				return fmt.Errorf("close active segment: %w", err)
+			}
+			activeClosed = true
+		}
+		if err := os.Remove(filepath.Join(w.Dir(), s.name)); err != nil {
+			return fmt.Errorf("delete segment %d: %w", s.index, err)
+		}
+	}
+	if w.segment != nil && !activeClosed {
+		if err := w.segment.Close(); err != nil {
+			return fmt.Errorf("close active segment: %w", err)
+		}
+	}
+
+	if err := DeleteTempCheckpoints(w.logger, w.Dir()); err != nil {
+		return fmt.Errorf("delete hidden checkpoints: %w", err)
+	}
+
+	s, err := CreateSegment(w.Dir(), 0)
+	if err != nil {
+		return fmt.Errorf("create segment: %w", err)
+	}
+	if err := w.setSegment(s); err != nil {
+		_ = s.Close()
+		return fmt.Errorf("set segment: %w", err)
+	}
+	return nil
 }
 
 // SegmentName builds a segment name for the directory.
