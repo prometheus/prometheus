@@ -467,6 +467,7 @@ type QueueManager struct {
 	buildRequestLimitTimestamp   atomic.Int64
 	reshardDisableStartTimestamp atomic.Int64 // Time that reshard was disabled.
 	reshardDisableEndTimestamp   atomic.Int64 // Time that reshard is disabled until.
+	activeNHCBSeries             atomic.Int64
 
 	logger                  *slog.Logger
 	flushDeadline           time.Duration
@@ -498,8 +499,7 @@ type QueueManager struct {
 	// Lock order when multiple mutexes are held: nhcbMtx -> seriesStore stripe mutex -> shardKeyMtx.
 	series seriesStore
 
-	nhcbMtx          sync.Mutex // Covers the NHCB fields and nhcbBuilder; never hold a seriesStore stripe lock while acquiring nhcbMtx.
-	activeNHCBSeries atomic.Int64
+	nhcbMtx          sync.Mutex                           // Covers the NHCB fields and nhcbBuilder; never hold a seriesStore stripe lock while acquiring nhcbMtx.
 	nhcbSeriesBounds map[chunks.HeadSeriesRef]*nhcbLayout // Layout of each converted NHCB series.
 	nhcbLayouts      map[string]*nhcbLayout               // Keyed by the encoded bounds.
 	nhcbLayoutKey    []byte                               // Scratch space for layout keys.
