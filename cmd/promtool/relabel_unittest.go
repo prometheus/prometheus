@@ -14,6 +14,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -69,10 +70,10 @@ func relabelUnitTest(filename string) []error {
 		return []error{err}
 	}
 	if len(testFile.RelabelConfigs) == 0 {
-		return []error{fmt.Errorf("relabel_configs must contain at least one relabel configuration")}
+		return []error{errors.New("relabel_configs must contain at least one relabel configuration")}
 	}
 	if len(testFile.Tests) == 0 {
-		return []error{fmt.Errorf("tests must contain at least one test case")}
+		return []error{errors.New("tests must contain at least one test case")}
 	}
 	for i, cfg := range testFile.RelabelConfigs {
 		if cfg == nil {
