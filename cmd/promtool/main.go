@@ -814,13 +814,13 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 			}
 		}
 	}
-	for _, rwcfg := range cfg.RemoteWriteConfigs {
-		if err := checkHTTPClientFiles("remote_write", rwcfg.HTTPClientConfig, checkSyntaxOnly); err != nil {
+	for i, rwcfg := range cfg.RemoteWriteConfigs {
+		if err := checkHTTPClientFiles(fmt.Sprintf("remote_write[%d]", i), rwcfg.HTTPClientConfig, checkSyntaxOnly); err != nil {
 			return nil, nil, err
 		}
 	}
-	for _, rrcfg := range cfg.RemoteReadConfigs {
-		if err := checkHTTPClientFiles("remote_read", rrcfg.HTTPClientConfig, checkSyntaxOnly); err != nil {
+	for i, rrcfg := range cfg.RemoteReadConfigs {
+		if err := checkHTTPClientFiles(fmt.Sprintf("remote_read[%d]", i), rrcfg.HTTPClientConfig, checkSyntaxOnly); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -831,9 +831,30 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 }
 
 func checkHTTPClientFiles(component string, httpCfg promconfig.HTTPClientConfig, checkSyntaxOnly bool) error {
-	if !checkSyntaxOnly && httpCfg.Authorization != nil {
-		if err := checkFileExists(httpCfg.Authorization.CredentialsFile); err != nil {
-			return fmt.Errorf("checking %s authorization credentials file %q: %w", component, httpCfg.Authorization.CredentialsFile, err)
+	if !checkSyntaxOnly {
+		var files []struct{ kind, path string }
+		if httpCfg.Authorization != nil {
+			files = append(files, struct{ kind, path string }{"authorization credentials file", httpCfg.Authorization.CredentialsFile})
+		}
+		if httpCfg.BasicAuth != nil {
+			files = append(files,
+				struct{ kind, path string }{"basic_auth username_file", httpCfg.BasicAuth.UsernameFile},
+				struct{ kind, path string }{"basic_auth password_file", httpCfg.BasicAuth.PasswordFile},
+			)
+		}
+		if httpCfg.OAuth2 != nil {
+			files = append(files,
+				struct{ kind, path string }{"oauth2 client_secret_file", httpCfg.OAuth2.ClientSecretFile},
+				struct{ kind, path string }{"oauth2 client_certificate_key_file", httpCfg.OAuth2.ClientCertificateKeyFile},
+			)
+			if err := checkTLSConfig(httpCfg.OAuth2.TLSConfig, false); err != nil {
+				return fmt.Errorf("checking %s oauth2 TLS config: %w", component, err)
+			}
+		}
+		for _, f := range files {
+			if err := checkFileExists(f.path); err != nil {
+				return fmt.Errorf("checking %s %s %q: %w", component, f.kind, f.path, err)
+			}
 		}
 	}
 	if err := checkTLSConfig(httpCfg.TLSConfig, checkSyntaxOnly); err != nil {

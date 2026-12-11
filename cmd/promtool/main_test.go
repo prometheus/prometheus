@@ -948,10 +948,15 @@ func TestCheckConfigMixedTLSCredentials(t *testing.T) {
 func TestCheckConfigRemoteAndTracingFiles(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, cfg, missing, wantErr string }{
-		{"remote_write tls", "remote_write:\n- url: https://localhost:9090/write\n  tls_config:\n    cert: inline\n    key_file: key.pem\n", "key.pem", "checking remote_write TLS config: error checking client key file"},
-		{"remote_write auth", "remote_write:\n- url: https://localhost:9090/write\n  authorization:\n    credentials_file: token\n", "token", "checking remote_write authorization credentials file"},
-		{"remote_read tls", "remote_read:\n- url: https://localhost:9090/read\n  tls_config:\n    cert_file: cert.pem\n    key: inline\n", "cert.pem", "checking remote_read TLS config: error checking client cert file"},
-		{"remote_read auth", "remote_read:\n- url: https://localhost:9090/read\n  authorization:\n    credentials_file: token\n", "token", "checking remote_read authorization credentials file"},
+		{"remote_write tls", "remote_write:\n- url: https://localhost:9090/write\n  tls_config:\n    cert: inline\n    key_file: key.pem\n", "key.pem", "checking remote_write[0] TLS config: error checking client key file"},
+		{"remote_write second entry tls", "remote_write:\n- url: https://localhost:9090/write-ok\n- url: https://localhost:9090/write-bad\n  tls_config:\n    cert: inline\n    key_file: key.pem\n", "key.pem", "checking remote_write[1] TLS config: error checking client key file"},
+		{"remote_write authorization", "remote_write:\n- url: https://localhost:9090/write\n  authorization:\n    credentials_file: token\n", "token", "checking remote_write[0] authorization credentials file"},
+		{"remote_write basic_auth username_file", "remote_write:\n- url: https://localhost:9090/write\n  basic_auth:\n    username_file: user.txt\n    password: secret\n", "user.txt", "checking remote_write[0] basic_auth username_file"},
+		{"remote_write basic_auth password_file", "remote_write:\n- url: https://localhost:9090/write\n  basic_auth:\n    username: alice\n    password_file: pass.txt\n", "pass.txt", "checking remote_write[0] basic_auth password_file"},
+		{"remote_write oauth2 client_secret_file", "remote_write:\n- url: https://localhost:9090/write\n  oauth2:\n    client_id: id\n    client_secret_file: secret.txt\n    token_url: https://localhost:9090/token\n", "secret.txt", "checking remote_write[0] oauth2 client_secret_file"},
+		{"remote_write oauth2 tls", "remote_write:\n- url: https://localhost:9090/write\n  oauth2:\n    client_id: id\n    client_secret: sec\n    token_url: https://localhost:9090/token\n    tls_config:\n      cert: inline\n      key_file: oauth-key.pem\n", "oauth-key.pem", "checking remote_write[0] oauth2 TLS config: error checking client key file"},
+		{"remote_read second entry auth", "remote_read:\n- url: https://localhost:9090/read-ok\n- url: https://localhost:9090/read-bad\n  authorization:\n    credentials_file: token\n", "token", "checking remote_read[1] authorization credentials file"},
+		{"remote_read tls", "remote_read:\n- url: https://localhost:9090/read\n  tls_config:\n    cert_file: cert.pem\n    key: inline\n", "cert.pem", "checking remote_read[0] TLS config: error checking client cert file"},
 		{"tracing tls", "tracing:\n  endpoint: localhost:4317\n  tls_config:\n    cert_file: cert.pem\n    key: inline\n", "cert.pem", "checking tracing TLS config: error checking client cert file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -968,4 +973,21 @@ func TestCheckConfigRemoteAndTracingFiles(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+
+	t.Run("remote_write oauth2 client_certificate_key_file", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		keyPath := filepath.Join(dir, "jwt.key")
+		fn := filepath.Join(dir, "prometheus.yml")
+		cfg := fmt.Sprintf("remote_write:\n- url: https://localhost:9090/write\n  oauth2:\n    client_id: id\n    token_url: https://localhost:9090/token\n    grant_type: urn:ietf:params:oauth:grant-type:jwt-bearer\n    client_certificate_key_file: %s\n", keyPath)
+		require.NoError(t, os.WriteFile(fn, []byte(cfg), 0o600))
+		_, _, err := checkConfig(false, fn, true)
+		require.NoError(t, err)
+		_, _, err = checkConfig(false, fn, false)
+		require.ErrorContains(t, err, "checking remote_write[0] oauth2 client_certificate_key_file")
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.NoError(t, os.WriteFile(keyPath, nil, 0o600))
+		_, _, err = checkConfig(false, fn, false)
+		require.NoError(t, err)
+	})
 }
