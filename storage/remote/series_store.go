@@ -38,10 +38,6 @@ const (
 	seriesPageSize  = 1 << seriesPageShift
 	seriesPageMask  = seriesPageSize - 1
 
-	// Allow dense page growth within a generous window ahead of the current frontier;
-	// non-contiguous huge refs (e.g. in synthetic tests) fall back to a per-stripe map.
-	maxDensePageGap = 64
-
 	lookupChunkSize = 1024
 )
 
@@ -77,11 +73,10 @@ type seriesPageSlot struct {
 }
 
 type seriesStripe struct {
-	mtx    sync.RWMutex
-	pages  []seriesPageSlot
-	sparse map[chunks.HeadSeriesRef]seriesEntry
-	// Pad to 64 bytes on 64-bit (RWMutex 24B + slice 24B + map 8B + 8B pad = 64B) to avoid false sharing.
-	_ [8]byte
+	mtx   sync.RWMutex
+	pages map[uint64]seriesPageSlot
+	// Pad to 64 bytes on 64-bit (RWMutex 24B + map 8B + 32B pad = 64B) to avoid false sharing.
+	_ [32]byte
 }
 
 // seriesStore tracks relabeled series, metadata, dropped state, and WAL segment indexes
@@ -121,61 +116,10 @@ func pageAndSlot(ref chunks.HeadSeriesRef) (pageIdx, slot uint64) {
 
 func (st *seriesStripe) lookupLocked(ref chunks.HeadSeriesRef) seriesEntry {
 	pIdx, slot := pageAndSlot(ref)
-	if pIdx < uint64(len(st.pages)) {
-		if slots := st.pages[pIdx].slots; slots != nil {
-			return slots[slot]
-		}
-	}
-	if st.sparse != nil {
-		return st.sparse[ref]
+	if slots := st.pages[pIdx].slots; slots != nil {
+		return slots[slot]
 	}
 	return seriesEntry{}
-}
-
-func (st *seriesStripe) allocPageLocked(pIdx uint64) seriesPageSlot {
-	p := seriesPageSlot{slots: new(seriesPage), minSegment: math.MaxInt32}
-	if st.sparse != nil {
-		for ref, e := range st.sparse {
-			if refPage, slot := pageAndSlot(ref); refPage == pIdx {
-				p.slots[slot] = e
-				p.used++
-				if e.hasSegment && e.segment < p.minSegment {
-					p.minSegment = e.segment
-				}
-				delete(st.sparse, ref)
-			}
-		}
-		if len(st.sparse) == 0 {
-			st.sparse = nil
-		}
-	}
-	return p
-}
-
-// getOrAllocPageLocked returns the dense page descriptor for pIdx when it is within
-// maxDensePageGap of the current frontier, or nil when the caller should fall back to sparse storage.
-func (st *seriesStripe) getOrAllocPageLocked(pIdx uint64) *seriesPageSlot {
-	if pIdx < uint64(len(st.pages)) {
-		p := &st.pages[pIdx]
-		if p.slots == nil {
-			*p = st.allocPageLocked(pIdx)
-		}
-		return p
-	}
-	if pIdx > uint64(len(st.pages))+maxDensePageGap {
-		return nil
-	}
-	needed := int(pIdx) + 1
-	if cap(st.pages) < needed {
-		newCap := max(needed, len(st.pages)*2, 8)
-		grown := make([]seriesPageSlot, needed, newCap)
-		copy(grown, st.pages)
-		st.pages = grown
-	} else {
-		st.pages = st.pages[:needed]
-	}
-	st.pages[pIdx] = st.allocPageLocked(pIdx)
-	return &st.pages[pIdx]
 }
 
 func (s *seriesStore) lookup(ref chunks.HeadSeriesRef) seriesEntry {
@@ -246,30 +190,22 @@ func (s *seriesStore) lookupSamples(samples []record.RefSample, dst []seriesEntr
 		stripe := &s.stripes[st]
 		stripe.mtx.RLock()
 		pages := stripe.pages
-		sparse := stripe.sparse
-		if sparse == nil {
-			// Fast path: 100% dense pages, sequential read of orderedRefs from L1 cache.
-			for k := start; k < end; k++ {
-				pIdx, slot := pageAndSlot(orderedRefs[k])
-				if pIdx < uint64(len(pages)) {
-					if slots := pages[pIdx].slots; slots != nil {
-						dst[order[k]] = slots[slot]
-						continue
-					}
-				}
-				dst[order[k]] = seriesEntry{}
+		var (
+			cachedPIdx  uint64
+			cachedSlots *seriesPage
+		)
+		for k := start; k < end; k++ {
+			pIdx, slot := pageAndSlot(orderedRefs[k])
+			slots := cachedSlots
+			if slots == nil || pIdx != cachedPIdx {
+				slots = pages[pIdx].slots
+				cachedPIdx = pIdx
+				cachedSlots = slots
 			}
-		} else {
-			for k := start; k < end; k++ {
-				ref := orderedRefs[k]
-				pIdx, slot := pageAndSlot(ref)
-				if pIdx < uint64(len(pages)) {
-					if slots := pages[pIdx].slots; slots != nil {
-						dst[order[k]] = slots[slot]
-						continue
-					}
-				}
-				dst[order[k]] = sparse[ref]
+			if slots != nil {
+				dst[order[k]] = slots[slot]
+			} else {
+				dst[order[k]] = seriesEntry{}
 			}
 		}
 		stripe.mtx.RUnlock()
@@ -278,23 +214,29 @@ func (s *seriesStore) lookupSamples(samples []record.RefSample, dst []seriesEntr
 
 func (st *seriesStripe) writeEntryLocked(ref chunks.HeadSeriesRef, update func(prev seriesEntry) seriesEntry) {
 	pIdx, slot := pageAndSlot(ref)
-	if p := st.getOrAllocPageLocked(pIdx); p != nil {
-		prev := p.slots[slot]
-		next := update(prev)
-		if prev.state == seriesStateUnknown && next.state != seriesStateUnknown {
-			p.used++
+	p := st.pages[pIdx]
+	dirty := false
+	if p.slots == nil {
+		if st.pages == nil {
+			st.pages = make(map[uint64]seriesPageSlot)
 		}
-		if next.hasSegment && next.segment < p.minSegment {
-			p.minSegment = next.segment
-		}
-		p.slots[slot] = next
-		return
+		p = seriesPageSlot{slots: new(seriesPage), minSegment: math.MaxInt32}
+		dirty = true
 	}
-
-	if st.sparse == nil {
-		st.sparse = make(map[chunks.HeadSeriesRef]seriesEntry)
+	prev := p.slots[slot]
+	next := update(prev)
+	if prev.state == seriesStateUnknown && next.state != seriesStateUnknown {
+		p.used++
+		dirty = true
 	}
-	st.sparse[ref] = update(st.sparse[ref])
+	if next.hasSegment && next.segment < p.minSegment {
+		p.minSegment = next.segment
+		dirty = true
+	}
+	p.slots[slot] = next
+	if dirty {
+		st.pages[pIdx] = p
+	}
 }
 
 func (s *seriesStore) storeSeries(series []record.RefSeries, index int, externalLabels []labels.Label, relabelConfigs []*relabel.Config, onKeep func(chunks.HeadSeriesRef, labels.Labels)) {
@@ -442,21 +384,12 @@ func (s *seriesStore) updateSeriesSegment(series []record.RefSeries, index int) 
 			stripe.mtx.Lock()
 		}
 		pIdx, slot := pageAndSlot(rs.Ref)
-		if pIdx < uint64(len(stripe.pages)) {
-			if p := &stripe.pages[pIdx]; p.slots != nil && p.slots[slot].state != seriesStateUnknown {
-				p.slots[slot].segment = seg
-				p.slots[slot].hasSegment = true
-				if seg < p.minSegment {
-					p.minSegment = seg
-				}
-				continue
-			}
-		}
-		if stripe.sparse != nil {
-			if e, ok := stripe.sparse[rs.Ref]; ok {
-				e.segment = seg
-				e.hasSegment = true
-				stripe.sparse[rs.Ref] = e
+		if p := stripe.pages[pIdx]; p.slots != nil && p.slots[slot].state != seriesStateUnknown {
+			p.slots[slot].segment = seg
+			p.slots[slot].hasSegment = true
+			if seg < p.minSegment {
+				p.minSegment = seg
+				stripe.pages[pIdx] = p
 			}
 		}
 	}
@@ -470,12 +403,11 @@ func (s *seriesStore) reset(index int, onDelete func(chunks.HeadSeriesRef, label
 	for stIdx := range numSeriesStripes {
 		stripe := &s.stripes[stIdx]
 		stripe.mtx.Lock()
-		for pIdx := range stripe.pages {
-			p := &stripe.pages[pIdx]
-			if p.slots == nil || p.minSegment >= seg {
+		for pIdx, p := range stripe.pages {
+			if p.minSegment >= seg {
 				continue
 			}
-			baseRef := ((uint64(pIdx) << seriesStripeBits) | uint64(stIdx)) << seriesPageShift
+			baseRef := ((pIdx << seriesStripeBits) | uint64(stIdx)) << seriesPageShift
 			nextMin := int32(math.MaxInt32)
 			for slot := range seriesPageSize {
 				e := p.slots[slot]
@@ -495,28 +427,14 @@ func (s *seriesStore) reset(index int, onDelete func(chunks.HeadSeriesRef, label
 				}
 			}
 			if p.used == 0 {
-				*p = seriesPageSlot{}
+				delete(stripe.pages, pIdx)
 			} else {
 				p.minSegment = nextMin
+				stripe.pages[pIdx] = p
 			}
 		}
-		// Trim trailing nil pages so len(stripe.pages) shrinks if high-numbered pages are cleared.
-		lastNonNil := len(stripe.pages) - 1
-		for lastNonNil >= 0 && stripe.pages[lastNonNil].slots == nil {
-			lastNonNil--
-		}
-		stripe.pages = stripe.pages[:lastNonNil+1]
-
-		for ref, e := range stripe.sparse {
-			if e.hasSegment && e.segment < seg {
-				if onDelete != nil && e.state == seriesStateActive {
-					onDelete(ref, e.labels)
-				}
-				delete(stripe.sparse, ref)
-			}
-		}
-		if len(stripe.sparse) == 0 {
-			stripe.sparse = nil
+		if len(stripe.pages) == 0 {
+			stripe.pages = nil
 		}
 		stripe.mtx.Unlock()
 	}
@@ -528,18 +446,10 @@ func (s *seriesStore) activeLen() int {
 		stripe := &s.stripes[stIdx]
 		stripe.mtx.RLock()
 		for _, p := range stripe.pages {
-			if p.slots == nil {
-				continue
-			}
 			for slot := range seriesPageSize {
 				if p.slots[slot].state == seriesStateActive {
 					total++
 				}
-			}
-		}
-		for _, e := range stripe.sparse {
-			if e.state == seriesStateActive {
-				total++
 			}
 		}
 		stripe.mtx.RUnlock()
@@ -553,18 +463,10 @@ func (s *seriesStore) metadataLen() int {
 		stripe := &s.stripes[stIdx]
 		stripe.mtx.RLock()
 		for _, p := range stripe.pages {
-			if p.slots == nil {
-				continue
-			}
 			for slot := range seriesPageSize {
 				if !metadata.IsZeroHandle(p.slots[slot].metadata) {
 					total++
 				}
-			}
-		}
-		for _, e := range stripe.sparse {
-			if !metadata.IsZeroHandle(e.metadata) {
-				total++
 			}
 		}
 		stripe.mtx.RUnlock()

@@ -146,40 +146,31 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	store.reset(3, nil)
 	require.Equal(t, 0, store.activeLen())
 
-	// Exercise sparse-to-dense page migration and interior nil page re-allocation on a fresh stripe.
+	// Exercise high starting page allocation without empty intermediate entries on an empty stripe.
 	const (
-		stripe1Base                      = chunks.HeadSeriesRef(seriesPageSize) // stIdx = 1, pIdx = 0, slot = 0.
-		pageStride                       = chunks.HeadSeriesRef(seriesPageSize * numSeriesStripes)
-		gapPageIdx                       = maxDensePageGap + 1
-		gapRefSlot0                      = stripe1Base + gapPageIdx*pageStride     // stIdx = 1, pIdx = 65, slot = 0.
-		gapRefSlot1                      = stripe1Base + gapPageIdx*pageStride + 1 // stIdx = 1, pIdx = 65, slot = 1.
-		page1Ref    chunks.HeadSeriesRef = stripe1Base + pageStride                // stIdx = 1, pIdx = 1, slot = 0.
+		stripe1Base = chunks.HeadSeriesRef(seriesPageSize) // stIdx = 1, pIdx = 0, slot = 0.
+		pageStride  = chunks.HeadSeriesRef(seriesPageSize * numSeriesStripes)
+		highPageIdx = 65
+		highRef0    = stripe1Base + highPageIdx*pageStride     // stIdx = 1, pIdx = 65, slot = 0.
+		highRef1    = stripe1Base + highPageIdx*pageStride + 1 // stIdx = 1, pIdx = 65, slot = 1.
+		page1Ref    = stripe1Base + pageStride                 // stIdx = 1, pIdx = 1, slot = 0.
 	)
-	// Stripe 1 currently has len(pages) == 0 (its pIdx=0 entry was cleared by reset(3)),
-	// so gapRefSlot0 (pIdx = 65 > maxDensePageGap) is stored in stripe.sparse.
+	require.Nil(t, store.stripes[1].pages)
 	store.storeSeries([]record.RefSeries{
-		{Ref: gapRefSlot0, Labels: labels.FromStrings("__name__", "sparse_first")},
-	}, 5, nil, nil, nil)
-	require.NotNil(t, store.stripes[1].sparse)
-	require.Equal(t, seriesStateActive, store.lookup(gapRefSlot0).state)
-
-	// Allocate pIdx = 1 on stripe 1 (advancing len(pages) to 2, with pages[0] == nil),
-	// then write gapRefSlot1 on pIdx = 65 (now within 2 + maxDensePageGap = 66).
-	// Allocating pages[65] must migrate gapRefSlot0 out of sparse so both slots remain visible.
-	store.storeSeries([]record.RefSeries{
+		{Ref: highRef0, Labels: labels.FromStrings("__name__", "high_first")},
 		{Ref: page1Ref, Labels: labels.FromStrings("__name__", "page_one")},
-		{Ref: gapRefSlot1, Labels: labels.FromStrings("__name__", "dense_second")},
+		{Ref: highRef1, Labels: labels.FromStrings("__name__", "high_second")},
 	}, 5, nil, nil, nil)
-	require.Nil(t, store.stripes[1].sparse, "sparse entry on pIdx=65 must migrate into newly allocated dense page")
-	require.Equal(t, "sparse_first", store.lookup(gapRefSlot0).labels.Get("__name__"))
-	require.Equal(t, "dense_second", store.lookup(gapRefSlot1).labels.Get("__name__"))
+	require.Len(t, store.stripes[1].pages, 2)
+	require.Equal(t, "high_first", store.lookup(highRef0).labels.Get("__name__"))
+	require.Equal(t, "high_second", store.lookup(highRef1).labels.Get("__name__"))
 
-	var migDst [2]seriesEntry
-	store.lookupSamples([]record.RefSample{{Ref: gapRefSlot0}, {Ref: gapRefSlot1}}, migDst[:])
-	require.Equal(t, "sparse_first", migDst[0].labels.Get("__name__"))
-	require.Equal(t, "dense_second", migDst[1].labels.Get("__name__"))
+	var highDst [2]seriesEntry
+	store.lookupSamples([]record.RefSample{{Ref: highRef0}, {Ref: highRef1}}, highDst[:])
+	require.Equal(t, "high_first", highDst[0].labels.Get("__name__"))
+	require.Equal(t, "high_second", highDst[1].labels.Get("__name__"))
 
-	// Re-allocate interior nil page (stripe 1, pIdx = 0 while len(pages) > 0) and verify noTransform keeps empty labels active.
+	// Allocate page 0 after page 1 and page 65 exist and verify noTransform keeps empty labels active.
 	require.Nil(t, store.stripes[1].pages[0].slots)
 	store.storeSeries([]record.RefSeries{
 		{Ref: stripe1Base, Labels: labels.EmptyLabels()},
