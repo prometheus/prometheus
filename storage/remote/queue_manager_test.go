@@ -5024,3 +5024,69 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 		})
 	}
 }
+
+type blockedErrWriteClient struct {
+	TestBlockingWriteClient
+}
+
+func (c *blockedErrWriteClient) Store(ctx context.Context, _ []byte, _ int) (WriteResponseStats, error) {
+	c.numCalls.Inc()
+	<-ctx.Done()
+	return WriteResponseStats{}, ctx.Err()
+}
+
+func TestHardShutdownMultiShardMetrics(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			c := &blockedErrWriteClient{}
+			cfg := config.DefaultQueueConfig
+			cfg.MinShards = 3
+			cfg.MaxShards = 3
+			cfg.MaxSamplesPerSend = 5
+			cfg.Capacity = 50
+			cfg.BatchSendDeadline = model.Duration(5 * time.Millisecond)
+
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, 50*time.Millisecond, c, protoMsg)
+
+			// Route 10 samples to each of the 3 shards (30 samples total).
+			// With MaxSamplesPerSend=5, one batch per shard blocks in Store while
+			// the remaining samples wait in each shard's queue until hard shutdown.
+			const numShards = 3
+			const samplesPerShard = 10
+			totalSamples := numShards * samplesPerShard
+
+			series := make([]record.RefSeries, numShards)
+			samples := make([]record.RefSample, 0, totalSamples)
+			for i := range numShards {
+				series[i] = record.RefSeries{
+					Ref:    chunks.HeadSeriesRef(i),
+					Labels: labels.FromStrings(labels.MetricName, "metric_"+strconv.Itoa(i)),
+				}
+				for j := range samplesPerShard {
+					samples = append(samples, record.RefSample{
+						Ref: series[i].Ref,
+						T:   int64(1000 + j*10),
+						V:   float64(j),
+					})
+				}
+			}
+
+			m.StoreSeries(series, 0)
+			m.Start()
+			require.True(t, m.Append(samples))
+
+			// Give shards a moment to pick up their first batch and block in Store.
+			time.Sleep(20 * time.Millisecond)
+
+			m.Stop()
+
+			require.Equal(t, float64(0), client_testutil.ToFloat64(m.metrics.pendingSamples),
+				"pendingSamples must return to 0 after hard shutdown, never go negative")
+			require.Equal(t, float64(totalSamples), client_testutil.ToFloat64(m.metrics.failedSamplesTotal),
+				"failedSamplesTotal must equal total unsent samples across all shards, not N*remaining")
+			require.LessOrEqual(t, m.shards.samplesDroppedOnHardShutdown.Load(), uint32(totalSamples),
+				"samplesDroppedOnHardShutdown must not exceed total enqueued samples")
+		})
+	}
+}
