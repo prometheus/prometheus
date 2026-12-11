@@ -203,13 +203,23 @@ func remoteWriteDecodeMiddleware(logger *slog.Logger, acceptedMsgs remoteapi.Mes
 				return
 			}
 
-			firstEnc, secondEnc, multiple := parseContentEncoding(r.Header.Values("Content-Encoding"))
+			// Default to snappy when Content-Encoding is absent or a single empty header value,
+			// preserving remoteapi.SnappyDecodeMiddleware compatibility for zero-value clients.
+			rawEncodings := r.Header.Values("Content-Encoding")
 			enc := remoteapi.SnappyBlockCompression
-			if multiple {
-				writeUnsupportedEncoding(w, logger, msgType, truncateEncoding(firstEnc)+", "+truncateEncoding(secondEnc))
-				return
-			}
-			if firstEnc != "" {
+			var firstEnc string
+			if len(rawEncodings) > 0 && (len(rawEncodings) != 1 || rawEncodings[0] != "") {
+				var secondEnc string
+				var multiple bool
+				firstEnc, secondEnc, multiple = parseContentEncoding(rawEncodings)
+				if multiple {
+					writeUnsupportedEncoding(w, logger, msgType, truncateEncoding(firstEnc)+", "+truncateEncoding(secondEnc))
+					return
+				}
+				if firstEnc == "" {
+					writeUnsupportedEncoding(w, logger, msgType, "empty")
+					return
+				}
 				enc = remoteapi.Compression(strings.ToLower(firstEnc))
 			}
 

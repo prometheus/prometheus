@@ -2380,6 +2380,7 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 			{name: "empty list elements with zstd", headers: []string{", zstd, "}, body: zstdV2},
 			{name: "empty header line plus gzip line", headers: []string{"", "gzip"}, body: gzipV2},
 			{name: "omitted header defaults to snappy", headers: nil, body: snappyV2},
+			{name: "single empty header defaults to snappy", headers: []string{""}, body: snappyV2},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.body))
@@ -2443,6 +2444,9 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 			headers []string
 		}{
 			{name: "deflate", headers: []string{"deflate"}},
+			{name: "multiple empty header lines", headers: []string{"", ""}},
+			{name: "whitespace-only header value", headers: []string{" \t "}},
+			{name: "comma-only header value", headers: []string{", \t ,"}},
 			{name: "br", headers: []string{"br"}},
 			{name: "identity", headers: []string{"identity"}},
 			{name: "parameterized zstd", headers: []string{"zstd;q=1"}},
