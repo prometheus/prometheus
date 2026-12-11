@@ -70,7 +70,11 @@ func (b *remoteWriteEncodeBuffer) encode(compr remoteapi.Compression, src []byte
 	case config.RemoteWriteGzipCompression:
 		b.gzipBuf.Reset()
 		if b.gzipWriter == nil {
-			b.gzipWriter = gzip.NewWriter(&b.gzipBuf)
+			var err error
+			b.gzipWriter, err = gzip.NewWriterLevel(&b.gzipBuf, gzip.BestSpeed)
+			if err != nil {
+				return nil, fmt.Errorf("compression: gzip init: %w", err)
+			}
 		} else {
 			b.gzipWriter.Reset(&b.gzipBuf)
 		}
@@ -83,8 +87,8 @@ func (b *remoteWriteEncodeBuffer) encode(compr remoteapi.Compression, src []byte
 		return b.gzipBuf.Bytes(), nil
 	case config.RemoteWriteZstdCompression:
 		if b.zstdEnc == nil {
-			// SpeedFastest gives >50% smaller RW2 payloads than snappy with minimal sender CPU
-			// overhead and no dictionary, as required by RW2 2.0-rc.7.
+			// SpeedFastest uses zstd's fastest level (smaller payloads than snappy at higher
+			// sender CPU cost; see BenchmarkRemoteWriteEncode) with no dictionaries per RW2 2.0-rc.7.
 			var err error
 			b.zstdEnc, err = zstd.NewWriter(
 				nil,
