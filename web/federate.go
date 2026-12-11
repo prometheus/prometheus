@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 
+	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/timestamp"
@@ -35,6 +36,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 var (
@@ -172,6 +174,33 @@ Loop:
 		return strings.Compare(ni, nj)
 	})
 
+	// Fetch exemplars for the federated series, if any native histogram
+	// series are present and exemplar storage is available. Exemplars are
+	// best-effort: exemplar storage is experimental and may be disabled, and
+	// agent mode does not support it, so any failure here only drops the
+	// exemplars, never the federation response itself.
+	exemplarsBySeries := map[string][]exemplar.Exemplar{}
+	if h.exemplarStorage != nil {
+		hasHistogram := false
+		for _, s := range vec {
+			if s.H != nil {
+				hasHistogram = true
+				break
+			}
+		}
+		if hasHistogram {
+			if eq, err := h.exemplarStorage.ExemplarQuerier(ctx); err != nil {
+				h.logger.Debug("Federation exemplar querier unavailable, skipping exemplars", "err", err)
+			} else if res, err := eq.Select(mint, maxt, matcherSets...); err != nil {
+				h.logger.Debug("Federation exemplar select failed, skipping exemplars", "err", err)
+			} else {
+				for _, r := range res {
+					exemplarsBySeries[r.SeriesLabels.String()] = r.Exemplars
+				}
+			}
+		}
+	}
+
 	externalLabels := h.config.GlobalConfig.ExternalLabels.Map()
 	if _, ok := externalLabels[model.InstanceLabel]; !ok {
 		externalLabels[model.InstanceLabel] = ""
@@ -298,6 +327,11 @@ Loop:
 				protMetric.Histogram = makeClassicHistogram(s.H)
 			} else {
 				protMetric.Histogram = makeNativeHistogram(s.H)
+				// Only native histograms carry exemplars in this path:
+				// float samples are federated as Untyped, which has no
+				// exemplar field, and classic-histogram bucket exemplars
+				// are not mapped yet.
+				protMetric.Histogram.Exemplars = exemplarsToDTO(exemplarsBySeries[s.Metric.String()])
 			}
 		}
 		lastWasHistogram = isHistogram
@@ -310,6 +344,29 @@ Loop:
 			h.logger.Error("federation failed", "err", err)
 		}
 	}
+}
+
+// exemplarsToDTO converts storage exemplars to their protobuf representation.
+// It returns nil when there are no exemplars.
+func exemplarsToDTO(exemplars []exemplar.Exemplar) []*dto.Exemplar {
+	if len(exemplars) == 0 {
+		return nil
+	}
+	result := make([]*dto.Exemplar, 0, len(exemplars))
+	for _, e := range exemplars {
+		dtoEx := &dto.Exemplar{
+			Value:     proto.Float64(e.Value),
+			Timestamp: timestamppb.New(timestamp.Time(e.Ts)),
+		}
+		e.Labels.Range(func(l labels.Label) {
+			dtoEx.Label = append(dtoEx.Label, &dto.LabelPair{
+				Name:  proto.String(l.Name),
+				Value: proto.String(l.Value),
+			})
+		})
+		result = append(result, dtoEx)
+	}
+	return result
 }
 
 // makeNativeHistogram creates a dto.Histogram representing a native histogram.
