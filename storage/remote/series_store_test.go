@@ -16,6 +16,7 @@ package remote
 import (
 	"math"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/prometheus/common/model"
@@ -91,6 +92,11 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	require.False(t, metadata.IsZeroHandle(keptEntry.metadata))
 	require.Equal(t, "pre-keep", keptEntry.metadata.Value().Help)
 
+	sparseEntry := store.lookup(sparseRef)
+	require.Equal(t, seriesStateActive, sparseEntry.state)
+	require.Equal(t, "eu-1", sparseEntry.labels.Get("cluster"))
+	require.Equal(t, "sparse-help", sparseEntry.metadata.Value().Help)
+
 	// Dropped series transition to seriesStateDropped.
 	droppedEntry := store.lookup(densePreMetaDrop)
 	require.Equal(t, seriesStateDropped, droppedEntry.state)
@@ -108,7 +114,31 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 			record.RefSample{Ref: 999_999}, // Unknown.
 		)
 	}
+	// Pre-fill dst with a non-zero sentinel matching lookupEntriesPool reuse in Append.
+	sentinel := seriesEntry{state: seriesStateActive, labels: labels.FromStrings("__name__", "stale")}
 	dst := make([]seriesEntry, len(samples))
+	for i := range dst {
+		dst[i] = sentinel
+	}
+	shardKeys := map[chunks.HeadSeriesRef]uint64{
+		densePreMetaKeep: 777,
+		sparseRef:        888,
+	}
+	var shardKeyMtx sync.RWMutex
+	for _, n := range []int{0, 16, 17, len(samples)} {
+		gotDst := make([]seriesEntry, len(samples))
+		gotKeys := make([]uint64, len(samples))
+		for i := range gotDst {
+			gotDst[i] = sentinel
+			gotKeys[i] = 999
+		}
+		store.lookupSamples(samples[:n], gotDst, gotKeys, &shardKeyMtx, shardKeys)
+		for i, s := range samples[:n] {
+			want, wantKey := store.lookupWithShardKey(s.Ref, &shardKeyMtx, shardKeys)
+			require.Equal(t, want, gotDst[i], "n=%d sample %d (ref=%d)", n, i, s.Ref)
+			require.Equal(t, wantKey, gotKeys[i], "n=%d shardKey %d (ref=%d)", n, i, s.Ref)
+		}
+	}
 	store.lookupSamples(samples, dst, nil, nil, nil)
 	for i, s := range samples {
 		require.Equal(t, store.lookup(s.Ref), dst[i], "mismatch at sample %d (ref=%d)", i, s.Ref)
@@ -134,6 +164,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	}
 	require.Equal(t, seriesStateUnknown, store.lookup(densePreMetaDrop).state)
 	require.Equal(t, len(promoted), store.activeLen())
+	require.Equal(t, 2, store.metadataLen())
 	require.Equal(t, seriesStateMetadataOnly, store.lookup(denseMetaOnly).state)
 
 	// Lower minSegment on a promoted dense page entry (seg=1 < p.minSegment=2) and verify reset(2) evicts it.
@@ -142,9 +173,16 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	require.Equal(t, seriesStateUnknown, store.lookup(boundaryRefs[0]).state)
 	require.Equal(t, len(promoted)-1, store.activeLen())
 
-	// Resetting at segment 3 removes the remaining promoted series.
+	// Resetting at segment 3 removes the remaining promoted series, leaving only denseMetaOnly.
 	store.reset(3, nil)
 	require.Equal(t, 0, store.activeLen())
+	require.Equal(t, 1, store.metadataLen())
+
+	// Overwriting denseMetaOnly's segment and resetting reclaims stripe 0 completely (verifying p.used after metadataOnly promotion).
+	store.updateSeriesSegment([]record.RefSeries{{Ref: denseMetaOnly}}, 3)
+	store.reset(4, nil)
+	require.Equal(t, 0, store.metadataLen())
+	require.Nil(t, store.stripes[0].pages)
 
 	// Exercise high starting page allocation without empty intermediate entries on an empty stripe.
 	const (
@@ -170,11 +208,108 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	require.Equal(t, "high_first", highDst[0].labels.Get("__name__"))
 	require.Equal(t, "high_second", highDst[1].labels.Get("__name__"))
 
-	// Allocate page 0 after page 1 and page 65 exist and verify noTransform keeps empty labels active.
+	// Allocate page 0 after page 1 and page 65 exist and verify noTransform keeps empty labels active
+	// while stripping individual empty-valued labels to match labels.Builder.
 	require.Nil(t, store.stripes[1].pages[0].slots)
+	sb := labels.NewScratchBuilder(2)
+	sb.Add("__name__", "keep_metric")
+	sb.Add("empty_lbl", "")
+	sb.Sort()
+	withEmptyVal := sb.Labels()
 	store.storeSeries([]record.RefSeries{
 		{Ref: stripe1Base, Labels: labels.EmptyLabels()},
+		{Ref: stripe1Base + 1, Labels: withEmptyVal},
 	}, 5, nil, nil, nil, nil)
 	require.NotNil(t, store.stripes[1].pages[0].slots)
 	require.Equal(t, seriesStateActive, store.lookup(stripe1Base).state)
+	require.Equal(t, labels.FromStrings("__name__", "keep_metric"), store.lookup(stripe1Base+1).labels)
+
+	t.Run("callbacks and segment invariants", func(t *testing.T) {
+		t.Parallel()
+		for _, withTransform := range []bool{false, true} {
+			t.Run("transform="+strconv.FormatBool(withTransform), func(t *testing.T) {
+				t.Parallel()
+				var s seriesStore
+				const (
+					refCrossPage = chunks.HeadSeriesRef(((3<<seriesStripeBits)|5)<<seriesPageShift | 17)
+					refHigh      = chunks.HeadSeriesRef(1 << 40)
+					refMax       = chunks.HeadSeriesRef(math.MaxUint64)
+					refDropped   = refCrossPage + 1
+					refMetaOnly  = refCrossPage + 2
+					refUnknown   = chunks.HeadSeriesRef(((7<<seriesStripeBits)|9)<<seriesPageShift | 4)
+				)
+				var (
+					ext   []labels.Label
+					rules []*relabel.Config
+				)
+				if withTransform {
+					ext = extLabels
+					rules = dropRule
+				}
+				kept := map[chunks.HeadSeriesRef]string{}
+				deleted := map[chunks.HeadSeriesRef]string{}
+				onKeep := func(ref chunks.HeadSeriesRef, lbls labels.Labels) { kept[ref] = lbls.String() }
+				onDelete := func(ref chunks.HeadSeriesRef, lbls labels.Labels) { deleted[ref] = lbls.String() }
+
+				s.storeMetadata([]record.RefMetadata{{Ref: refMetaOnly, Type: uint8(record.Gauge)}})
+				s.updateSeriesSegment([]record.RefSeries{{Ref: refMetaOnly}, {Ref: refUnknown}}, 1)
+				require.Nil(t, s.stripes[9].pages, "updateSeriesSegment must not allocate pages for unknown refs")
+
+				batch := []record.RefSeries{
+					{Ref: refCrossPage, Labels: labels.FromStrings("__name__", "m_cross")},
+					{Ref: refHigh, Labels: labels.FromStrings("__name__", "m_high")},
+					{Ref: refMax, Labels: labels.FromStrings("__name__", "m_max")},
+					{Ref: refDropped, Labels: labels.FromStrings("__name__", "drop_me")},
+				}
+				s.storeSeries(batch, 1, ext, rules, onKeep, onDelete)
+				s.updateSeriesSegment([]record.RefSeries{{Ref: refDropped}}, 4)
+
+				wantKept := map[chunks.HeadSeriesRef]string{
+					refCrossPage: s.lookup(refCrossPage).labels.String(),
+					refHigh:      s.lookup(refHigh).labels.String(),
+					refMax:       s.lookup(refMax).labels.String(),
+				}
+				if !withTransform {
+					wantKept[refDropped] = s.lookup(refDropped).labels.String()
+				}
+				require.Equal(t, wantKept, kept)
+				require.Empty(t, deleted)
+
+				if withTransform {
+					// Overwriting an active ref with a dropped series invokes onDelete with its prior active labels.
+					prevLbls := s.lookup(refHigh).labels.String()
+					s.storeSeries([]record.RefSeries{{Ref: refHigh, Labels: labels.FromStrings("__name__", "drop_now")}}, 2, ext, rules, onKeep, onDelete)
+					require.Equal(t, map[chunks.HeadSeriesRef]string{refHigh: prevLbls}, deleted)
+					require.Equal(t, seriesStateDropped, s.lookup(refHigh).state)
+				}
+
+				// Retain distinct segments (2 and 4) on the same page and confirm nextMin tracks the lower one.
+				s.storeSeries([]record.RefSeries{
+					{Ref: refCrossPage + 10, Labels: labels.FromStrings("__name__", "seg2")},
+					{Ref: refCrossPage + 11, Labels: labels.FromStrings("__name__", "seg4")},
+				}, 0, ext, rules, nil, nil)
+				s.updateSeriesSegment([]record.RefSeries{{Ref: refCrossPage + 10}}, 2)
+				s.updateSeriesSegment([]record.RefSeries{{Ref: refCrossPage + 11}}, 4)
+
+				s.reset(2, onDelete)
+				require.Equal(t, wantKept[refCrossPage], deleted[refCrossPage])
+				require.Equal(t, wantKept[refMax], deleted[refMax])
+				require.NotContains(t, deleted, refMetaOnly)
+				if withTransform {
+					require.Equal(t, seriesStateDropped, s.lookup(refDropped).state)
+					require.NotContains(t, deleted, refDropped)
+				}
+				require.Equal(t, seriesStateActive, s.lookup(refCrossPage+10).state)
+				require.Equal(t, seriesStateActive, s.lookup(refCrossPage+11).state)
+
+				s.reset(3, onDelete)
+				require.Equal(t, seriesStateUnknown, s.lookup(refCrossPage+10).state)
+				require.Equal(t, seriesStateActive, s.lookup(refCrossPage+11).state)
+
+				s.reset(5, onDelete)
+				require.Equal(t, 0, s.activeLen())
+				require.Nil(t, s.stripes[5].pages)
+			})
+		}
+	})
 }
