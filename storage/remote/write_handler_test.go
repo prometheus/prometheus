@@ -2450,6 +2450,7 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 			{name: "br", headers: []string{"br"}},
 			{name: "identity", headers: []string{"identity"}},
 			{name: "parameterized zstd", headers: []string{"zstd;q=1"}},
+			{name: "non-ASCII Unicode fold gzip", headers: []string{"gz\u0130p"}},
 			{name: "stacked snappy and gzip", headers: []string{"snappy, gzip"}},
 			{name: "duplicate gzip", headers: []string{"gzip, gzip"}},
 			{name: "multiple header lines", headers: []string{"snappy", "zstd"}},

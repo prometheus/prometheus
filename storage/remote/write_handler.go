@@ -168,6 +168,16 @@ func parseContentEncoding(values []string) (first, second string, multiple bool)
 	return first, "", false
 }
 
+// asciiLower lowercases an ASCII token and reports false if s contains any non-ASCII byte.
+func asciiLower(s string) (string, bool) {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
+
 func truncateEncoding(s string) string {
 	if len(s) <= maxLoggedEncodingLen {
 		return s
@@ -220,7 +230,12 @@ func remoteWriteDecodeMiddleware(logger *slog.Logger, acceptedMsgs remoteapi.Mes
 					writeUnsupportedEncoding(w, logger, msgType, "empty")
 					return
 				}
-				enc = remoteapi.Compression(strings.ToLower(firstEnc))
+				lower, ok := asciiLower(firstEnc)
+				if !ok {
+					writeUnsupportedEncoding(w, logger, msgType, firstEnc)
+					return
+				}
+				enc = remoteapi.Compression(lower)
 			}
 
 			switch enc {
