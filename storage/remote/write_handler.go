@@ -371,6 +371,8 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 		// Safe only after ts.ToLabels above: that rejects odd-length refs,
 		// out-of-range symbol indexes, and duplicate names. Reordering these
 		// checks could turn a malformed request into an index panic instead of a 400.
+		// Remote write 2.0 rejects unsorted labels rather than normalizing them
+		// (unlike the 1.0 path, which historically sorts and counts).
 		if current, previous, outOfOrder := labelRefsOutOfOrder(ts.LabelsRefs, req.Symbols); outOfOrder {
 			badRequestErrs = append(badRequestErrs, fmt.Errorf("labels are not sorted lexicographically: label name %q is not after %q", current, previous))
 			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
