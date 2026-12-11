@@ -2353,6 +2353,18 @@ func compressZstdForTest(t *testing.T, data []byte, opts ...zstd.EOption) []byte
 	return enc.EncodeAll(data, nil)
 }
 
+// compressZstdStreamForTest encodes data via the streaming writer so Frame_Content_Size is omitted.
+func compressZstdStreamForTest(t *testing.T, data []byte, opts ...zstd.EOption) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, err := zstd.NewWriter(&buf, opts...)
+	require.NoError(t, err)
+	_, err = enc.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, enc.Close())
+	return buf.Bytes()
+}
+
 func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 	rawV2, err := writeV2RequestFixture.Marshal()
 	require.NoError(t, err)
@@ -2565,6 +2577,8 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 
 	t.Run("decompression bombs exceeding maxRemoteWriteDecodedSize return 400", func(t *testing.T) {
 		zeros := make([]byte, maxRemoteWriteDecodedSize+1024)
+		halfPlus := zeros[:maxRemoteWriteDecodedSize/2+1024]
+		zstdMultiFrameBomb := append(compressZstdStreamForTest(t, halfPlus), compressZstdStreamForTest(t, halfPlus)...)
 		for _, tc := range []struct {
 			name string
 			enc  string
@@ -2573,6 +2587,8 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 			{name: "snappy bomb", enc: "snappy", body: snappy.Encode(nil, zeros)},
 			{name: "gzip bomb", enc: "gzip", body: compressGzipForTest(t, zeros)},
 			{name: "zstd bomb", enc: "zstd", body: compressZstdForTest(t, zeros)},
+			{name: "zstd streaming bomb (unknown frame size)", enc: "zstd", body: compressZstdStreamForTest(t, zeros)},
+			{name: "zstd multi-frame streaming bomb", enc: "zstd", body: zstdMultiFrameBomb},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.body))
@@ -2585,7 +2601,15 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 				rec := httptest.NewRecorder()
 				handler.ServeHTTP(rec, req)
 
-				require.Equal(t, http.StatusBadRequest, rec.Code)
+				resp := rec.Result()
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				out, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				require.Contains(t, string(out), "decoded size exceeds")
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
+				require.Empty(t, appendable.samples)
 			})
 		}
 	})
