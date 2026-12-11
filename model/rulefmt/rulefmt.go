@@ -89,6 +89,14 @@ func (we *WrappedError) Unwrap() error {
 	return we.err
 }
 
+// Position returns the primary YAML node's one-based line and column, or zeros if unavailable.
+func (we *WrappedError) Position() (line, column int) {
+	if we.node != nil {
+		return we.node.Line, we.node.Column
+	}
+	return 0, 0
+}
+
 // RuleGroups is a set of rule groups that are typically exposed in a file.
 type RuleGroups struct {
 	Groups []RuleGroup `yaml:"groups"`
@@ -109,13 +117,14 @@ func (g *RuleGroups) Validate(node ruleGroups, nameValidationScheme model.Valida
 
 	for j, g := range g.Groups {
 		if g.Name == "" {
-			errs = append(errs, fmt.Errorf("%d:%d: Groupname must not be empty", node.Groups[j].Line, node.Groups[j].Column))
+			//nolint:staticcheck // Preserve the existing human-readable message.
+			errs = append(errs, &WrappedError{err: errors.New("Groupname must not be empty"), node: &node.Groups[j].Node})
 		}
 
 		if _, ok := set[g.Name]; ok {
 			errs = append(
 				errs,
-				fmt.Errorf("%d:%d: groupname: \"%s\" is repeated in the same file", node.Groups[j].Line, node.Groups[j].Column, g.Name),
+				&WrappedError{err: fmt.Errorf("groupname: \"%s\" is repeated in the same file", g.Name), node: &node.Groups[j].Node},
 			)
 		}
 
