@@ -38,7 +38,8 @@ const (
 	seriesPageSize  = 1 << seriesPageShift
 	seriesPageMask  = seriesPageSize - 1
 
-	lookupChunkSize = 1024
+	lookupChunkSize        = 1024
+	maxPooledPreparedSlice = 4096
 )
 
 type seriesState uint8
@@ -357,6 +358,7 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 		}
 		prep = append(prep, preparedSeries{ref: rs.Ref, labels: b.Labels(), keep: true})
 	}
+	b.Reset(labels.EmptyLabels())
 	seriesBuilderPool.Put(b)
 
 	curStripe := -1
@@ -391,8 +393,11 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 		stripe.mtx.Unlock()
 	}
 
-	*prepPtr = prep[:0]
-	preparedSeriesPool.Put(prepPtr)
+	if cap(prep) <= maxPooledPreparedSlice {
+		clear(prep)
+		*prepPtr = prep[:0]
+		preparedSeriesPool.Put(prepPtr)
+	}
 }
 
 func (s *seriesStore) storeMetadata(meta []record.RefMetadata) {
