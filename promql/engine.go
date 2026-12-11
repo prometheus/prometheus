@@ -1815,6 +1815,46 @@ type EvalSeriesHelper struct {
 	// metric{job="a", instance="1", other="y"} -> sigOrdinal 0
 	// metric{job="a", instance="2", other="x"} -> sigOrdinal 1
 	sigOrdinal int
+	// 1-based ordinal of this series within rangeEval, or 0 when unset.
+	seriesOrdinal int
+}
+
+type binopPairSlot struct {
+	rhsOrdinal int
+	slot       int
+	metric     labels.Labels
+}
+
+type outMetricSlot struct {
+	metric         labels.Labels
+	lastStep       int
+	lastSigOrdinal int
+}
+
+// outMetricIndex interns output metrics into dense 0-based slots across
+// rangeEval steps, caches slot lookups by input series ordinal or serialized
+// label pair, and tracks per-step many-to-one output duplicates.
+type outMetricIndex struct {
+	// Dense output slot aligned with each sample in EvalNodeHelper.Out for the active step.
+	sampleSlots []int
+	// Output metric and last-seen step/signature state indexed by dense output slot.
+	slots []outMetricSlot
+	// Maps output metric hash to dense output slot.
+	slotByMetricHash map[uint64]int
+	// Maps concatenated LHS and RHS serialized label bytes to dense output slot.
+	slotByPairBytes map[string]int
+	// Maps 1-based input seriesOrdinal to dense output slot + 1 (0 means uncached)
+	// for operators that emit input metrics verbatim.
+	slotBySeriesOrdinal []int
+	// Maps 1-based primary seriesOrdinal to the last matched secondary series
+	// (or negative fill sentinel) and its resolved output metric and slot.
+	pairBySeriesOrdinal []binopPairSlot
+	// Monotonic counter incremented per VectorBinop call to avoid clearing slots.
+	stepSeq int
+	// Fallback per-signature set of emitted output slots, populated lazily only
+	// when two distinct join signatures emit the same output slot in one step.
+	collisionStep       int
+	collisionSlotsBySig []map[int]struct{}
 }
 
 // EvalNodeHelper stores extra information and caches for evaluating a single node across steps.
@@ -1840,13 +1880,13 @@ type EvalNodeHelper struct {
 	lblBuf       []byte
 	lblResultBuf []byte
 
-	// For binary vector matching.
-	rightSigs          []Sample
-	sigsPresent        []bool
-	matchedSigs        []map[uint64]struct{}
-	matchedSigsPresent []bool
-	resultMetric       map[string]labels.Labels
-	numSigs            int
+	// For binary vector matching and rangeEval output series indexing.
+	rightSigs           []Sample
+	rightSeriesOrdinals []int
+	sigsPresent         []bool
+	matchedSigsPresent  []bool
+	outMetrics          outMetricIndex
+	numSigs             int
 
 	// For info series matching.
 	rightStrSigs map[string]Sample
@@ -1929,6 +1969,157 @@ func (s *floatWinScan) appendEvent(seq int) {
 	s.eventSeqs = append(s.eventSeqs, seq)
 }
 
+// growSliceToIndex extends s with zero values when index is past its current length.
+func growSliceToIndex[S ~[]E, E any](s S, index int) S {
+	if index < len(s) {
+		return s
+	}
+	return slices.Grow(s, index-len(s)+1)[:index+1]
+}
+
+func (idx *outMetricIndex) initRange(totalInputSeries, outCap int) {
+	idx.pairBySeriesOrdinal = make([]binopPairSlot, totalInputSeries+1)
+	idx.slotBySeriesOrdinal = make([]int, totalInputSeries+1)
+	idx.sampleSlots = make([]int, 0, outCap)
+}
+
+func (idx *outMetricIndex) resetStep() {
+	idx.sampleSlots = idx.sampleSlots[:0]
+}
+
+func (idx *outMetricIndex) startBinopStep(outLen int) {
+	if outLen == 0 {
+		idx.sampleSlots = idx.sampleSlots[:0]
+	}
+	idx.stepSeq++
+}
+
+func (idx *outMetricIndex) intern(metric labels.Labels, outCap int) (labels.Labels, int) {
+	if idx.slotByMetricHash == nil {
+		initCap := max(outCap, 16)
+		idx.slotByMetricHash = make(map[uint64]int, initCap)
+		idx.slots = make([]outMetricSlot, 0, initCap)
+	}
+	h := metric.Hash()
+	if slot, ok := idx.slotByMetricHash[h]; ok {
+		return idx.slots[slot].metric, slot
+	}
+	slot := len(idx.slots)
+	idx.slots = append(idx.slots, outMetricSlot{metric: metric})
+	idx.slotByMetricHash[h] = slot
+	return metric, slot
+}
+
+func (idx *outMetricIndex) appendSampleSlot(slot int) {
+	idx.sampleSlots = append(idx.sampleSlots, slot)
+}
+
+func (idx *outMetricIndex) sampleSlot(sampleIdx, resultLen int, metric labels.Labels, outCap int) int {
+	if len(idx.sampleSlots) == resultLen {
+		return idx.sampleSlots[sampleIdx]
+	}
+	_, slot := idx.intern(metric, outCap)
+	return slot
+}
+
+// appendPassthroughOutSlot interns an input metric emitted verbatim as an output
+// sample, caches its output slot by 1-based seriesOrdinal, and appends that slot
+// to sampleSlots alongside the matching entry in EvalNodeHelper.Out.
+func (idx *outMetricIndex) appendPassthroughOutSlot(seriesOrd int, metric labels.Labels, outCap int) {
+	if seriesOrd <= 0 {
+		return
+	}
+	idx.slotBySeriesOrdinal = growSliceToIndex(idx.slotBySeriesOrdinal, seriesOrd)
+	slot := idx.slotBySeriesOrdinal[seriesOrd] - 1
+	if slot < 0 {
+		_, slot = idx.intern(metric, outCap)
+		idx.slotBySeriesOrdinal[seriesOrd] = slot + 1
+	}
+	idx.sampleSlots = append(idx.sampleSlots, slot)
+}
+
+func (idx *outMetricIndex) lookupPair(primaryOrd, rhsOrd int) (labels.Labels, int) {
+	if primaryOrd > 0 && rhsOrd != 0 && primaryOrd < len(idx.pairBySeriesOrdinal) {
+		if entry := &idx.pairBySeriesOrdinal[primaryOrd]; entry.rhsOrdinal == rhsOrd {
+			return entry.metric, entry.slot
+		}
+	}
+	return labels.EmptyLabels(), -1
+}
+
+func (idx *outMetricIndex) storePair(primaryOrd, rhsOrd int, metric labels.Labels, slot int) {
+	if primaryOrd <= 0 || rhsOrd == 0 {
+		return
+	}
+	idx.pairBySeriesOrdinal = growSliceToIndex(idx.pairBySeriesOrdinal, primaryOrd)
+	idx.pairBySeriesOrdinal[primaryOrd] = binopPairSlot{rhsOrdinal: rhsOrd, slot: slot, metric: metric}
+}
+
+func (idx *outMetricIndex) lookupPairBytes(pairBytes []byte) (labels.Labels, int, bool) {
+	if slot, ok := idx.slotByPairBytes[string(pairBytes)]; ok {
+		return idx.slots[slot].metric, slot, true
+	}
+	return labels.EmptyLabels(), -1, false
+}
+
+func (idx *outMetricIndex) internPairBytes(pairBytes []byte, metric labels.Labels, outLen, outCap int) (labels.Labels, int) {
+	if idx.slotByPairBytes == nil {
+		idx.slotByPairBytes = make(map[string]int, outLen)
+	}
+	ret, slot := idx.intern(metric, outCap)
+	idx.slotByPairBytes[string(pairBytes)] = slot
+	return ret, slot
+}
+
+func (idx *outMetricIndex) recordManyToOneMatch(slot, sigOrd, numSigs int) bool {
+	st := &idx.slots[slot]
+	if st.lastStep != idx.stepSeq {
+		st.lastStep = idx.stepSeq
+		st.lastSigOrdinal = sigOrd
+		return false
+	}
+	return st.lastSigOrdinal == sigOrd || idx.recordManyToOneCollision(slot, sigOrd, numSigs)
+}
+
+func (idx *outMetricIndex) recordManyToOneCollision(slot, sigOrd, numSigs int) bool {
+	if idx.collisionStep != idx.stepSeq {
+		if idx.collisionSlotsBySig == nil {
+			idx.collisionSlotsBySig = make([]map[int]struct{}, numSigs)
+		} else {
+			for i := range idx.collisionSlotsBySig {
+				clear(idx.collisionSlotsBySig[i])
+			}
+		}
+		idx.collisionStep = idx.stepSeq
+	}
+	prevSigOrd := idx.slots[slot].lastSigOrdinal
+	prevSet := idx.collisionSlotsBySig[prevSigOrd]
+	if prevSet == nil {
+		prevSet = map[int]struct{}{}
+		idx.collisionSlotsBySig[prevSigOrd] = prevSet
+	}
+	prevSet[slot] = struct{}{}
+	sigSet := idx.collisionSlotsBySig[sigOrd]
+	if sigSet == nil {
+		sigSet = map[int]struct{}{}
+		idx.collisionSlotsBySig[sigOrd] = sigSet
+	}
+	if _, duplicate := sigSet[slot]; duplicate {
+		return true
+	}
+	sigSet[slot] = struct{}{}
+	return false
+}
+
+func (enh *EvalNodeHelper) resetRightSeriesOrdinals() []int {
+	if enh.rightSeriesOrdinals == nil {
+		enh.rightSeriesOrdinals = make([]int, enh.numSigs)
+	} else {
+		clear(enh.rightSeriesOrdinals)
+	}
+	return enh.rightSeriesOrdinals
+}
+
 func (enh *EvalNodeHelper) resetSigsPresent() []bool {
 	if len(enh.sigsPresent) == 0 {
 		enh.sigsPresent = make([]bool, enh.numSigs)
@@ -1954,17 +2145,6 @@ func (enh *EvalNodeHelper) resetRightSigs() []Sample {
 		clear(enh.rightSigs)
 	}
 	return enh.rightSigs
-}
-
-func (enh *EvalNodeHelper) resetMatchedSigs() []map[uint64]struct{} {
-	if enh.matchedSigs == nil {
-		enh.matchedSigs = make([]map[uint64]struct{}, enh.numSigs)
-	} else {
-		for i := range enh.matchedSigs {
-			clear(enh.matchedSigs[i])
-		}
-	}
-	return enh.matchedSigs
 }
 
 func (enh *EvalNodeHelper) resetBuilder(lbls labels.Labels) {
@@ -2113,7 +2293,14 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		Series
 		ts int64
 	}
-	seriess := make(map[uint64]seriesAndTimestamp, biggestLen) // Output series by series hash.
+	isRange := ev.startTimestamp != ev.endTimestamp
+	var (
+		outSeries    []seriesAndTimestamp
+		activeSeries int
+	)
+	if isRange {
+		outSeries = make([]seriesAndTimestamp, 0, biggestLen)
+	}
 	tempNumSamples := ev.currentSamples
 
 	var (
@@ -2145,21 +2332,34 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		bufHelpers = make([][]EvalSeriesHelper, len(exprs))
 
 		signatureToOrdinal := make(map[string]int)
+		nextSeriesOrdinal := 1
+		if isRange {
+			totalInputSeries := 0
+			for i := range exprs {
+				totalInputSeries += len(matrixes[i])
+			}
+			enh.outMetrics.initRange(totalInputSeries, biggestLen)
+		}
 
 		for i := range exprs {
 			seriesHelpers[i] = make([]EvalSeriesHelper, len(matrixes[i]))
 			bufHelpers[i] = make([]EvalSeriesHelper, len(matrixes[i]))
 
-			for si, series := range matrixes[i] {
-				strSig := sigf(series.Metric)
+			for si := range matrixes[i] {
+				var seriesOrd int
+				if isRange {
+					seriesOrd = nextSeriesOrdinal
+					nextSeriesOrdinal++
+				}
+				strSig := sigf(matrixes[i][si].Metric)
 
 				if sigOrd, ok := signatureToOrdinal[strSig]; ok {
-					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd}
+					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd, seriesOrdinal: seriesOrd}
 					continue
 				}
 
 				signatureToOrdinal[strSig] = enh.numSigs
-				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs}
+				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs, seriesOrdinal: seriesOrd}
 				enh.numSigs++
 			}
 		}
@@ -2187,6 +2387,7 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 
 		// Make the function call.
 		enh.Ts = ts
+		enh.outMetrics.resetStep()
 		result, ws := funcCall(vectors, nil, bufHelpers, enh)
 		enh.Out = result[:0] // Reuse result vector.
 		warnings.Merge(ws)
@@ -2221,19 +2422,22 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		}
 
 		// Add samples in output vector to output series.
-		for _, sample := range result {
-			h := sample.Metric.Hash()
-			ss, ok := seriess[h]
-			if ok {
+		for i := range result {
+			sample := &result[i]
+			slot := enh.outMetrics.sampleSlot(i, len(result), sample.Metric, cap(enh.Out))
+			outSeries = growSliceToIndex(outSeries, slot)
+			ss := &outSeries[slot]
+			if len(ss.Floats) > 0 || len(ss.Histograms) > 0 {
 				if ss.ts == ts { // If we've seen this output series before at this timestamp, it's a duplicate.
 					ev.errorf("vector cannot contain metrics with the same labelset")
 				}
 				ss.ts = ts
 			} else {
-				ss = seriesAndTimestamp{Series{Metric: sample.Metric, DropName: sample.DropName}, ts}
+				ss.Series = Series{Metric: sample.Metric, DropName: sample.DropName}
+				ss.ts = ts
+				activeSeries++
 			}
 			addToSeries(&ss.Series, enh.Ts, sample.F, sample.H, numSteps)
-			seriess[h] = ss
 		}
 	}
 
@@ -2245,9 +2449,11 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		}
 	}
 	// Assemble the output matrix. By the time we get here we know we don't have too many samples.
-	mat := make(Matrix, 0, len(seriess))
-	for _, ss := range seriess {
-		mat = append(mat, ss.Series)
+	mat := make(Matrix, 0, activeSeries)
+	for i := range outSeries {
+		if len(outSeries[i].Floats) > 0 || len(outSeries[i].Histograms) > 0 {
+			mat = append(mat, outSeries[i].Series)
+		}
 	}
 	ev.currentSamples = originalNumSamples + mat.TotalSamples()
 	ev.samplesStats.UpdatePeak(ev.currentSamples)
@@ -4089,6 +4295,9 @@ func (*evaluator) VectorAnd(lhs, rhs Vector, matching *parser.VectorMatching, lh
 	if len(lhs) == 0 || len(rhs) == 0 {
 		return nil // Short-circuit: AND with nothing is nothing.
 	}
+	if len(enh.Out) == 0 {
+		enh.outMetrics.resetStep()
+	}
 
 	// Ordinals of signatures present on the right-hand side.
 	rightSigOrdinalsPresent := enh.resetSigsPresent()
@@ -4100,20 +4309,34 @@ func (*evaluator) VectorAnd(lhs, rhs Vector, matching *parser.VectorMatching, lh
 		// If there's a matching entry in the right-hand side Vector, add the sample.
 		if rightSigOrdinalsPresent[lhsh[i].sigOrdinal] {
 			enh.Out = append(enh.Out, ls)
+			enh.outMetrics.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, ls.Metric, cap(enh.Out))
 		}
 	}
 	return enh.Out
 }
 
 func (*evaluator) VectorOr(lhs, rhs Vector, matching *parser.VectorMatching, lhsh, rhsh []EvalSeriesHelper, enh *EvalNodeHelper) Vector {
+	if len(enh.Out) == 0 {
+		enh.outMetrics.resetStep()
+	}
 	switch {
 	case matching.Card != parser.CardManyToMany:
 		panic("set operations must only use many-to-many matching")
 	case len(lhs) == 0: // Short-circuit.
 		enh.Out = append(enh.Out, rhs...)
+		if len(rhsh) == len(rhs) {
+			for j := range rhs {
+				enh.outMetrics.appendPassthroughOutSlot(rhsh[j].seriesOrdinal, rhs[j].Metric, cap(enh.Out))
+			}
+		}
 		return enh.Out
 	case len(rhs) == 0:
 		enh.Out = append(enh.Out, lhs...)
+		if len(lhsh) == len(lhs) {
+			for i := range lhs {
+				enh.outMetrics.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, lhs[i].Metric, cap(enh.Out))
+			}
+		}
 		return enh.Out
 	}
 
@@ -4122,11 +4345,13 @@ func (*evaluator) VectorOr(lhs, rhs Vector, matching *parser.VectorMatching, lhs
 	for i, ls := range lhs {
 		leftSigOrdinalsPresent[lhsh[i].sigOrdinal] = true
 		enh.Out = append(enh.Out, ls)
+		enh.outMetrics.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, ls.Metric, cap(enh.Out))
 	}
 	// Add all right-hand side elements which have not been added from the left-hand side.
 	for j, rs := range rhs {
 		if !leftSigOrdinalsPresent[rhsh[j].sigOrdinal] {
 			enh.Out = append(enh.Out, rs)
+			enh.outMetrics.appendPassthroughOutSlot(rhsh[j].seriesOrdinal, rs.Metric, cap(enh.Out))
 		}
 	}
 	return enh.Out
@@ -4136,10 +4361,18 @@ func (*evaluator) VectorUnless(lhs, rhs Vector, matching *parser.VectorMatching,
 	if matching.Card != parser.CardManyToMany {
 		panic("set operations must only use many-to-many matching")
 	}
+	if len(enh.Out) == 0 {
+		enh.outMetrics.resetStep()
+	}
 	// Short-circuit: empty rhs means we will return everything in lhs;
 	// empty lhs means we will return empty - don't need to build a map.
 	if len(lhs) == 0 || len(rhs) == 0 {
 		enh.Out = append(enh.Out, lhs...)
+		if len(lhsh) == len(lhs) {
+			for i := range lhs {
+				enh.outMetrics.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, lhs[i].Metric, cap(enh.Out))
+			}
+		}
 		return enh.Out
 	}
 
@@ -4152,6 +4385,7 @@ func (*evaluator) VectorUnless(lhs, rhs Vector, matching *parser.VectorMatching,
 	for i, ls := range lhs {
 		if !rightSigOrdinalsPresent[lhsh[i].sigOrdinal] {
 			enh.Out = append(enh.Out, ls)
+			enh.outMetrics.appendPassthroughOutSlot(lhsh[i].seriesOrdinal, ls.Metric, cap(enh.Out))
 		}
 	}
 	return enh.Out
@@ -4166,6 +4400,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 		((len(lhs) == 0 || len(rhs) == 0) && matching.FillValues.RHS == nil && matching.FillValues.LHS == nil) {
 		return nil, nil // Short-circuit: nothing is going to match.
 	}
+	enh.outMetrics.startBinopStep(len(enh.Out))
 
 	// The control flow below handles one-to-one or many-to-one matching.
 	// For one-to-many, swap sidedness and account for the swap when calculating
@@ -4179,6 +4414,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 
 	// All samples from the rhs by their join signature ordinal.
 	rightSigs := enh.resetRightSigs()
+	rightSeriesOrdinals := enh.resetRightSeriesOrdinals()
 	rightSigsPresent := enh.resetSigsPresent()
 
 	// Add all rhs samples to a map so we can easily find matches later.
@@ -4203,26 +4439,29 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 				";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, dupl1, dupl2)
 		}
 		rightSigs[sigOrd] = rs
+		rightSeriesOrdinals[sigOrd] = rhsh[i].seriesOrdinal
 		rightSigsPresent[sigOrd] = true
 	}
 
-	var (
-		// Tracks the match-signature for one-to-one operations.
-		matchedSigsPresent []bool
-
-		// Tracks the match-signature for many-to-one operations, the value is a set of signatures
-		// to detect duplicated result elements.
-		matchedSigs []map[uint64]struct{}
-	)
-	if matching.Card == parser.CardOneToOne {
-		matchedSigsPresent = enh.resetMatchedSigsPresent()
-	} else {
-		matchedSigs = enh.resetMatchedSigs()
-	}
-
+	// Tracks the match-signature for one-to-one duplicate detection and fillLHS checks.
+	matchedSigsPresent := enh.resetMatchedSigsPresent()
 	var lastErr error
 
-	doBinOp := func(ls, rs Sample, sigOrd int) {
+	dropMetricName := !ev.enableDelayedNameRemoval && returnBool
+	const (
+		fillRHSOrdinal = -1
+		fillLHSOrdinal = -2
+	)
+	resolveFillMetric := func(ls, rs *Sample, rhsOrd int) {
+		switch rhsOrd {
+		case fillRHSOrdinal:
+			rs.Metric = matchLabels(ls.Metric, matching.On, matching.MatchingLabels...)
+		case fillLHSOrdinal:
+			ls.Metric = matchLabels(rs.Metric, matching.On, matching.MatchingLabels...)
+		}
+	}
+
+	doBinOp := func(ls, rs Sample, primaryOrd, rhsOrd, sigOrd int) {
 		// Account for potentially swapped sidedness.
 		fl, fr := ls.F, rs.F
 		hl, hr := ls.H, rs.H
@@ -4247,8 +4486,12 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			}
 		}
 
-		dropMetricName := !ev.enableDelayedNameRemoval && returnBool
-		metric := resultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
+		metric, outSlot := enh.outMetrics.lookupPair(primaryOrd, rhsOrd)
+		if outSlot < 0 {
+			resolveFillMetric(&ls, &rs, rhsOrd)
+			metric, outSlot = resultMetric(ls.Metric, rs.Metric, op, matching, dropMetricName, enh)
+			enh.outMetrics.storePair(primaryOrd, rhsOrd, metric, outSlot)
+		}
 
 		if matching.Card == parser.CardOneToOne {
 			if matchedSigsPresent[sigOrd] {
@@ -4259,17 +4502,10 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			// In many-to-one matching the grouping labels have to ensure a unique metric
 			// for the result Vector. Check whether those labels have already been added for
 			// the same matching labels.
-			insertSig := metric.Hash()
-
-			if matchedSigs[sigOrd] == nil {
-				matchedSigs[sigOrd] = map[uint64]struct{}{}
-			}
-			insertedSigs := matchedSigs[sigOrd]
-
-			if _, duplicate := insertedSigs[insertSig]; duplicate {
+			matchedSigsPresent[sigOrd] = true
+			if enh.outMetrics.recordManyToOneMatch(outSlot, sigOrd, enh.numSigs) {
 				ev.errorf("multiple matches for labels: grouping labels must ensure unique matches")
 			}
-			insertedSigs[insertSig] = struct{}{}
 		}
 
 		if !keep && !returnBool {
@@ -4282,30 +4518,34 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 			H:        histogramValue,
 			DropName: returnBool,
 		})
+		enh.outMetrics.appendSampleSlot(outSlot)
 	}
 
 	// For all lhs samples, find a respective rhs sample and perform
 	// the binary operation.
 	for i, ls := range lhs {
 		sigOrd := lhsh[i].sigOrdinal
+		lhsOrd := lhsh[i].seriesOrdinal
 
-		var rs Sample
+		var (
+			rs     Sample
+			rhsOrd int
+		)
 		if rightSigsPresent[sigOrd] {
 			// Found a match in the rhs.
 			rs = rightSigs[sigOrd]
+			rhsOrd = rightSeriesOrdinals[sigOrd]
 		} else {
 			// Have to fall back to the fill value.
 			fill := fillRHS
 			if fill == nil {
 				continue
 			}
-			rs = Sample{
-				Metric: matchLabels(ls.Metric, matching.On, matching.MatchingLabels...),
-				F:      *fill,
-			}
+			rs = Sample{F: *fill}
+			rhsOrd = fillRHSOrdinal
 		}
 
-		doBinOp(ls, rs, sigOrd)
+		doBinOp(ls, rs, lhsOrd, rhsOrd, sigOrd)
 	}
 
 	// For any rhs samples which have not been matched, check if we need to
@@ -4314,16 +4554,12 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 		for i, rs := range rhs {
 			sigOrd := rhsh[i].sigOrdinal
 
-			if (matching.Card == parser.CardOneToOne && matchedSigsPresent[sigOrd]) ||
-				(matching.Card != parser.CardOneToOne && len(matchedSigs[sigOrd]) > 0) {
+			if matchedSigsPresent[sigOrd] {
 				continue // Already matched.
 			}
-			ls := Sample{
-				Metric: matchLabels(rs.Metric, matching.On, matching.MatchingLabels...),
-				F:      *fill,
-			}
+			ls := Sample{F: *fill}
 
-			doBinOp(ls, rs, sigOrd)
+			doBinOp(ls, rs, rhsh[i].seriesOrdinal, fillLHSOrdinal, sigOrd)
 		}
 	}
 
@@ -4337,13 +4573,9 @@ func matchLabels(metric labels.Labels, on bool, names ...string) labels.Labels {
 	return metric.MatchLabels(on, names...)
 }
 
-// resultMetric returns the metric for the given sample(s) based on the Vector
-// binary operation and the matching options.
-func resultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.VectorMatching, dropMetricName bool, enh *EvalNodeHelper) labels.Labels {
-	if enh.resultMetric == nil {
-		enh.resultMetric = make(map[string]labels.Labels, len(enh.Out))
-	}
-
+// resultMetric returns the metric and dense output slot for the given sample(s)
+// based on the Vector binary operation and the matching options.
+func resultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.VectorMatching, dropMetricName bool, enh *EvalNodeHelper) (labels.Labels, int) {
 	buf := bytes.NewBuffer(enh.lblResultBuf[:0])
 	enh.lblBuf = lhs.Bytes(enh.lblBuf)
 	buf.Write(enh.lblBuf)
@@ -4351,10 +4583,9 @@ func resultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.V
 	buf.Write(enh.lblBuf)
 	enh.lblResultBuf = buf.Bytes()
 
-	if ret, ok := enh.resultMetric[string(enh.lblResultBuf)]; ok {
-		return ret
+	if ret, slot, ok := enh.outMetrics.lookupPairBytes(enh.lblResultBuf); ok {
+		return ret, slot
 	}
-	str := string(enh.lblResultBuf)
 
 	enh.resetBuilder(lhs)
 	if dropMetricName || changesMetricSchema(op) {
@@ -4378,9 +4609,7 @@ func resultMetric(lhs, rhs labels.Labels, op parser.ItemType, matching *parser.V
 		}
 	}
 
-	ret := enh.lb.Labels()
-	enh.resultMetric[str] = ret
-	return ret
+	return enh.outMetrics.internPairBytes(enh.lblResultBuf, enh.lb.Labels(), len(enh.Out), cap(enh.Out))
 }
 
 // VectorscalarBinop evaluates a binary operation between a Vector and a Scalar.
@@ -5949,18 +6178,19 @@ func (s histogramStatsSeries) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
 // The gathered Vector and bufHelper are returned.
 func (ev *evaluator) gatherVector(ts int64, input Matrix, output Vector, bufHelpers, seriesHelpers []EvalSeriesHelper) (Vector, []EvalSeriesHelper) {
 	output = output[:0]
-	for i, series := range input {
+	for i := range input {
+		series := &input[i]
 		switch {
 		case len(series.Floats) > 0 && series.Floats[0].T == ts:
-			s := series.Floats[0]
-			output = append(output, Sample{Metric: series.Metric, F: s.F, T: ts, DropName: series.DropName})
+			f := series.Floats[0].F
+			output = append(output, Sample{Metric: series.Metric, F: f, T: ts, DropName: series.DropName})
 			// Move input vectors forward so we don't have to re-scan the same
 			// past points at the next step.
-			input[i].Floats = series.Floats[1:]
+			series.Floats = series.Floats[1:]
 		case len(series.Histograms) > 0 && series.Histograms[0].T == ts:
-			s := series.Histograms[0]
-			output = append(output, Sample{Metric: series.Metric, H: s.H, T: ts, DropName: series.DropName})
-			input[i].Histograms = series.Histograms[1:]
+			h := series.Histograms[0].H
+			output = append(output, Sample{Metric: series.Metric, H: h, T: ts, DropName: series.DropName})
+			series.Histograms = series.Histograms[1:]
 		default:
 			continue
 		}
