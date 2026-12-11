@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/klauspost/compress/gzip"
@@ -68,6 +69,7 @@ func TestTarGzFileWriterCloseClosesFileOnWriterError(t *testing.T) {
 
 	err = w.close()
 	require.Error(t, err)
+	require.ErrorIs(t, err, syscall.EPIPE)
 	// Verify w.file was closed despite earlier writer errors.
 	require.ErrorIs(t, pw.Close(), os.ErrClosed)
 }

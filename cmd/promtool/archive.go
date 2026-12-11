@@ -44,6 +44,9 @@ func newTarGzFileWriter(archiveName string) (*tarGzFileWriter, error) {
 	}, nil
 }
 
+// close closes all three layers unconditionally so the underlying file handle is
+// always released. Errors are joined in close order; if tarWriter.Close fails on
+// a broken stream, gzWriter.Close may return a secondary flush error.
 func (w *tarGzFileWriter) close() error {
 	return errors.Join(
 		w.tarWriter.Close(),
