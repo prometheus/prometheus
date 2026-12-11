@@ -840,6 +840,104 @@ func TestEngine_InfoDataLabelSelectorNotSelected(t *testing.T) {
 	}
 }
 
+// TestEngine_InfoDropNameAndMaxSamples covers info() engine-option edge cases that promqltest files cannot toggle:
+// delayed name removal on ignored and enriched series, ErrTooManySamples precedence over duplicate enriched labelsets,
+// and native histogram sample-weight accounting.
+func TestEngine_InfoDropNameAndMaxSamples(t *testing.T) {
+	t.Run("DropName on ignored and enriched series", func(t *testing.T) {
+		testStorage := promqltest.LoadedStorage(t, `
+			load 1m
+				metric{instance="a", job="1"} 1.5 2.5
+				metric{instance="a", job="1", k="1"} 3.5 4.5
+				target_info{instance="a", job="1", data="info"} 1 1
+		`)
+		for _, delayedNameRemoval := range []bool{false, true} {
+			t.Run(fmt.Sprintf("delayedNameRemoval=%t", delayedNameRemoval), func(t *testing.T) {
+				engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+					MaxSamples:               1000,
+					Timeout:                  10 * time.Second,
+					EnableDelayedNameRemoval: delayedNameRemoval,
+					Parser:                   parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+				})
+
+				// Distinct non-name labels: neither ignored floor(target_info) nor enriched floor(metric{k="1"})
+				// may resurrect __name__.
+				qOk, err := engine.NewRangeQuery(t.Context(), testStorage, nil, `info(floor(target_info) or floor(metric{k="1"}))`, time.Unix(0, 0), time.Unix(60, 0), time.Minute)
+				require.NoError(t, err)
+				t.Cleanup(qOk.Close)
+
+				resOk := qOk.Exec(t.Context())
+				require.NoError(t, resOk.Err)
+				mat, err := resOk.Matrix()
+				require.NoError(t, err)
+				require.Len(t, mat, 2)
+				for _, s := range mat {
+					require.False(t, s.Metric.Has(labels.MetricName), "series %s must not resurrect __name__", s.Metric)
+				}
+
+				// Same non-name labels after enrichment: with delayedNameRemoval=true both carry DropName=true
+				// and collide in cleanupMetricLabels; with delayedNameRemoval=false both already lack __name__
+				// and collide inside combineWithInfoSeries.
+				qDup, err := engine.NewRangeQuery(t.Context(), testStorage, nil, `info(floor(target_info) or floor(metric{k=""}))`, time.Unix(0, 0), time.Unix(60, 0), time.Minute)
+				require.NoError(t, err)
+				t.Cleanup(qDup.Close)
+
+				resDup := qDup.Exec(t.Context())
+				require.ErrorContains(t, resDup.Err, "vector cannot contain metrics with the same labelset")
+			})
+		}
+	})
+
+	t.Run("ErrTooManySamples precedes duplicate enriched labelset", func(t *testing.T) {
+		testStorage := promqltest.LoadedStorage(t, `
+			load 1m
+				metric{instance="a", job="1"} 1
+				metric{instance="a", job="1", env="prod"} 2
+				target_info{instance="a", job="1", env="prod"} 1
+		`)
+		// 2 base + 1 info in mat/infoMat (3) + 2 base + 1 info gathered (6) + 2 output samples (8) > MaxSamples=7.
+		engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+			MaxSamples: 7,
+			Timeout:    10 * time.Second,
+			Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+		})
+		q, err := engine.NewInstantQuery(t.Context(), testStorage, nil, `info(metric)`, time.Unix(0, 0))
+		require.NoError(t, err)
+		t.Cleanup(q.Close)
+
+		res := q.Exec(t.Context())
+		require.ErrorIs(t, res.Err, promql.ErrTooManySamples("query execution"))
+	})
+
+	t.Run("native histogram PeakSamples gates MaxSamples", func(t *testing.T) {
+		testStorage := promqltest.LoadedStorage(t, `
+			load 1m
+				hist{instance="a", job="1"} {{schema:1 sum:3 count:22 buckets:[5 10 7]}} {{schema:1 sum:6 count:44 buckets:[10 20 14]}}
+				target_info{instance="a", job="1", env="prod"} 1 1
+		`)
+		run := func(maxSamples int) (*promql.Result, *stats.QuerySamples) {
+			engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+				MaxSamples: maxSamples,
+				Timeout:    10 * time.Second,
+				Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+			})
+			q, err := engine.NewRangeQuery(t.Context(), testStorage, nil, `info(hist)`, time.Unix(0, 0), time.Unix(60, 0), time.Minute)
+			require.NoError(t, err)
+			t.Cleanup(q.Close)
+			return q.Exec(t.Context()), q.Stats().Samples
+		}
+		res, sampleStats := run(promqltest.DefaultMaxSamplesPerQuery)
+		require.NoError(t, res.Err)
+		require.Positive(t, sampleStats.PeakSamples)
+
+		resAtPeak, _ := run(sampleStats.PeakSamples)
+		require.NoError(t, resAtPeak.Err)
+
+		resBelowPeak, _ := run(sampleStats.PeakSamples - 1)
+		require.ErrorIs(t, resBelowPeak.Err, promql.ErrTooManySamples("query execution"))
+	})
+}
+
 func TestEngineShutdown(t *testing.T) {
 	opts := promql.EngineOpts{
 		Logger:     nil,
