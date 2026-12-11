@@ -809,7 +809,7 @@ transport failure or server shutdown) and must ignore unknown fields in the
 trailer for forward compatibility.
 
 When `has_more` is `true`, the trailer also has a `next_cursor` string. To get
-the next page, send it back as the `cursor` parameter, with no other
+the next page, send it back as the `cursor` parameter, with no other search
 parameters:
 
 ```bash
@@ -826,8 +826,8 @@ search can be on a later page. A
 value that appears after a page and sorts before its last result is not on a
 later page. With `sort_by=score`, the results sort by score, highest first,
 and then by name or value, so the cursor resumes after the score and the value
-of the last result. A request that sends `cursor` with any
-other parameter fails with HTTP 400. The cursor is opaque and unsigned: the
+of the last result. A request that sends `cursor` with any other search
+parameter fails with HTTP 400. The cursor is opaque and unsigned: the
 server parses each field again with the same validation as a fresh request, so
 a cursor fails if the operator lowered `--web.search.max-limit` below its
 `limit` after the server returned it. Cursors are limited to 16384 bytes. If a proxy limits the URL
@@ -840,23 +840,21 @@ Common URL query parameters:
 
 - `match[]=<series_selector>`: Repeated series selector used to scope the
   search. Optional.
-- `search[]=<string>`: Repeated search string matched against names or values.
-  Multiple values use OR semantics. Optional.
-- `search_expr=<string>`: Boolean search expression matched against names or
-  values. Optional. You cannot use it together with a non-empty `search[]`
-  value. Prometheus treats an empty value as absent. A value with only spaces
-  is not empty, so Prometheus returns an error for it. If the request repeats
-  `search_expr`, Prometheus uses only the first value. In a POST request, the
-  values in the body come before the values in the URL. See the search
+- `search=<string>`: Search expression matched against names or values.
+  Optional. Prometheus treats an empty value as absent. A value with only
+  spaces is not empty, so Prometheus returns an error for it. If the request
+  repeats `search`, Prometheus uses only the first value. In a POST request,
+  the values in the body come before the values in the URL. See the search
   expression syntax below.
-- `fuzz_threshold=<number>`: Fuzzy threshold from 0 to 100. Optional. A value
-  of 0 is the lowest fuzzy threshold.
-- `fuzz_alg=<subsequence | jarowinkler | substring | substring_left>`: Matching
-  algorithm. Optional. Default is `subsequence`. `substring` and
+- `threshold=<number>`: Fuzzy threshold from 0 to 100. Optional. A value of 0
+  is the lowest fuzzy threshold.
+- `algorithm=<subsequence | jarowinkler | substring | substring_left>`:
+  Matching algorithm. Optional. Default is `subsequence`. `substring` and
   `substring_left` accept only values that contain the search term, and they
-  ignore `fuzz_threshold`. With `substring`, every match scores 1. With
+  ignore `threshold`. With `substring`, every match scores 1. With
   `substring_left`, a prefix match scores 1, and a match further from the start
-  scores less, down to 0.1.
+  scores less, down to 0.1. `substring_left` gives the same results and scores
+  as `jarowinkler` with `threshold=0`.
 - `case_sensitive=<bool>`: Toggle case-sensitive matching. Optional.
 - `sort_by=<string>`: Sort mode. Supported values depend on the endpoint.
 - `sort_dir=<asc | dsc>`: Sort direction. Optional. Only valid with
@@ -869,7 +867,8 @@ Common URL query parameters:
 - `batch_size=<number>`: Preferred number of results per NDJSON batch.
   Optional. Default is 100. Clamped to 1000 and the effective result limit.
 - `cursor=<string>`: The `next_cursor` of the previous page. Optional. It must
-  be the only parameter.
+  not be combined with any other search parameter, including `label`. Unknown
+  parameters are ignored.
 
 The `start` and `end` parameters narrow results to the selected time window.
 Results may include values from series active slightly outside that window,
@@ -915,7 +914,7 @@ Additional parameters for `/api/v1/search/label_values`:
   unless `cursor` is set.
 - `sort_by=<alpha | score>`
 
-A `search_expr` expression combines terms with `NOT`, `AND`, `OR`, and
+A `search` expression combines terms with `NOT`, `AND`, `OR`, and
 parentheses. `NOT` binds more tightly than `AND`, and `AND` binds more tightly
 than `OR`. Operators are case-insensitive. Write each operator explicitly:
 `http requests` is not valid, but `http AND requests` is. To search for a term
@@ -928,8 +927,8 @@ accepting path must contain a positive term, so `NOT http` alone is not valid.
 An expression can have at most 4096 bytes, 32 terms, and 16 nesting levels.
 Each `NOT` and each parenthesized group adds one nesting level.
 
-A positive term uses the same matching as a `search[]` term, with `fuzz_alg`,
-`fuzz_threshold`, and `case_sensitive`. A negated term excludes only the values
+A positive term uses the matching that `algorithm`, `threshold`, and
+`case_sensitive` select. A negated term excludes only the values
 that contain the term as a substring. A fuzzy match of a negated term never
 excludes a value. The score of a result is the highest mean score of the
 positive terms on any path that accepts the value.
@@ -937,7 +936,7 @@ positive terms on any path that accepts the value.
 This example searches metric names for autocomplete:
 
 ```bash
-curl -g 'http://localhost:9090/api/v1/search/metric_names?search[]=http_req&sort_by=score&include_metadata=true&limit=5'
+curl -g 'http://localhost:9090/api/v1/search/metric_names?search=http_req&sort_by=score&include_metadata=true&limit=5'
 ```
 
 ```json
@@ -949,7 +948,7 @@ This example searches label values for the `instance` label within the `up`
 metric:
 
 ```bash
-curl -g 'http://localhost:9090/api/v1/search/label_values?label=instance&match[]=up&search[]=909&sort_by=score'
+curl -g 'http://localhost:9090/api/v1/search/label_values?label=instance&match[]=up&search=909&sort_by=score'
 ```
 
 ```json
@@ -960,7 +959,7 @@ curl -g 'http://localhost:9090/api/v1/search/label_values?label=instance&match[]
 This example searches metric names that contain `http` but not `bucket`:
 
 ```bash
-curl -G 'http://localhost:9090/api/v1/search/metric_names' --data-urlencode 'search_expr=http AND NOT bucket'
+curl -G 'http://localhost:9090/api/v1/search/metric_names' --data-urlencode 'search=http AND NOT bucket'
 ```
 
 ## Querying exemplars

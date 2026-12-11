@@ -156,10 +156,8 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 				incomplete = true
 			}
 		case *parser.VectorSelector:
-			for _, parent := range path {
-				if call, ok := parent.(*parser.Call); ok && call.Func.Name == "info" && len(call.Args) > 1 && call.Args[1] == n {
-					return nil
-				}
+			if isInfoDataLabelSelector(n, path) {
+				return nil
 			}
 			mint, maxt := getTimeRangesForSelector(stmt, n, path, evalRange)
 			isRange := evalRange > 0

@@ -87,6 +87,8 @@ type NHCBParser struct {
 	lsetNHCB  labels.Labels
 	exemplars []exemplar.Exemplar
 	stNHCB    int64
+	tsNHCB    int64
+	hasTSNHCB bool
 
 	// Collates values from the classic histogram series to build
 	// the converted histogram later.
@@ -95,6 +97,8 @@ type NHCBParser struct {
 	tempExemplars     []exemplar.Exemplar
 	tempExemplarCount int
 	tempST            int64
+	tempTS            int64
+	hasTempTS         bool
 
 	// Remembers the last base histogram metric name (assuming it's
 	// a classic histogram) so we can tell if the next float series
@@ -124,7 +128,14 @@ func (p *NHCBParser) Series() ([]byte, *int64, float64) {
 
 func (p *NHCBParser) Histogram() ([]byte, *int64, *histogram.Histogram, *histogram.FloatHistogram) {
 	if p.state == stateEmitting {
-		return p.bytesNHCB, p.ts, p.hNHCB, p.fhNHCB
+		// Return the timestamp collected at the start of the classic
+		// histogram, not p.ts: by the time the converted histogram is
+		// emitted, p.ts already belongs to the following series.
+		var ts *int64
+		if p.hasTSNHCB {
+			ts = &p.tsNHCB
+		}
+		return p.bytesNHCB, ts, p.hNHCB, p.fhNHCB
 	}
 	return p.bytes, p.ts, p.h, p.fh
 }
@@ -330,6 +341,11 @@ func (p *NHCBParser) processClassicHistogramSeries(lset labels.Labels, name stri
 		} else {
 			p.tempST = 0
 		}
+		if p.ts != nil {
+			p.tempTS, p.hasTempTS = *p.ts, true
+		} else {
+			p.tempTS, p.hasTempTS = 0, false
+		}
 		p.state = stateCollecting
 		p.tempLsetNHCB = lset
 	}
@@ -380,6 +396,7 @@ func (p *NHCBParser) processNHCB() bool {
 
 		p.swapExemplars()
 		p.stNHCB = p.tempST
+		p.tsNHCB, p.hasTSNHCB = p.tempTS, p.hasTempTS
 		p.state = stateEmitting
 	} else {
 		p.state = stateStart
@@ -387,6 +404,7 @@ func (p *NHCBParser) processNHCB() bool {
 	p.tempNHCB.Reset()
 	p.tempExemplarCount = 0
 	p.tempST = 0
+	p.tempTS, p.hasTempTS = 0, false
 	return err == nil
 }
 

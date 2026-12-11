@@ -1228,6 +1228,23 @@ func durationLiteralOutOfRange(val float64) bool {
 	return val > 1<<63/1e9 || val < -(1<<63)/1e9
 }
 
+// durationLiteralMsOutOfRange reports whether val, interpreted as seconds and
+// rounded to whole milliseconds, would overflow a time.Duration.
+func durationLiteralMsOutOfRange(val float64) bool {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return true
+	}
+	milliseconds := math.Round(val * 1000)
+	return milliseconds > float64(math.MaxInt64/int64(time.Millisecond)) || milliseconds < -float64(math.MaxInt64/int64(time.Millisecond))
+}
+
+// durationLiteralToDuration converts a duration literal in seconds to a
+// time.Duration rounded to whole milliseconds, matching duration expression
+// evaluation in promql/durations.go.
+func durationLiteralToDuration(val float64) time.Duration {
+	return time.Duration(math.Round(val*1000)) * time.Millisecond
+}
+
 // wrapParenDurationExpr marks a duration expression as parenthesised so
 // Expr.String() round-trips. A bare *NumberLiteral has no Wrapped flag, so it
 // is wrapped in a unary-plus *DurationExpr (see DurationExpr.writeTo).

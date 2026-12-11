@@ -159,6 +159,19 @@ load 1ms
 eval range from 3s to 3s step 1ms m offset (1s1ms)
   m{} 1999
 
+# Bare literals and duration expressions round to whole milliseconds identically.
+eval range from 3s to 3s step 1ms m offset 0.0005
+  m{} 2999
+
+eval range from 3s to 3s step 1ms m offset (0.0005)
+  m{} 2999
+
+eval range from 3s to 3s step 1ms count_over_time(m[0.0015])
+  {} 2
+
+eval range from 3s to 3s step 1ms count_over_time(m[(0.0015)])
+  {} 2
+
 clear
 
 load 1s
@@ -296,3 +309,14 @@ eval_fail instant at 10s count_over_time(duration_metric[(1ms/4):1m])
 # Offsets still evaluate to zero.
 eval instant at 10s duration_metric offset (1ms/4)
   duration_metric 10
+
+# Literals that round to at least 1ms are valid; smaller literals are parse errors.
+eval instant at 10s count_over_time(duration_metric[0.001])
+  {} 1
+
+eval instant at 10s count_over_time(duration_metric[0.0005])
+  {} 1
+
+# Only the result of a duration expression must be at least 1ms.
+eval instant at 10s count_over_time(duration_metric[0.0005 * 4000])
+  {} 2

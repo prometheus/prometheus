@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -728,12 +729,13 @@ func TestEstimateCostHistogramFallback(t *testing.T) {
 }
 
 // selectRecordingQueryable wraps a storage.Queryable and records the SelectHints
-// of every Select call made through the queriers it hands out. It deliberately
-// does not implement storage.ChunkQueryable, so EstimateCost takes its
-// plain-Queryable path.
+// and matchers of every Select call made through the queriers it hands out. It
+// deliberately does not implement storage.ChunkQueryable, so EstimateCost takes
+// its plain-Queryable path.
 type selectRecordingQueryable struct {
-	q     storage.Queryable
-	hints []*storage.SelectHints
+	q        storage.Queryable
+	hints    []*storage.SelectHints
+	matchers [][]*labels.Matcher
 }
 
 func (r *selectRecordingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
@@ -751,6 +753,7 @@ type selectRecordingQuerier struct {
 
 func (r *selectRecordingQuerier) Select(ctx context.Context, sorted bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
 	r.parent.hints = append(r.parent.hints, hints)
+	r.parent.matchers = append(r.parent.matchers, slices.Clone(matchers))
 	return r.Querier.Select(ctx, sorted, hints, matchers...)
 }
 
@@ -1147,7 +1150,7 @@ func TestEstimateCost_InvalidQuery(t *testing.T) {
 		preprocessError       bool
 	}{
 		{name: "syntax", expr: "broken(", wantError: "parse error", parseError: true},
-		{name: "preprocessing", expr: "rate(metric[1s-2s])", wantError: "duration must be greater than 0", preprocessError: true},
+		{name: "preprocessing", expr: "rate(metric[1s-2s])", wantError: "duration must be at least 1ms", preprocessError: true},
 		{name: "range result type", expr: "metric[5m]", step: time.Second, wantError: "invalid expression type"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
