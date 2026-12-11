@@ -15,7 +15,6 @@ package remote
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -300,7 +299,7 @@ func TestClient_StoreCompressionAnd415(t *testing.T) {
 					require.Equal(t, tc.wantHasAcceptEnc, encErr.hasAcceptEncoding)
 					require.Equal(t, tc.wantAccepted, encErr.acceptedEncodings)
 				} else {
-					require.False(t, errors.As(err, &encErr))
+					require.NotErrorAs(t, err, &encErr)
 				}
 			})
 		}

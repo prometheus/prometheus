@@ -195,7 +195,7 @@ func parseAcceptEncodings(values []string) (accepted map[remoteapi.Compression]b
 // selectFallbackEncoding chooses the next untried RW2 compression encoding after an
 // HTTP 415 response per Remote-Write 2.0-rc.7. Snappy is preferred whenever allowed
 // or when Accept-Encoding was omitted, otherwise another accepted untried encoding is chosen.
-func selectFallbackEncoding(tried map[remoteapi.Compression]bool, accepted map[remoteapi.Compression]bool, hasAcceptEncoding bool) (remoteapi.Compression, bool) {
+func selectFallbackEncoding(tried, accepted map[remoteapi.Compression]bool, hasAcceptEncoding bool) (remoteapi.Compression, bool) {
 	if !tried[config.RemoteWriteSnappyCompression] && (!hasAcceptEncoding || accepted[config.RemoteWriteSnappyCompression]) {
 		return config.RemoteWriteSnappyCompression, true
 	}
