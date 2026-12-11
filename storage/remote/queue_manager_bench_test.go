@@ -68,7 +68,6 @@ func (*benchWriteClient) Endpoint() string { return "http://bench-remote.example
 type highCardinalityBenchFixture struct {
 	relabelConfigs []*relabel.Config
 	series         []record.RefSeries
-	keptSeries     []record.RefSeries
 	meta           []record.RefMetadata
 	sampleRing     []record.RefSample
 }
@@ -88,7 +87,6 @@ func newHighCardinalityBenchFixture(b *testing.B, numSeries, samplesPerIter int)
 	}}
 
 	series := make([]record.RefSeries, numSeries)
-	keptSeries := make([]record.RefSeries, 0, numSeries)
 	meta := make([]record.RefMetadata, numSeries)
 	keptRefs := make([]chunks.HeadSeriesRef, 0, numSeries)
 	droppedRefs := make([]chunks.HeadSeriesRef, 0, numSeries/5)
@@ -120,9 +118,6 @@ func newHighCardinalityBenchFixture(b *testing.B, numSeries, samplesPerIter int)
 			Labels: sb.Labels(),
 		}
 		series[i] = rs
-		if !isDropped {
-			keptSeries = append(keptSeries, rs)
-		}
 		meta[i] = record.RefMetadata{
 			Ref:  ref,
 			Type: uint8(record.Counter),
@@ -154,7 +149,6 @@ func newHighCardinalityBenchFixture(b *testing.B, numSeries, samplesPerIter int)
 	return &highCardinalityBenchFixture{
 		relabelConfigs: relabelConfigs,
 		series:         series,
-		keptSeries:     keptSeries,
 		meta:           meta,
 		sampleRing:     sampleRing,
 	}
