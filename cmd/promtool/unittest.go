@@ -277,8 +277,11 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 	}
 	maxt := mint.Add(tg.maxEvalTime())
 
-	// An expected NaN matches a NaN result. Optionally, the comparison of
-	// other values is fuzzy.
+	// An expected NaN matches a NaN result. NaNs are matched with
+	// math.IsNaN, not by bit pattern, so a stale marker would also match.
+	// The comparer applies to every float64 that cmp compares, including
+	// native histogram fields. Optionally, the comparison of other values
+	// is fuzzy.
 	compareFloat64 := cmp.Comparer(func(x, y float64) bool {
 		if math.IsNaN(x) || math.IsNaN(y) {
 			return math.IsNaN(x) && math.IsNaN(y)

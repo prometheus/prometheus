@@ -1,0 +1,27 @@
+# An expected NaN matches only a NaN result, and an expected finite value
+# does not match a NaN result.
+
+evaluation_interval: 1m
+
+tests:
+  - name: wrong nan expected
+    input_series:
+      - series: test
+        values: 1
+    promql_expr_test:
+      - expr: test
+        eval_time: 0
+        exp_samples:
+          - labels: test
+            value: .nan
+
+  - name: wrong nan result
+    input_series:
+      - series: test
+        values: NaN
+    promql_expr_test:
+      - expr: test
+        eval_time: 0
+        exp_samples:
+          - labels: test
+            value: 1
