@@ -411,6 +411,64 @@ func TestRemoteWriteHandler_V1Message(t *testing.T) {
 	}
 }
 
+func requireV2FixtureAppended(t *testing.T, appendable *mockAppendable, ingestSTZeroSample, expectExemplars, expectMetadata bool) {
+	t.Helper()
+
+	var (
+		b          = labels.NewScratchBuilder(0)
+		i, j, k, m int
+	)
+	for _, ts := range writeV2RequestFixture.Timeseries {
+		ls, err := ts.ToLabels(&b, writeV2RequestFixture.Symbols)
+		require.NoError(t, err)
+
+		for _, s := range ts.Samples {
+			if s.StartTimestamp != 0 && ingestSTZeroSample {
+				requireEqual(t, mockSample{l: ls, t: s.StartTimestamp, v: 0}, appendable.samples[i])
+				i++
+			}
+			requireEqual(t, mockSample{l: ls, st: s.StartTimestamp, t: s.Timestamp, v: s.Value}, appendable.samples[i])
+			i++
+		}
+		for _, hp := range ts.Histograms {
+			if hp.IsFloatHistogram() {
+				fh := hp.ToFloatHistogram()
+				if hp.StartTimestamp != 0 && ingestSTZeroSample {
+					requireEqual(t, mockHistogram{l: ls, t: hp.StartTimestamp, fh: &histogram.FloatHistogram{}}, appendable.histograms[k])
+					k++
+				}
+				requireEqual(t, mockHistogram{l: ls, st: hp.StartTimestamp, t: hp.Timestamp, fh: fh}, appendable.histograms[k])
+			} else {
+				h := hp.ToIntHistogram()
+				if hp.StartTimestamp != 0 && ingestSTZeroSample {
+					requireEqual(t, mockHistogram{l: ls, t: hp.StartTimestamp, h: &histogram.Histogram{}}, appendable.histograms[k])
+					k++
+				}
+				requireEqual(t, mockHistogram{l: ls, st: hp.StartTimestamp, t: hp.Timestamp, h: h}, appendable.histograms[k])
+			}
+			k++
+		}
+		if expectExemplars {
+			for _, e := range ts.Exemplars {
+				ex, err := e.ToExemplar(&b, writeV2RequestFixture.Symbols)
+				require.NoError(t, err)
+				requireEqual(t, mockExemplar{ls, ex.Labels, e.Timestamp, e.Value}, appendable.exemplars[j])
+				j++
+			}
+		}
+		if expectMetadata {
+			expectedMeta, err := ts.ToMetadata(writeV2RequestFixture.Symbols)
+			require.NoError(t, err)
+			requireEqual(t, mockMetadata{ls, expectedMeta}, appendable.metadata[m])
+			m++
+		}
+	}
+	require.Len(t, appendable.samples, i)
+	require.Len(t, appendable.histograms, k)
+	require.Len(t, appendable.exemplars, j)
+	require.Len(t, appendable.metadata, m)
+}
+
 func expectHeaderValue(t testing.TB, expected int, got string) {
 	t.Helper()
 
@@ -897,56 +955,7 @@ func TestRemoteWriteHandler_V2Message(t *testing.T) {
 			}
 
 			// Double check what was actually appended.
-			var (
-				b          = labels.NewScratchBuilder(0)
-				i, j, k, m int
-			)
-			for _, ts := range writeV2RequestFixture.Timeseries {
-				ls, err := ts.ToLabels(&b, writeV2RequestFixture.Symbols)
-				require.NoError(t, err)
-
-				for _, s := range ts.Samples {
-					if s.StartTimestamp != 0 && tc.ingestSTZeroSample {
-						requireEqual(t, mockSample{l: ls, t: s.StartTimestamp, v: 0}, appendable.samples[i])
-						i++
-					}
-					requireEqual(t, mockSample{l: ls, st: s.StartTimestamp, t: s.Timestamp, v: s.Value}, appendable.samples[i])
-					i++
-				}
-				for _, hp := range ts.Histograms {
-					if hp.IsFloatHistogram() {
-						fh := hp.ToFloatHistogram()
-						if hp.StartTimestamp != 0 && tc.ingestSTZeroSample {
-							requireEqual(t, mockHistogram{l: ls, t: hp.StartTimestamp, fh: &histogram.FloatHistogram{}}, appendable.histograms[k])
-							k++
-						}
-						requireEqual(t, mockHistogram{l: ls, st: hp.StartTimestamp, t: hp.Timestamp, fh: fh}, appendable.histograms[k])
-					} else {
-						h := hp.ToIntHistogram()
-						if hp.StartTimestamp != 0 && tc.ingestSTZeroSample {
-							requireEqual(t, mockHistogram{l: ls, t: hp.StartTimestamp, h: &histogram.Histogram{}}, appendable.histograms[k])
-							k++
-						}
-						requireEqual(t, mockHistogram{l: ls, st: hp.StartTimestamp, t: hp.Timestamp, h: h}, appendable.histograms[k])
-					}
-					k++
-				}
-				if tc.appendExemplarErr == nil {
-					for _, e := range ts.Exemplars {
-						ex, err := e.ToExemplar(&b, writeV2RequestFixture.Symbols)
-						require.NoError(t, err)
-						exemplarLabels := ex.Labels
-						requireEqual(t, mockExemplar{ls, exemplarLabels, e.Timestamp, e.Value}, appendable.exemplars[j])
-						j++
-					}
-				}
-				if tc.appendMetadata && tc.updateMetadataErr == nil {
-					expectedMeta, err := ts.ToMetadata(writeV2RequestFixture.Symbols)
-					require.NoError(t, err)
-					requireEqual(t, mockMetadata{ls, expectedMeta}, appendable.metadata[m])
-					m++
-				}
-			}
+			requireV2FixtureAppended(t, appendable, tc.ingestSTZeroSample, tc.appendExemplarErr == nil, tc.appendMetadata && tc.updateMetadataErr == nil)
 
 			// Verify that when the feature flag is disabled, no metadata is stored in WAL.
 			if !tc.appendMetadata {
@@ -2415,7 +2424,10 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 				require.Equal(t, http.StatusNoContent, resp.StatusCode, string(out))
 				require.Equal(t, rw2AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
 				require.Empty(t, resp.Header.Get("Accept"))
-				require.NotEmpty(t, appendable.samples)
+				expectHeaderValue(t, 2, resp.Header.Get(rw20WrittenSamplesHeader))
+				expectHeaderValue(t, 8, resp.Header.Get(rw20WrittenHistogramsHeader))
+				expectHeaderValue(t, 2, resp.Header.Get(rw20WrittenExemplarsHeader))
+				requireV2FixtureAppended(t, appendable, false, true, false)
 			})
 		}
 	})
