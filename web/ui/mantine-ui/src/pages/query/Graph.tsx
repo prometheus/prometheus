@@ -2,7 +2,11 @@ import { FC, useId } from "react";
 import { Alert, Skeleton, Box, LoadingOverlay, Stack } from "@mantine/core";
 import { IconAlertTriangle, IconInfoCircle } from "@tabler/icons-react";
 import { RangeQueryResult } from "../../api/responseTypes/query";
-import { SuccessAPIResponse, useAPIQuery } from "../../api/api";
+import {
+  APIQueryMetadata,
+  SuccessAPIResponse,
+  useAPIQuery,
+} from "../../api/api";
 import classes from "./Graph.module.css";
 import {
   GraphDisplayMode,
@@ -16,6 +20,7 @@ import UPlotChart, { UPlotChartRange } from "./UPlotChart";
 import ASTNode, { nodeType } from "../../promql/ast";
 import serializeNode from "../../promql/serialize";
 import { useSettings } from "../../state/settingsSlice";
+import QueryStatsDisplay from "./QueryStatsDisplay";
 
 export interface GraphProps {
   expr: string;
@@ -72,7 +77,11 @@ const Graph: FC<GraphProps> = ({
     isLoading,
   } = useAPIQuery<
     RangeQueryResult,
-    { data: SuccessAPIResponse<RangeQueryResult>; range: UPlotChartRange }
+    {
+      data: SuccessAPIResponse<RangeQueryResult>;
+      range: UPlotChartRange;
+      metadata: APIQueryMetadata;
+    }
   >({
     key: [
       useId(),
@@ -91,17 +100,19 @@ const Graph: FC<GraphProps> = ({
         step: effectiveResolution.toString(),
         start: (end - range / 1000).toString(),
         end: end.toString(),
+        stats: "true",
       };
     },
     enabled: effectiveExpr !== "",
     keepPreviousData: true,
-    select: (data, { params }) => ({
+    select: (data, metadata) => ({
       data,
       range: {
-        startTime: Number(params.start),
-        endTime: Number(params.end),
-        resolution: Number(params.step),
+        startTime: Number(metadata.params.start),
+        endTime: Number(metadata.params.end),
+        resolution: Number(metadata.params.step),
       },
+      metadata,
     }),
   });
 
@@ -165,10 +176,19 @@ const Graph: FC<GraphProps> = ({
   }
 
   const { result } = dataAndRange.data.data;
+  const queryStats = (
+    <QueryStatsDisplay
+      numResults={result.length}
+      responseTime={dataAndRange.metadata.responseTimeMs}
+      resolution={dataAndRange.range.resolution * 1000}
+      stats={dataAndRange.data.data.stats!}
+    />
+  );
 
   if (result.length === 0) {
     return (
       <Stack>
+        {queryStats}
         <Alert title="Empty query result" icon={<IconInfoCircle />}>
           This query returned no data.
         </Alert>
@@ -190,6 +210,7 @@ const Graph: FC<GraphProps> = ({
         </Alert>
       )}
       {renderAlerts(dataAndRange.data.warnings, dataAndRange.data.infos)}
+      {queryStats}
       <Box pos="relative" ref={ref} className={classes.chartWrapper}>
         <LoadingOverlay
           visible={isFetching}
