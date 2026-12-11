@@ -464,7 +464,6 @@ type WriteClient interface {
 // used by WAL Watcher.
 type QueueManager struct {
 	lastSendTimestamp            atomic.Int64
-	buildRequestLimitTimestamp   atomic.Int64
 	reshardDisableStartTimestamp atomic.Int64 // Time that reshard was disabled.
 	reshardDisableEndTimestamp   atomic.Int64 // Time that reshard is disabled until.
 
@@ -685,7 +684,7 @@ func (t *QueueManager) AppendWatcherMetadata(ctx context.Context, metadata []scr
 
 func (t *QueueManager) sendMetadataWithBackoff(ctx context.Context, metadata []prompb.MetricMetadata, pBuf *proto.Buffer) error {
 	// Build the WriteRequest with no samples (v1 flow).
-	req, _, _, err := buildWriteRequest(t.logger, nil, metadata, pBuf, nil, nil, t.compr)
+	req, _, _, err := buildWriteRequest(nil, metadata, pBuf, nil, t.compr)
 	if err != nil {
 		return err
 	}
@@ -2348,8 +2347,7 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 // sendSamplesWithBackoff to the remote storage with backoff for recoverable errors.
 func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.TimeSeries, sampleCount, exemplarCount, histogramCount int, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
 	// Build the WriteRequest with no metadata.
-	req, highest, lowest, err := buildWriteRequest(s.qm.logger, samples, nil, pBuf, nil, buf, compr)
-	s.qm.buildRequestLimitTimestamp.Store(lowest)
+	req, highest, lowest, err := buildWriteRequest(samples, nil, pBuf, buf, compr)
 	if err != nil {
 		// Failing to build the write request is non-recoverable, since it will
 		// only error if marshaling the proto to bytes fails.
@@ -2381,24 +2379,32 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
-	// parameters for sendSamplesWithBackoff/3.
+	// parameters for sendSamplesWithBackoff/3. It records what sample_age_limit trims
+	// on retries in trimmedAll and trimmedStats.
+	trimmedAll := false
+	var trimmedStats WriteResponseStats
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
-		lowest := s.qm.buildRequestLimitTimestamp.Load()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
-			// This will filter out old samples during retries.
-			req2, _, lowest, err := buildWriteRequest(
-				s.qm.logger,
-				samples,
-				nil,
-				pBuf,
-				isTimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit)),
-				buf,
-				compr,
-			)
-			s.qm.buildRequestLimitTimestamp.Store(lowest)
+			// This will filter out old samples during retries. Filtering happens in place, so keep
+			// the filtered slice: the rest of the backing array is zeroed and must not be sent again.
+			var stats *timeSeriesStats
+			samples, stats = buildTimeSeries(samples, isTimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit)))
+			trimmedStats = trimmedStats.Add(WriteResponseStats{Samples: stats.droppedSamples, Histograms: stats.droppedHistograms, Exemplars: stats.droppedExemplars})
+			if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
+				s.qm.logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
+			}
+			req2, _, newLowest, err := buildWriteRequest(samples, nil, pBuf, buf, compr)
 			if err != nil {
 				return err
+			}
+			lowest = newLowest
+			// The stats start lowest at math.MaxInt64 (newTimeSeriesStats) and only lower it for
+			// data that survives the filter, so MaxInt64 means everything was too old and there is
+			// nothing left to retry.
+			if lowest == math.MaxInt64 {
+				trimmedAll = true
+				return nil
 			}
 			req = req2
 		}
@@ -2435,7 +2441,9 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 		return accumulatedStats, err
 	}
 
-	s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	if !trimmedAll {
+		s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	}
 	s.qm.metrics.highestSentTimestamp.Set(float64(highest / 1000))
 
 	if err == nil && !accumulatedStats.Confirmed {
@@ -2447,14 +2455,15 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			Exemplars:  exemplarCount,
 		}, nil
 	}
-	return accumulatedStats, err
+	// Data trimmed for its age is already counted as dropped, so don't count it as failed too.
+	// Add keeps accumulatedStats.Confirmed.
+	return trimmedStats.Add(accumulatedStats), err
 }
 
 // sendV2SamplesWithBackoff to the remote storage with backoff for recoverable errors.
 func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
 	// Build the WriteRequest with no metadata.
-	req, v2Req, highest, lowest, err := buildV2WriteRequest(s.qm.logger, samples, labels, pBuf, nil, buf, compr)
-	s.qm.buildRequestLimitTimestamp.Store(lowest)
+	req, v2Req, highest, lowest, err := buildV2WriteRequest(samples, labels, pBuf, buf, compr)
 	if err != nil {
 		// Failing to build the write request is non-recoverable, since it will
 		// only error if marshaling the proto to bytes fails.
@@ -2487,28 +2496,35 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
-	// parameters for sendSamplesWithBackoff/3.
+	// parameters for sendSamplesWithBackoff/3. It records what sample_age_limit trims
+	// on retries in trimmedAll and trimmedStats.
+	trimmedAll := false
+	var trimmedStats WriteResponseStats
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
-		lowest := s.qm.buildRequestLimitTimestamp.Load()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
-			// This will filter out old samples during retries.
-			req2, v2Req2, _, lowest, err := buildV2WriteRequest(
-				s.qm.logger,
-				samples,
-				labels,
-				pBuf,
-				isV2TimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), s.qm.mode),
-				buf,
-				compr,
-			)
-			s.qm.buildRequestLimitTimestamp.Store(lowest)
+			// This will filter out old samples during retries. Filtering happens in place, so keep
+			// the filtered slice.
+			var stats *timeSeriesStats
+			samples, stats = buildV2TimeSeries(samples, isV2TimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), s.qm.mode))
+			trimmedStats = trimmedStats.Add(WriteResponseStats{Samples: stats.droppedSamples, Histograms: stats.droppedHistograms, Exemplars: stats.droppedExemplars})
+			if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
+				s.qm.logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
+			}
+			req2, v2Req2, _, newLowest, err := buildV2WriteRequest(samples, labels, pBuf, buf, compr)
 			if err != nil {
 				return err
 			}
+			lowest = newLowest
+			// The stats start lowest at math.MaxInt64 (newTimeSeriesStats) and only lower it for
+			// data that survives the filter, so MaxInt64 means everything was too old and there is
+			// nothing left to retry.
+			if lowest == math.MaxInt64 {
+				trimmedAll = true
+				return nil
+			}
 			req = req2
 			v2Req = v2Req2
-			samples = v2Req2.Timeseries
 		}
 
 		cl := s.qm.client()
@@ -2560,9 +2576,13 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		return accumulatedStats, err
 	}
 
-	s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	if !trimmedAll {
+		s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	}
 	s.qm.metrics.highestSentTimestamp.Set(float64(highest / 1000))
-	return accumulatedStats, err
+	// Data trimmed for its age is already counted as dropped, so don't count it as failed too.
+	// Add keeps accumulatedStats.Confirmed.
+	return trimmedStats.Add(accumulatedStats), err
 }
 
 func initV2TimeSeriesMetadata(ts *writev2.TimeSeries, symbolTable *writev2.SymbolsTable, d *timeSeries, enableTypeAndUnitLabels bool) {
@@ -2898,12 +2918,8 @@ func buildTimeSeries(timeSeries []prompb.TimeSeries, filter func(prompb.TimeSeri
 	return timeSeries, stats
 }
 
-func buildWriteRequest(logger *slog.Logger, timeSeries []prompb.TimeSeries, metadata []prompb.MetricMetadata, pBuf *proto.Buffer, filter func(prompb.TimeSeries) bool, buf compression.EncodeBuffer, compr compression.Type) (_ []byte, highest, lowest int64, _ error) {
-	timeSeries, stats := buildTimeSeries(timeSeries, filter)
-
-	if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
-		logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
-	}
+func buildWriteRequest(timeSeries []prompb.TimeSeries, metadata []prompb.MetricMetadata, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) (_ []byte, highest, lowest int64, _ error) {
+	timeSeries, stats := buildTimeSeries(timeSeries, nil)
 
 	req := &prompb.WriteRequest{
 		Timeseries: timeSeries,
@@ -2926,12 +2942,8 @@ func buildWriteRequest(logger *slog.Logger, timeSeries []prompb.TimeSeries, meta
 	return compressed, stats.highest, stats.lowest, nil
 }
 
-func buildV2WriteRequest(logger *slog.Logger, samples []writev2.TimeSeries, labels []string, pBuf *[]byte, filter func(*writev2.TimeSeries) bool, buf compression.EncodeBuffer, compr compression.Type) (compressed []byte, req *writev2.Request, highest, lowest int64, _ error) {
-	timeSeries, stats := buildV2TimeSeries(samples, filter)
-
-	if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
-		logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
-	}
+func buildV2WriteRequest(samples []writev2.TimeSeries, labels []string, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (compressed []byte, req *writev2.Request, highest, lowest int64, _ error) {
+	timeSeries, stats := buildV2TimeSeries(samples, nil)
 
 	req = &writev2.Request{
 		Symbols:    labels,

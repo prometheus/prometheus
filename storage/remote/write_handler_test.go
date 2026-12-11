@@ -49,7 +49,7 @@ import (
 )
 
 func TestRemoteWriteHandlerHeadersHandling_V1Message(t *testing.T) {
-	payload, _, _, err := buildWriteRequest(nil, writeRequestFixture.Timeseries, nil, nil, nil, nil, "snappy")
+	payload, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
@@ -148,7 +148,7 @@ func TestRemoteWriteHandlerHeadersHandling_V1Message(t *testing.T) {
 }
 
 func TestRemoteWriteHandlerHeadersHandling_V2Message(t *testing.T) {
-	payload, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, nil, "snappy")
+	payload, _, _, _, err := buildV2WriteRequest(writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	const expectedV2Accept = "application/x-protobuf;proto=io.prometheus.write.v2.Request, application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=none, application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=stateless, application/x-protobuf;proto=io.prometheus.write.v2.Request;mode=stateless-st"
@@ -321,7 +321,7 @@ func TestRemoteWriteHandlerHeadersHandling_V2Message(t *testing.T) {
 	}
 
 	t.Run("unsupported v1 request", func(t *testing.T) {
-		payload, _, _, err := buildWriteRequest(promslog.NewNopLogger(), writeRequestFixture.Timeseries, nil, nil, nil, nil, "snappy")
+		payload, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 		require.NoError(t, err)
 		req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
 		require.NoError(t, err)
@@ -352,7 +352,7 @@ func TestRemoteWriteHandlerHeadersHandling_V2Message(t *testing.T) {
 }
 
 func TestRemoteWriteHandler_V1Message(t *testing.T) {
-	payload, _, _, err := buildWriteRequest(nil, writeRequestFixture.Timeseries, nil, nil, nil, nil, "snappy")
+	payload, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -818,7 +818,7 @@ func TestRemoteWriteHandler_V2Message(t *testing.T) {
 			if tc.symbols != nil {
 				symbols = tc.symbols
 			}
-			payload, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), tc.input, symbols, nil, nil, nil, "snappy")
+			payload, _, _, _, err := buildV2WriteRequest(tc.input, symbols, nil, nil, "snappy")
 			require.NoError(t, err)
 
 			req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -1008,7 +1008,7 @@ func TestRemoteWriteHandler_V2Message_NoDuplicateTypeAndUnitLabels(t *testing.T)
 				},
 			}
 
-			payload, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), ts, symbolTable.Symbols(), nil, nil, nil, "snappy")
+			payload, _, _, _, err := buildV2WriteRequest(ts, symbolTable.Symbols(), nil, nil, "snappy")
 			require.NoError(t, err)
 
 			req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -1058,10 +1058,10 @@ func TestOutOfOrderSample_V1Message(t *testing.T) {
 		},
 	} {
 		t.Run(tc.Name, func(t *testing.T) {
-			payload, _, _, err := buildWriteRequest(nil, []prompb.TimeSeries{{
+			payload, _, _, err := buildWriteRequest([]prompb.TimeSeries{{
 				Labels:  []prompb.Label{{Name: "__name__", Value: "test_metric"}},
 				Samples: []prompb.Sample{{Value: 1, Timestamp: tc.Timestamp}},
-			}}, nil, nil, nil, nil, "snappy")
+			}}, nil, nil, nil, "snappy")
 			require.NoError(t, err)
 
 			req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -1100,10 +1100,10 @@ func TestOutOfOrderExemplar_V1Message(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.Name, func(t *testing.T) {
-			payload, _, _, err := buildWriteRequest(nil, []prompb.TimeSeries{{
+			payload, _, _, err := buildWriteRequest([]prompb.TimeSeries{{
 				Labels:    []prompb.Label{{Name: "__name__", Value: "test_metric"}},
 				Exemplars: []prompb.Exemplar{{Labels: []prompb.Label{{Name: "foo", Value: "bar"}}, Value: 1, Timestamp: tc.Timestamp}},
-			}}, nil, nil, nil, nil, "snappy")
+			}}, nil, nil, nil, "snappy")
 			require.NoError(t, err)
 
 			req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -1142,10 +1142,10 @@ func TestOutOfOrderHistogram_V1Message(t *testing.T) {
 		},
 	} {
 		t.Run(tc.Name, func(t *testing.T) {
-			payload, _, _, err := buildWriteRequest(nil, []prompb.TimeSeries{{
+			payload, _, _, err := buildWriteRequest([]prompb.TimeSeries{{
 				Labels:     []prompb.Label{{Name: "__name__", Value: "test_metric"}},
 				Histograms: []prompb.Histogram{prompb.FromIntHistogram(tc.Timestamp, &testHistogram), prompb.FromFloatHistogram(1, testHistogram.ToFloat(nil))},
-			}}, nil, nil, nil, nil, "snappy")
+			}}, nil, nil, nil, "snappy")
 			require.NoError(t, err)
 
 			req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -1178,10 +1178,10 @@ func BenchmarkRemoteWriteHandler(b *testing.B) {
 		{
 			name: "V1 Write",
 			payloadFunc: func() ([]byte, error) {
-				buf, _, _, err := buildWriteRequest(nil, []prompb.TimeSeries{{
+				buf, _, _, err := buildWriteRequest([]prompb.TimeSeries{{
 					Labels:     v1Labels,
 					Histograms: []prompb.Histogram{prompb.FromIntHistogram(0, &testHistogram)},
-				}}, nil, nil, nil, nil, "snappy")
+				}}, nil, nil, nil, "snappy")
 				return buf, err
 			},
 			protoFormat: remoteapi.WriteV1MessageType,
@@ -1189,11 +1189,11 @@ func BenchmarkRemoteWriteHandler(b *testing.B) {
 		{
 			name: "V2 Write",
 			payloadFunc: func() ([]byte, error) {
-				buf, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), []writev2.TimeSeries{{
+				buf, _, _, _, err := buildV2WriteRequest([]writev2.TimeSeries{{
 					LabelsRefs: []uint32{0, 1, 2, 3},
 					Histograms: []writev2.Histogram{writev2.FromIntHistogram(0, 0, &testHistogram)},
 				}}, labelStrings,
-					nil, nil, nil, "snappy")
+					nil, nil, "snappy")
 				return buf, err
 			},
 			protoFormat: remoteapi.WriteV2MessageType,
@@ -1220,7 +1220,7 @@ func BenchmarkRemoteWriteHandler(b *testing.B) {
 }
 
 func TestCommitErr_V1Message(t *testing.T) {
-	payload, _, _, err := buildWriteRequest(nil, writeRequestFixture.Timeseries, nil, nil, nil, nil, "snappy")
+	payload, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -1240,7 +1240,7 @@ func TestCommitErr_V1Message(t *testing.T) {
 }
 
 func TestRemoteWriteV1SamplesAppendedWithoutMetadataMetric(t *testing.T) {
-	payload, _, _, err := buildWriteRequest(nil, writeRequestFixture.Timeseries, nil, nil, nil, nil, "snappy")
+	payload, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	expectedSamples := 0
@@ -1356,14 +1356,14 @@ func TestHistogramValidationErrorHandling(t *testing.T) {
 						Labels:     []prompb.Label{{Name: "__name__", Value: "test"}},
 						Histograms: []prompb.Histogram{prompb.FromIntHistogram(1, &tc.hist)},
 					}}
-					buf, _, _, err = buildWriteRequest(nil, ts, nil, nil, nil, nil, "snappy")
+					buf, _, _, err = buildWriteRequest(ts, nil, nil, nil, "snappy")
 				} else {
 					st := writev2.NewSymbolTable()
 					ts := []writev2.TimeSeries{{
 						LabelsRefs: st.SymbolizeLabels(labels.FromStrings("__name__", "test"), nil),
 						Histograms: []writev2.Histogram{writev2.FromIntHistogram(0, 1, &tc.hist)},
 					}}
-					buf, _, _, _, err = buildV2WriteRequest(promslog.NewNopLogger(), ts, st.Symbols(), nil, nil, nil, "snappy")
+					buf, _, _, _, err = buildV2WriteRequest(ts, st.Symbols(), nil, nil, "snappy")
 				}
 				require.NoError(t, err)
 
@@ -1381,7 +1381,7 @@ func TestHistogramValidationErrorHandling(t *testing.T) {
 }
 
 func TestCommitErr_V2Message(t *testing.T) {
-	payload, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, nil, "snappy")
+	payload, _, _, _, err := buildV2WriteRequest(writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -1421,7 +1421,7 @@ func BenchmarkRemoteWriteOOOSamples(b *testing.B) {
 	// TODO: test with other proto format(s)
 	handler := NewWriteHandler(promslog.NewNopLogger(), nil, db.Head(), []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType}, false, false)
 
-	buf, _, _, err := buildWriteRequest(nil, genSeriesWithSample(1000, 200*time.Minute.Milliseconds()), nil, nil, nil, nil, "snappy")
+	buf, _, _, err := buildWriteRequest(genSeriesWithSample(1000, 200*time.Minute.Milliseconds()), nil, nil, nil, "snappy")
 	require.NoError(b, err)
 
 	req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(buf))
@@ -1434,7 +1434,7 @@ func BenchmarkRemoteWriteOOOSamples(b *testing.B) {
 
 	var bufRequests [][]byte
 	for i := range 100 {
-		buf, _, _, err = buildWriteRequest(nil, genSeriesWithSample(1000, int64(80+i)*time.Minute.Milliseconds()), nil, nil, nil, nil, "snappy")
+		buf, _, _, err = buildWriteRequest(genSeriesWithSample(1000, int64(80+i)*time.Minute.Milliseconds()), nil, nil, nil, "snappy")
 		require.NoError(b, err)
 		bufRequests = append(bufRequests, buf)
 	}
@@ -1855,7 +1855,7 @@ func TestHistogramsReduction(t *testing.T) {
 			)
 
 			if protoMsg == remoteapi.WriteV1MessageType {
-				payload, _, _, err = buildWriteRequest(nil, []prompb.TimeSeries{
+				payload, _, _, err = buildWriteRequest([]prompb.TimeSeries{
 					{
 						Labels:     []prompb.Label{{Name: "__name__", Value: "test_metric1"}},
 						Histograms: []prompb.Histogram{prompb.FromIntHistogram(1, highSchemaHistogram)},
@@ -1864,9 +1864,9 @@ func TestHistogramsReduction(t *testing.T) {
 						Labels:     []prompb.Label{{Name: "__name__", Value: "test_metric2"}},
 						Histograms: []prompb.Histogram{prompb.FromFloatHistogram(2, highSchemaHistogram.ToFloat(nil))},
 					},
-				}, nil, nil, nil, nil, "snappy")
+				}, nil, nil, nil, "snappy")
 			} else {
-				payload, _, _, _, err = buildV2WriteRequest(promslog.NewNopLogger(), []writev2.TimeSeries{
+				payload, _, _, _, err = buildV2WriteRequest([]writev2.TimeSeries{
 					{
 						LabelsRefs: []uint32{0, 1},
 						Histograms: []writev2.Histogram{writev2.FromIntHistogram(0, 1, highSchemaHistogram)},
@@ -1876,7 +1876,7 @@ func TestHistogramsReduction(t *testing.T) {
 						Histograms: []writev2.Histogram{writev2.FromFloatHistogram(0, 2, highSchemaHistogram.ToFloat(nil))},
 					},
 				}, []string{"__name__", "test_metric1", "test_metric2"},
-					nil, nil, nil, "snappy")
+					nil, nil, "snappy")
 			}
 			require.NoError(t, err)
 
@@ -1905,9 +1905,9 @@ func TestHistogramsReduction(t *testing.T) {
 
 // Regression test for https://github.com/prometheus/prometheus/issues/17659
 func TestRemoteWriteHandler_ResponseStats(t *testing.T) {
-	payloadV1, _, _, err := buildWriteRequest(nil, writeRequestFixture.Timeseries, nil, nil, nil, nil, "snappy")
+	payloadV1, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 	require.NoError(t, err)
-	payloadV2, _, _, _, err := buildV2WriteRequest(nil, writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, nil, "snappy")
+	payloadV2, _, _, _, err := buildV2WriteRequest(writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	for _, tt := range []struct {
@@ -1992,9 +1992,9 @@ func (m mockAppendableV2Only) AppenderV2(context.Context) storage.AppenderV2 {
 }
 
 func TestRemoteWriteHandler_RequiresExemplarAppenderV2(t *testing.T) {
-	payloadV1, _, _, err := buildWriteRequest(nil, writeRequestFixture.Timeseries, nil, nil, nil, nil, "snappy")
+	payloadV1, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 	require.NoError(t, err)
-	payloadV2, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, nil, "snappy")
+	payloadV2, _, _, _, err := buildV2WriteRequest(writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
@@ -2058,7 +2058,7 @@ func TestRemoteWriteHandler_HistogramWithExemplars(t *testing.T) {
 				err     error
 			)
 			if protoMsg == remoteapi.WriteV1MessageType {
-				payload, _, _, err = buildWriteRequest(nil, []prompb.TimeSeries{
+				payload, _, _, err = buildWriteRequest([]prompb.TimeSeries{
 					{
 						Labels:     prompb.FromLabels(lbls, nil),
 						Histograms: []prompb.Histogram{prompb.FromIntHistogram(1000, highSchemaHistogram)},
@@ -2070,9 +2070,9 @@ func TestRemoteWriteHandler_HistogramWithExemplars(t *testing.T) {
 							},
 						},
 					},
-				}, nil, nil, nil, nil, "snappy")
+				}, nil, nil, nil, "snappy")
 			} else {
-				payload, _, _, _, err = buildV2WriteRequest(promslog.NewNopLogger(), []writev2.TimeSeries{
+				payload, _, _, _, err = buildV2WriteRequest([]writev2.TimeSeries{
 					{
 						LabelsRefs: []uint32{0, 1},
 						Histograms: []writev2.Histogram{writev2.FromIntHistogram(0, 1000, highSchemaHistogram)},
@@ -2084,7 +2084,7 @@ func TestRemoteWriteHandler_HistogramWithExemplars(t *testing.T) {
 							},
 						},
 					},
-				}, []string{"__name__", "hist_only_metric", "trace_id", "abc"}, nil, nil, nil, "snappy")
+				}, []string{"__name__", "hist_only_metric", "trace_id", "abc"}, nil, nil, "snappy")
 			}
 			require.NoError(t, err)
 
@@ -2116,7 +2116,7 @@ func TestRemoteWriteHandler_V2ExemplarOrderingAndRejectedSeries(t *testing.T) {
 			false,
 			false,
 		)
-		payload, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), []writev2.TimeSeries{
+		payload, _, _, _, err := buildV2WriteRequest([]writev2.TimeSeries{
 			{
 				LabelsRefs: []uint32{0, 1},
 				Samples:    []writev2.Sample{{Timestamp: 2000, Value: 1}},
@@ -2125,7 +2125,7 @@ func TestRemoteWriteHandler_V2ExemplarOrderingAndRejectedSeries(t *testing.T) {
 					{LabelsRefs: []uint32{2, 4}, Value: 1, Timestamp: 1000},
 				},
 			},
-		}, []string{"__name__", "test_metric", "trace_id", "t2", "t1"}, nil, nil, nil, "snappy")
+		}, []string{"__name__", "test_metric", "trace_id", "t2", "t1"}, nil, nil, "snappy")
 		require.NoError(t, err)
 
 		req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -2157,7 +2157,7 @@ func TestRemoteWriteHandler_V2ExemplarOrderingAndRejectedSeries(t *testing.T) {
 			false,
 			false,
 		)
-		payload, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), []writev2.TimeSeries{
+		payload, _, _, _, err := buildV2WriteRequest([]writev2.TimeSeries{
 			{
 				LabelsRefs: []uint32{0, 1},
 				Samples:    []writev2.Sample{{Timestamp: 2000, Value: 1}},
@@ -2165,7 +2165,7 @@ func TestRemoteWriteHandler_V2ExemplarOrderingAndRejectedSeries(t *testing.T) {
 					{LabelsRefs: []uint32{2, 3}, Value: 1, Timestamp: 500},
 				},
 			},
-		}, []string{"__name__", "test_metric", "trace_id", "t1"}, nil, nil, nil, "snappy")
+		}, []string{"__name__", "test_metric", "trace_id", "t1"}, nil, nil, "snappy")
 		require.NoError(t, err)
 
 		req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -2191,7 +2191,7 @@ func TestRemoteWriteHandler_V2ExemplarOrderingAndRejectedSeries(t *testing.T) {
 			false,
 			false,
 		)
-		payload, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), []writev2.TimeSeries{
+		payload, _, _, _, err := buildV2WriteRequest([]writev2.TimeSeries{
 			{
 				LabelsRefs: []uint32{0, 1},
 				Samples:    []writev2.Sample{{Timestamp: math.MaxInt64, Value: 1}},
@@ -2199,7 +2199,7 @@ func TestRemoteWriteHandler_V2ExemplarOrderingAndRejectedSeries(t *testing.T) {
 					{LabelsRefs: []uint32{2, 3}, Value: 1, Timestamp: 1000},
 				},
 			},
-		}, []string{"__name__", "new_metric", "trace_id", "t1"}, nil, nil, nil, "snappy")
+		}, []string{"__name__", "new_metric", "trace_id", "t1"}, nil, nil, "snappy")
 		require.NoError(t, err)
 
 		req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
@@ -2229,13 +2229,13 @@ func TestRemoteWriteHandler_V2ExemplarOrderingAndRejectedSeries(t *testing.T) {
 			false,
 			false,
 		)
-		payload, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), []writev2.TimeSeries{
+		payload, _, _, _, err := buildV2WriteRequest([]writev2.TimeSeries{
 			{
 				LabelsRefs: []uint32{0, 1},
 				Samples:    []writev2.Sample{{Timestamp: 1000, Value: 1}},
 				Histograms: []writev2.Histogram{writev2.FromIntHistogram(0, 1000, highSchemaHistogram)},
 			},
-		}, []string{"__name__", "partial_err_metric"}, nil, nil, nil, "snappy")
+		}, []string{"__name__", "partial_err_metric"}, nil, nil, "snappy")
 		require.NoError(t, err)
 
 		req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))

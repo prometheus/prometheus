@@ -954,6 +954,7 @@ type TestWriteClient struct {
 	receivedMetadata        map[string][]prompb.MetricMetadata
 	expectedMetadata        map[string][]prompb.MetricMetadata
 	receivedV2Requests      []*writev2.Request
+	receivedEmptySeries     int
 	writesReceived          int
 	mtx                     sync.Mutex
 	protoMsg                remoteapi.WriteMessageType
@@ -962,6 +963,8 @@ type TestWriteClient struct {
 	retry                   bool
 
 	storeWait time.Duration
+	// confirmStats marks successful responses as confirmed, like a receiver that sends the written-count headers.
+	confirmStats bool
 	// TODO(npazosmendez): maybe replaceable with injectedErrs?
 	returnError error
 }
@@ -1208,6 +1211,9 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 	b := labels.NewScratchBuilder(0)
 	for i, ts := range reqProto.Timeseries {
 		labels := ts.ToLabels(&b, nil)
+		if labels.IsEmpty() {
+			c.receivedEmptySeries++
+		}
 		tsID := labels.String()
 		for j, s := range ts.Samples {
 			st := int64(0)
@@ -1250,6 +1256,7 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 	}
 
 	c.writesReceived++
+	rs.Confirmed = c.confirmStats
 	return rs, nil
 }
 
@@ -2244,7 +2251,6 @@ func createDummyTimeSeries(instances int) []timeSeries {
 		| tee ${bench}.txt
 */
 func BenchmarkBuildWriteRequest(b *testing.B) {
-	noopLogger := promslog.NewNopLogger()
 	bench := func(b *testing.B, batch []timeSeries) {
 		cEnc := compression.NewSyncEncodeBuffer()
 		seriesBuff := make([]prompb.TimeSeries, len(batch))
@@ -2257,7 +2263,7 @@ func BenchmarkBuildWriteRequest(b *testing.B) {
 		totalSize := 0
 		for b.Loop() {
 			populateTimeSeries(batch, seriesBuff, true, true)
-			req, _, _, err := buildWriteRequest(noopLogger, seriesBuff, nil, pBuf, nil, cEnc, compression.Snappy)
+			req, _, _, err := buildWriteRequest(seriesBuff, nil, pBuf, cEnc, compression.Snappy)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -2291,7 +2297,6 @@ func BenchmarkBuildWriteRequest(b *testing.B) {
 		| tee ${bench}.txt
 */
 func BenchmarkBuildV2WriteRequest(b *testing.B) {
-	noopLogger := promslog.NewNopLogger()
 	bench := func(b *testing.B, batch []timeSeries) {
 		symbolTable := writev2.NewSymbolTable()
 		cEnc := compression.NewSyncEncodeBuffer()
@@ -2305,7 +2310,7 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 
 		// Warm reusable buffers (LabelsRefs, pBuf, cEnc) so iteration-0 growth does not skew allocs/op.
 		nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, true, true, false, remoteapi.WriteModeNone)
-		if _, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, "snappy"); err != nil {
+		if _, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, "snappy"); err != nil {
 			b.Fatal(err)
 		}
 
@@ -2314,7 +2319,7 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 		for b.Loop() {
 			symbolTable.Reset()
 			nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, true, true, false, remoteapi.WriteModeNone)
-			req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, "snappy")
+			req, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, "snappy")
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -2506,11 +2511,22 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			// Send current samples in various intervals.
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(sampleAgeLimit)
+			secondBatchTime := time.Now().Add(timeShift)
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(sampleAgeLimit / 10)
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(2 * sampleAgeLimit)
 			// Eventually all the above data must be ignored as 2x sampleAgeLimit passed.
+
+			// The first full batch is now entirely too old. Even with the endpoint still down,
+			// it must stop retrying and move the highest sent timestamp, or the WAL can't be truncated.
+			require.Eventually(t, func() bool {
+				return m.metrics.highestSentTimestamp.Get() >= float64(secondBatchTime.Unix())
+			}, sampleAgeLimit, 10*time.Millisecond, "highest sent timestamp did not advance past the dropped batch")
+			// Those samples count as dropped for their age, not as failed or sent.
+			require.Positive(t, client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.sentBytesTotal))
 
 			// Now send, quickly re-enable RW target and send another batch.
 			// We should expect all the data from those two below batches.
@@ -2521,6 +2537,118 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			m.Stop()
 
 			require.Equal(t, c.expectedSamples, c.receivedSamples)
+		})
+	}
+}
+
+// Simulates the endpoint being down while two shards each hold a batch that ages out at a different time.
+// Each shard must trim its own batch, whatever the other shard is doing.
+func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			sampleAgeLimit := 2 * time.Second
+
+			cfg := config.DefaultQueueConfig
+			cfg.MinShards = 2
+			cfg.MaxShards = 2
+			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+			cfg.BatchSendDeadline = model.Duration(50 * time.Millisecond)
+			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
+			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
+			c := NewTestWriteClient(protoMsg)
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, time.Second, c, protoMsg)
+
+			// Series refs 0 and 1 land on shards 0 and 1.
+			recs := testwal.GenerateRecords(recCase{
+				NoST:             protoMsg == remoteapi.WriteV1MessageType,
+				Series:           2,
+				SamplesPerSeries: 1,
+			})
+			m.StoreSeries(recs.Series, 0)
+			sampleFor := func(ref int) record.RefSample {
+				s := recs.Samples[ref]
+				s.T = time.Now().UnixMilli()
+				return s
+			}
+
+			m.Start()
+			defer m.Stop()
+
+			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			start := time.Now()
+			require.True(t, m.Append([]record.RefSample{sampleFor(0)}))
+			time.Sleep(time.Until(start.Add(sampleAgeLimit / 2)))
+			fresh := sampleFor(1)
+			require.True(t, m.Append([]record.RefSample{fresh}))
+			// Shard 0's batch has been past the limit for 400ms, shard 1's has 600ms to go.
+			time.Sleep(time.Until(start.Add(sampleAgeLimit * 6 / 5)))
+
+			// expectSamples resets what was received, so it runs before recovery to catch
+			// a stale batch sent right after.
+			c.expectSamples([]record.RefSample{fresh}, recs.Series)
+			c.SetReturnError(nil)
+			c.waitForExpectedData(t, 10*time.Second)
+
+			c.mtx.Lock()
+			defer c.mtx.Unlock()
+			require.Equal(t, c.expectedSamples, c.receivedSamples)
+		})
+	}
+}
+
+// Simulates the endpoint being down while one batch is trimmed by the age limit twice, partially each time.
+// The retried request must only carry the samples that are left, never empty series.
+func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			sampleAgeLimit := 2 * time.Second
+
+			cfg := config.DefaultQueueConfig
+			cfg.MaxShards = 1
+			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+			cfg.BatchSendDeadline = model.Duration(50 * time.Millisecond)
+			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
+			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
+			c := NewTestWriteClient(protoMsg)
+			// Without confirmed stats RW1 assumes the whole batch was written, which would hide trimmed data counted as failed.
+			c.confirmStats = true
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, time.Second, c, protoMsg)
+
+			// One batch whose samples age out 800ms apart, at now+1s, now+1.8s and now+2.6s.
+			now := time.Now()
+			recs := testwal.GenerateRecords(recCase{
+				NoST:             protoMsg == remoteapi.WriteV1MessageType,
+				Series:           3,
+				SamplesPerSeries: 1,
+				TsFn: func(ref, _ int) int64 {
+					return now.Add(-time.Second + time.Duration(ref)*800*time.Millisecond).UnixMilli()
+				},
+			})
+			m.StoreSeries(recs.Series, 0)
+
+			m.Start()
+			defer m.Stop()
+
+			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			require.True(t, m.Append(recs.Samples))
+			// The first two samples are trimmed on separate retries, the last one is still fresh.
+			time.Sleep(time.Until(now.Add(2200 * time.Millisecond)))
+
+			c.expectSamples(recs.Samples[2:], recs.Series)
+			c.SetReturnError(nil)
+			c.waitForExpectedData(t, 10*time.Second)
+			// The batch's metrics are updated after the send returns, pending last.
+			require.Eventually(t, func() bool {
+				return client_testutil.ToFloat64(m.metrics.pendingSamples) == 0
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+
+			c.mtx.Lock()
+			defer c.mtx.Unlock()
+			require.Equal(t, c.expectedSamples, c.receivedSamples)
+			require.Zero(t, c.receivedEmptySeries)
 		})
 	}
 }
