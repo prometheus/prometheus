@@ -1,0 +1,799 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://prometheus.io/schemas/prometheus/latest/prometheus.json",
+  "title": "Prometheus configuration",
+  "description": "Schema for the core Prometheus configuration file. Some service discovery, authentication, cloud provider, storage, tracing, and experimental options are intentionally left open for forward compatibility.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "$ref": "#/$defs/global"
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "gogc": {
+          "type": "integer"
+        },
+        "log_level": {
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ]
+        }
+      }
+    },
+    "rule_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scrape_config_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scrape_configs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/scrapeConfig"
+      }
+    },
+    "alerting": {
+      "$ref": "#/$defs/alerting"
+    },
+    "remote_write": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/remoteWrite"
+      }
+    },
+    "remote_read": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/remoteRead"
+      }
+    },
+    "storage": {
+      "type": "object",
+      "description": "Storage configuration. Its experimental sub-options are not yet exhaustively described.",
+      "additionalProperties": true
+    },
+    "tracing": {
+      "type": "object",
+      "description": "Tracing configuration. Provider-specific options are not yet exhaustively described.",
+      "additionalProperties": true
+    },
+    "otlp": {
+      "type": "object",
+      "description": "OTLP receiver configuration. Experimental options are not yet exhaustively described.",
+      "additionalProperties": true
+    }
+  },
+  "$defs": {
+    "duration": {
+      "type": [
+        "string",
+        "number"
+      ],
+      "description": "A Prometheus duration such as 15s or 1h30m. Numeric values are interpreted as seconds.",
+      "pattern": "^((([0-9]+)y)?(([0-9]+)w)?(([0-9]+)d)?(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?(([0-9]+)ms)?|0)$",
+      "minimum": 0
+    },
+    "size": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9]+(B|KB|MB|GB|TB|PB|EB)$"
+        }
+      ]
+    },
+    "labels": {
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      }
+    },
+    "global": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scrape_interval": {
+          "$ref": "#/$defs/duration"
+        },
+        "scrape_timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "scrape_protocols": {
+          "$ref": "#/$defs/scrapeProtocols"
+        },
+        "evaluation_interval": {
+          "$ref": "#/$defs/duration"
+        },
+        "rule_query_offset": {
+          "$ref": "#/$defs/duration"
+        },
+        "external_labels": {
+          "$ref": "#/$defs/labels"
+        },
+        "query_log_file": {
+          "type": "string"
+        },
+        "query_max_series": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "query_max_samples_read": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "query_max_duration": {
+          "$ref": "#/$defs/duration"
+        },
+        "scrape_failure_log_file": {
+          "type": "string"
+        },
+        "body_size_limit": {
+          "$ref": "#/$defs/size"
+        },
+        "sample_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "target_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "label_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "label_name_length_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "label_value_length_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "keep_dropped_targets": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "metric_name_validation_scheme": {
+          "enum": [
+            "utf8",
+            "legacy"
+          ]
+        },
+        "metric_name_escaping_scheme": {
+          "enum": [
+            "allow-utf-8",
+            "underscores",
+            "dots",
+            "values"
+          ]
+        },
+        "scrape_native_histograms": {
+          "type": "boolean"
+        },
+        "convert_classic_histograms_to_nhcb": {
+          "type": "boolean"
+        },
+        "always_scrape_classic_histograms": {
+          "type": "boolean"
+        },
+        "extra_scrape_metrics": {
+          "type": "boolean"
+        }
+      }
+    },
+    "scrapeProtocols": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "PrometheusProto",
+          "OpenMetricsText0.0.1",
+          "OpenMetricsText1.0.0",
+          "OpenMetricsText2.0.0-rc",
+          "OpenMetricsText2.0.0",
+          "PrometheusText0.0.4",
+          "PrometheusText1.0.0"
+        ]
+      }
+    },
+    "scrapeConfig": {
+      "type": "object",
+      "description": "A scrape job. Common options, static discovery, file discovery, HTTP options, and relabeling are described. Other service discovery mechanisms remain accepted but are not yet validated.",
+      "required": [
+        "job_name"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "job_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "honor_labels": {
+          "type": "boolean"
+        },
+        "honor_timestamps": {
+          "type": "boolean"
+        },
+        "track_timestamps_staleness": {
+          "type": "boolean"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "scrape_interval": {
+          "$ref": "#/$defs/duration"
+        },
+        "scrape_timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "scrape_protocols": {
+          "$ref": "#/$defs/scrapeProtocols"
+        },
+        "fallback_scrape_protocol": {
+          "enum": [
+            "PrometheusProto",
+            "OpenMetricsText0.0.1",
+            "OpenMetricsText1.0.0",
+            "OpenMetricsText2.0.0-rc",
+            "OpenMetricsText2.0.0",
+            "PrometheusText0.0.4",
+            "PrometheusText1.0.0"
+          ]
+        },
+        "metrics_path": {
+          "type": "string"
+        },
+        "scheme": {
+          "enum": [
+            "http",
+            "https"
+          ]
+        },
+        "enable_compression": {
+          "type": "boolean"
+        },
+        "scrape_failure_log_file": {
+          "type": "string"
+        },
+        "body_size_limit": {
+          "$ref": "#/$defs/size"
+        },
+        "sample_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "target_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "label_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "label_name_length_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "label_value_length_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "native_histogram_bucket_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "native_histogram_min_bucket_factor": {
+          "type": "number",
+          "minimum": 0
+        },
+        "keep_dropped_targets": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "metric_name_validation_scheme": {
+          "enum": [
+            "utf8",
+            "legacy"
+          ]
+        },
+        "metric_name_escaping_scheme": {
+          "enum": [
+            "allow-utf-8",
+            "underscores",
+            "dots",
+            "values"
+          ]
+        },
+        "scrape_native_histograms": {
+          "type": "boolean"
+        },
+        "convert_classic_histograms_to_nhcb": {
+          "type": "boolean"
+        },
+        "always_scrape_classic_histograms": {
+          "type": "boolean"
+        },
+        "extra_scrape_metrics": {
+          "type": "boolean"
+        },
+        "static_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/staticConfig"
+          }
+        },
+        "file_sd_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/fileSD"
+          }
+        },
+        "relabel_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relabelConfig"
+          }
+        },
+        "metric_relabel_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relabelConfig"
+          }
+        },
+        "basic_auth": {
+          "$ref": "#/$defs/basicAuth"
+        },
+        "authorization": {
+          "$ref": "#/$defs/authorization"
+        },
+        "oauth2": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "tls_config": {
+          "$ref": "#/$defs/tlsConfig"
+        },
+        "proxy_url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "follow_redirects": {
+          "type": "boolean"
+        },
+        "enable_http2": {
+          "type": "boolean"
+        }
+      }
+    },
+    "staticConfig": {
+      "type": "object",
+      "required": [
+        "targets"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "labels": {
+          "$ref": "#/$defs/labels"
+        }
+      }
+    },
+    "fileSD": {
+      "type": "object",
+      "required": [
+        "files"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "refresh_interval": {
+          "$ref": "#/$defs/duration"
+        }
+      }
+    },
+    "relabelConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "separator": {
+          "type": "string"
+        },
+        "target_label": {
+          "type": "string"
+        },
+        "regex": {
+          "type": "string"
+        },
+        "modulus": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "replacement": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "replace",
+            "keep",
+            "drop",
+            "keepequal",
+            "dropequal",
+            "hashmod",
+            "labelmap",
+            "labeldrop",
+            "labelkeep",
+            "lowercase",
+            "uppercase"
+          ]
+        }
+      }
+    },
+    "alerting": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "alert_relabel_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relabelConfig"
+          }
+        },
+        "alertmanagers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/alertmanager"
+          }
+        }
+      }
+    },
+    "alertmanager": {
+      "type": "object",
+      "description": "Common Alertmanager connection options. Other service discovery mechanisms remain accepted but are not yet validated.",
+      "additionalProperties": true,
+      "properties": {
+        "scheme": {
+          "enum": [
+            "http",
+            "https"
+          ]
+        },
+        "path_prefix": {
+          "type": "string"
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "api_version": {
+          "const": "v2"
+        },
+        "static_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/staticConfig"
+          }
+        },
+        "relabel_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relabelConfig"
+          }
+        },
+        "alert_relabel_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relabelConfig"
+          }
+        },
+        "basic_auth": {
+          "$ref": "#/$defs/basicAuth"
+        },
+        "authorization": {
+          "$ref": "#/$defs/authorization"
+        },
+        "tls_config": {
+          "$ref": "#/$defs/tlsConfig"
+        }
+      }
+    },
+    "remoteWrite": {
+      "type": "object",
+      "required": [
+        "url"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "name": {
+          "type": "string"
+        },
+        "remote_timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "write_relabel_configs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relabelConfig"
+          }
+        },
+        "send_exemplars": {
+          "type": "boolean"
+        },
+        "send_native_histograms": {
+          "type": "boolean"
+        },
+        "round_robin_dns": {
+          "type": "boolean"
+        },
+        "protobuf_message": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "failed_request_logging": {
+          "type": "boolean"
+        },
+        "queue_config": {
+          "$ref": "#/$defs/queueConfig"
+        },
+        "metadata_config": {
+          "$ref": "#/$defs/metadataConfig"
+        },
+        "basic_auth": {
+          "$ref": "#/$defs/basicAuth"
+        },
+        "authorization": {
+          "$ref": "#/$defs/authorization"
+        },
+        "oauth2": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "tls_config": {
+          "$ref": "#/$defs/tlsConfig"
+        }
+      }
+    },
+    "queueConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "capacity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_shards": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_shards": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_samples_per_send": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "batch_send_deadline": {
+          "$ref": "#/$defs/duration"
+        },
+        "min_backoff": {
+          "$ref": "#/$defs/duration"
+        },
+        "max_backoff": {
+          "$ref": "#/$defs/duration"
+        },
+        "retry_on_http_429": {
+          "type": "boolean"
+        },
+        "sample_age_limit": {
+          "$ref": "#/$defs/duration"
+        },
+        "shard_by_labels": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "metadataConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "send": {
+          "type": "boolean"
+        },
+        "send_interval": {
+          "$ref": "#/$defs/duration"
+        },
+        "max_samples_per_send": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "remoteRead": {
+      "type": "object",
+      "required": [
+        "url"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "name": {
+          "type": "string"
+        },
+        "remote_timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "chunked_read_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "read_recent": {
+          "type": "boolean"
+        },
+        "required_matchers": {
+          "$ref": "#/$defs/labels"
+        },
+        "filter_external_labels": {
+          "type": "boolean"
+        },
+        "basic_auth": {
+          "$ref": "#/$defs/basicAuth"
+        },
+        "authorization": {
+          "$ref": "#/$defs/authorization"
+        },
+        "oauth2": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "tls_config": {
+          "$ref": "#/$defs/tlsConfig"
+        }
+      }
+    },
+    "basicAuth": {
+      "type": "object",
+      "required": [
+        "username"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "username": {
+          "type": "string"
+        },
+        "username_file": {
+          "type": "string"
+        },
+        "password": {
+          "type": "string"
+        },
+        "password_file": {
+          "type": "string"
+        }
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "credentials": {
+          "type": "string"
+        },
+        "credentials_file": {
+          "type": "string"
+        }
+      }
+    },
+    "tlsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ca": {
+          "type": "string"
+        },
+        "ca_file": {
+          "type": "string"
+        },
+        "cert": {
+          "type": "string"
+        },
+        "cert_file": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "key_file": {
+          "type": "string"
+        },
+        "server_name": {
+          "type": "string"
+        },
+        "insecure_skip_verify": {
+          "type": "boolean"
+        },
+        "min_version": {
+          "type": "string"
+        },
+        "max_version": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
