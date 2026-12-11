@@ -234,8 +234,8 @@ func (ce *CircularExemplarStorage) validateExemplar(idx *indexEntry, e exemplar.
 		return storage.ErrExemplarsDisabled
 	}
 
-	if l, dup := e.Labels.HasDuplicateLabelNames(); dup {
-		return fmt.Errorf("label name %q is not unique: %w", l, ErrInvalidExemplar)
+	if err := e.Labels.ValidateOrder(); err != nil {
+		return fmt.Errorf("%w: %w", err, ErrInvalidExemplar)
 	}
 
 	// Exemplar label length does not include chars involved in text rendering such as quotes
