@@ -109,7 +109,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 		)
 	}
 	dst := make([]seriesEntry, len(samples))
-	store.lookupSamples(samples, dst)
+	store.lookupSamples(samples, dst, nil, nil, nil)
 	for i, s := range samples {
 		require.Equal(t, store.lookup(s.Ref), dst[i], "mismatch at sample %d (ref=%d)", i, s.Ref)
 	}
@@ -166,7 +166,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	require.Equal(t, "high_second", store.lookup(highRef1).labels.Get("__name__"))
 
 	var highDst [2]seriesEntry
-	store.lookupSamples([]record.RefSample{{Ref: highRef0}, {Ref: highRef1}}, highDst[:])
+	store.lookupSamples([]record.RefSample{{Ref: highRef0}, {Ref: highRef1}}, highDst[:], nil, nil, nil)
 	require.Equal(t, "high_first", highDst[0].labels.Get("__name__"))
 	require.Equal(t, "high_second", highDst[1].labels.Get("__name__"))
 

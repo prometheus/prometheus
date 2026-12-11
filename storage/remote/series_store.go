@@ -122,6 +122,16 @@ func (st *seriesStripe) lookupLocked(ref chunks.HeadSeriesRef) seriesEntry {
 	return seriesEntry{}
 }
 
+func resolveShardKey(ref chunks.HeadSeriesRef, state seriesState, seriesShardKeys map[chunks.HeadSeriesRef]uint64) uint64 {
+	if state != seriesStateActive {
+		return 0
+	}
+	if key, ok := seriesShardKeys[ref]; ok {
+		return key
+	}
+	return uint64(ref)
+}
+
 func (s *seriesStore) lookup(ref chunks.HeadSeriesRef) seriesEntry {
 	st := &s.stripes[stripeIndex(ref)]
 	st.mtx.RLock()
@@ -130,10 +140,27 @@ func (s *seriesStore) lookup(ref chunks.HeadSeriesRef) seriesEntry {
 	return e
 }
 
+// lookupWithShardKey resolves ref and (when seriesShardKeys is non-nil) its shard routing
+// key under the same stripe read lock so concurrent SeriesReset cannot split the lookup.
+func (s *seriesStore) lookupWithShardKey(ref chunks.HeadSeriesRef, shardKeyMtx *sync.RWMutex, seriesShardKeys map[chunks.HeadSeriesRef]uint64) (seriesEntry, uint64) {
+	st := &s.stripes[stripeIndex(ref)]
+	st.mtx.RLock()
+	e := st.lookupLocked(ref)
+	shardKey := uint64(ref)
+	if seriesShardKeys != nil {
+		shardKeyMtx.RLock()
+		shardKey = resolveShardKey(ref, e.state, seriesShardKeys)
+		shardKeyMtx.RUnlock()
+	}
+	st.mtx.RUnlock()
+	return e, shardKey
+}
+
 // lookupSamples resolves refs for samples into dst (len(dst) >= len(samples),
-// len(samples) <= lookupChunkSize). Samples are bucketed by stripe so each touched
-// stripe's RWMutex is acquired once and the inner loop indexes directly into dense pages.
-func (s *seriesStore) lookupSamples(samples []record.RefSample, dst []seriesEntry) {
+// len(samples) <= lookupChunkSize). When seriesShardKeys is non-nil, len(shardKeys)
+// must be at least len(samples); shard keys are resolved under each stripe read lock
+// alongside the series entries.
+func (s *seriesStore) lookupSamples(samples []record.RefSample, dst []seriesEntry, shardKeys []uint64, shardKeyMtx *sync.RWMutex, seriesShardKeys map[chunks.HeadSeriesRef]uint64) {
 	n := len(samples)
 	if n == 0 {
 		return
@@ -142,18 +169,32 @@ func (s *seriesStore) lookupSamples(samples []record.RefSample, dst []seriesEntr
 		curStripe := -1
 		var stripe *seriesStripe
 		for i := range samples {
-			stIdx := stripeIndex(samples[i].Ref)
+			ref := samples[i].Ref
+			stIdx := stripeIndex(ref)
 			if stIdx != curStripe {
 				if stripe != nil {
+					if seriesShardKeys != nil {
+						shardKeyMtx.RUnlock()
+					}
 					stripe.mtx.RUnlock()
 				}
 				curStripe = stIdx
 				stripe = &s.stripes[stIdx]
 				stripe.mtx.RLock()
+				if seriesShardKeys != nil {
+					shardKeyMtx.RLock()
+				}
 			}
-			dst[i] = stripe.lookupLocked(samples[i].Ref)
+			e := stripe.lookupLocked(ref)
+			dst[i] = e
+			if seriesShardKeys != nil {
+				shardKeys[i] = resolveShardKey(ref, e.state, seriesShardKeys)
+			}
 		}
 		if stripe != nil {
+			if seriesShardKeys != nil {
+				shardKeyMtx.RUnlock()
+			}
 			stripe.mtx.RUnlock()
 		}
 		return
@@ -194,19 +235,41 @@ func (s *seriesStore) lookupSamples(samples []record.RefSample, dst []seriesEntr
 			cachedPIdx  uint64
 			cachedSlots *seriesPage
 		)
-		for k := start; k < end; k++ {
-			pIdx, slot := pageAndSlot(orderedRefs[k])
-			slots := cachedSlots
-			if slots == nil || pIdx != cachedPIdx {
-				slots = pages[pIdx].slots
-				cachedPIdx = pIdx
-				cachedSlots = slots
+		if seriesShardKeys == nil {
+			for k := start; k < end; k++ {
+				pIdx, slot := pageAndSlot(orderedRefs[k])
+				slots := cachedSlots
+				if slots == nil || pIdx != cachedPIdx {
+					slots = pages[pIdx].slots
+					cachedPIdx = pIdx
+					cachedSlots = slots
+				}
+				if slots != nil {
+					dst[order[k]] = slots[slot]
+				} else {
+					dst[order[k]] = seriesEntry{}
+				}
 			}
-			if slots != nil {
-				dst[order[k]] = slots[slot]
-			} else {
-				dst[order[k]] = seriesEntry{}
+		} else {
+			shardKeyMtx.RLock()
+			for k := start; k < end; k++ {
+				ref := orderedRefs[k]
+				pIdx, slot := pageAndSlot(ref)
+				slots := cachedSlots
+				if slots == nil || pIdx != cachedPIdx {
+					slots = pages[pIdx].slots
+					cachedPIdx = pIdx
+					cachedSlots = slots
+				}
+				var e seriesEntry
+				if slots != nil {
+					e = slots[slot]
+				}
+				idx := order[k]
+				dst[idx] = e
+				shardKeys[idx] = resolveShardKey(ref, e.state, seriesShardKeys)
 			}
+			shardKeyMtx.RUnlock()
 		}
 		stripe.mtx.RUnlock()
 	}

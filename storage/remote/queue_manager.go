@@ -906,11 +906,18 @@ func (t *QueueManager) shouldDropHistogramForMode(ref chunks.HeadSeriesRef, st i
 	return false
 }
 
-var lookupEntriesPool = sync.Pool{
-	New: func() any {
-		return new([lookupChunkSize]seriesEntry)
-	},
-}
+var (
+	lookupEntriesPool = sync.Pool{
+		New: func() any {
+			return new([lookupChunkSize]seriesEntry)
+		},
+	}
+	lookupShardKeysPool = sync.Pool{
+		New: func() any {
+			return new([lookupChunkSize]uint64)
+		},
+	}
+)
 
 // Append queues a sample to be sent to the remote storage. Blocks until all samples are
 // enqueued on their shards or a shutdown signal is received.
@@ -931,9 +938,16 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 	entriesBuf := lookupEntriesPool.Get().(*[lookupChunkSize]seriesEntry)
 	defer lookupEntriesPool.Put(entriesBuf)
 
+	var shardKeys []uint64
+	if t.seriesShardKeys != nil {
+		shardKeysBuf := lookupShardKeysPool.Get().(*[lookupChunkSize]uint64)
+		defer lookupShardKeysPool.Put(shardKeysBuf)
+		shardKeys = shardKeysBuf[:]
+	}
+
 	for off := 0; off < len(samples); off += lookupChunkSize {
 		chunk := samples[off:min(off+lookupChunkSize, len(samples))]
-		t.series.lookupSamples(chunk, entriesBuf[:len(chunk)])
+		t.series.lookupSamples(chunk, entriesBuf[:len(chunk)], shardKeys, &t.shardKeyMtx, t.seriesShardKeys)
 		checkNHCB := t.convertNHCBToClassic && t.activeNHCBSeries.Load() > 0
 
 	outer:
@@ -957,6 +971,10 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 			// See https://github.com/prometheus/prometheus/issues/14405
 			lbls := entry.labels
 			meta := entry.metadata
+			shardKey := uint64(s.Ref)
+			if shardKeys != nil {
+				shardKey = shardKeys[i]
+			}
 			if checkNHCB {
 				t.nhcbMtx.Lock()
 				if _, ok := t.nhcbSeriesBounds[s.Ref]; ok {
@@ -969,7 +987,7 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 						st = 0
 						replacement = &timeSeries{seriesLabels: lbls, metadata: meta, startTimestamp: s.ST, timestamp: s.T, value: s.V, sType: tSample}
 					}
-					if !t.convertAndEnqueueNHCB(s.Ref, st, s.T, nil, nil, true, lbls, meta, replacement) {
+					if !t.convertAndEnqueueNHCB(s.Ref, shardKey, st, s.T, nil, nil, true, lbls, meta, replacement) {
 						return false
 					}
 					checkNHCB = t.activeNHCBSeries.Load() > 0
@@ -977,7 +995,6 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 				}
 				t.nhcbMtx.Unlock()
 			}
-			shardKey := t.shardKey(s.Ref)
 			if t.mode != remoteapi.WriteModeNone && t.shouldDropFloatSampleForMode(s.Ref, s.ST, value.IsStaleNaN(s.V), lbls, meta) {
 				continue
 			}
@@ -1028,7 +1045,7 @@ outer:
 			t.metrics.droppedExemplarsTotal.WithLabelValues(reasonTooOld).Inc()
 			continue
 		}
-		entry := t.series.lookup(e.Ref)
+		entry, shardKey := t.series.lookupWithShardKey(e.Ref, &t.shardKeyMtx, t.seriesShardKeys)
 		if entry.state != seriesStateActive {
 			// Track dropped exemplars in the same EWMA for sharding calc.
 			t.dataDropped.incr(1)
@@ -1061,7 +1078,6 @@ outer:
 			}
 			t.nhcbMtx.Unlock()
 		}
-		shardKey := t.shardKey(e.Ref)
 		// This will only loop if the queues are being resharded.
 		backoff := t.cfg.MinBackoff
 		for {
@@ -1134,7 +1150,7 @@ func (t *QueueManager) releaseNHCBLayout(layout *nhcbLayout) {
 // into classic _bucket, _count, and _sum samples while holding nhcbMtx, then enqueues them
 // after releasing the lock. Caller must hold t.nhcbMtx on entry; this method unlocks it.
 // A replacement follows the converted stale markers when changing sample type.
-func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts int64, nhcb any, customValues []float64, isStale bool, lbls labels.Labels, meta unique.Handle[metadata.Metadata], replacement *timeSeries) bool {
+func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, shardKey uint64, st, ts int64, nhcb any, customValues []float64, isStale bool, lbls labels.Labels, meta unique.Handle[metadata.Metadata], replacement *timeSeries) bool {
 	prev, wasActive := t.nhcbSeriesBounds[ref]
 	var prevBounds []float64
 	if wasActive {
@@ -1241,7 +1257,6 @@ func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts in
 		}
 	}
 	t.nhcbMtx.Unlock()
-	shardKey := t.shardKey(ref)
 	if err != nil {
 		t.logger.Error("Conversion error", "err", err)
 		t.metrics.droppedHistogramsTotal.WithLabelValues(reasonNHCBConversionError).Inc()
@@ -1306,7 +1321,7 @@ outer:
 			t.logger.Warn("Dropped native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
 			continue
 		}
-		entry := t.series.lookup(h.Ref)
+		entry, shardKey := t.series.lookupWithShardKey(h.Ref, &t.shardKeyMtx, t.seriesShardKeys)
 		if entry.state != seriesStateActive {
 			t.dataDropped.incr(1)
 			if entry.state == seriesStateDropped {
@@ -1336,7 +1351,7 @@ outer:
 					if t.sendNativeHistograms {
 						replacement = &timeSeries{seriesLabels: lbls, metadata: meta, startTimestamp: h.ST, timestamp: h.T, histogram: h.H, sType: tHistogram}
 					}
-					if !t.convertAndEnqueueNHCB(h.Ref, 0, h.T, nil, nil, true, lbls, meta, replacement) {
+					if !t.convertAndEnqueueNHCB(h.Ref, shardKey, 0, h.T, nil, nil, true, lbls, meta, replacement) {
 						return false
 					}
 					continue
@@ -1347,13 +1362,12 @@ outer:
 					nhcb = h.H
 					customValues = h.H.CustomValues
 				}
-				if !t.convertAndEnqueueNHCB(h.Ref, h.ST, h.T, nhcb, customValues, isStale, lbls, meta, nil) {
+				if !t.convertAndEnqueueNHCB(h.Ref, shardKey, h.ST, h.T, nhcb, customValues, isStale, lbls, meta, nil) {
 					return false
 				}
 				continue
 			}
 		}
-		shardKey := t.shardKey(h.Ref)
 		if t.mode != remoteapi.WriteModeNone && t.shouldDropHistogramForMode(h.Ref, h.ST, isStale, lbls, meta) {
 			continue
 		}
@@ -1417,7 +1431,7 @@ outer:
 			t.logger.Warn("Dropped float native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
 			continue
 		}
-		entry := t.series.lookup(h.Ref)
+		entry, shardKey := t.series.lookupWithShardKey(h.Ref, &t.shardKeyMtx, t.seriesShardKeys)
 		if entry.state != seriesStateActive {
 			t.dataDropped.incr(1)
 			if entry.state == seriesStateDropped {
@@ -1447,7 +1461,7 @@ outer:
 					if t.sendNativeHistograms {
 						replacement = &timeSeries{seriesLabels: lbls, metadata: meta, startTimestamp: h.ST, timestamp: h.T, floatHistogram: h.FH, sType: tFloatHistogram}
 					}
-					if !t.convertAndEnqueueNHCB(h.Ref, 0, h.T, nil, nil, true, lbls, meta, replacement) {
+					if !t.convertAndEnqueueNHCB(h.Ref, shardKey, 0, h.T, nil, nil, true, lbls, meta, replacement) {
 						return false
 					}
 					continue
@@ -1458,13 +1472,12 @@ outer:
 					nhcb = h.FH
 					customValues = h.FH.CustomValues
 				}
-				if !t.convertAndEnqueueNHCB(h.Ref, h.ST, h.T, nhcb, customValues, isStale, lbls, meta, nil) {
+				if !t.convertAndEnqueueNHCB(h.Ref, shardKey, h.ST, h.T, nhcb, customValues, isStale, lbls, meta, nil) {
 					return false
 				}
 				continue
 			}
 		}
-		shardKey := t.shardKey(h.Ref)
 		if t.mode != remoteapi.WriteModeNone && t.shouldDropHistogramForMode(h.Ref, h.ST, isStale, lbls, meta) {
 			continue
 		}
