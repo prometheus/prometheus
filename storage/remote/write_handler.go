@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
@@ -65,6 +66,8 @@ const (
 	maxRemoteWriteDecodedSize = 32 * 1024 * 1024
 	// rwZstdMaxWindowSize bounds zstd decoder window allocation per RFC 8878/9659.
 	rwZstdMaxWindowSize = 8 << 20
+	// maxLoggedEncodingLen bounds untrusted Content-Encoding text echoed in logs and 415 bodies.
+	maxLoggedEncodingLen = 64
 
 	// TODO(bwplotka): Move gzip and zstd compression constants into client_golang/exp/api/remote.
 	gzipCompression remoteapi.Compression = "gzip"
@@ -145,19 +148,35 @@ func NewWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appendableV
 	)
 }
 
-// parseContentEncodings parses RFC 9110 Section 8.4 Content-Encoding header
-// values into individual content-coding tokens, trimming optional whitespace
-// and ignoring empty list elements per RFC 9110 Section 5.6.1.2.
-func parseContentEncodings(values []string) []string {
-	var encodings []string
+// parseContentEncoding extracts a single RFC 9110 Section 8.4 content-coding token,
+// trimming optional whitespace and ignoring empty list elements per RFC 9110 Section 5.6.1.2.
+// It stops as soon as a second non-empty token is encountered to avoid unbounded buffering.
+func parseContentEncoding(values []string) (first, second string, multiple bool) {
 	for _, v := range values {
 		for part := range strings.SplitSeq(v, ",") {
-			if enc := strings.Trim(part, " \t"); enc != "" {
-				encodings = append(encodings, enc)
+			enc := strings.Trim(part, " \t")
+			if enc == "" {
+				continue
 			}
+			if first == "" {
+				first = enc
+				continue
+			}
+			return first, enc, true
 		}
 	}
-	return encodings
+	return first, "", false
+}
+
+func truncateEncoding(s string) string {
+	if len(s) <= maxLoggedEncodingLen {
+		return s
+	}
+	n := maxLoggedEncodingLen
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
 }
 
 // remoteWriteDecodeMiddleware validates Content-Encoding and decompresses remote write request bodies.
@@ -184,25 +203,25 @@ func remoteWriteDecodeMiddleware(logger *slog.Logger, acceptedMsgs remoteapi.Mes
 				return
 			}
 
-			encodings := parseContentEncodings(r.Header.Values("Content-Encoding"))
+			firstEnc, secondEnc, multiple := parseContentEncoding(r.Header.Values("Content-Encoding"))
 			enc := remoteapi.SnappyBlockCompression
-			if len(encodings) > 1 {
-				writeUnsupportedEncoding(w, logger, msgType, strings.Join(encodings, ", "))
+			if multiple {
+				writeUnsupportedEncoding(w, logger, msgType, truncateEncoding(firstEnc)+", "+truncateEncoding(secondEnc))
 				return
 			}
-			if len(encodings) == 1 {
-				enc = remoteapi.Compression(strings.ToLower(encodings[0]))
+			if firstEnc != "" {
+				enc = remoteapi.Compression(strings.ToLower(firstEnc))
 			}
 
 			switch enc {
 			case remoteapi.SnappyBlockCompression:
 			case gzipCompression, zstdCompression:
 				if msgType != remoteapi.WriteV2MessageType {
-					writeUnsupportedEncoding(w, logger, msgType, encodings[0])
+					writeUnsupportedEncoding(w, logger, msgType, firstEnc)
 					return
 				}
 			default:
-				writeUnsupportedEncoding(w, logger, msgType, encodings[0])
+				writeUnsupportedEncoding(w, logger, msgType, firstEnc)
 				return
 			}
 
@@ -246,7 +265,7 @@ func writeUnsupportedEncoding(w http.ResponseWriter, logger *slog.Logger, msgTyp
 	if msgType == remoteapi.WriteV1MessageType {
 		acceptEnc = rw1AcceptEncodingHeader
 	}
-	err := fmt.Errorf("%s encoding (compression) is not accepted by this server; accepted encodings: %s", got, acceptEnc)
+	err := fmt.Errorf("%s encoding (compression) is not accepted by this server; accepted encodings: %s", truncateEncoding(got), acceptEnc)
 	logger.Error("Error decoding remote write request", "err", err)
 	w.Header().Set("Accept-Encoding", acceptEnc)
 	http.Error(w, err.Error(), http.StatusUnsupportedMediaType)

@@ -2449,6 +2449,8 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 			{name: "stacked snappy and gzip", headers: []string{"snappy, gzip"}},
 			{name: "duplicate gzip", headers: []string{"gzip, gzip"}},
 			{name: "multiple header lines", headers: []string{"snappy", "zstd"}},
+			{name: "many stacked encodings truncated", headers: []string{strings.Repeat("a,", 1024)}},
+			{name: "oversized single encoding truncated", headers: []string{strings.Repeat("x", maxLoggedEncodingLen*4)}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("test")))
@@ -2468,6 +2470,7 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 				require.Equal(t, http.StatusUnsupportedMediaType, resp.StatusCode)
 				require.Equal(t, rw2AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
 				require.Empty(t, resp.Header.Get("Accept"))
+				require.LessOrEqual(t, len(rec.Body.String()), maxLoggedEncodingLen+128)
 			})
 		}
 	})
