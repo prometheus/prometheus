@@ -487,6 +487,9 @@ tracing:
   client_type: "grpc"
   headers:
     foo: "bar"
+  resource_attributes:
+    service.instance.id: "replica-1"
+    team: "observability"
   timeout: 5s
   compression: "gzip"
   tls_config:
