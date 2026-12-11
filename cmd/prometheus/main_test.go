@@ -64,7 +64,7 @@ load 10s
   nh {{schema:0 sum:10 count:5 buckets:[1 2 2]}}x100
 `)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	remoteStorage := remote.NewStorage(nil, prometheus.NewRegistry(), nil, t.TempDir(), time.Second, nil, false, false, false)
+	remoteStorage := remote.NewStorage(nil, prometheus.NewRegistry(), nil, t.TempDir(), time.Second, nil, false, false, false, false)
 	t.Cleanup(func() { require.NoError(t, remoteStorage.Close()) })
 
 	for _, tc := range []struct {
@@ -1574,4 +1574,22 @@ func TestFeatureFlagsDocumented(t *testing.T) {
 	require.NotEmpty(t, docFlags)
 	require.True(t, slices.IsSorted(helpFlags))
 	require.ElementsMatch(t, helpFlags, docFlags)
+}
+
+func TestIndexV4Feature(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			var c flagConfig
+			if enabled {
+				c.featureList = []string{"index-v4"}
+			}
+			require.NoError(t, c.setFeatureListOptions(promslog.NewNopLogger()))
+			opts := c.tsdb.ToTSDBOptions()
+			if enabled {
+				require.Equal(t, 4, opts.IndexFormatVersion)
+			} else {
+				require.Zero(t, opts.IndexFormatVersion)
+			}
+		})
+	}
 }

@@ -735,6 +735,32 @@ func TestFindMinMaxTimeForInfo(t *testing.T) {
 			wantMin: 355001,
 			wantMax: 420000,
 		},
+		// The data label selector isn't selected, so its window, at the evaluation time, mustn't widen the range: here
+		// that would raise the max to 540000, or to 1000000 for its own @.
+		{
+			name:    "data label selector does not widen an offset first argument's range",
+			query:   `info(metric offset 2m, {node="n1"})`,
+			start:   time.Unix(480, 0),
+			end:     time.Unix(540, 0),
+			wantMin: 355001,
+			wantMax: 420000,
+		},
+		{
+			name:    "data label selector does not widen an @ first argument's range",
+			query:   `info(metric @ 120, {node="n1"})`,
+			start:   time.Unix(480, 0),
+			end:     time.Unix(540, 0),
+			wantMin: 115001,
+			wantMax: 120000,
+		},
+		{
+			name:    "data label selector's own @ does not widen the range",
+			query:   `info(metric, {node="n1"} @ 1000)`,
+			start:   time.Unix(480, 0),
+			end:     time.Unix(540, 0),
+			wantMin: 475001,
+			wantMax: 540000,
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -776,6 +802,42 @@ func TestInfoIncludesMetadataLookbackInQuerierBounds(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, vector, 1)
 	testutil.RequireEqual(t, labels.FromStrings("__name__", "metric", "instance", "a", "job", "1", "version", "v1"), vector[0].Metric)
+}
+
+// TestEngine_InfoDataLabelSelectorNotSelected checks that info()'s data label selector, whose matchers only filter the
+// info series, isn't selected from storage: selected, it matches every series with its labels, here other_metric, and
+// nothing reads them.
+func TestEngine_InfoDataLabelSelectorNotSelected(t *testing.T) {
+	testStorage := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{instance="a", job="1"} 1
+			other_metric{node="n1"} 1
+			target_info{instance="a", job="1", node="n1"} 1
+	`)
+	queryable := &selectRecordingQueryable{q: testStorage}
+	engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples: 1000,
+		Timeout:    10 * time.Second,
+		Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+	})
+
+	query, err := engine.NewInstantQuery(t.Context(), queryable, nil, `info(metric, {node="n1"})`, time.Unix(0, 0))
+	require.NoError(t, err)
+	t.Cleanup(query.Close)
+	result := query.Exec(t.Context())
+	require.NoError(t, result.Err)
+
+	// Every select names a metric, the first argument's or the info series', which the data label selector doesn't.
+	require.True(t, slices.ContainsFunc(queryable.matchers, func(ms []*labels.Matcher) bool {
+		return slices.ContainsFunc(ms, func(m *labels.Matcher) bool {
+			return m.Name == labels.MetricName && m.Type == labels.MatchEqual && m.Value == "metric"
+		})
+	}), "the first argument's select in %v", queryable.matchers)
+	for _, ms := range queryable.matchers {
+		require.True(t, slices.ContainsFunc(ms, func(m *labels.Matcher) bool {
+			return m.Name == labels.MetricName
+		}), "select %v without a metric name matcher", ms)
+	}
 }
 
 func TestEngineShutdown(t *testing.T) {

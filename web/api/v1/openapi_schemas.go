@@ -902,8 +902,8 @@ func propsMap(pairs []schemaProp) *orderedmap.Map[string, *base.SchemaProxy] {
 // commonSearchPostProps returns the properties shared by all three search POST bodies.
 func (b *OpenAPIBuilder) commonSearchPostProps() []schemaProp {
 	return []schemaProp{
-		{"fuzz_threshold", integerSchemaWithDescriptionAndExample("Form field: Fuzzy threshold in the range 0-100. Default is 0, the lowest fuzzy threshold.", 80)},
-		{"fuzz_alg", enumStringSchemaWithDescription("Form field: Fuzzy algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore fuzz_threshold.", FuzzAlgorithms()...)},
+		{"threshold", integerSchemaWithDescriptionAndExample("Form field: Fuzzy threshold in the range 0-100. Default is 0, the lowest fuzzy threshold.", 80)},
+		{"algorithm", enumStringSchemaWithDescription("Form field: Matching algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore threshold.", SearchAlgorithms()...)},
 		{"case_sensitive", booleanSchemaWithDescription("Form field: Whether matching is case-sensitive.")},
 		{"sort_by", enumStringSchemaWithDescription("Form field: Sort mode. Supported values are alpha and score. If unset, results are returned in natural order.", "alpha", "score")},
 		{"sort_dir", enumStringSchemaWithDescription("Form field: Sort direction. Only valid with sort_by=alpha. Supported values are asc and dsc.", "asc", "dsc")},
@@ -912,15 +912,14 @@ func (b *OpenAPIBuilder) commonSearchPostProps() []schemaProp {
 		{"end", stringSchemaWithDescriptionAndExample("Form field: The end time of the query.", "2026-01-02T13:37:00.000Z")},
 		{"limit", integerSchemaWithDescriptionDefaultAndExample("Form field: The maximum number of results to return.", b.searchDefaultLimit(), 20)},
 		{"batch_size", integerSchemaWithDescriptionDefaultAndExample("Form field: Preferred number of results per NDJSON batch. Clamped to 1000 and the effective result limit.", defaultSearchBatchSize, 20)},
-		{"cursor", stringSchemaWithDescription("Form field: The next_cursor from the trailer of the previous page. It must be the only field, and it is only valid for the search that returned it.")},
+		{"cursor", stringSchemaWithDescription("Form field: The next_cursor from the trailer of the previous page. It must not be combined with other search fields, and it is only valid for the search that returned it.")},
 	}
 }
 
 func (b *OpenAPIBuilder) searchMetricNamesPostInputBodySchema() *base.SchemaProxy {
 	props := append([]schemaProp{
 		{"match[]", stringArraySchemaWithDescriptionAndExample("Form field: Series selector argument used to scope metric discovery.", []string{"{job=\"prometheus\"}"})},
-		{"search[]", stringArraySchemaWithDescriptionAndExample("Form field: One or more search terms matched against metric names (OR logic).", []string{"http_req"})},
-		{"search_expr", stringSchemaWithDescriptionAndExample("Form field: Boolean search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", "http AND NOT bucket")},
+		{"search", stringSchemaWithDescriptionAndExample("Form field: Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms.", "http AND NOT bucket")},
 	}, b.commonSearchPostProps()...)
 	props = append(props, schemaProp{"include_metadata", booleanSchemaWithDescription("Form field: Include metric metadata in each result.")})
 
@@ -935,8 +934,7 @@ func (b *OpenAPIBuilder) searchMetricNamesPostInputBodySchema() *base.SchemaProx
 func (b *OpenAPIBuilder) searchLabelNamesPostInputBodySchema() *base.SchemaProxy {
 	props := append([]schemaProp{
 		{"match[]", stringArraySchemaWithDescriptionAndExample("Form field: Series selector argument used to scope label discovery.", []string{"{__name__=\"up\"}"})},
-		{"search[]", stringArraySchemaWithDescriptionAndExample("Form field: One or more search terms matched against label names (OR logic).", []string{"inst"})},
-		{"search_expr", stringSchemaWithDescriptionAndExample("Form field: Boolean search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", "inst OR job")},
+		{"search", stringSchemaWithDescriptionAndExample("Form field: Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms.", "inst OR job")},
 	}, b.commonSearchPostProps()...)
 
 	return base.CreateSchemaProxy(&base.Schema{
@@ -951,8 +949,7 @@ func (b *OpenAPIBuilder) searchLabelValuesPostInputBodySchema() *base.SchemaProx
 	props := append([]schemaProp{
 		{"label", stringSchemaWithDescriptionAndExample("Form field: Label name whose values should be searched. Required unless cursor is set.", "instance")},
 		{"match[]", stringArraySchemaWithDescriptionAndExample("Form field: Series selector argument used to scope label value discovery.", []string{"up"})},
-		{"search[]", stringArraySchemaWithDescriptionAndExample("Form field: One or more search terms matched against label values (OR logic).", []string{"909"})},
-		{"search_expr", stringSchemaWithDescriptionAndExample("Form field: Boolean search expression matched against label values. Supports AND, OR, NOT, parentheses and double-quoted terms. Mutually exclusive with search[].", "909 AND NOT 9091")},
+		{"search", stringSchemaWithDescriptionAndExample("Form field: Search expression matched against label values. Supports AND, OR, NOT, parentheses and double-quoted terms.", "909 AND NOT 9091")},
 	}, b.commonSearchPostProps()...)
 
 	return base.CreateSchemaProxy(&base.Schema{

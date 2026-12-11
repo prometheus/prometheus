@@ -228,7 +228,7 @@ func searchMetricNamesPostExamples() *orderedmap.Map[string, *base.Example] {
 	examples.Set("metricAutocomplete", &base.Example{
 		Summary: "Search metric names for autocomplete",
 		Value: createYAMLNode(map[string]any{
-			"search[]":         []string{"http_req"},
+			"search":           "http_req",
 			"include_metadata": true,
 			"sort_by":          "score",
 			"limit":            20,
@@ -245,10 +245,10 @@ func searchLabelNamesPostExamples() *orderedmap.Map[string, *base.Example] {
 	examples.Set("labelsForMetric", &base.Example{
 		Summary: "Search label names for a metric",
 		Value: createYAMLNode(map[string]any{
-			"match[]":  []string{"{__name__=\"http_requests_total\"}"},
-			"search[]": []string{"sta"},
-			"sort_by":  "score",
-			"limit":    20,
+			"match[]": []string{"{__name__=\"http_requests_total\"}"},
+			"search":  "sta",
+			"sort_by": "score",
+			"limit":   20,
 		}),
 	})
 
@@ -262,11 +262,11 @@ func searchLabelValuesPostExamples() *orderedmap.Map[string, *base.Example] {
 	examples.Set("valuesForLabel", &base.Example{
 		Summary: "Search values for a label",
 		Value: createYAMLNode(map[string]any{
-			"label":    "instance",
-			"match[]":  []string{"up"},
-			"search[]": []string{"909"},
-			"sort_by":  "score",
-			"limit":    10,
+			"label":   "instance",
+			"match[]": []string{"up"},
+			"search":  "909",
+			"sort_by": "score",
+			"limit":   10,
 		}),
 	})
 
@@ -1229,7 +1229,7 @@ func searchLabelValuesResponseExamples() *orderedmap.Map[string, *base.Example] 
 
 	examples.Set("labelValuesStream", &base.Example{
 		Summary: "NDJSON stream of label values",
-		Value:   createYAMLNode("{\"results\":[{\"value\":\"localhost:9090\"},{\"value\":\"localhost:9091\"}]}\n{\"status\":\"success\",\"has_more\":true,\"returned\":2}\n"),
+		Value:   createYAMLNode("{\"results\":[{\"value\":\"localhost:9090\"},{\"value\":\"localhost:9091\"}]}\n{\"status\":\"success\",\"has_more\":true,\"returned\":2,\"next_cursor\":\"eyJ2IjoxLCJlbmRwb2ludCI6ImxhYmVsX3ZhbHVlcyIsImZ1enpfdGhyZXNob2xkIjowLCJmdXp6X2FsZyI6InN1YnNlcXVlbmNlIiwiY2FzZV9zZW5zaXRpdmUiOnRydWUsInNvcnRfZGlyIjoiYXNjIiwiaW5jbHVkZV9zY29yZSI6ZmFsc2UsImxhYmVsIjoiaW5zdGFuY2UiLCJzdGFydCI6MTcwMDAwMDAwMDAwMCwiZW5kIjoxNzAwMDAzNjAwMDAwLCJsaW1pdCI6MiwiYmF0Y2hfc2l6ZSI6MiwicmVzdW1lX2FmdGVyIjoibG9jYWxob3N0OjkwOTEifQ\"}\n"),
 	})
 
 	return examples
