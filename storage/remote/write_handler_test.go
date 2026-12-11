@@ -2491,7 +2491,7 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 	})
 
 	t.Run("non-POST returns 405 even with unsupported Content-Encoding", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/write", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/write", http.NoBody)
 		req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
 		req.Header.Set("Content-Encoding", "br")
 
