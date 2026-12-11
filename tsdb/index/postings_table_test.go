@@ -66,7 +66,8 @@ func TestIndexV4(t *testing.T) {
 	for i := range 513 {
 		series = append(series, labels.FromStrings("__name__", "m", "instance", fmt.Sprintf("prefix-%06d", i), "zone", strconv.Itoa(i%7)))
 	}
-	series = append(series, labels.FromStrings("__name__", "m", "instance", "", "zero\x00", "\x00"), labels.FromStrings("__name__", "m", "instance", strings.Repeat("x", 100000), "unicode", "東京"))
+	// Keep "" and >64 KiB values on a separate label so "instance" retains a non-empty common prefix across pages.
+	series = append(series, labels.FromStrings("__name__", "m", "edge", "", "zero\x00", "\x00"), labels.FromStrings("__name__", "m", "edge", strings.Repeat("x", 100000), "unicode", "東京"))
 	for _, version := range []int{FormatV2, FormatV4} {
 		t.Run(strconv.Itoa(version), func(t *testing.T) {
 			path := writeFormatFixture(t, version, series)
@@ -76,7 +77,10 @@ func TestIndexV4(t *testing.T) {
 			require.Equal(t, version, r.Version())
 			names, err := r.LabelNames(ctx)
 			require.NoError(t, err)
-			require.Equal(t, []string{"__name__", "instance", "unicode", "zero\x00", "zone"}, names)
+			require.Equal(t, []string{"__name__", "edge", "instance", "unicode", "zero\x00", "zone"}, names)
+			if version == FormatV4 {
+				require.NotEmpty(t, r.paged.groups["instance"].prefix)
+			}
 			symbolSet := map[string]struct{}{}
 			for _, ls := range series {
 				ls.Range(func(l labels.Label) { symbolSet[l.Name] = struct{}{}; symbolSet[l.Value] = struct{}{} })
@@ -161,7 +165,7 @@ func TestIndexV4(t *testing.T) {
 					require.NoError(t, p.Err())
 					require.Positive(t, found)
 				}
-				for _, q := range []string{"!missing", "prefix-000128x", "zzzz"} {
+				for _, q := range []string{"!missing", "prefix-000128x", "prefix-000999", "zzzz"} {
 					p, err := r.Postings(ctx, name, q)
 					require.NoError(t, err)
 					require.False(t, p.Next())
@@ -230,11 +234,12 @@ func TestIndexV4(t *testing.T) {
 }
 
 func TestIndexV4Empty(t *testing.T) {
+	ctx := t.Context()
 	for _, version := range []int{FormatV2, FormatV4} {
 		path := writeFormatFixture(t, version, nil)
 		r, err := NewFileReader(path, DecodePostingsRaw)
 		require.NoError(t, err)
-		names, err := r.LabelNames(context.Background())
+		names, err := r.LabelNames(ctx)
 		require.NoError(t, err)
 		require.Empty(t, names)
 		it := r.Symbols()
@@ -242,6 +247,72 @@ func TestIndexV4Empty(t *testing.T) {
 		require.NoError(t, it.Err())
 		require.NoError(t, r.Close())
 	}
+
+	// The V4 format allows an empty index to omit ("", "") and store zero directory groups.
+	t.Run("v4-zero-groups", func(t *testing.T) {
+		var buf encoding.Encbuf
+		buf.PutBE32(MagicIndex)
+		buf.PutByte(FormatV4)
+
+		symbolsOff := uint64(buf.Len())
+		buf.PutBE64(4) // Payload length: count only.
+		buf.PutBE32(0) // Symbol count.
+		buf.PutBE32(crc32.Checksum(buf.Get()[symbolsOff+8:], castagnoliTable))
+		symDirStart := buf.Len()
+		buf.PutBE32(4) // Sample directory payload length: interval only.
+		buf.PutBE32(symbolFactor)
+		buf.PutBE32(crc32.Checksum(buf.Get()[symDirStart+4:], castagnoliTable))
+
+		seriesOff := uint64(buf.Len())
+		postingsOff := seriesOff
+		postingsTableOff := postingsOff
+
+		dirOff := postingsTableOff + pagedTableHeaderSize
+		headerStart := buf.Len()
+		buf.PutString(pagedTableMagic)
+		buf.PutBE64(dirOff)
+		buf.PutBE64(8) // 4-byte zero group count + 4-byte CRC.
+		buf.PutBE32(crc32.Checksum(buf.Get()[headerStart:], castagnoliTable))
+
+		dirStart := buf.Len()
+		buf.PutBE32(0) // Zero label groups.
+		buf.PutBE32(crc32.Checksum(buf.Get()[dirStart:], castagnoliTable))
+
+		tocStart := buf.Len()
+		buf.PutBE64(symbolsOff)
+		buf.PutBE64(seriesOff)
+		buf.PutBE64(postingsOff)
+		buf.PutBE64(postingsTableOff)
+		buf.PutBE64(postingsOff)
+		buf.PutBE64(postingsTableOff)
+		buf.PutBE32(crc32.Checksum(buf.Get()[tocStart:], castagnoliTable))
+
+		raw := realByteSlice(buf.Get())
+		r, err := NewReader(raw, DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+		names, err := r.LabelNames(ctx)
+		require.NoError(t, err)
+		require.Empty(t, names)
+		vals, err := r.LabelValues(ctx, "a", nil)
+		require.NoError(t, err)
+		require.Empty(t, vals)
+		p, err := r.Postings(ctx, "", "")
+		require.NoError(t, err)
+		require.False(t, p.Next())
+		require.NoError(t, p.Err())
+		ranges, err := r.PostingsRanges()
+		require.NoError(t, err)
+		require.Empty(t, ranges)
+
+		entries := 0
+		require.NoError(t, ReadPostingsOffsetTable(raw, postingsTableOff, func(_, _ []byte, _ uint64, _ int) error {
+			entries++
+			return nil
+		}))
+		require.Zero(t, entries)
+	})
 }
 
 func TestIndexV4Corruption(t *testing.T) {
@@ -383,16 +454,25 @@ func TestIndexV4CustomPostingsDecoder(t *testing.T) {
 }
 
 func FuzzIndexV4Page(f *testing.F) {
-	path := writeFormatFixture(f, FormatV4, []labels.Labels{labels.FromStrings("x", "a"), labels.FromStrings("x", "b")})
+	// Use a 3-page prefixed fixture and fuzz the middle page so both lower and upper
+	// routing fences and prefix stripping are exercised.
+	series := make([]labels.Labels, 80)
+	for i := range series {
+		series[i] = labels.FromStrings("pod", fmt.Sprintf("pod-%03d", i))
+	}
+	path := writeFormatFixture(f, FormatV4, series)
 	original, err := os.ReadFile(path)
 	require.NoError(f, err)
 	r, err := NewReader(realByteSlice(original), DecodePostingsRaw)
 	require.NoError(f, err)
-	page := r.paged.groups["x"].pages[0]
+	group := r.paged.groups["pod"]
+	require.Len(f, group.pages, 3)
+	require.Equal(f, "pod-0", group.prefix)
+	page := &group.pages[1]
 	off, size := int(page.offset), int(page.size)
 	require.NoError(f, r.Close())
 	f.Add(slices.Clone(original[off : off+size-4]))
-	f.Fuzz(func(_ *testing.T, payload []byte) {
+	f.Fuzz(func(t *testing.T, payload []byte) {
 		if len(payload) > size-4 {
 			return
 		}
@@ -405,13 +485,22 @@ func FuzzIndexV4Page(f *testing.F) {
 			return
 		}
 		defer reader.Close()
-		_, _ = reader.LabelValues(context.Background(), "x", nil)
-		p, err := reader.Postings(context.Background(), "x", "a")
-		if err == nil {
-			for p.Next() {
+		ctx := t.Context()
+		_, _ = reader.LabelValues(ctx, "pod", nil)
+		_, _ = reader.LabelValues(ctx, "pod", &storage.LabelHints{StartAfter: "pod-031", Limit: 5})
+		for _, v := range []string{"pod-040", "pod-040x", "other"} {
+			p, err := reader.Postings(ctx, "pod", v)
+			if err == nil {
+				for p.Next() {
+				}
+				_ = p.Err()
 			}
-			_ = p.Err()
 		}
+		mp := reader.PostingsForLabelMatching(ctx, "pod", func(v string) bool { return strings.HasSuffix(v, "0") })
+		for mp.Next() {
+		}
+		_ = mp.Err()
+		_, _ = reader.PostingsRanges()
 	})
 }
 
@@ -506,34 +595,64 @@ func TestIndexV4ConcurrentFirstRead(t *testing.T) {
 }
 
 func FuzzIndexV4Directory(f *testing.F) {
-	path := writeFormatFixture(f, FormatV4, []labels.Labels{labels.FromStrings("x", "a"), labels.FromStrings("x", "b")})
+	// Use a 3-page prefixed fixture and splice arbitrary-length directory payloads
+	// (patching the PPOT0002 header length/CRC and re-appending the TOC) so zero-group,
+	// multi-page, and variable-length framing paths are all exercised.
+	series := make([]labels.Labels, 80)
+	for i := range series {
+		series[i] = labels.FromStrings("pod", fmt.Sprintf("pod-%03d", i))
+	}
+	path := writeFormatFixture(f, FormatV4, series)
 	original, err := os.ReadFile(path)
 	require.NoError(f, err)
 	toc, err := NewTOCFromByteSlice(realByteSlice(original))
 	require.NoError(f, err)
 	off := int(binary.BigEndian.Uint64(original[toc.PostingsTable+8:]))
 	size := int(binary.BigEndian.Uint64(original[toc.PostingsTable+16:]))
+	require.Equal(f, len(original)-indexTOCLen, off+size)
+	trailer := slices.Clone(original[len(original)-indexTOCLen:])
 	f.Add(slices.Clone(original[off : off+size-4]))
-	f.Fuzz(func(_ *testing.T, payload []byte) {
-		if len(payload) > size-4 {
+	f.Fuzz(func(t *testing.T, payload []byte) {
+		if len(payload) > 8192 {
 			return
 		}
-		data := slices.Clone(original)
-		clear(data[off : off+size-4])
-		copy(data[off:], payload)
-		binary.BigEndian.PutUint32(data[off+size-4:], crc32.Checksum(data[off:off+size-4], castagnoliTable))
-		reader, err := NewReader(realByteSlice(data), DecodePostingsRaw)
+		data := make([]byte, 0, off+len(payload)+4+indexTOCLen)
+		data = append(data, original[:off]...)
+		data = append(data, payload...)
+		data = binary.BigEndian.AppendUint32(data, crc32.Checksum(payload, castagnoliTable))
+		data = append(data, trailer...)
+		hdr := data[toc.PostingsTable : toc.PostingsTable+pagedTableHeaderSize]
+		binary.BigEndian.PutUint64(hdr[16:24], uint64(len(payload)+4))
+		binary.BigEndian.PutUint32(hdr[24:28], crc32.Checksum(hdr[:24], castagnoliTable))
+		bs := realByteSlice(data)
+		_ = ReadPostingsOffsetTable(bs, toc.PostingsTable, func(_, _ []byte, _ uint64, _ int) error {
+			return nil
+		})
+		reader, err := NewReader(bs, DecodePostingsRaw)
 		if err != nil {
 			return
 		}
 		defer reader.Close()
-		names, err := reader.LabelNames(context.Background())
+		ctx := t.Context()
+		names, err := reader.LabelNames(ctx)
 		if err != nil {
 			return
 		}
 		for _, name := range names {
-			_, _ = reader.LabelValues(context.Background(), name, nil)
+			_, _ = reader.LabelValues(ctx, name, nil)
+			_, _ = reader.LabelValues(ctx, name, &storage.LabelHints{StartAfter: "pod-031", Limit: 5})
+			p, err := reader.Postings(ctx, name, "pod-040")
+			if err == nil {
+				for p.Next() {
+				}
+				_ = p.Err()
+			}
+			mp := reader.PostingsForLabelMatching(ctx, name, func(v string) bool { return strings.HasSuffix(v, "0") })
+			for mp.Next() {
+			}
+			_ = mp.Err()
 		}
+		_, _ = reader.PostingsRanges()
 	})
 }
 
@@ -549,7 +668,9 @@ func TestIndexV4PostingsPageBounds(t *testing.T) {
 	names := []string{"", "cluster", "pod"}
 	previousEnd := uint64(0)
 	for _, name := range names {
-		for _, p := range r.paged.groups[name].pages {
+		pages := r.paged.groups[name].pages
+		for pi := range pages {
+			p := &pages[pi]
 			require.Nil(t, p.data)
 			require.Greater(t, p.postingsEnd, p.postingsStart)
 			if previousEnd != 0 {
@@ -680,7 +801,7 @@ func TestReader_V4TOCBoundsAndFinalPostings(t *testing.T) {
 		r, err := NewReader(realByteSlice(input), DecodePostingsRaw)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, r.Close()) })
-		page := r.paged.groups[""].pages[0]
+		page := &r.paged.groups[""].pages[0]
 		require.Less(t, page.postingsEnd, r.toc.PostingsTable)
 		frame := input[page.postingsStart:]
 		binary.BigEndian.PutUint32(frame, uint32(page.postingsEnd-page.postingsStart-8+1))
@@ -688,6 +809,100 @@ func TestReader_V4TOCBoundsAndFinalPostings(t *testing.T) {
 		require.ErrorIs(t, err, encoding.ErrInvalidSize)
 		_, err = r.PostingsRanges()
 		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+	})
+}
+
+func TestReader_V4SeriesBounds(t *testing.T) {
+	ctx := t.Context()
+	data, err := os.ReadFile(writeFormatFixture(t, FormatV4, []labels.Labels{labels.FromStrings("a", "b")}))
+	require.NoError(t, err)
+	toc, err := NewTOCFromByteSlice(realByteSlice(data))
+	require.NoError(t, err)
+
+	r, err := NewReader(realByteSlice(data), DecodePostingsRaw)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+	p, err := r.Postings(ctx, "a", "b")
+	require.NoError(t, err)
+	refs, err := ExpandPostings(p)
+	require.NoError(t, err)
+	require.Len(t, refs, 1)
+	validRef := refs[0]
+
+	for _, tc := range []struct {
+		name string
+		ref  storage.SeriesRef
+	}{
+		{name: "before series section", ref: 1},
+		{name: "at or past postings section", ref: storage.SeriesRef((toc.Postings + seriesByteAlign - 1) / seriesByteAlign)},
+		{name: "signed int64 wrap", ref: storage.SeriesRef(1 << 59)},
+		{name: "uint64 multiplication wrap", ref: storage.SeriesRef(math.MaxUint64)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sb labels.ScratchBuilder
+			require.NotPanics(t, func() {
+				err = r.Series(tc.ref, &sb, nil)
+			})
+			require.ErrorIs(t, err, encoding.ErrInvalidSize)
+
+			require.NotPanics(t, func() {
+				_, err = r.LabelNamesFor(ctx, NewListPostings([]storage.SeriesRef{tc.ref}))
+			})
+			require.ErrorIs(t, err, encoding.ErrInvalidSize)
+		})
+	}
+
+	t.Run("series record crosses postings section", func(t *testing.T) {
+		// Extend the series record's declared length 1 byte into the postings section.
+		// ErrInvalidSize (instead of ErrInvalidChecksum) proves the [Series, Postings) bound fires.
+		bad := slices.Clone(data)
+		off := int(validRef) * seriesByteAlign
+		origLen, n := binary.Uvarint(bad[off : off+binary.MaxVarintLen32])
+		require.Positive(t, n)
+		oversized := origLen + 1
+		require.Equal(t, n, binary.PutUvarint(bad[off:], oversized))
+
+		badReader, err := NewReader(realByteSlice(bad), DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, badReader.Close()) })
+
+		var sb labels.ScratchBuilder
+		require.ErrorIs(t, badReader.Series(validRef, &sb, nil), encoding.ErrInvalidSize)
+		_, err = badReader.LabelNamesFor(ctx, NewListPostings([]storage.SeriesRef{validRef}))
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+	})
+
+	t.Run("ReadPostingsOffsetTable enforces full-index TOC bounds", func(t *testing.T) {
+		// Extending directory length into the trailing 52-byte TOC must be rejected.
+		badDir := slices.Clone(data)
+		dirSize := binary.BigEndian.Uint64(badDir[toc.PostingsTable+16:])
+		binary.BigEndian.PutUint64(badDir[toc.PostingsTable+16:], dirSize+4)
+		binary.BigEndian.PutUint32(badDir[toc.PostingsTable+24:], crc32.Checksum(badDir[toc.PostingsTable:toc.PostingsTable+24], castagnoliTable))
+		err := ReadPostingsOffsetTable(realByteSlice(badDir), toc.PostingsTable, func(_, _ []byte, _ uint64, _ int) error {
+			return nil
+		})
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+
+		// A postings offset pointing before TOC.Postings (into Symbols) must be rejected.
+		badPosting := slices.Clone(data)
+		root := binary.BigEndian.Uint64(badPosting[toc.PostingsTable+8:])
+		rootSize := binary.BigEndian.Uint64(badPosting[toc.PostingsTable+16:])
+		d := encoding.Decbuf{B: badPosting[root : root+rootSize-4]}
+		_ = d.Be32()
+		_ = d.UvarintStr()
+		_ = d.UvarintStr()
+		_ = d.Be32()
+		_ = d.Be64()
+		_ = d.Be32()
+		_ = d.Be32()
+		firstOffsetAt := root + rootSize - 4 - uint64(d.Len())
+		binary.BigEndian.PutUint64(badPosting[firstOffsetAt:], toc.Symbols)
+		binary.BigEndian.PutUint32(badPosting[root+rootSize-4:], crc32.Checksum(badPosting[root:root+rootSize-4], castagnoliTable))
+		err = ReadPostingsOffsetTable(realByteSlice(badPosting), toc.PostingsTable, func(_, _ []byte, _ uint64, _ int) error {
+			return nil
+		})
+		require.EqualError(t, err, "invalid postings page bounds")
 	})
 }
 
@@ -795,7 +1010,8 @@ func TestIndexV4PostingsPageLimit(t *testing.T) {
 
 		// Verify hits on both sides of every page boundary and misses inside and just past each page.
 		at := 0
-		for _, page := range pages {
+		for pi := range pages {
+			page := &pages[pi]
 			for _, v := range []string{want[at], want[at+page.count-1]} {
 				p, err := r.Postings(ctx, "pod", v)
 				require.NoError(t, err)
@@ -824,7 +1040,9 @@ func TestIndexV4PostingsPageLimit(t *testing.T) {
 		require.NoError(t, err)
 		previousEnd := uint64(0)
 		for _, name := range []string{"", "cluster", "pod"} {
-			for pi, page := range r.paged.groups[name].pages {
+			groupPages := r.paged.groups[name].pages
+			for pi := range groupPages {
+				page := &groupPages[pi]
 				if previousEnd != 0 {
 					require.Equal(t, previousEnd, page.postingsStart)
 				}
@@ -954,4 +1172,38 @@ func TestIndexV4PostingsCancellation(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestReadPostingsOffsetTableWithVersion_V4Allocs(t *testing.T) {
+	measure := func(entryCount int) float64 {
+		series := make([]labels.Labels, entryCount)
+		for i := range entryCount {
+			series[i] = labels.FromStrings("pod", fmt.Sprintf("pod-%04d", i))
+		}
+		data, err := os.ReadFile(writeFormatFixture(t, FormatV4, series))
+		require.NoError(t, err)
+		toc, err := NewTOCFromByteSlice(realByteSlice(data))
+		require.NoError(t, err)
+		bs := realByteSlice(data)
+		var seen int
+		allocs := testing.AllocsPerRun(5, func() {
+			seen = 0
+			err := ReadPostingsOffsetTableWithVersion(bs, toc.PostingsTable, FormatV4, func(_, _ []byte, _ uint64, _ int) error {
+				seen++
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		require.Equal(t, entryCount+1, seen) // All-series ("", "") plus each pod value.
+		return allocs
+	}
+
+	// Both fixtures have the same 2 multi-page-capable label groups ("", "pod") but 8x
+	// as many pages and entries; allocations must stay O(groups), independent of page/entry count.
+	allocs64 := measure(64)
+	allocs512 := measure(512)
+	require.Equal(t, allocs64, allocs512)
+	require.Less(t, allocs512, float64(32))
 }

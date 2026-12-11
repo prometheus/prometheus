@@ -66,8 +66,18 @@ func TestIndexV4SymbolDirectory(t *testing.T) {
 				require.NoError(t, it.Err())
 				_, err = symbols.Lookup(uint32(count))
 				require.EqualError(t, err, fmt.Sprintf("unknown symbol offset %d", count))
-				_, err = symbols.ReverseLookup("missing")
-				require.Error(t, err)
+				_, err = symbols.Lookup(1 << 31)
+				require.EqualError(t, err, fmt.Sprintf("unknown symbol offset %d", uint32(1<<31)))
+				// Missing keys before the first symbol, between symbols, and after the last
+				// symbol must report unknown symbol rather than ErrInvalidSize.
+				for _, missing := range []string{"", "00000000a", "missing"} {
+					_, err = symbols.ReverseLookup(missing)
+					if count == 0 {
+						require.EqualError(t, err, fmt.Sprintf("unknown symbol %q - no symbols", missing))
+					} else {
+						require.EqualError(t, err, fmt.Sprintf("unknown symbol %q", missing))
+					}
+				}
 				r, err := NewReader(realByteSlice(data), DecodePostingsRaw)
 				require.NoError(t, err)
 				require.NoError(t, r.Close())
@@ -118,6 +128,195 @@ func TestIndexV4SymbolDirectoryCorruption(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestIndexV4SymbolDirectory_UnsampledGroupCorruption(t *testing.T) {
+	writeCustom := func(t *testing.T, syms []string) ([]byte, *TOC) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "index")
+		w, err := NewWriterWithOptions(t.Context(), path, WriterOptions{FormatVersion: FormatV4})
+		require.NoError(t, err)
+		for _, sym := range syms {
+			require.NoError(t, w.AddSymbol(sym))
+		}
+		require.NoError(t, w.Close())
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		toc, err := NewTOCFromByteSlice(realByteSlice(data))
+		require.NoError(t, err)
+		return data, toc
+	}
+	recomputePayloadCRC := func(b []byte, toc *TOC) {
+		payloadLen := binary.BigEndian.Uint64(b[toc.Symbols:])
+		crcPos := int(toc.Symbols) + 8 + int(payloadLen)
+		binary.BigEndian.PutUint32(b[crcPos:], crc32.Checksum(b[toc.Symbols+8:crcPos], castagnoliTable))
+	}
+
+	// Build 64 fixed-width symbols (7 bytes each: 1-byte length + 6 chars) so group 0
+	// occupies [toc.Symbols+12, toc.Symbols+12+32*7) with symbol 0 < "b!" < symbol 32.
+	baseSyms := make([]string, 64)
+	for i := range 32 {
+		baseSyms[i] = fmt.Sprintf("a%05d", i)
+	}
+	for i := 32; i < 64; i++ {
+		baseSyms[i] = fmt.Sprintf("z%05d", i)
+	}
+	data, toc := writeCustom(t, baseSyms)
+	g0Sym1 := int(toc.Symbols) + 12 + 7
+	g1Start := int(toc.Symbols) + 12 + 32*7
+
+	t.Run("short-group-no-bleed", func(t *testing.T) {
+		// Replace group 0's remaining 31 symbols (217 bytes) with one 215-byte string
+		// (2-byte uvarint length + 215 bytes = 217 bytes) under a valid payload CRC.
+		bad := slices.Clone(data)
+		n := binary.PutUvarint(bad[g0Sym1:], 215)
+		require.Equal(t, 2, n)
+		copy(bad[g0Sym1+2:g1Start], "a00001"+strings.Repeat("x", 209))
+		recomputePayloadCRC(bad, toc)
+
+		s, err := NewSymbols(realByteSlice(bad), FormatV4, int(toc.Symbols))
+		require.NoError(t, err)
+		_, err = s.Lookup(5)
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+		_, err = s.ReverseLookup("a00020")
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+		it := s.Iter()
+		for it.Next() {
+		}
+		require.EqualError(t, it.Err(), "invalid symbol count")
+	})
+
+	t.Run("extra-entries-in-group", func(t *testing.T) {
+		// Pack 54 sorted short symbols into the 217 bytes of group 0's symbols 1..31
+		// (53 4-byte entries + 1 5-byte entry = 217 bytes), all strictly between a00000 and z00032.
+		bad := slices.Clone(data)
+		p := g0Sym1
+		for k := range 53 {
+			bad[p] = 3
+			bad[p+1] = 'b'
+			bad[p+2] = '!'
+			bad[p+3] = byte('!' + k)
+			p += 4
+		}
+		copy(bad[p:g1Start], []byte{4, 'b', '!', '~', 'a'})
+		recomputePayloadCRC(bad, toc)
+
+		s, err := NewSymbols(realByteSlice(bad), FormatV4, int(toc.Symbols))
+		require.NoError(t, err)
+		_, err = s.Lookup(31)
+		require.EqualError(t, err, "invalid symbol count")
+		_, err = s.ReverseLookup("m")
+		require.EqualError(t, err, "invalid symbol count")
+		// A hit on the last expected symbol must also reject trailing entries.
+		_, err = s.ReverseLookup("b!?")
+		require.EqualError(t, err, "invalid symbol count")
+		it := s.Iter()
+		for it.Next() {
+		}
+		require.EqualError(t, it.Err(), "invalid symbol count")
+	})
+
+	t.Run("uneven-group-boundaries", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			groups []int
+			want32 string
+		}{
+			{name: "long-first-group", groups: []int{33, 31, 32}, want32: "a00033"},
+			{name: "short-first-group", groups: []int{31, 33, 32}, want32: "a00031"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Split 96 fixed-width symbols across the three sampled spans. The
+				// sampled first symbols stay sorted and the final group still ends at
+				// the payload boundary, so open succeeds with only intermediate group
+				// counts wrong.
+				const width = 7
+				syms := make([]string, 96)
+				for i := range syms {
+					syms[i] = fmt.Sprintf("a%05d", i)
+				}
+				uneven, unevenTOC := writeCustom(t, syms)
+				payload := symbolDecbuf(realByteSlice(uneven), FormatV4, int(unevenTOC.Symbols))
+				require.NoError(t, payload.Err())
+				dataEnd := int(unevenTOC.Symbols) + 8 + payload.Len()
+				dirSize := int(binary.BigEndian.Uint32(uneven[dataEnd+4:]))
+				dir := uneven[dataEnd+8 : dataEnd+8+dirSize]
+				require.Equal(t, uint32(symbolFactor), binary.BigEndian.Uint32(dir[:4]))
+				require.Equal(t, byte(12), dir[4])
+				p := 5
+				for _, n := range tc.groups[:len(tc.groups)-1] {
+					written := binary.PutUvarint(dir[p:], uint64(n*width))
+					require.Equal(t, 2, written)
+					p += written
+				}
+				require.Equal(t, len(dir), p)
+				binary.BigEndian.PutUint32(uneven[dataEnd+8+dirSize:], crc32.Checksum(dir, castagnoliTable))
+
+				s, err := NewSymbols(realByteSlice(uneven), FormatV4, int(unevenTOC.Symbols))
+				require.NoError(t, err)
+				got, err := s.Lookup(32)
+				require.NoError(t, err)
+				require.Equal(t, tc.want32, got)
+
+				// Iter must not yield a symbol whose ordinal resolves to a
+				// different value through Lookup.
+				it := s.Iter()
+				ordinal := 0
+				for it.Next() {
+					got, err := s.Lookup(uint32(ordinal))
+					require.NoError(t, err, "Lookup(%d)", ordinal)
+					require.Equal(t, got, it.At(), "ordinal %d", ordinal)
+					ordinal++
+				}
+				require.EqualError(t, it.Err(), "invalid symbol count")
+			})
+		}
+	})
+
+	t.Run("unsorted-unsampled-symbols", func(t *testing.T) {
+		// Swap symbols 1 and 2 inside unsampled group 0 under a valid payload CRC.
+		bad := slices.Clone(data)
+		sym1 := slices.Clone(bad[g0Sym1 : g0Sym1+7])
+		copy(bad[g0Sym1:g0Sym1+7], bad[g0Sym1+7:g0Sym1+14])
+		copy(bad[g0Sym1+7:g0Sym1+14], sym1)
+		recomputePayloadCRC(bad, toc)
+
+		s, err := NewSymbols(realByteSlice(bad), FormatV4, int(toc.Symbols))
+		require.NoError(t, err)
+		_, err = s.ReverseLookup("a00005")
+		require.EqualError(t, err, "unsorted symbols")
+		it := s.Iter()
+		for it.Next() {
+		}
+		require.EqualError(t, it.Err(), "unsorted symbols")
+	})
+
+	t.Run("duplicate-empty-symbol", func(t *testing.T) {
+		// Symbol 0 is empty (""); corrupting symbol 1 to also be empty exercises
+		// ordering checks when the previous symbol is the empty string.
+		emptySyms := make([]string, 64)
+		emptySyms[0] = ""
+		emptySyms[1] = "a"
+		for i := 2; i < 64; i++ {
+			emptySyms[i] = fmt.Sprintf("s%05d", i)
+		}
+		emptyData, emptyTOC := writeCustom(t, emptySyms)
+		// Group 0 starts with "\x00" (1B) + "\x01a" (2B) + "\x06s00002" (7B).
+		// Rewrite symbols 1..2 (9 bytes) as "\x00" (1B) + "\x07s00002x" (8B) = 9 bytes.
+		bad := slices.Clone(emptyData)
+		sym1Pos := int(emptyTOC.Symbols) + 12 + 1
+		copy(bad[sym1Pos:sym1Pos+9], []byte{0, 7, 's', '0', '0', '0', '0', '2', 'x'})
+		recomputePayloadCRC(bad, emptyTOC)
+
+		s, err := NewSymbols(realByteSlice(bad), FormatV4, int(emptyTOC.Symbols))
+		require.NoError(t, err)
+		_, err = s.ReverseLookup("s00005")
+		require.EqualError(t, err, "unsorted symbols")
+		it := s.Iter()
+		for it.Next() {
+		}
+		require.EqualError(t, it.Err(), "unsorted symbols")
+	})
+}
+
 func FuzzIndexV4SymbolDirectory(f *testing.F) {
 	data, _, toc := writeSymbolDirectoryFixture(f, 65, 4)
 	start := int(toc.Symbols) + 8 + int(binary.BigEndian.Uint64(data[toc.Symbols:])) + 4
@@ -139,7 +338,9 @@ func FuzzIndexV4SymbolDirectory(f *testing.F) {
 		for i := 0; i < s.seen; i++ {
 			_, _ = s.Lookup(uint32(i))
 		}
-		_, _ = s.ReverseLookup("missing")
+		for _, sym := range []string{"", "00000000x", "00000001x", "missing", "zzz"} {
+			_, _ = s.ReverseLookup(sym)
+		}
 		it := s.Iter()
 		for it.Next() {
 		}
