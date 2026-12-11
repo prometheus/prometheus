@@ -2703,7 +2703,8 @@ relabel_configs:
     action: drop
 ```
 
-The rule takes effect after the scrape manager applies the discovery update.
+Prometheus drops the target once it processes the pod phase update, so a
+brief window remains if Kubernetes reassigns the IP before then.
 
 #### `endpoints`
 
