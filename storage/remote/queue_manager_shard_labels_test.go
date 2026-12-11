@@ -31,7 +31,6 @@ import (
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/record"
-	"github.com/prometheus/prometheus/util/compression"
 )
 
 func newTestShardLabelsQueueManager(
@@ -66,6 +65,7 @@ func newTestShardLabelsQueueManager(
 		false,
 		protoMsg,
 		remoteapi.WriteModeNone,
+		config.RemoteWriteSnappyCompression,
 		record.NewBuffersPool(),
 		false,
 		convertNHCBToClassic,
@@ -849,7 +849,7 @@ func BenchmarkStoreSeriesShardByLabels(b *testing.B) {
 					labels.EmptyLabels(), nil, NewNopWriteClient(),
 					defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
 					nil, false, false, false,
-					remoteapi.WriteV2MessageType, remoteapi.WriteModeNone,
+					remoteapi.WriteV2MessageType, remoteapi.WriteModeNone, config.RemoteWriteSnappyCompression,
 					record.NewBuffersPool(), false, false, -1, false,
 				)
 				b.StartTimer()
@@ -960,7 +960,8 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 				}
 
 				symbolTable := writev2.NewSymbolTable()
-				cEnc := compression.NewSyncEncodeBuffer()
+				cEnc := newRemoteWriteEncodeBuffer()
+				defer cEnc.Close()
 				seriesBuff := make([]writev2.TimeSeries, batchSize)
 				for i := range seriesBuff {
 					seriesBuff[i].Samples = []writev2.Sample{{}}
@@ -969,7 +970,7 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 
 				// Warm reusable buffers.
 				nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batches[0], seriesBuff, nil, false, false, false, remoteapi.WriteModeNone)
-				if _, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, compression.Snappy); err != nil {
+				if _, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, config.RemoteWriteSnappyCompression); err != nil {
 					b.Fatal(err)
 				}
 
@@ -982,7 +983,7 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 					for _, batch := range batches {
 						symbolTable.Reset()
 						nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, nil, false, false, false, remoteapi.WriteModeNone)
-						req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, compression.Snappy)
+						req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, config.RemoteWriteSnappyCompression)
 						if err != nil {
 							b.Fatal(err)
 						}

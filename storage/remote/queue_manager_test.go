@@ -331,7 +331,7 @@ func newTestClientAndQueueManager(t testing.TB, flushDeadline time.Duration, pro
 func newTestQueueManager(t testing.TB, cfg config.QueueConfig, mcfg config.MetadataConfig, deadline time.Duration, c WriteClient, protoMsg remoteapi.WriteMessageType) *QueueManager {
 	dir := t.TempDir()
 	metrics := newQueueManagerMetrics(nil, "", "")
-	m := NewQueueManager(metrics, nil, nil, nil, dir, newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, c, deadline, newPool(), newHighestTimestampMetric(), nil, false, false, false, protoMsg, remoteapi.WriteModeNone, record.NewBuffersPool(), false, false, -1, false)
+	m := NewQueueManager(metrics, nil, nil, nil, dir, newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, c, deadline, newPool(), newHighestTimestampMetric(), nil, false, false, false, protoMsg, remoteapi.WriteModeNone, config.RemoteWriteSnappyCompression, record.NewBuffersPool(), false, false, -1, false)
 
 	return m
 }
@@ -878,7 +878,7 @@ func TestDisableReshardOnRetry(t *testing.T) {
 		}
 	)
 
-	m := NewQueueManager(metrics, nil, nil, nil, "", newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, client, 0, newPool(), newHighestTimestampMetric(), nil, false, false, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone, nil, false, false, -1, false)
+	m := NewQueueManager(metrics, nil, nil, nil, "", newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, client, 0, newPool(), newHighestTimestampMetric(), nil, false, false, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone, config.RemoteWriteSnappyCompression, nil, false, false, -1, false)
 	m.StoreSeries(recs.Series, 0)
 
 	// Attempt to samples while the manager is running. We immediately stop the
@@ -1569,7 +1569,7 @@ func BenchmarkStoreSeries(b *testing.B) {
 				mcfg := config.DefaultMetadataConfig
 				metrics := newQueueManagerMetrics(nil, "", "")
 
-				m := NewQueueManager(metrics, nil, nil, nil, dir, newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(), nil, false, false, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone, record.NewBuffersPool(), false, false, -1, false)
+				m := NewQueueManager(metrics, nil, nil, nil, dir, newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(), nil, false, false, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone, config.RemoteWriteSnappyCompression, record.NewBuffersPool(), false, false, -1, false)
 				m.externalLabels = tc.externalLabels
 				m.relabelConfigs = tc.relabelConfigs
 
@@ -2294,7 +2294,8 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 	noopLogger := promslog.NewNopLogger()
 	bench := func(b *testing.B, batch []timeSeries) {
 		symbolTable := writev2.NewSymbolTable()
-		cEnc := compression.NewSyncEncodeBuffer()
+		cEnc := newRemoteWriteEncodeBuffer()
+		defer cEnc.Close()
 		seriesBuff := make([]writev2.TimeSeries, len(batch))
 		for i := range seriesBuff {
 			seriesBuff[i].Samples = []writev2.Sample{{}}
@@ -3871,7 +3872,7 @@ func newTestNHCBQueueManager(t testing.TB, c WriteClient, opts nhcbQueueTestOpti
 	}
 	m := NewQueueManager(newQueueManagerMetrics(nil, "", ""), nil, nil, nil, t.TempDir(), opts.samplesIn,
 		cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), opts.highestRecvTimestamp,
-		nil, opts.sendExemplars, opts.sendNativeHistograms, false, opts.protoMsg, remoteapi.WriteModeNone, record.NewBuffersPool(), false, true, -1, false)
+		nil, opts.sendExemplars, opts.sendNativeHistograms, false, opts.protoMsg, remoteapi.WriteModeNone, config.RemoteWriteSnappyCompression, record.NewBuffersPool(), false, true, -1, false)
 	// Start the production senders without the WAL watcher or automatic resharding loop.
 	m.numShards = opts.numShards
 	m.shards.start(opts.numShards)
@@ -4734,7 +4735,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 				metrics, nil, nil, nil, t.TempDir(), newEWMARate(ewmaWeight, shardUpdateDuration),
 				cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
 				nil, true, true, enableTypeAndUnitLabels, remoteapi.WriteV2MessageType, remoteapi.WriteModeStateless,
-				record.NewBuffersPool(), false, false, -1, false,
+				config.RemoteWriteSnappyCompression, record.NewBuffersPool(), false, false, -1, false,
 			)
 			m.numShards = 1
 			m.shards.start(1)
@@ -4844,7 +4845,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 				metrics, nil, nil, nil, t.TempDir(), newEWMARate(ewmaWeight, shardUpdateDuration),
 				cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
 				nil, true, true, enableTypeAndUnitLabels, remoteapi.WriteV2MessageType, remoteapi.WriteModeStateless,
-				record.NewBuffersPool(), false, false, -1, false,
+				config.RemoteWriteSnappyCompression, record.NewBuffersPool(), false, false, -1, false,
 			)
 			m.numShards = 1
 			m.shards.start(1)
@@ -4888,7 +4889,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 				metrics, nil, nil, nil, t.TempDir(), newEWMARate(ewmaWeight, shardUpdateDuration),
 				cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
 				nil, true, true, enableTypeAndUnitLabels, remoteapi.WriteV2MessageType, remoteapi.WriteModeStatelessST,
-				record.NewBuffersPool(), false, false, -1, false,
+				config.RemoteWriteSnappyCompression, record.NewBuffersPool(), false, false, -1, false,
 			)
 			m.numShards = 1
 			m.shards.start(1)
