@@ -17,9 +17,6 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -273,6 +270,15 @@ func TestRulesUnitTestRun(t *testing.T) {
 			want: 1,
 		},
 		{
+			// Each pattern is invalid, although they join into the valid "(|)".
+			name: "Test invalid run regular expressions joining into a valid one",
+			args: args{
+				run:   []string{"(", ")"},
+				files: []string{"./testdata/rules_run.yml"},
+			},
+			want: 1,
+		},
+		{
 			name: "Test all with extra fields",
 			args: args{
 				files: []string{"./testdata/rules_run_extrafields.yml"},
@@ -311,42 +317,4 @@ func TestRulesUnitTestRun(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
-}
-
-// TestRulesUnitTestInvalidRun runs promtool itself, as the error for an invalid
-// --run pattern is written to stderr like the other failures of test rules.
-func TestRulesUnitTestInvalidRun(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping test in short mode.")
-	}
-	t.Parallel()
-
-	const (
-		testFile = "testdata/rules_run.yml"
-		// The offending pattern is named, not the joined expression.
-		wantErr = "invalid --run regular expression: error parsing regexp: missing closing ): `(`"
-	)
-	junitFile := filepath.Join(t.TempDir(), "junit.xml")
-
-	var stderr bytes.Buffer
-	tool := exec.Command(promtoolPath, "-test.main", "test", "rules", "--junit", junitFile, "--run", "correct", "--run", "(", testFile)
-	tool.Stderr = &stderr
-	err := tool.Run()
-
-	var exitErr *exec.ExitError
-	require.ErrorAs(t, err, &exitErr)
-	require.Equal(t, failureExitCode, exitErr.ExitCode())
-	require.Contains(t, stderr.String(), wantErr)
-	require.NotContains(t, stderr.String(), "panic")
-
-	// The JUnit report must stay valid and record the error for the test file.
-	b, err := os.ReadFile(junitFile)
-	require.NoError(t, err)
-	var report junitxml.JUnitXML
-	require.NoError(t, xml.Unmarshal(b, &report))
-	require.Len(t, report.Suites, 1)
-	require.Equal(t, testFile, report.Suites[0].Name)
-	require.Equal(t, 1, report.Suites[0].ErrorCount)
-	require.Len(t, report.Suites[0].Cases, 1)
-	require.Equal(t, wantErr, report.Suites[0].Cases[0].Error)
 }

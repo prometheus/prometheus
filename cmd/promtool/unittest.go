@@ -55,36 +55,39 @@ func RulesUnitTestResult(results io.Writer, queryOpts promqltest.LazyLoaderOpts,
 	failed := false
 	junit := &junitxml.JUnitXML{}
 
-	var run *regexp.Regexp
+	// Individually invalid patterns can join into a valid expression, as in "("
+	// and ")", and valid patterns can join into an expression that is too
+	// large, so check each pattern first and then the joined expression.
+	var (
+		run    *regexp.Regexp
+		runErr error
+	)
 	if runStrings != nil {
-		var err error
-		run, err = regexp.Compile(strings.Join(runStrings, "|"))
-		if err != nil {
-			// Report the offending pattern rather than the joined expression,
-			// which is not something the user typed.
-			for _, s := range runStrings {
-				if _, perr := regexp.Compile(s); perr != nil {
-					err = perr
-					break
-				}
+		for _, s := range runStrings {
+			if _, runErr = regexp.Compile(s); runErr != nil {
+				break
 			}
-			err = fmt.Errorf("invalid --run regular expression: %w", err)
-			fmt.Fprintln(os.Stderr, "  FAILED:", err)
-			// No test file is run, so record the error against each of them
-			// to keep the JUnit report valid and consistent with other failures.
-			for _, f := range files {
-				junit.Suite(f).Abort(err)
-			}
-			if err := junit.WriteXML(results); err != nil {
-				fmt.Fprintf(os.Stderr, "failed to write JUnit XML: %s\n", err)
-			}
-			return failureExitCode
+		}
+		if runErr == nil {
+			run, runErr = regexp.Compile(strings.Join(runStrings, "|"))
+		}
+		if runErr != nil {
+			runErr = fmt.Errorf("invalid --run regular expression: %w", runErr)
 		}
 	}
 
 	for _, f := range files {
 		fmt.Printf("Processing test file: %s\n", f)
-		if errs := ruleUnitTest(f, queryOpts, p, run, diffFlag, debug, ignoreUnknownFields, junit.Suite(f)); errs != nil {
+		ts := junit.Suite(f)
+		var errs []error
+		if runErr != nil {
+			// No test can be selected, so fail every test file.
+			ts.Abort(runErr)
+			errs = []error{runErr}
+		} else {
+			errs = ruleUnitTest(f, queryOpts, p, run, diffFlag, debug, ignoreUnknownFields, ts)
+		}
+		if errs != nil {
 			fmt.Fprintln(os.Stderr, "  FAILED:")
 			for _, e := range errs {
 				fmt.Fprintln(os.Stderr, e.Error())
