@@ -596,6 +596,7 @@ func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*m
 		if mSeries.ooo == nil {
 			mSeries.ooo = &memSeriesOOOFields{}
 		}
+		mSeries.hadOOO = true
 		*mSeries.ooo = memSeriesOOOFields{oooMmappedChunks: oooMmc}
 	}
 	// Cache the last mmapped chunk time, so we can skip calling append() for samples it will reject.
