@@ -2,10 +2,7 @@
 
 ## main / unreleased
 
-## 3.17.0-rc.1 / 2026-12-08
-- [FEATURE] Remote Write: Add experimental `queue_config.shard_by_labels` to shard remote-write queues by configured label values. #20714
-
-## 3.17.0-rc.0 / 2026-11-30
+## 3.17.0 / 2026-12-10
 - [SECURITY] Build: Bump Go to 1.26.10 (CVE-2026-111943). #20156
 - [SECURITY] Dependencies: Bump `golang.org/x/net` to v0.62.0 (CVE-2026-78661 / GO-2026-6860, CVE-2026-97045 / GO-2026-6866). #20211
 - [SECURITY] UI: Fix open redirect in the `/graph` compatibility redirect, where `..` segments in the query string were resolved into the redirect target. #20055
@@ -24,6 +21,7 @@
 - [FEATURE] PromQL: Query native histograms with custom buckets (NHCB) as classic histograms behind `--enable-feature=promql-native-histograms-as-classic`. #18048
 - [FEATURE] Relabel: Allow reading and modifying metric metadata via `__type__`, `__unit__`, and `__help__` labels in `metric_relabel_configs` behind `--enable-feature=metadata-relabeling`. Pre-existing use of these reserved label names as temporary labels in `metric_relabel_configs` will interact with this feature when enabled. #20101
 - [FEATURE] Remote Write: Add experimental `mode` configuration field (`stateless`, `stateless-st`) for Remote-Write 2.0 mode negotiation and data filtering. #20098
+- [FEATURE] Remote Write: Add experimental `queue_config.shard_by_labels` to shard remote-write queues by configured label values. #20714
 - [FEATURE] Rules: Add `--enable-feature=auto-recording-metadata` to automatically deduce series metadata for recording rules. #20274
 - [FEATURE] Rules: Add optional `metadata` configuration block (`help`, `type`, and `unit`) to recording rules and append configured metadata when `metadata-wal-records` or `type-and-unit-labels` is enabled. #20243
 - [FEATURE] UI: Support unquoted Unicode and dotted PromQL names. #20170
