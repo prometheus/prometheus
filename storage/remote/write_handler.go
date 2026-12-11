@@ -368,6 +368,9 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
 			continue
 		}
+		// Safe only after ts.ToLabels above: that rejects odd-length refs,
+		// out-of-range symbol indexes, and duplicate names. Reordering these
+		// checks could turn a malformed request into an index panic instead of a 400.
 		if current, previous, outOfOrder := labelRefsOutOfOrder(ts.LabelsRefs, req.Symbols); outOfOrder {
 			badRequestErrs = append(badRequestErrs, fmt.Errorf("labels are not sorted lexicographically: label name %q is not after %q", current, previous))
 			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
