@@ -229,6 +229,7 @@ var (
 	DefaultRemoteWriteConfig = RemoteWriteConfig{
 		RemoteTimeout:    model.Duration(30 * time.Second),
 		ProtobufMessage:  remoteapi.WriteV1MessageType,
+		Compression:      RemoteWriteSnappyCompression,
 		QueueConfig:      DefaultQueueConfig,
 		MetadataConfig:   DefaultMetadataConfig,
 		HTTPClientConfig: DefaultRemoteWriteHTTPClientConfig,
@@ -1515,6 +1516,14 @@ func CheckTargetAddress(address model.LabelValue) error {
 	return nil
 }
 
+// Remote write compression algorithms defined in Remote-Write 2.0-rc.7.
+// TODO: Move Gzip and Zstd constants to client_golang/exp/api/remote.
+const (
+	RemoteWriteSnappyCompression remoteapi.Compression = remoteapi.SnappyBlockCompression
+	RemoteWriteGzipCompression   remoteapi.Compression = "gzip"
+	RemoteWriteZstdCompression   remoteapi.Compression = "zstd"
+)
+
 // RemoteWriteConfig is the configuration for writing to remote storage.
 type RemoteWriteConfig struct {
 	URL                  *config.URL       `yaml:"url"`
@@ -1531,6 +1540,11 @@ type RemoteWriteConfig struct {
 	// Mode specifies the optional Remote-Write 2.0 mode (e.g. "stateless", "stateless-st")
 	// as specified in https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
 	Mode remoteapi.WriteMode `yaml:"mode,omitempty"`
+	// Compression specifies the compression algorithm to use for remote write requests
+	// ("snappy", "gzip", or "zstd"). Defaults to "snappy". "gzip" and "zstd" require
+	// protobuf_message "io.prometheus.write.v2.Request".
+	// See https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#content-encoding.
+	Compression remoteapi.Compression `yaml:"compression,omitempty"`
 	// FailedRequestLogging enables debug logging of remote write V2 request on send error.
 	FailedRequestLogging bool `yaml:"failed_request_logging,omitempty"`
 
@@ -1578,6 +1592,12 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err := c.ProtobufMessage.Validate(); err != nil {
 		return fmt.Errorf("invalid protobuf_message value: %w", err)
 	}
+	if c.Compression == "" {
+		c.Compression = RemoteWriteSnappyCompression
+	}
+	if err := validateRemoteWriteCompression(c.Compression, c.ProtobufMessage); err != nil {
+		return err
+	}
 	c.Mode = c.Mode.Normalize()
 	if err := c.Mode.Validate(c.ProtobufMessage); err != nil {
 		return err
@@ -1608,6 +1628,20 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 
 	return validateAuthConfigs(c)
+}
+
+func validateRemoteWriteCompression(c remoteapi.Compression, msgType remoteapi.WriteMessageType) error {
+	switch c {
+	case RemoteWriteSnappyCompression:
+		return nil
+	case RemoteWriteGzipCompression, RemoteWriteZstdCompression:
+		if msgType != remoteapi.WriteV2MessageType {
+			return fmt.Errorf("compression %q is only supported with protobuf_message %q, got %q", c, remoteapi.WriteV2MessageType, msgType)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown remote write compression %q, supported: %s, %s, %s", c, RemoteWriteSnappyCompression, RemoteWriteGzipCompression, RemoteWriteZstdCompression)
+	}
 }
 
 func (c *RemoteWriteConfig) Validate(nameValidationScheme model.ValidationScheme) error {

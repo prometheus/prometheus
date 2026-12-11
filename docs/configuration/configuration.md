@@ -4164,6 +4164,19 @@ url: <string>
 # Read more on https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
 [ mode: <none | stateless | stateless-st> | default = none ]
 
+# Compression algorithm to use for remote write HTTP request bodies.
+#
+# * `snappy`: Google Snappy block format. Supported by Remote Write 1.0 and 2.0.
+# * `gzip`: RFC 1952 gzip compression. Only supported when `protobuf_message` is `io.prometheus.write.v2.Request`.
+# * `zstd`: RFC 8878/9659 Zstandard compression (without dictionaries). Only supported when `protobuf_message` is `io.prometheus.write.v2.Request`.
+#
+# When `gzip` or `zstd` is configured and the receiver returns HTTP 415 for an unsupported `Content-Encoding`,
+# Prometheus automatically retries the request with `snappy` (or another encoding advertised in the receiver's
+# `Accept-Encoding` response header) per Remote Write 2.0-rc.7.
+#
+# Read more on https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#content-encoding
+[ compression: <snappy | gzip | zstd> | default = snappy ]
+
 # Timeout for requests to the remote write endpoint.
 [ remote_timeout: <duration> | default = 30s ]
 
