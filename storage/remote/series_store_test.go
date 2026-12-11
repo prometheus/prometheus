@@ -80,7 +80,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 		Ref:    densePreMetaDrop,
 		Labels: labels.FromStrings("__name__", "drop_me"),
 	})
-	store.storeSeries(seg0, 0, extLabels, dropRule, nil)
+	store.storeSeries(seg0, 0, extLabels, dropRule, nil, nil)
 
 	require.Equal(t, len(boundaryRefs), store.activeLen())
 
@@ -160,7 +160,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 		{Ref: highRef0, Labels: labels.FromStrings("__name__", "high_first")},
 		{Ref: page1Ref, Labels: labels.FromStrings("__name__", "page_one")},
 		{Ref: highRef1, Labels: labels.FromStrings("__name__", "high_second")},
-	}, 5, nil, nil, nil)
+	}, 5, nil, nil, nil, nil)
 	require.Len(t, store.stripes[1].pages, 2)
 	require.Equal(t, "high_first", store.lookup(highRef0).labels.Get("__name__"))
 	require.Equal(t, "high_second", store.lookup(highRef1).labels.Get("__name__"))
@@ -174,7 +174,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	require.Nil(t, store.stripes[1].pages[0].slots)
 	store.storeSeries([]record.RefSeries{
 		{Ref: stripe1Base, Labels: labels.EmptyLabels()},
-	}, 5, nil, nil, nil)
+	}, 5, nil, nil, nil, nil)
 	require.NotNil(t, store.stripes[1].pages[0].slots)
 	require.Equal(t, seriesStateActive, store.lookup(stripe1Base).state)
 }

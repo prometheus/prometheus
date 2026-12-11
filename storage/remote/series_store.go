@@ -303,7 +303,7 @@ func (st *seriesStripe) writeEntryLocked(ref chunks.HeadSeriesRef, update func(p
 	}
 }
 
-func (s *seriesStore) storeSeries(series []record.RefSeries, index int, externalLabels []labels.Label, relabelConfigs []*relabel.Config, onKeep func(chunks.HeadSeriesRef, labels.Labels)) {
+func (s *seriesStore) storeSeries(series []record.RefSeries, index int, externalLabels []labels.Label, relabelConfigs []*relabel.Config, onKeep, onDelete func(chunks.HeadSeriesRef, labels.Labels)) {
 	if len(series) == 0 {
 		return
 	}
@@ -373,7 +373,13 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 			stripe = &s.stripes[stIdx]
 			stripe.mtx.Lock()
 		}
+		var (
+			prevState  seriesState
+			prevLabels labels.Labels
+		)
 		stripe.writeEntryLocked(ps.ref, func(e seriesEntry) seriesEntry {
+			prevState = e.state
+			prevLabels = e.labels
 			e.segment = seg
 			e.hasSegment = true
 			if ps.keep {
@@ -385,8 +391,12 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 			}
 			return e
 		})
-		if ps.keep && onKeep != nil {
-			onKeep(ps.ref, ps.labels)
+		if ps.keep {
+			if onKeep != nil {
+				onKeep(ps.ref, ps.labels)
+			}
+		} else if prevState == seriesStateActive && onDelete != nil {
+			onDelete(ps.ref, prevLabels)
 		}
 	}
 	if stripe != nil {
