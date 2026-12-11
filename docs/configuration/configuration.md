@@ -4149,7 +4149,7 @@ url: <string>
 # EXPERIMENTAL: Remote-Write 2.0 mode to use when `protobuf_message` is `io.prometheus.write.v2.Request`.
 #
 # * `none`: default Remote-Write 2.0 behavior with no additional restrictions.
-# * `stateless`: appends `;mode=stateless` to the Content-Type header, defaults `send_native_histograms` to `true`,
+# * `stateless`: appends `;mode=stateless` to the Content-Type header, requires `send_native_histograms` to be `true`,
 #   requires `--enable-feature=metadata-wal-records` or `--enable-feature=type-and-unit-labels`, and drops classic
 #   histogram float series, series with unspecified metadata type, and detached exemplars without a matching live sample
 #   or histogram in the same shard batch; see `send_exemplars` for current limitations and
@@ -4192,8 +4192,11 @@ write_relabel_configs:
 [ send_exemplars: <boolean> | default = false ]
 
 # Enables sending of native histograms, also known as sparse histograms, over remote write.
-# When `mode` is `stateless` or `stateless-st`, this is set to `true` and manually setting it to `false` is an error.
-[ send_native_histograms: <boolean> | default = false ]
+# Defaults to `true` for `io.prometheus.write.v2.Request`. Set it explicitly to `false`
+# to opt out only when `mode` is `none`; `stateless` and `stateless-st` require `true`.
+# The option is deprecated for remote write v2 and will be removed in a future release.
+# For `prometheus.WriteRequest` the default remains `false`.
+[ send_native_histograms: <boolean> ]
 
 # When enabled, remote-write will resolve the URL host name via DNS, choose one of the IP addresses at random, and connect to it.
 # When disabled, remote-write relies on Go's standard behavior, which is to try to connect to each address in turn.
