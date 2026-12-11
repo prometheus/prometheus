@@ -276,31 +276,73 @@ func (s *seriesStore) lookupSamples(samples []record.RefSample, dst []seriesEntr
 	}
 }
 
-func (st *seriesStripe) writeEntryLocked(ref chunks.HeadSeriesRef, update func(prev seriesEntry) seriesEntry) {
-	pIdx, slot := pageAndSlot(ref)
-	p := st.pages[pIdx]
-	dirty := false
-	if p.slots == nil {
-		if st.pages == nil {
-			st.pages = make(map[uint64]seriesPageSlot)
-		}
-		p = seriesPageSlot{slots: new(seriesPage), minSegment: math.MaxInt32}
-		dirty = true
+// stripePageCursor holds one stripe write lock and caches the last resolved page descriptor
+// so sequential writes in storeSeries, storeMetadata, and updateSeriesSegment perform at most
+// one map lookup and descriptor write-back per 512-entry page.
+type stripePageCursor struct {
+	stripe *seriesStripe
+	stIdx  int
+	pIdx   uint64
+	page   seriesPageSlot
+	dirty  bool
+}
+
+func (c *stripePageCursor) flush() {
+	if c.dirty {
+		c.stripe.pages[c.pIdx] = c.page
+		c.dirty = false
 	}
-	prev := p.slots[slot]
+	c.page = seriesPageSlot{}
+}
+
+func (c *stripePageCursor) close() {
+	if c.stripe != nil {
+		c.flush()
+		c.stripe.mtx.Unlock()
+		c.stripe = nil
+	}
+}
+
+func (c *stripePageCursor) seek(s *seriesStore, ref chunks.HeadSeriesRef, create bool) (*seriesPage, uint64) {
+	stIdx := stripeIndex(ref)
+	if c.stripe == nil || stIdx != c.stIdx {
+		if c.stripe != nil {
+			c.flush()
+			c.stripe.mtx.Unlock()
+		}
+		c.stIdx = stIdx
+		c.stripe = &s.stripes[stIdx]
+		c.stripe.mtx.Lock()
+	}
+	pIdx, slot := pageAndSlot(ref)
+	if c.page.slots == nil || pIdx != c.pIdx {
+		c.flush()
+		c.pIdx = pIdx
+		c.page = c.stripe.pages[pIdx]
+		if c.page.slots == nil && create {
+			if c.stripe.pages == nil {
+				c.stripe.pages = make(map[uint64]seriesPageSlot)
+			}
+			c.page = seriesPageSlot{slots: new(seriesPage), minSegment: math.MaxInt32}
+			c.dirty = true
+		}
+	}
+	return c.page.slots, slot
+}
+
+func (c *stripePageCursor) writeEntry(s *seriesStore, ref chunks.HeadSeriesRef, update func(prev seriesEntry) seriesEntry) {
+	slots, slot := c.seek(s, ref, true)
+	prev := slots[slot]
 	next := update(prev)
 	if prev.state == seriesStateUnknown && next.state != seriesStateUnknown {
-		p.used++
-		dirty = true
+		c.page.used++
+		c.dirty = true
 	}
-	if next.hasSegment && next.segment < p.minSegment {
-		p.minSegment = next.segment
-		dirty = true
+	if next.hasSegment && next.segment < c.page.minSegment {
+		c.page.minSegment = next.segment
+		c.dirty = true
 	}
-	p.slots[slot] = next
-	if dirty {
-		st.pages[pIdx] = p
-	}
+	slots[slot] = next
 }
 
 func stripEmptyLabels(lbls labels.Labels) labels.Labels {
@@ -328,20 +370,10 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 
 	seg := int32(index)
 	if len(externalLabels) == 0 && len(relabelConfigs) == 0 {
-		curStripe := -1
-		var stripe *seriesStripe
+		var cur stripePageCursor
 		for _, rs := range series {
 			lbls := stripEmptyLabels(rs.Labels)
-			stIdx := stripeIndex(rs.Ref)
-			if stIdx != curStripe {
-				if stripe != nil {
-					stripe.mtx.Unlock()
-				}
-				curStripe = stIdx
-				stripe = &s.stripes[stIdx]
-				stripe.mtx.Lock()
-			}
-			stripe.writeEntryLocked(rs.Ref, func(e seriesEntry) seriesEntry {
+			cur.writeEntry(s, rs.Ref, func(e seriesEntry) seriesEntry {
 				e.segment = seg
 				e.hasSegment = true
 				e.labels = lbls
@@ -352,9 +384,7 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 				onKeep(rs.Ref, lbls)
 			}
 		}
-		if stripe != nil {
-			stripe.mtx.Unlock()
-		}
+		cur.close()
 		return
 	}
 
@@ -379,23 +409,13 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 	b.Reset(labels.EmptyLabels())
 	seriesBuilderPool.Put(b)
 
-	curStripe := -1
-	var stripe *seriesStripe
+	var cur stripePageCursor
 	for _, ps := range prep {
-		stIdx := stripeIndex(ps.ref)
-		if stIdx != curStripe {
-			if stripe != nil {
-				stripe.mtx.Unlock()
-			}
-			curStripe = stIdx
-			stripe = &s.stripes[stIdx]
-			stripe.mtx.Lock()
-		}
 		var (
 			prevState  seriesState
 			prevLabels labels.Labels
 		)
-		stripe.writeEntryLocked(ps.ref, func(e seriesEntry) seriesEntry {
+		cur.writeEntry(s, ps.ref, func(e seriesEntry) seriesEntry {
 			prevState = e.state
 			prevLabels = e.labels
 			e.segment = seg
@@ -417,9 +437,7 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 			onDelete(ps.ref, prevLabels)
 		}
 	}
-	if stripe != nil {
-		stripe.mtx.Unlock()
-	}
+	cur.close()
 
 	if cap(prep) <= maxPooledPreparedSlice {
 		clear(prep)
@@ -432,24 +450,14 @@ func (s *seriesStore) storeMetadata(meta []record.RefMetadata) {
 	if len(meta) == 0 {
 		return
 	}
-	curStripe := -1
-	var stripe *seriesStripe
+	var cur stripePageCursor
 	for _, m := range meta {
 		h := unique.Make(metadata.Metadata{
 			Type: record.ToMetricType(m.Type),
 			Unit: m.Unit,
 			Help: m.Help,
 		})
-		stIdx := stripeIndex(m.Ref)
-		if stIdx != curStripe {
-			if stripe != nil {
-				stripe.mtx.Unlock()
-			}
-			curStripe = stIdx
-			stripe = &s.stripes[stIdx]
-			stripe.mtx.Lock()
-		}
-		stripe.writeEntryLocked(m.Ref, func(e seriesEntry) seriesEntry {
+		cur.writeEntry(s, m.Ref, func(e seriesEntry) seriesEntry {
 			if e.state == seriesStateUnknown {
 				e.state = seriesStateMetadataOnly
 			}
@@ -457,9 +465,7 @@ func (s *seriesStore) storeMetadata(meta []record.RefMetadata) {
 			return e
 		})
 	}
-	if stripe != nil {
-		stripe.mtx.Unlock()
-	}
+	cur.close()
 }
 
 func (s *seriesStore) updateSeriesSegment(series []record.RefSeries, index int) {
@@ -467,31 +473,18 @@ func (s *seriesStore) updateSeriesSegment(series []record.RefSeries, index int) 
 		return
 	}
 	seg := int32(index)
-	curStripe := -1
-	var stripe *seriesStripe
+	var cur stripePageCursor
 	for _, rs := range series {
-		stIdx := stripeIndex(rs.Ref)
-		if stIdx != curStripe {
-			if stripe != nil {
-				stripe.mtx.Unlock()
-			}
-			curStripe = stIdx
-			stripe = &s.stripes[stIdx]
-			stripe.mtx.Lock()
-		}
-		pIdx, slot := pageAndSlot(rs.Ref)
-		if p := stripe.pages[pIdx]; p.slots != nil && p.slots[slot].state != seriesStateUnknown {
-			p.slots[slot].segment = seg
-			p.slots[slot].hasSegment = true
-			if seg < p.minSegment {
-				p.minSegment = seg
-				stripe.pages[pIdx] = p
+		if slots, slot := cur.seek(s, rs.Ref, false); slots != nil && slots[slot].state != seriesStateUnknown {
+			slots[slot].segment = seg
+			slots[slot].hasSegment = true
+			if seg < cur.page.minSegment {
+				cur.page.minSegment = seg
+				cur.dirty = true
 			}
 		}
 	}
-	if stripe != nil {
-		stripe.mtx.Unlock()
-	}
+	cur.close()
 }
 
 func (s *seriesStore) reset(index int, onDelete func(chunks.HeadSeriesRef, labels.Labels)) {
