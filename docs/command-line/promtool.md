@@ -492,6 +492,21 @@ Unit tests for rules.
 
 
 
+##### `promtool test relabel`
+
+Unit tests for relabel configurations.
+
+
+
+###### Arguments
+
+| Argument | Description | Required |
+| --- | --- | --- |
+| test-relabel-file | The relabel unit test file. | Yes |
+
+
+
+
 ### `promtool tsdb`
 
 Run tsdb commands.
