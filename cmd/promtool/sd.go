@@ -37,8 +37,48 @@ type sdCheckResult struct {
 	Error            error         `json:"error,omitempty"`
 }
 
+type sdGroupUpdate struct {
+	discoverer int
+	groups     []*targetgroup.Group
+}
+
+type sdGroupKey struct {
+	discoverer int
+	source     string
+}
+
+// sdGroupAccumulator preserves the legacy source-group union unless latest is
+// selected. In latest mode an empty target group removes only its own source.
+type sdGroupAccumulator struct {
+	latest bool
+	groups map[sdGroupKey][]*targetgroup.Group
+}
+
+func (a *sdGroupAccumulator) add(update sdGroupUpdate) {
+	for _, tg := range update.groups {
+		if tg == nil {
+			continue
+		}
+		key := sdGroupKey{source: tg.Source}
+		if a.latest {
+			key.discoverer = update.discoverer
+			if len(tg.Targets) == 0 {
+				delete(a.groups, key)
+				continue
+			}
+			a.groups[key] = []*targetgroup.Group{tg}
+		} else {
+			a.groups[key] = append(a.groups[key], tg)
+		}
+	}
+}
+
 // CheckSD performs service discovery for the given job name and reports the results.
 func CheckSD(sdConfigFiles, sdJobName string, sdTimeout time.Duration, _ prometheus.Registerer) int {
+	return checkSD(sdConfigFiles, sdJobName, sdTimeout, false)
+}
+
+func checkSD(sdConfigFiles, sdJobName string, sdTimeout time.Duration, latest bool) int {
 	logger := promslog.New(&promslog.Config{})
 
 	cfg, err := config.LoadFile(sdConfigFiles, false, logger)
@@ -73,11 +113,11 @@ func CheckSD(sdConfigFiles, sdJobName string, sdTimeout time.Duration, _ prometh
 		return failureExitCode
 	}
 
-	targetGroupChan := make(chan []*targetgroup.Group)
+	updates := make(chan sdGroupUpdate)
 	ctx, cancel := context.WithTimeout(context.Background(), sdTimeout)
 	defer cancel()
 
-	for _, cfg := range scrapeConfig.ServiceDiscoveryConfigs {
+	for i, cfg := range scrapeConfig.ServiceDiscoveryConfigs {
 		reg := prometheus.NewRegistry()
 		refreshMetrics := discovery.NewRefreshMetrics(reg)
 		metrics := cfg.NewDiscovererMetrics(reg, refreshMetrics)
@@ -92,28 +132,49 @@ func CheckSD(sdConfigFiles, sdJobName string, sdTimeout time.Duration, _ prometh
 			fmt.Fprintln(os.Stderr, "Could not create new discoverer", err)
 			return failureExitCode
 		}
+		// Each discoverer gets a distinct channel and identity; Source is
+		// not guaranteed to be unique across discovery configurations.
+		groups := make(chan []*targetgroup.Group)
+		done := make(chan struct{})
 		go func() {
-			d.Run(ctx, targetGroupChan)
-			metrics.Unregister()
-			refreshMetrics.Unregister()
+			defer close(done)
+			defer refreshMetrics.Unregister()
+			defer metrics.Unregister()
+			d.Run(ctx, groups)
 		}()
+		go func(discoverer int) {
+			for {
+				select {
+				case tgs, ok := <-groups:
+					if !ok {
+						return
+					}
+					select {
+					case updates <- sdGroupUpdate{discoverer: discoverer, groups: tgs}:
+					case <-ctx.Done():
+						return
+					}
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				}
+			}
+		}(i)
 	}
 
-	var targetGroups []*targetgroup.Group
-	sdCheckResults := make(map[string][]*targetgroup.Group)
+	accumulator := sdGroupAccumulator{latest: latest, groups: make(map[sdGroupKey][]*targetgroup.Group)}
 outerLoop:
 	for {
 		select {
-		case targetGroups = <-targetGroupChan:
-			for _, tg := range targetGroups {
-				sdCheckResults[tg.Source] = append(sdCheckResults[tg.Source], tg)
-			}
+		case update := <-updates:
+			accumulator.add(update)
 		case <-ctx.Done():
 			break outerLoop
 		}
 	}
 	results := []sdCheckResult{}
-	for _, tgs := range sdCheckResults {
+	for _, tgs := range accumulator.groups {
 		results = append(results, getSDCheckResult(tgs, scrapeConfig)...)
 	}
 
