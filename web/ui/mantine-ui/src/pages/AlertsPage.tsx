@@ -16,6 +16,7 @@ import {
   Divider,
   CopyButton,
   ActionIcon,
+  Switch,
 } from "@mantine/core";
 import { useSuspenseAPIQuery } from "../api/api";
 import { AlertingRule, AlertingRulesResult } from "../api/responseTypes/rules";
@@ -25,7 +26,12 @@ import RuleDefinition from "../components/RuleDefinition";
 import { humanizeDurationRelative, now } from "../lib/formatTime";
 import { Fragment, useEffect, useMemo } from "react";
 import { StateMultiSelect } from "../components/StateMultiSelect";
-import { IconCheck, IconCopy, IconInfoCircle, IconSearch } from "@tabler/icons-react";
+import {
+  IconCheck,
+  IconCopy,
+  IconInfoCircle,
+  IconSearch,
+} from "@tabler/icons-react";
 import { LabelBadges } from "../components/LabelBadges";
 import { useLocalStorage } from "@mantine/hooks";
 import { useSettings } from "../state/settingsSlice";
@@ -41,6 +47,7 @@ import { KVSearch } from "@nexucis/kvsearch";
 import { inputIconStyle } from "../styles";
 import CustomInfiniteScroll from "../components/CustomInfiniteScroll";
 import classes from "./AlertsPage.module.css";
+import { AlertRuleViewData, getUngroupedRules } from "./alertsPageUtils";
 
 type AlertsPageData = {
   // How many rules are in each state across all groups.
@@ -61,14 +68,7 @@ type AlertsPageData = {
       firing: number;
       unknown: number;
     };
-    rules: {
-      rule: AlertingRule;
-      // How many alerts are in each state for this rule.
-      counts: {
-        firing: number;
-        pending: number;
-      };
-    }[];
+    rules: AlertRuleViewData[];
   }[];
 };
 
@@ -80,7 +80,7 @@ const kvSearch = new KVSearch<AlertingRule>({
 const buildAlertsPageData = (
   data: AlertingRulesResult,
   search: string,
-  stateFilter: (string | null)[]
+  stateFilter: (string | null)[],
 ) => {
   const pageData: AlertsPageData = {
     globalCounts: {
@@ -137,6 +137,8 @@ const buildAlertsPageData = (
       counts: groupCounts,
       rules: filteredRules.map((r) => ({
         rule: r,
+        groupName: group.name,
+        file: group.file,
         counts: {
           firing: r.alerts.filter((a) => a.state === "firing").length,
           pending: r.alerts.filter((a) => a.state === "pending").length,
@@ -147,6 +149,178 @@ const buildAlertsPageData = (
 
   return pageData;
 };
+
+function AlertRuleList({
+  rules,
+  showAnnotations,
+  showGroup,
+}: {
+  rules: AlertRuleViewData[];
+  showAnnotations: boolean;
+  showGroup: boolean;
+}) {
+  return (
+    <CustomInfiniteScroll
+      allItems={rules}
+      child={({ items }) => (
+        <Accordion
+          multiple
+          variant="separated"
+          keepMounted={false}
+          classNames={classes}
+        >
+          {items.map((r, j) => (
+            <Accordion.Item
+              mt={rem(5)}
+              key={`${r.file}-${r.groupName}-${r.rule.name}-${j}`}
+              value={j.toString()}
+              className={
+                r.counts.firing > 0
+                  ? panelClasses.panelHealthErr
+                  : r.counts.pending > 0
+                    ? panelClasses.panelHealthWarn
+                    : r.rule.state === "unknown"
+                      ? panelClasses.panelHealthUnknown
+                      : panelClasses.panelHealthOk
+              }
+            >
+              <Accordion.Control
+                className={classes.ruleControl}
+                styles={{ label: { paddingBlock: rem(10) } }}
+              >
+                <Group wrap="nowrap" justify="space-between" mr="lg">
+                  <Group gap="xs" wrap="nowrap">
+                    <Text>{r.rule.name}</Text>
+                    <CopyButton value={r.rule.name}>
+                      {({ copied, copy }) => (
+                        <ActionIcon
+                          className={classes.copyAlertNameButton}
+                          variant="subtle"
+                          color="gray"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            copy();
+                          }}
+                          size="xs"
+                        >
+                          {copied ? (
+                            <IconCheck size={12} />
+                          ) : (
+                            <IconCopy size={12} />
+                          )}
+                        </ActionIcon>
+                      )}
+                    </CopyButton>
+                    {showGroup && (
+                      <Tooltip label={r.file}>
+                        <Text fz="xs" c="dimmed">
+                          {r.groupName}
+                        </Text>
+                      </Tooltip>
+                    )}
+                  </Group>
+                  <Group gap="xs">
+                    {r.counts.firing > 0 && (
+                      <Badge className={badgeClasses.healthErr}>
+                        firing ({r.counts.firing})
+                      </Badge>
+                    )}
+                    {r.counts.pending > 0 && (
+                      <Badge className={badgeClasses.healthWarn}>
+                        pending ({r.counts.pending})
+                      </Badge>
+                    )}
+                  </Group>
+                </Group>
+              </Accordion.Control>
+              <Accordion.Panel>
+                <RuleDefinition rule={r.rule} />
+                {r.rule.alerts.length > 0 && (
+                  <>
+                    <Divider my="md" />
+                    <CustomInfiniteScroll
+                      allItems={r.rule.alerts}
+                      child={({ items }) => (
+                        <Table mt="lg">
+                          <Table.Thead>
+                            <Table.Tr style={{ whiteSpace: "nowrap" }}>
+                              <Table.Th>Alert labels</Table.Th>
+                              <Table.Th>State</Table.Th>
+                              <Table.Th>Active Since</Table.Th>
+                              <Table.Th>Value</Table.Th>
+                            </Table.Tr>
+                          </Table.Thead>
+                          <Table.Tbody>
+                            {items.map((a, k) => (
+                              <Fragment key={k}>
+                                <Table.Tr>
+                                  <Table.Td>
+                                    <LabelBadges labels={a.labels} />
+                                  </Table.Td>
+                                  <Table.Td>
+                                    <Badge
+                                      className={
+                                        a.state === "firing"
+                                          ? badgeClasses.healthErr
+                                          : badgeClasses.healthWarn
+                                      }
+                                    >
+                                      {a.state}
+                                    </Badge>
+                                  </Table.Td>
+                                  <Table.Td style={{ whiteSpace: "nowrap" }}>
+                                    <Tooltip label={a.activeAt}>
+                                      <Box>
+                                        {humanizeDurationRelative(
+                                          a.activeAt,
+                                          now(),
+                                          "",
+                                        )}
+                                      </Box>
+                                    </Tooltip>
+                                  </Table.Td>
+                                  <Table.Td style={{ whiteSpace: "nowrap" }}>
+                                    {isNaN(Number(a.value))
+                                      ? a.value
+                                      : Number(a.value)}
+                                  </Table.Td>
+                                </Table.Tr>
+                                {showAnnotations && (
+                                  <Table.Tr>
+                                    <Table.Td colSpan={4}>
+                                      <Table mt="md" mb="xl">
+                                        <Table.Tbody>
+                                          {Object.entries(a.annotations).map(
+                                            ([k, v]) => (
+                                              <Table.Tr key={k}>
+                                                <Table.Th c="light-dark(var(--mantine-color-gray-7), var(--mantine-color-gray-4))">
+                                                  {k}
+                                                </Table.Th>
+                                                <Table.Td>{v}</Table.Td>
+                                              </Table.Tr>
+                                            ),
+                                          )}
+                                        </Table.Tbody>
+                                      </Table>
+                                    </Table.Td>
+                                  </Table.Tr>
+                                )}
+                              </Fragment>
+                            ))}
+                          </Table.Tbody>
+                        </Table>
+                      )}
+                    />
+                  </>
+                )}
+              </Accordion.Panel>
+            </Accordion.Item>
+          ))}
+        </Accordion>
+      )}
+    />
+  );
+}
 
 // Should be defined as a constant here instead of inline as a value
 // to avoid unnecessary re-renders. Otherwise the empty array has
@@ -168,28 +342,32 @@ export default function AlertsPage() {
   // Define URL query params.
   const [stateFilter, setStateFilter] = useQueryParam(
     "state",
-    withDefault(ArrayParam, emptyStateFilter)
+    withDefault(ArrayParam, emptyStateFilter),
   );
   const [searchFilter, setSearchFilter] = useQueryParam(
     "search",
-    withDefault(StringParam, "")
+    withDefault(StringParam, ""),
   );
   const [debouncedSearch] = useDebouncedValue<string>(searchFilter.trim(), 250);
   const [showEmptyGroups, setShowEmptyGroups] = useLocalStorage<boolean>({
     key: "alertsPage.showEmptyGroups",
     defaultValue: false,
   });
+  const [showUngrouped, setShowUngrouped] = useLocalStorage<boolean>({
+    key: "alertsPage.showUngrouped",
+    defaultValue: false,
+  });
 
   const { alertGroupsPerPage } = useSettings();
   const [activePage, setActivePage] = useQueryParam(
     "page",
-    withDefault(NumberParam, 1)
+    withDefault(NumberParam, 1),
   );
 
   // Update the page data whenever the fetched data or filters change.
   const alertsPageData: AlertsPageData = useMemo(
     () => buildAlertsPageData(data.data, debouncedSearch, stateFilter),
-    [data, stateFilter, debouncedSearch]
+    [data, stateFilter, debouncedSearch],
   );
 
   const shownGroups = useMemo(
@@ -197,7 +375,11 @@ export default function AlertsPage() {
       showEmptyGroups
         ? alertsPageData.groups
         : alertsPageData.groups.filter((g) => g.rules.length > 0),
-    [alertsPageData.groups, showEmptyGroups]
+    [alertsPageData.groups, showEmptyGroups],
+  );
+  const ungroupedRules = useMemo(
+    () => getUngroupedRules(alertsPageData.groups),
+    [alertsPageData.groups],
   );
 
   // If we were e.g. on page 10 and the number of total pages decreases to 5 (due to filtering
@@ -215,9 +397,9 @@ export default function AlertsPage() {
     () =>
       shownGroups.slice(
         (effectiveActivePage - 1) * alertGroupsPerPage,
-        effectiveActivePage * alertGroupsPerPage
+        effectiveActivePage * alertGroupsPerPage,
       ),
-    [shownGroups, effectiveActivePage, alertGroupsPerPage]
+    [shownGroups, effectiveActivePage, alertGroupsPerPage],
   );
 
   // We memoize the actual rendering of the page items to avoid re-rendering
@@ -286,160 +468,15 @@ export default function AlertsPage() {
               </Anchor>
             </Alert>
           ) : (
-            <CustomInfiniteScroll
-              allItems={g.rules}
-              child={({ items }) => (
-                <Accordion multiple variant="separated" keepMounted={false} classNames={classes}>
-                  {items.map((r, j) => {
-                    return (
-                      <Accordion.Item
-                        mt={rem(5)}
-                        key={j}
-                        value={j.toString()}
-                        className={
-                          r.counts.firing > 0
-                            ? panelClasses.panelHealthErr
-                            : r.counts.pending > 0
-                              ? panelClasses.panelHealthWarn
-                              : r.rule.state === "unknown"
-                                ? panelClasses.panelHealthUnknown
-                                : panelClasses.panelHealthOk
-                        }
-                      >
-                        <Accordion.Control
-                          className={classes.ruleControl}
-                          styles={{ label: { paddingBlock: rem(10) } }}
-                        >
-                          <Group wrap="nowrap" justify="space-between" mr="lg">
-                            <Group gap="xs" wrap="nowrap">
-                              <Text>{r.rule.name}</Text>
-                              <CopyButton value={r.rule.name}>
-                                {({ copied, copy }) => (
-                                  <ActionIcon
-                                    className={classes.copyAlertNameButton}
-                                    variant="subtle"
-                                    color="gray"
-                                    onClick={(e) => {
-                                      e.stopPropagation(); copy();
-                                    }}
-                                    size="xs"
-                                  >
-                                    {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                                  </ActionIcon>
-                                )}
-                              </CopyButton>
-                            </Group>
-                            <Group gap="xs">
-                              {r.counts.firing > 0 && (
-                                <Badge className={badgeClasses.healthErr}>
-                                  firing ({r.counts.firing})
-                                </Badge>
-                              )}
-                              {r.counts.pending > 0 && (
-                                <Badge className={badgeClasses.healthWarn}>
-                                  pending ({r.counts.pending})
-                                </Badge>
-                              )}
-                            </Group>
-                          </Group>
-                        </Accordion.Control>
-                        <Accordion.Panel>
-                          <RuleDefinition rule={r.rule} />
-                          {r.rule.alerts.length > 0 && (
-                            <>
-                              <Divider my="md" />
-                              <CustomInfiniteScroll
-                                allItems={r.rule.alerts}
-                                child={({ items }) => (
-                                  <Table mt="lg">
-                                    <Table.Thead>
-                                      <Table.Tr
-                                        style={{ whiteSpace: "nowrap" }}
-                                      >
-                                        <Table.Th>Alert labels</Table.Th>
-                                        <Table.Th>State</Table.Th>
-                                        <Table.Th>Active Since</Table.Th>
-                                        <Table.Th>Value</Table.Th>
-                                      </Table.Tr>
-                                    </Table.Thead>
-                                    <Table.Tbody>
-                                      {items.map((a, k) => (
-                                        <Fragment key={k}>
-                                          <Table.Tr>
-                                            <Table.Td>
-                                              <LabelBadges labels={a.labels} />
-                                            </Table.Td>
-                                            <Table.Td>
-                                              <Badge
-                                                className={
-                                                  a.state === "firing"
-                                                    ? badgeClasses.healthErr
-                                                    : badgeClasses.healthWarn
-                                                }
-                                              >
-                                                {a.state}
-                                              </Badge>
-                                            </Table.Td>
-                                            <Table.Td
-                                              style={{ whiteSpace: "nowrap" }}
-                                            >
-                                              <Tooltip label={a.activeAt}>
-                                                <Box>
-                                                  {humanizeDurationRelative(
-                                                    a.activeAt,
-                                                    now(),
-                                                    ""
-                                                  )}
-                                                </Box>
-                                              </Tooltip>
-                                            </Table.Td>
-                                            <Table.Td
-                                              style={{ whiteSpace: "nowrap" }}
-                                            >
-                                              {isNaN(Number(a.value))
-                                                ? a.value
-                                                : Number(a.value)}
-                                            </Table.Td>
-                                          </Table.Tr>
-                                          {showAnnotations && (
-                                            <Table.Tr>
-                                              <Table.Td colSpan={4}>
-                                                <Table mt="md" mb="xl">
-                                                  <Table.Tbody>
-                                                    {Object.entries(
-                                                      a.annotations
-                                                    ).map(([k, v]) => (
-                                                      <Table.Tr key={k}>
-                                                        <Table.Th c="light-dark(var(--mantine-color-gray-7), var(--mantine-color-gray-4))">
-                                                          {k}
-                                                        </Table.Th>
-                                                        <Table.Td>{v}</Table.Td>
-                                                      </Table.Tr>
-                                                    ))}
-                                                  </Table.Tbody>
-                                                </Table>
-                                              </Table.Td>
-                                            </Table.Tr>
-                                          )}
-                                        </Fragment>
-                                      ))}
-                                    </Table.Tbody>
-                                  </Table>
-                                )}
-                              ></CustomInfiniteScroll>
-                            </>
-                          )}
-                        </Accordion.Panel>
-                      </Accordion.Item>
-                    );
-                  })}
-                </Accordion>
-              )}
+            <AlertRuleList
+              rules={g.rules}
+              showAnnotations={showAnnotations}
+              showGroup={false}
             />
           )}
         </Card>
       )),
-    [currentPageGroups, showAnnotations, setShowEmptyGroups]
+    [currentPageGroups, showAnnotations, setShowEmptyGroups],
   );
 
   return (
@@ -458,7 +495,7 @@ export default function AlertsPage() {
           }
           optionCount={(o) =>
             alertsPageData.globalCounts[
-            o as keyof typeof alertsPageData.globalCounts
+              o as keyof typeof alertsPageData.globalCounts
             ]
           }
           placeholder="Filter by rule group state"
@@ -474,12 +511,18 @@ export default function AlertsPage() {
             setSearchFilter(event.currentTarget.value || null)
           }
         ></TextInput>
+        <Switch
+          checked={showUngrouped}
+          onChange={(event) => setShowUngrouped(event.currentTarget.checked)}
+          label="Show alerts ungrouped (A–Z)"
+        />
       </Group>
       {alertsPageData.groups.length === 0 ? (
         <Alert title="No rules found" icon={<IconInfoCircle />}>
           No rules found.
         </Alert>
       ) : (
+        !showUngrouped &&
         !showEmptyGroups &&
         alertsPageData.groups.length !== shownGroups.length && (
           <Alert
@@ -494,13 +537,29 @@ export default function AlertsPage() {
           </Alert>
         )
       )}
-      <Pagination
-        total={totalPageCount}
-        value={effectiveActivePage}
-        onChange={setActivePage}
-        hideWithOnePage
-      />
-      {renderedPageItems}
+      {showUngrouped ? (
+        ungroupedRules.length === 0 ? (
+          <Alert title="No matching rules" icon={<IconInfoCircle />}>
+            No alerting rules match your filter criteria.
+          </Alert>
+        ) : (
+          <AlertRuleList
+            rules={ungroupedRules}
+            showAnnotations={showAnnotations}
+            showGroup
+          />
+        )
+      ) : (
+        <>
+          <Pagination
+            total={totalPageCount}
+            value={effectiveActivePage}
+            onChange={setActivePage}
+            hideWithOnePage
+          />
+          {renderedPageItems}
+        </>
+      )}
     </Stack>
   );
 }
