@@ -158,11 +158,16 @@ Track `prometheus_tsdb_wal_storage_size_bytes`, which measures the WAL directory
 including checkpoints, alongside free space on the filesystem that holds
 `storage.tsdb.path`.
 
-If the WAL keeps growing across compaction cycles, check for increases in
-`prometheus_tsdb_checkpoint_creations_failed_total` and
-`prometheus_tsdb_wal_truncations_failed_total`. These counters help identify
-failed checkpoint creation and WAL truncation, respectively. Check the
-Prometheus logs for the corresponding errors.
+If the WAL keeps growing across compaction cycles, check for increases in the
+following counters and inspect the Prometheus logs for the corresponding errors:
+
+- `prometheus_tsdb_compactions_failed_total`: failed head compactions prevent WAL
+  truncation from running.
+- `prometheus_tsdb_checkpoint_creations_failed_total`: failed checkpoint creation.
+- `prometheus_tsdb_checkpoint_deletions_failed_total`: failed deletion of old
+  checkpoints leaves leftover checkpoints that continue to increase
+  `prometheus_tsdb_wal_storage_size_bytes`.
+- `prometheus_tsdb_wal_truncations_failed_total`: failed WAL truncation.
 
 ## Remote storage integrations
 
