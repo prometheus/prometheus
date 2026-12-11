@@ -180,10 +180,10 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	require.Equal(t, "dense_second", migDst[1].labels.Get("__name__"))
 
 	// Re-allocate interior nil page (stripe 1, pIdx = 0 while len(pages) > 0) and verify noTransform keeps empty labels active.
-	require.Nil(t, store.stripes[1].pages[0])
+	require.Nil(t, store.stripes[1].pages[0].slots)
 	store.storeSeries([]record.RefSeries{
 		{Ref: stripe1Base, Labels: labels.EmptyLabels()},
 	}, 5, nil, nil, nil)
-	require.NotNil(t, store.stripes[1].pages[0])
+	require.NotNil(t, store.stripes[1].pages[0].slots)
 	require.Equal(t, seriesStateActive, store.lookup(stripe1Base).state)
 }
