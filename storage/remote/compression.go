@@ -94,6 +94,8 @@ func (b *remoteWriteEncodeBuffer) encode(compr remoteapi.Compression, src []byte
 				nil,
 				zstd.WithEncoderLevel(zstd.SpeedFastest),
 				zstd.WithEncoderConcurrency(1),
+				// Default 8 MiB window retains ~9 MiB per shard; RW2 batches are far smaller.
+				zstd.WithWindowSize(1<<20),
 			)
 			if err != nil {
 				return nil, fmt.Errorf("compression: zstd init: %w", err)
