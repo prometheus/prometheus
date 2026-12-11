@@ -1856,6 +1856,25 @@ func TestYAMLNotLongerSupportedAMApi(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestScrapeTimeoutForInterval(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cfg      ScrapeConfig
+		interval model.Duration
+		want     model.Duration
+	}{
+		{"zero interval", ScrapeConfig{ScrapeTimeout: 40, globalScrapeTimeout: 60}, 0, 40},
+		{"negative interval", ScrapeConfig{ScrapeTimeout: 40, globalScrapeTimeout: 60}, -1, 40},
+		{"shorter interval", ScrapeConfig{ScrapeTimeout: 40, globalScrapeTimeout: 60}, 30, 30},
+		{"longer interval", ScrapeConfig{ScrapeTimeout: 40, globalScrapeTimeout: 60}, 90, 60},
+		{"explicit timeout", ScrapeConfig{ScrapeTimeout: 40}, 30, 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.cfg.ScrapeTimeoutForInterval(tc.interval))
+		})
+	}
+}
+
 func TestYAMLRoundtrip(t *testing.T) {
 	want, err := LoadFile("testdata/roundtrip.good.yml", false, promslog.NewNopLogger())
 	require.NoError(t, err)
@@ -1866,6 +1885,12 @@ func TestYAMLRoundtrip(t *testing.T) {
 	got, err := Load(string(out), promslog.NewNopLogger())
 	require.NoError(t, err)
 
+	for _, cfg := range got.ScrapeConfigs {
+		require.Zero(t, cfg.globalScrapeTimeout)
+	}
+	for _, cfg := range want.ScrapeConfigs {
+		cfg.globalScrapeTimeout = 0
+	}
 	require.Equal(t, want, got)
 }
 
@@ -2297,6 +2322,7 @@ func TestLoadConfig(t *testing.T) {
 		cmpopts.IgnoreUnexported(regexp.Regexp{}),
 		cmpopts.IgnoreUnexported(hetzner.SDConfig{}),
 		cmpopts.IgnoreUnexported(Config{}),
+		cmpopts.IgnoreUnexported(ScrapeConfig{}),
 	})
 }
 
@@ -3474,6 +3500,9 @@ func TestGetScrapeConfigs(t *testing.T) {
 			scfgs, err := c.GetScrapeConfigs()
 			if tc.expectedError != "" {
 				require.ErrorContains(t, err, tc.expectedError)
+			}
+			for _, cfg := range scfgs {
+				cfg.globalScrapeTimeout = 0
 			}
 			require.Equal(t, tc.expectedResult, scfgs)
 		})
