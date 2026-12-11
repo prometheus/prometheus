@@ -187,7 +187,8 @@ Prometheus integrates with remote storage systems in four ways:
 ![Remote read and write architecture](images/remote_integrations.png)
 
 The remote read and write protocols both use a snappy-compressed protocol buffer encoding over
-HTTP. The read protocol is not yet considered as stable API.
+HTTP. The Remote Write 2.0 receiver also accepts `gzip` and `zstd` `Content-Encoding` values.
+The read protocol is not yet considered as stable API.
 
 The write protocol has a [stable specification for 1.0 version](https://prometheus.io/docs/specs/remote_write_spec/)
 and [experimental specification for 2.0 version](https://prometheus.io/docs/specs/remote_write_spec_2_0/),

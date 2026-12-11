@@ -14,6 +14,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,13 +22,20 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/snappy"
+	"github.com/klauspost/compress/zstd"
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -50,7 +58,58 @@ type writeHandler struct {
 	appendMetadata          bool
 }
 
-const maxAheadTime = 10 * time.Minute
+const (
+	maxAheadTime = 10 * time.Minute
+
+	// maxRemoteWriteDecodedSize limits compressed and decompressed remote write request bodies.
+	// Matches client_golang/exp/api/remote's maxDecodedSize to protect against decompression bombs.
+	maxRemoteWriteDecodedSize = 32 * 1024 * 1024
+	// rwZstdMaxWindowSize bounds zstd decoder window allocation per RFC 8878/9659.
+	rwZstdMaxWindowSize = 8 << 20
+	// maxLoggedEncodingLen bounds untrusted Content-Encoding text echoed in logs and 415 bodies.
+	maxLoggedEncodingLen = 64
+
+	// TODO(bwplotka): Move gzip and zstd compression constants into client_golang/exp/api/remote.
+	gzipCompression remoteapi.Compression = "gzip"
+	zstdCompression remoteapi.Compression = "zstd"
+
+	rw1AcceptEncodingHeader = string(remoteapi.SnappyBlockCompression)
+	rw2AcceptEncodingHeader = string(remoteapi.SnappyBlockCompression) + ", " + string(gzipCompression) + ", " + string(zstdCompression)
+)
+
+type pooledGzipReader struct {
+	br bytes.Reader
+	gr gzip.Reader
+}
+
+type pooledZstdReader struct {
+	br  bytes.Reader
+	dec *zstd.Decoder
+}
+
+var (
+	rwGzipReaderPool = sync.Pool{
+		New: func() any {
+			return &pooledGzipReader{}
+		},
+	}
+	rwZstdDecoderPool = sync.Pool{
+		New: func() any {
+			// RW2 2.0-rc.7 forbids zstd dictionaries; omitting WithDecoderDicts rejects dictionary frames.
+			// WithDecoderConcurrency(1) keeps Reset on *bytes.Reader synchronous with no background goroutines.
+			dec, err := zstd.NewReader(
+				nil,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxWindow(rwZstdMaxWindowSize),
+				zstd.WithDecoderMaxMemory(maxRemoteWriteDecodedSize),
+			)
+			if err != nil {
+				panic(err)
+			}
+			return &pooledZstdReader{dec: dec}
+		},
+	}
+)
 
 // NewWriteHandler creates a http.Handler that accepts remote write requests with
 // the given message in acceptedMsgs and writes them to the provided appendableV2.
@@ -59,6 +118,9 @@ const maxAheadTime = 10 * time.Minute
 // NOTE(bwplotka): When accepting v2 proto and spec, partial writes are possible
 // as per https://prometheus.io/docs/specs/remote_write_spec_2_0/#partial-write.
 func NewWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appendableV2 storage.AppendableV2, acceptedMsgs remoteapi.MessageTypes, enableTypeAndUnitLabels, appendMetadata bool) http.Handler {
+	if logger == nil {
+		logger = promslog.NewNopLogger()
+	}
 	h := &writeHandler{
 		logger:       logger,
 		appendableV2: appendableV2,
@@ -78,7 +140,229 @@ func NewWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appendableV
 		enableTypeAndUnitLabels: enableTypeAndUnitLabels,
 		appendMetadata:          appendMetadata,
 	}
-	return remoteapi.NewWriteHandler(h, acceptedMsgs, remoteapi.WithWriteHandlerLogger(logger))
+	return remoteapi.NewWriteHandler(
+		h,
+		acceptedMsgs,
+		remoteapi.WithWriteHandlerLogger(logger),
+		remoteapi.WithWriteHandlerMiddlewares(remoteWriteDecodeMiddleware(logger, acceptedMsgs)),
+	)
+}
+
+// parseContentEncoding extracts a single RFC 9110 Section 8.4 content-coding token,
+// trimming optional whitespace and ignoring empty list elements per RFC 9110 Section 5.6.1.2.
+// It stops as soon as a second non-empty token is encountered to avoid unbounded buffering.
+func parseContentEncoding(values []string) (first, second string, multiple bool) {
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			enc := strings.Trim(part, " \t")
+			if enc == "" {
+				continue
+			}
+			if first == "" {
+				first = enc
+				continue
+			}
+			return first, enc, true
+		}
+	}
+	return first, "", false
+}
+
+// asciiLower lowercases an ASCII token and reports false if s contains any non-ASCII byte.
+func asciiLower(s string) (string, bool) {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
+
+func truncateEncoding(s string) string {
+	if len(s) <= maxLoggedEncodingLen {
+		return s
+	}
+	n := maxLoggedEncodingLen
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
+
+// remoteWriteDecodeMiddleware validates Content-Encoding and decompresses remote write request bodies.
+// For Remote-Write 1.0 (prometheus.WriteRequest), only snappy block compression is accepted.
+// For Remote-Write 2.0-rc.7 (io.prometheus.write.v2.Request), snappy, gzip, and zstd are accepted.
+func remoteWriteDecodeMiddleware(logger *slog.Logger, acceptedMsgs remoteapi.MessageTypes) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// Validate Content-Type before Content-Encoding so unsupported Content-Type
+			// responses carry Accept (and never Accept-Encoding) per RW2 2.0-rc.7, and
+			// avoid decompressing requests that will be rejected anyway.
+			contentType := r.Header.Get("Content-Type")
+			if contentType == "" {
+				contentType = appProtoContentType
+			}
+			msgType, _, err := remoteapi.ParseContentType(contentType)
+			if err != nil || !acceptedMsgs.Contains(msgType) {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// Default to snappy when Content-Encoding is absent or a single empty header value,
+			// preserving remoteapi.SnappyDecodeMiddleware compatibility for zero-value clients.
+			rawEncodings := r.Header.Values("Content-Encoding")
+			enc := remoteapi.SnappyBlockCompression
+			var firstEnc string
+			if len(rawEncodings) > 0 && (len(rawEncodings) != 1 || rawEncodings[0] != "") {
+				var secondEnc string
+				var multiple bool
+				firstEnc, secondEnc, multiple = parseContentEncoding(rawEncodings)
+				if multiple {
+					writeUnsupportedEncoding(w, logger, msgType, truncateEncoding(firstEnc)+", "+truncateEncoding(secondEnc))
+					return
+				}
+				if firstEnc == "" {
+					writeUnsupportedEncoding(w, logger, msgType, "empty")
+					return
+				}
+				lower, ok := asciiLower(firstEnc)
+				if !ok {
+					writeUnsupportedEncoding(w, logger, msgType, firstEnc)
+					return
+				}
+				enc = remoteapi.Compression(lower)
+			}
+
+			switch enc {
+			case remoteapi.SnappyBlockCompression:
+			case gzipCompression, zstdCompression:
+				if msgType != remoteapi.WriteV2MessageType {
+					writeUnsupportedEncoding(w, logger, msgType, firstEnc)
+					return
+				}
+			default:
+				writeUnsupportedEncoding(w, logger, msgType, firstEnc)
+				return
+			}
+
+			bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxRemoteWriteDecodedSize+1))
+			if err != nil {
+				logger.Error("Error reading request body", "err", err)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if len(bodyBytes) > maxRemoteWriteDecodedSize {
+				logger.Error("Request body exceeds the limit", "limitBytes", maxRemoteWriteDecodedSize)
+				http.Error(w, fmt.Sprintf("request body exceeds the %d bytes limit", maxRemoteWriteDecodedSize), http.StatusRequestEntityTooLarge)
+				return
+			}
+
+			var decompressed []byte
+			switch enc {
+			case remoteapi.SnappyBlockCompression:
+				decompressed, err = decodeSnappyBody(bodyBytes, maxRemoteWriteDecodedSize)
+			case gzipCompression:
+				decompressed, err = decodeGzipBody(bodyBytes, maxRemoteWriteDecodedSize)
+			case zstdCompression:
+				decompressed, err = decodeZstdBody(bodyBytes, maxRemoteWriteDecodedSize)
+			}
+			if err != nil {
+				logger.Error("Error decoding remote write request body", "encoding", enc, "err", err)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+
+			r.Body = io.NopCloser(bytes.NewReader(decompressed))
+			r.ContentLength = int64(len(decompressed))
+			r.Header.Del("Content-Encoding")
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func writeUnsupportedEncoding(w http.ResponseWriter, logger *slog.Logger, msgType remoteapi.WriteMessageType, got string) {
+	acceptEnc := rw2AcceptEncodingHeader
+	if msgType == remoteapi.WriteV1MessageType {
+		acceptEnc = rw1AcceptEncodingHeader
+	}
+	err := fmt.Errorf("%s encoding (compression) is not accepted by this server; accepted encodings: %s", truncateEncoding(got), acceptEnc)
+	logger.Error("Error decoding remote write request", "err", err)
+	w.Header().Set("Accept-Encoding", acceptEnc)
+	http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
+}
+
+func decodeSnappyBody(src []byte, maxSize int) ([]byte, error) {
+	decodedSize, err := snappy.DecodedLen(src)
+	if err != nil {
+		return nil, err
+	}
+	if decodedSize > maxSize {
+		return nil, fmt.Errorf("decoded size exceeds the %d bytes limit", maxSize)
+	}
+	return snappy.Decode(nil, src)
+}
+
+func readLimited(r io.Reader, maxSize int) ([]byte, error) {
+	decompressed, err := io.ReadAll(io.LimitReader(r, int64(maxSize)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(decompressed) > maxSize {
+		return nil, fmt.Errorf("decoded size exceeds the %d bytes limit", maxSize)
+	}
+	return decompressed, nil
+}
+
+func decodeGzipBody(src []byte, maxSize int) ([]byte, error) {
+	entry := rwGzipReaderPool.Get().(*pooledGzipReader)
+	entry.br.Reset(src)
+	defer func() {
+		// Release src before returning to pool so large request buffers are not pinned.
+		entry.br.Reset(nil)
+		rwGzipReaderPool.Put(entry)
+	}()
+
+	if err := entry.gr.Reset(&entry.br); err != nil {
+		return nil, err
+	}
+
+	decompressed, err := readLimited(&entry.gr, maxSize)
+	if err != nil {
+		_ = entry.gr.Close()
+		return nil, err
+	}
+	if err := entry.gr.Close(); err != nil {
+		return nil, err
+	}
+	return decompressed, nil
+}
+
+// decodeZstdBody decodes zstd input via the synchronous streaming Reader path rather than
+// DecodeAll, which enforces WithDecoderMaxMemory per frame when Frame_Content_Size is omitted.
+func decodeZstdBody(src []byte, maxSize int) (_ []byte, err error) {
+	if len(src) == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	entry := rwZstdDecoderPool.Get().(*pooledZstdReader)
+	entry.br.Reset(src)
+	defer func() {
+		// Release src before pooling, and drop decoders after errors so oversized window rings are not retained.
+		_ = entry.dec.Reset(nil)
+		entry.br.Reset(nil)
+		if err == nil {
+			rwZstdDecoderPool.Put(entry)
+		}
+	}()
+
+	if err = entry.dec.Reset(&entry.br); err != nil {
+		return nil, err
+	}
+	return readLimited(entry.dec, maxSize)
 }
 
 // isHistogramValidationError checks if the error is a native histogram validation error.
@@ -146,6 +430,8 @@ func (h *writeHandler) Store(r *http.Request, msgType remoteapi.WriteMessageType
 		wr.SetStatusCode(errHTTPCode)
 		return wr, err
 	}
+	// Advertise supported Content-Encoding values on 2xx RW2 responses per 2.0-rc.7.
+	wr.SetExtraHeader("Accept-Encoding", rw2AcceptEncodingHeader)
 	return wr, nil
 }
 

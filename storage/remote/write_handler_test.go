@@ -25,11 +25,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/golang/snappy"
 	"github.com/google/go-cmp/cmp"
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/zstd"
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/client_golang/prometheus"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -116,10 +120,19 @@ func TestRemoteWriteHandlerHeadersHandling_V1Message(t *testing.T) {
 			expectedCode: http.StatusUnsupportedMediaType,
 		},
 		{
-			name: "not supported content-encoding",
+			name: "not supported content-encoding (zstd on v1)",
 			reqHeaders: map[string]string{
 				"Content-Type":           remoteWriteContentTypeHeaders[remoteapi.WriteV1MessageType],
 				"Content-Encoding":       "zstd",
+				RemoteWriteVersionHeader: RemoteWriteVersion20HeaderValue,
+			},
+			expectedCode: http.StatusUnsupportedMediaType,
+		},
+		{
+			name: "not supported content-encoding (gzip on v1)",
+			reqHeaders: map[string]string{
+				"Content-Type":           remoteWriteContentTypeHeaders[remoteapi.WriteV1MessageType],
+				"Content-Encoding":       "gzip",
 				RemoteWriteVersionHeader: RemoteWriteVersion20HeaderValue,
 			},
 			expectedCode: http.StatusUnsupportedMediaType,
@@ -143,6 +156,10 @@ func TestRemoteWriteHandlerHeadersHandling_V1Message(t *testing.T) {
 			require.NoError(t, err)
 			_ = resp.Body.Close()
 			require.Equal(t, tc.expectedCode, resp.StatusCode, string(out))
+			if tc.expectedCode/100 == 2 {
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
+			}
 		})
 	}
 }
@@ -280,12 +297,12 @@ func TestRemoteWriteHandlerHeadersHandling_V2Message(t *testing.T) {
 			name: "not supported content-encoding",
 			reqHeaders: map[string]string{
 				"Content-Type":           remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType],
-				"Content-Encoding":       "zstd",
+				"Content-Encoding":       "deflate",
 				RemoteWriteVersionHeader: RemoteWriteVersion20HeaderValue,
 			},
 			expectedCode:           http.StatusUnsupportedMediaType,
-			expectedError:          "zstd encoding (compression) is not accepted by this server; only snappy is acceptable",
-			expectedAcceptEncoding: compression.Snappy,
+			expectedError:          "deflate encoding (compression) is not accepted by this server; accepted encodings: snappy, gzip, zstd",
+			expectedAcceptEncoding: rw2AcceptEncodingHeader,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -307,6 +324,8 @@ func TestRemoteWriteHandlerHeadersHandling_V2Message(t *testing.T) {
 			_ = resp.Body.Close()
 			require.Equal(t, tc.expectedCode, resp.StatusCode, string(out))
 			if tc.expectedCode/100 == 2 {
+				require.Equal(t, rw2AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
 				return
 			}
 
@@ -397,6 +416,64 @@ func TestRemoteWriteHandler_V1Message(t *testing.T) {
 			k++
 		}
 	}
+}
+
+func requireV2FixtureAppended(t *testing.T, appendable *mockAppendable, ingestSTZeroSample, expectExemplars, expectMetadata bool) {
+	t.Helper()
+
+	var (
+		b          = labels.NewScratchBuilder(0)
+		i, j, k, m int
+	)
+	for _, ts := range writeV2RequestFixture.Timeseries {
+		ls, err := ts.ToLabels(&b, writeV2RequestFixture.Symbols)
+		require.NoError(t, err)
+
+		for _, s := range ts.Samples {
+			if s.StartTimestamp != 0 && ingestSTZeroSample {
+				requireEqual(t, mockSample{l: ls, t: s.StartTimestamp, v: 0}, appendable.samples[i])
+				i++
+			}
+			requireEqual(t, mockSample{l: ls, st: s.StartTimestamp, t: s.Timestamp, v: s.Value}, appendable.samples[i])
+			i++
+		}
+		for _, hp := range ts.Histograms {
+			if hp.IsFloatHistogram() {
+				fh := hp.ToFloatHistogram()
+				if hp.StartTimestamp != 0 && ingestSTZeroSample {
+					requireEqual(t, mockHistogram{l: ls, t: hp.StartTimestamp, fh: &histogram.FloatHistogram{}}, appendable.histograms[k])
+					k++
+				}
+				requireEqual(t, mockHistogram{l: ls, st: hp.StartTimestamp, t: hp.Timestamp, fh: fh}, appendable.histograms[k])
+			} else {
+				h := hp.ToIntHistogram()
+				if hp.StartTimestamp != 0 && ingestSTZeroSample {
+					requireEqual(t, mockHistogram{l: ls, t: hp.StartTimestamp, h: &histogram.Histogram{}}, appendable.histograms[k])
+					k++
+				}
+				requireEqual(t, mockHistogram{l: ls, st: hp.StartTimestamp, t: hp.Timestamp, h: h}, appendable.histograms[k])
+			}
+			k++
+		}
+		if expectExemplars {
+			for _, e := range ts.Exemplars {
+				ex, err := e.ToExemplar(&b, writeV2RequestFixture.Symbols)
+				require.NoError(t, err)
+				requireEqual(t, mockExemplar{ls, ex.Labels, e.Timestamp, e.Value}, appendable.exemplars[j])
+				j++
+			}
+		}
+		if expectMetadata {
+			expectedMeta, err := ts.ToMetadata(writeV2RequestFixture.Symbols)
+			require.NoError(t, err)
+			requireEqual(t, mockMetadata{ls, expectedMeta}, appendable.metadata[m])
+			m++
+		}
+	}
+	require.Len(t, appendable.samples, i)
+	require.Len(t, appendable.histograms, k)
+	require.Len(t, appendable.exemplars, j)
+	require.Len(t, appendable.metadata, m)
 }
 
 func expectHeaderValue(t testing.TB, expected int, got string) {
@@ -847,6 +924,12 @@ func TestRemoteWriteHandler_V2Message(t *testing.T) {
 			respBody, err := io.ReadAll(resp.Body)
 			require.NoError(t, err)
 			require.Equal(t, tc.expectedRespBody, string(respBody))
+			if tc.expectedCode/100 == 2 {
+				require.Equal(t, rw2AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
+			} else {
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+			}
+			require.Empty(t, resp.Header.Get("Accept"))
 
 			if tc.expectedCode == http.StatusInternalServerError {
 				// We don't expect writes for partial writes with retry-able code.
@@ -885,56 +968,7 @@ func TestRemoteWriteHandler_V2Message(t *testing.T) {
 			}
 
 			// Double check what was actually appended.
-			var (
-				b          = labels.NewScratchBuilder(0)
-				i, j, k, m int
-			)
-			for _, ts := range writeV2RequestFixture.Timeseries {
-				ls, err := ts.ToLabels(&b, writeV2RequestFixture.Symbols)
-				require.NoError(t, err)
-
-				for _, s := range ts.Samples {
-					if s.StartTimestamp != 0 && tc.ingestSTZeroSample {
-						requireEqual(t, mockSample{l: ls, t: s.StartTimestamp, v: 0}, appendable.samples[i])
-						i++
-					}
-					requireEqual(t, mockSample{l: ls, st: s.StartTimestamp, t: s.Timestamp, v: s.Value}, appendable.samples[i])
-					i++
-				}
-				for _, hp := range ts.Histograms {
-					if hp.IsFloatHistogram() {
-						fh := hp.ToFloatHistogram()
-						if hp.StartTimestamp != 0 && tc.ingestSTZeroSample {
-							requireEqual(t, mockHistogram{l: ls, t: hp.StartTimestamp, fh: &histogram.FloatHistogram{}}, appendable.histograms[k])
-							k++
-						}
-						requireEqual(t, mockHistogram{l: ls, st: hp.StartTimestamp, t: hp.Timestamp, fh: fh}, appendable.histograms[k])
-					} else {
-						h := hp.ToIntHistogram()
-						if hp.StartTimestamp != 0 && tc.ingestSTZeroSample {
-							requireEqual(t, mockHistogram{l: ls, t: hp.StartTimestamp, h: &histogram.Histogram{}}, appendable.histograms[k])
-							k++
-						}
-						requireEqual(t, mockHistogram{l: ls, st: hp.StartTimestamp, t: hp.Timestamp, h: h}, appendable.histograms[k])
-					}
-					k++
-				}
-				if tc.appendExemplarErr == nil {
-					for _, e := range ts.Exemplars {
-						ex, err := e.ToExemplar(&b, writeV2RequestFixture.Symbols)
-						require.NoError(t, err)
-						exemplarLabels := ex.Labels
-						requireEqual(t, mockExemplar{ls, exemplarLabels, e.Timestamp, e.Value}, appendable.exemplars[j])
-						j++
-					}
-				}
-				if tc.appendMetadata && tc.updateMetadataErr == nil {
-					expectedMeta, err := ts.ToMetadata(writeV2RequestFixture.Symbols)
-					require.NoError(t, err)
-					requireEqual(t, mockMetadata{ls, expectedMeta}, appendable.metadata[m])
-					m++
-				}
-			}
+			requireV2FixtureAppended(t, appendable, tc.ingestSTZeroSample, tc.appendExemplarErr == nil, tc.appendMetadata && tc.updateMetadataErr == nil)
 
 			// Verify that when the feature flag is disabled, no metadata is stored in WAL.
 			if !tc.appendMetadata {
@@ -2319,5 +2353,526 @@ func TestTimeLimitAppenderV2_LimitExemplars(t *testing.T) {
 		require.Equal(t, origSecondID, input[1].Labels.Get("id"))
 		require.Len(t, appendable.exemplars, 1)
 		require.Equal(t, int64(900), appendable.exemplars[0].t)
+	})
+}
+
+func compressGzipForTest(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	require.NoError(t, err)
+	_, err = gw.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, gw.Close())
+	return buf.Bytes()
+}
+
+func compressZstdForTest(t *testing.T, data []byte, opts ...zstd.EOption) []byte {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil, opts...)
+	require.NoError(t, err)
+	defer enc.Close()
+	return enc.EncodeAll(data, nil)
+}
+
+// compressZstdStreamForTest encodes data via the streaming writer so Frame_Content_Size is omitted.
+func compressZstdStreamForTest(t *testing.T, data []byte, opts ...zstd.EOption) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, err := zstd.NewWriter(&buf, opts...)
+	require.NoError(t, err)
+	_, err = enc.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, enc.Close())
+	return buf.Bytes()
+}
+
+func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
+	rawV2, err := writeV2RequestFixture.Marshal()
+	require.NoError(t, err)
+	rawV1, err := writeRequestFixture.Marshal()
+	require.NoError(t, err)
+
+	snappyV2 := snappy.Encode(nil, rawV2)
+	gzipV2 := compressGzipForTest(t, rawV2)
+	zstdV2 := compressZstdForTest(t, rawV2)
+	mid := len(rawV2) / 2
+	gzipConcatV2 := append(compressGzipForTest(t, rawV2[:mid]), compressGzipForTest(t, rawV2[mid:])...)
+	zstdConcatV2 := append(compressZstdForTest(t, rawV2[:mid]), compressZstdForTest(t, rawV2[mid:])...)
+	gzipV1 := compressGzipForTest(t, rawV1)
+	zstdV1 := compressZstdForTest(t, rawV1)
+
+	t.Run("v2 accepts snappy, gzip, and zstd with RFC 9110 header variations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			headers []string
+			body    []byte
+		}{
+			{name: "snappy", headers: []string{"snappy"}, body: snappyV2},
+			{name: "gzip", headers: []string{"gzip"}, body: gzipV2},
+			{name: "zstd", headers: []string{"zstd"}, body: zstdV2},
+			{name: "concatenated gzip members", headers: []string{"gzip"}, body: gzipConcatV2},
+			{name: "concatenated zstd frames", headers: []string{"zstd"}, body: zstdConcatV2},
+			{name: "uppercase GZIP", headers: []string{"GZIP"}, body: gzipV2},
+			{name: "mixed-case Zstd", headers: []string{"Zstd"}, body: zstdV2},
+			{name: "whitespace around gzip", headers: []string{" \tgzip\t "}, body: gzipV2},
+			{name: "empty list elements with zstd", headers: []string{", zstd, "}, body: zstdV2},
+			{name: "empty header line plus gzip line", headers: []string{"", "gzip"}, body: gzipV2},
+			{name: "omitted header defaults to snappy", headers: nil, body: snappyV2},
+			{name: "single empty header defaults to snappy", headers: []string{""}, body: snappyV2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.body))
+				req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+				req.Header.Set(RemoteWriteVersionHeader, RemoteWriteVersion20HeaderValue)
+				for _, h := range tc.headers {
+					req.Header.Add("Content-Encoding", h)
+				}
+
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType}, false, false)
+
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				resp := rec.Result()
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				out, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusNoContent, resp.StatusCode, string(out))
+				require.Equal(t, rw2AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
+				expectHeaderValue(t, 2, resp.Header.Get(rw20WrittenSamplesHeader))
+				expectHeaderValue(t, 8, resp.Header.Get(rw20WrittenHistogramsHeader))
+				expectHeaderValue(t, 2, resp.Header.Get(rw20WrittenExemplarsHeader))
+				requireV2FixtureAppended(t, appendable, false, true, false)
+			})
+		}
+	})
+
+	t.Run("v1 rejects gzip and zstd with 415 and Accept-Encoding snappy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			omitContentType bool
+			enc             string
+			body            []byte
+		}{
+			{name: "gzip", enc: "gzip", body: gzipV1},
+			{name: "zstd", enc: "zstd", body: zstdV1},
+			{name: "omitted content-type with gzip", omitContentType: true, enc: "gzip", body: gzipV1},
+			{name: "stacked snappy and gzip", enc: "snappy, gzip", body: gzipV1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.body))
+				if !tc.omitContentType {
+					req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV1MessageType])
+				}
+				req.Header.Set("Content-Encoding", tc.enc)
+
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType}, false, false)
+
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				resp := rec.Result()
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				require.Equal(t, http.StatusUnsupportedMediaType, resp.StatusCode)
+				require.Equal(t, rw1AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
+				require.Empty(t, appendable.samples)
+			})
+		}
+	})
+
+	t.Run("v2 rejects unsupported or stacked Content-Encoding with 415 and Accept-Encoding only", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			headers []string
+		}{
+			{name: "deflate", headers: []string{"deflate"}},
+			{name: "multiple empty header lines", headers: []string{"", ""}},
+			{name: "whitespace-only header value", headers: []string{" \t "}},
+			{name: "comma-only header value", headers: []string{", \t ,"}},
+			{name: "br", headers: []string{"br"}},
+			{name: "identity", headers: []string{"identity"}},
+			{name: "parameterized zstd", headers: []string{"zstd;q=1"}},
+			{name: "non-ASCII Unicode fold gzip", headers: []string{"gz\u0130p"}},
+			{name: "stacked snappy and gzip", headers: []string{"snappy, gzip"}},
+			{name: "duplicate gzip", headers: []string{"gzip, gzip"}},
+			{name: "multiple header lines", headers: []string{"snappy", "zstd"}},
+			{name: "many stacked encodings truncated", headers: []string{strings.Repeat("a,", 1024)}},
+			{name: "oversized single encoding truncated", headers: []string{strings.Repeat("x", maxLoggedEncodingLen*4)}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("test")))
+				req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+				for _, h := range tc.headers {
+					req.Header.Add("Content-Encoding", h)
+				}
+
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				resp := rec.Result()
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				require.Equal(t, http.StatusUnsupportedMediaType, resp.StatusCode)
+				require.Equal(t, rw2AcceptEncodingHeader, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
+				require.LessOrEqual(t, len(rec.Body.String()), maxLoggedEncodingLen+128)
+			})
+		}
+	})
+
+	t.Run("unsupported Content-Type returns 415 with Accept and no Accept-Encoding", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			acceptedMsgs remoteapi.MessageTypes
+			contentType  string
+		}{
+			{
+				name:         "malformed media type",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+				contentType:  "application/json",
+			},
+			{
+				name:         "unknown proto",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+				contentType:  appProtoContentType + ";proto=unknown",
+			},
+			{
+				name:         "unknown mode",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+				contentType:  remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType] + ";mode=unknown",
+			},
+			{
+				name:         "unaccepted v1 on v2-only handler",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+				contentType:  remoteWriteContentTypeHeaders[remoteapi.WriteV1MessageType],
+			},
+			{
+				name:         "omitted content-type on v2-only handler",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+			},
+			{
+				name:         "unaccepted v2 on v1-only handler",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV1MessageType},
+				contentType:  remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType],
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("not-compressed")))
+				if tc.contentType != "" {
+					req.Header.Set("Content-Type", tc.contentType)
+				}
+				req.Header.Set("Content-Encoding", "br")
+
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, tc.acceptedMsgs, false, false)
+
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				resp := rec.Result()
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				require.Equal(t, http.StatusUnsupportedMediaType, resp.StatusCode)
+				require.NotEmpty(t, resp.Header.Get("Accept"))
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, appendable.samples)
+			})
+		}
+	})
+
+	t.Run("non-POST returns 405 even with unsupported Content-Encoding", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/write", http.NoBody)
+		req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+		req.Header.Set("Content-Encoding", "br")
+
+		appendable := &mockAppendable{}
+		handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+		require.Empty(t, rec.Header().Get("Accept-Encoding"))
+		require.Empty(t, rec.Header().Get("Accept"))
+	})
+
+	t.Run("malformed compressed bodies return 400 without Accept-Encoding", func(t *testing.T) {
+		var framedSnappy bytes.Buffer
+		sw := snappy.NewBufferedWriter(&framedSnappy)
+		_, err := sw.Write(rawV2)
+		require.NoError(t, err)
+		require.NoError(t, sw.Close())
+
+		dict := bytes.Repeat([]byte("prometheus_metric_label_"), 64)
+		zstdWithDict := compressZstdForTest(t, rawV2, zstd.WithEncoderDictRaw(1, dict))
+		zstdOversizedWindow := compressZstdForTest(
+			t,
+			make([]byte, rwZstdMaxWindowSize+1),
+			zstd.WithWindowSize(rwZstdMaxWindowSize*2),
+			zstd.WithSingleSegment(false),
+		)
+
+		gzipTrailingGarbage := append(append([]byte(nil), gzipV2...), []byte("garbage")...)
+		zstdTrailingGarbage := append(append([]byte(nil), zstdV2...), []byte("garbage")...)
+
+		for _, tc := range []struct {
+			name    string
+			enc     string
+			body    []byte
+			wantErr string
+		}{
+			{name: "snappy corrupt", enc: "snappy", body: []byte("not-snappy")},
+			{name: "snappy empty body", enc: "snappy", body: nil},
+			{name: "snappy truncated varint header", enc: "snappy", body: []byte{0xff, 0xff, 0xff, 0xff}},
+			{name: "snappy framed format rejected", enc: "snappy", body: framedSnappy.Bytes()},
+			{name: "gzip corrupt", enc: "gzip", body: []byte("not-gzip")},
+			{name: "gzip truncated", enc: "gzip", body: gzipV2[:len(gzipV2)/2]},
+			{name: "gzip empty body", enc: "gzip", body: nil},
+			{name: "gzip trailing garbage", enc: "gzip", body: gzipTrailingGarbage},
+			{name: "zstd corrupt", enc: "zstd", body: []byte("not-zstd")},
+			{name: "zstd truncated", enc: "zstd", body: zstdV2[:len(zstdV2)/2]},
+			{name: "zstd empty body", enc: "zstd", body: nil},
+			{name: "zstd with dictionary rejected", enc: "zstd", body: zstdWithDict, wantErr: zstd.ErrUnknownDictionary.Error()},
+			{name: "zstd window exceeding 8 MiB rejected", enc: "zstd", body: zstdOversizedWindow, wantErr: zstd.ErrWindowSizeExceeded.Error()},
+			{name: "zstd trailing garbage", enc: "zstd", body: zstdTrailingGarbage},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.body))
+				req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+				req.Header.Set("Content-Encoding", tc.enc)
+
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				resp := rec.Result()
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				out, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				if tc.wantErr != "" {
+					require.Contains(t, string(out), tc.wantErr)
+				}
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
+				require.Empty(t, appendable.samples)
+			})
+		}
+	})
+
+	t.Run("decompression bombs exceeding maxRemoteWriteDecodedSize return 400", func(t *testing.T) {
+		zeros := make([]byte, maxRemoteWriteDecodedSize+1024)
+		halfPlus := zeros[:maxRemoteWriteDecodedSize/2+1024]
+		gzipMultiMemberBomb := append(compressGzipForTest(t, halfPlus), compressGzipForTest(t, halfPlus)...)
+		zstdMultiFrameBomb := append(compressZstdStreamForTest(t, halfPlus), compressZstdStreamForTest(t, halfPlus)...)
+		for _, tc := range []struct {
+			name string
+			enc  string
+			body []byte
+		}{
+			{name: "snappy bomb", enc: "snappy", body: snappy.Encode(nil, zeros)},
+			{name: "gzip bomb", enc: "gzip", body: compressGzipForTest(t, zeros)},
+			{name: "gzip multi-member bomb", enc: "gzip", body: gzipMultiMemberBomb},
+			{name: "zstd bomb", enc: "zstd", body: compressZstdForTest(t, zeros)},
+			{name: "zstd streaming bomb (unknown frame size)", enc: "zstd", body: compressZstdStreamForTest(t, zeros)},
+			{name: "zstd multi-frame streaming bomb", enc: "zstd", body: zstdMultiFrameBomb},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.body))
+				req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+				req.Header.Set("Content-Encoding", tc.enc)
+
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				resp := rec.Result()
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				out, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				require.Contains(t, string(out), "decoded size exceeds")
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, resp.Header.Get("Accept"))
+				require.Empty(t, appendable.samples)
+			})
+		}
+	})
+
+	t.Run("compressed body exceeding maxRemoteWriteDecodedSize returns 413", func(t *testing.T) {
+		oversized := make([]byte, maxRemoteWriteDecodedSize+1)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(oversized))
+		req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+		req.Header.Set("Content-Encoding", "gzip")
+
+		appendable := &mockAppendable{}
+		handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+		require.Empty(t, rec.Header().Get("Accept-Encoding"))
+		require.Empty(t, rec.Header().Get("Accept"))
+		require.Empty(t, appendable.samples)
+
+		exactCompressed := oversized[:maxRemoteWriteDecodedSize]
+		req = httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(exactCompressed))
+		req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+		req.Header.Set("Content-Encoding", "gzip")
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("exact maxRemoteWriteDecodedSize boundary", func(t *testing.T) {
+		buf := make([]byte, maxRemoteWriteDecodedSize+1)
+		exact := buf[:maxRemoteWriteDecodedSize]
+		for _, tc := range []struct {
+			name   string
+			encode func([]byte) []byte
+			decode func([]byte, int) ([]byte, error)
+		}{
+			{
+				name:   "snappy",
+				encode: func(b []byte) []byte { return snappy.Encode(nil, b) },
+				decode: decodeSnappyBody,
+			},
+			{
+				name:   "gzip",
+				encode: func(b []byte) []byte { return compressGzipForTest(t, b) },
+				decode: decodeGzipBody,
+			},
+			{
+				name: "zstd",
+				encode: func(b []byte) []byte {
+					return compressZstdStreamForTest(t, b, zstd.WithWindowSize(rwZstdMaxWindowSize))
+				},
+				decode: decodeZstdBody,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := tc.decode(tc.encode(exact), maxRemoteWriteDecodedSize)
+				require.NoError(t, err)
+				require.Len(t, got, maxRemoteWriteDecodedSize)
+
+				_, err = tc.decode(tc.encode(buf), maxRemoteWriteDecodedSize)
+				require.ErrorContains(t, err, "decoded size exceeds")
+			})
+		}
+	})
+
+	t.Run("pooled decoders recover after errors and handle concurrent requests", func(t *testing.T) {
+		zeros := make([]byte, maxRemoteWriteDecodedSize+1024)
+		for _, tc := range []struct {
+			enc   string
+			bomb  []byte
+			valid []byte
+		}{
+			{enc: "gzip", bomb: compressGzipForTest(t, zeros), valid: gzipV2},
+			{enc: "zstd", bomb: compressZstdStreamForTest(t, zeros), valid: zstdV2},
+		} {
+			t.Run(tc.enc+" sequential reuse after error", func(t *testing.T) {
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+				for _, bad := range [][]byte{[]byte("corrupt"), tc.bomb} {
+					req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(bad))
+					req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+					req.Header.Set("Content-Encoding", tc.enc)
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					require.Equal(t, http.StatusBadRequest, rec.Code)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.valid))
+				req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+				req.Header.Set("Content-Encoding", tc.enc)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusNoContent, rec.Code)
+				require.Equal(t, rw2AcceptEncodingHeader, rec.Header().Get("Accept-Encoding"))
+				requireV2FixtureAppended(t, appendable, false, true, false)
+			})
+		}
+
+		t.Run("concurrent gzip and zstd decoding", func(t *testing.T) {
+			const workers = 16
+			errs := make(chan error, workers)
+			var wg sync.WaitGroup
+			for i := range workers {
+				wg.Go(func() {
+					st := writev2.NewSymbolTable()
+					name := fmt.Sprintf("concurrent_metric_%d", i)
+					refs := st.SymbolizeLabels(labels.FromStrings(labels.MetricName, name), nil)
+					raw, err := (&writev2.Request{
+						Symbols:    st.Symbols(),
+						Timeseries: []writev2.TimeSeries{{LabelsRefs: refs, Samples: []writev2.Sample{{Value: float64(i), Timestamp: 1000}}}},
+					}).Marshal()
+					if err != nil {
+						errs <- err
+						return
+					}
+					enc := "gzip"
+					var body []byte
+					if i%2 == 0 {
+						var buf bytes.Buffer
+						gw := gzip.NewWriter(&buf)
+						if _, err = gw.Write(raw); err != nil {
+							errs <- err
+							return
+						}
+						if err = gw.Close(); err != nil {
+							errs <- err
+							return
+						}
+						body = buf.Bytes()
+					} else {
+						enc = "zstd"
+						zw, err := zstd.NewWriter(nil)
+						if err != nil {
+							errs <- err
+							return
+						}
+						body = zw.EncodeAll(raw, nil)
+						if err = zw.Close(); err != nil {
+							errs <- err
+							return
+						}
+					}
+					appendable := &mockAppendable{}
+					handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+					req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(body))
+					req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+					req.Header.Set("Content-Encoding", enc)
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					if rec.Code != http.StatusNoContent {
+						errs <- fmt.Errorf("worker %d (%s): status %d: %s", i, enc, rec.Code, rec.Body.String())
+						return
+					}
+					if got := rec.Header().Get("Accept-Encoding"); got != rw2AcceptEncodingHeader {
+						errs <- fmt.Errorf("worker %d (%s): Accept-Encoding=%q", i, enc, got)
+						return
+					}
+					if len(appendable.samples) != 1 || appendable.samples[0].l.Get(labels.MetricName) != name || appendable.samples[0].v != float64(i) {
+						errs <- fmt.Errorf("worker %d (%s): unexpected samples %+v", i, enc, appendable.samples)
+					}
+				})
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err)
+			}
+		})
 	})
 }
