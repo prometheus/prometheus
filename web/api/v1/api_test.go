@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -741,6 +742,154 @@ func TestGetSeries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMetadataResponseReleasesHeadReader(t *testing.T) {
+	db := promqltest.LoadedStorage(t, `
+		load 1m
+		up{job="node"} 1
+		up{job="prometheus"} 1
+	`)
+	api := newTestAPI(t, testhelpers.APIConfig{
+		Queryable: testhelpers.NewLazyLoader(func() storage.SampleAndChunkQueryable { return db }),
+	})
+
+	for _, tc := range []struct {
+		name, method, path, form, body string
+		unorderedData                  bool
+	}{
+		{
+			name: "series", method: http.MethodGet, path: "/api/v1/series?match%5B%5D=up",
+			body:          `{"status":"success","data":[{"__name__":"up","job":"node"},{"__name__":"up","job":"prometheus"}]}`,
+			unorderedData: true,
+		},
+		{
+			name: "limited series", method: http.MethodPost, path: "/api/v1/series",
+			form: url.Values{"match[]": {"up", `{job="node"}`}, "limit": {"1"}}.Encode(),
+			body: `{"status":"success","data":[{"__name__":"up","job":"node"}],"warnings":["results truncated due to limit"]}`,
+		},
+		{
+			name: "label values", method: http.MethodGet, path: "/api/v1/label/job/values",
+			body: `{"status":"success","data":["node","prometheus"]}`,
+		},
+		{
+			name: "label names", method: http.MethodGet, path: "/api/v1/labels",
+			body: `{"status":"success","data":["__name__","job"]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.form))
+				if tc.form != "" {
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				}
+				inWrite := make(chan struct{})
+				unblock := make(chan struct{})
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					api.Handler.ServeHTTP(&blockingMetadataWriter{rec, inWrite, unblock}, req)
+				}()
+				synctest.Wait()
+				writing := false
+				select {
+				case <-inWrite:
+					writing = true
+				default:
+				}
+
+				readersReleased := make(chan struct{})
+				go func() {
+					db.Head().WaitForPendingReadersInTimeRange(0, 1)
+					close(readersReleased)
+				}()
+				synctest.Wait()
+				releasedBeforeWrite := false
+				select {
+				case <-readersReleased:
+					releasedBeforeWrite = true
+				default:
+				}
+
+				close(unblock)
+				<-done
+				<-readersReleased
+				require.True(t, writing, "expected the handler to reach the response body write")
+				require.Equal(t, http.StatusOK, rec.Code)
+				if tc.unorderedData {
+					// Series order can differ across label implementations.
+					var want, got map[string]any
+					require.NoError(t, json.Unmarshal([]byte(tc.body), &want))
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+					require.ElementsMatch(t, want["data"], got["data"])
+					delete(want, "data")
+					delete(got, "data")
+					require.Equal(t, want, got)
+				} else {
+					require.JSONEq(t, tc.body, rec.Body.String())
+				}
+				require.True(t, releasedBeforeWrite, "Head still has a pending reader while the metadata response write is blocked")
+			})
+		})
+	}
+}
+
+type blockingMetadataWriter struct {
+	http.ResponseWriter
+	inWrite chan<- struct{}
+	unblock <-chan struct{}
+}
+
+func (w *blockingMetadataWriter) Write(b []byte) (int, error) {
+	close(w.inWrite)
+	<-w.unblock
+	return w.ResponseWriter.Write(b)
+}
+
+func TestQueryResponseFinalizer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"instant", "/api/v1/query?query=up&time=0"},
+		{"range", "/api/v1/query_range?query=up&start=0&end=60&step=60"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &fakeEngine{}
+			api := newTestAPI(t, testhelpers.APIConfig{
+				QueryEngine: testhelpers.NewLazyLoader(func() promql.QueryEngine { return engine }),
+			})
+			rec := httptest.NewRecorder()
+			w := &responseHeaderRecorder{
+				ResponseRecorder: rec,
+				onWriteHeader: func() {
+					require.Equal(t, 1, engine.query.closeCalls, "query should be closed before writing the response")
+				},
+			}
+			api.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, http.NoBody))
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.JSONEq(t, `{"status":"success","data":{"resultType":"string","result":[0,"test"]}}`, rec.Body.String())
+			require.Equal(t, 1, engine.query.closeCalls, "query should be closed exactly once")
+		})
+	}
+}
+
+type responseHeaderRecorder struct {
+	*httptest.ResponseRecorder
+	onWriteHeader func()
+}
+
+func (w *responseHeaderRecorder) WriteHeader(code int) {
+	w.onWriteHeader()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func TestFinalizingResponseWriterUnwrap(t *testing.T) {
+	rec := httptest.NewRecorder()
+	w := &finalizingResponseWriter{ResponseWriter: rec}
+	require.NoError(t, http.NewResponseController(w).Flush())
+	require.True(t, rec.Flushed)
 }
 
 func TestQueryExemplars(t *testing.T) {
@@ -5267,20 +5416,23 @@ func (e *fakeEngine) NewRangeQuery(context.Context, storage.Queryable, promql.Qu
 
 // fakeQuery is a fake Query implementation.
 type fakeQuery struct {
-	query     string
-	execCalls []context.Context
+	query      string
+	execCalls  []context.Context
+	closeCalls int
+	result     promql.String
 }
 
 func (q *fakeQuery) Exec(ctx context.Context) *promql.Result {
 	q.execCalls = append(q.execCalls, ctx)
-	return &promql.Result{
-		Value: &parser.StringLiteral{
-			Val: "test",
-		},
-	}
+	q.result = promql.String{V: "test"}
+	return &promql.Result{Value: &q.result}
 }
 
-func (*fakeQuery) Close() {}
+func (q *fakeQuery) Close() {
+	q.closeCalls++
+	// Simulate the result's backing storage becoming invalid after Close.
+	q.result.V = "closed"
+}
 
 func (*fakeQuery) Statement() parser.Statement {
 	return nil
