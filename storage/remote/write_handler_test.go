@@ -2396,6 +2396,9 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 	snappyV2 := snappy.Encode(nil, rawV2)
 	gzipV2 := compressGzipForTest(t, rawV2)
 	zstdV2 := compressZstdForTest(t, rawV2)
+	mid := len(rawV2) / 2
+	gzipConcatV2 := append(compressGzipForTest(t, rawV2[:mid]), compressGzipForTest(t, rawV2[mid:])...)
+	zstdConcatV2 := append(compressZstdForTest(t, rawV2[:mid]), compressZstdForTest(t, rawV2[mid:])...)
 	gzipV1 := compressGzipForTest(t, rawV1)
 	zstdV1 := compressZstdForTest(t, rawV1)
 
@@ -2408,6 +2411,8 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 			{name: "snappy", headers: []string{"snappy"}, body: snappyV2},
 			{name: "gzip", headers: []string{"gzip"}, body: gzipV2},
 			{name: "zstd", headers: []string{"zstd"}, body: zstdV2},
+			{name: "concatenated gzip members", headers: []string{"gzip"}, body: gzipConcatV2},
+			{name: "concatenated zstd frames", headers: []string{"zstd"}, body: zstdConcatV2},
 			{name: "uppercase GZIP", headers: []string{"GZIP"}, body: gzipV2},
 			{name: "mixed-case Zstd", headers: []string{"Zstd"}, body: zstdV2},
 			{name: "whitespace around gzip", headers: []string{" \tgzip\t "}, body: gzipV2},
@@ -2666,6 +2671,7 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 	t.Run("decompression bombs exceeding maxRemoteWriteDecodedSize return 400", func(t *testing.T) {
 		zeros := make([]byte, maxRemoteWriteDecodedSize+1024)
 		halfPlus := zeros[:maxRemoteWriteDecodedSize/2+1024]
+		gzipMultiMemberBomb := append(compressGzipForTest(t, halfPlus), compressGzipForTest(t, halfPlus)...)
 		zstdMultiFrameBomb := append(compressZstdStreamForTest(t, halfPlus), compressZstdStreamForTest(t, halfPlus)...)
 		for _, tc := range []struct {
 			name string
@@ -2674,6 +2680,7 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 		}{
 			{name: "snappy bomb", enc: "snappy", body: snappy.Encode(nil, zeros)},
 			{name: "gzip bomb", enc: "gzip", body: compressGzipForTest(t, zeros)},
+			{name: "gzip multi-member bomb", enc: "gzip", body: gzipMultiMemberBomb},
 			{name: "zstd bomb", enc: "zstd", body: compressZstdForTest(t, zeros)},
 			{name: "zstd streaming bomb (unknown frame size)", enc: "zstd", body: compressZstdStreamForTest(t, zeros)},
 			{name: "zstd multi-frame streaming bomb", enc: "zstd", body: zstdMultiFrameBomb},
