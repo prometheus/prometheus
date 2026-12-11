@@ -2434,16 +2434,21 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 
 	t.Run("v1 rejects gzip and zstd with 415 and Accept-Encoding snappy", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			enc  string
-			body []byte
+			name            string
+			omitContentType bool
+			enc             string
+			body            []byte
 		}{
 			{name: "gzip", enc: "gzip", body: gzipV1},
 			{name: "zstd", enc: "zstd", body: zstdV1},
+			{name: "omitted content-type with gzip", omitContentType: true, enc: "gzip", body: gzipV1},
+			{name: "stacked snappy and gzip", enc: "snappy, gzip", body: gzipV1},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.body))
-				req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV1MessageType])
+				if !tc.omitContentType {
+					req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV1MessageType])
+				}
 				req.Header.Set("Content-Encoding", tc.enc)
 
 				appendable := &mockAppendable{}
@@ -2505,21 +2510,62 @@ func TestRemoteWriteHandler_CompressionRC7(t *testing.T) {
 	})
 
 	t.Run("unsupported Content-Type returns 415 with Accept and no Accept-Encoding", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("not-compressed")))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Content-Encoding", "br")
+		for _, tc := range []struct {
+			name         string
+			acceptedMsgs remoteapi.MessageTypes
+			contentType  string
+		}{
+			{
+				name:         "malformed media type",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+				contentType:  "application/json",
+			},
+			{
+				name:         "unknown proto",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+				contentType:  appProtoContentType + ";proto=unknown",
+			},
+			{
+				name:         "unknown mode",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+				contentType:  remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType] + ";mode=unknown",
+			},
+			{
+				name:         "unaccepted v1 on v2-only handler",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+				contentType:  remoteWriteContentTypeHeaders[remoteapi.WriteV1MessageType],
+			},
+			{
+				name:         "omitted content-type on v2-only handler",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV2MessageType},
+			},
+			{
+				name:         "unaccepted v2 on v1-only handler",
+				acceptedMsgs: remoteapi.MessageTypes{remoteapi.WriteV1MessageType},
+				contentType:  remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType],
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader([]byte("not-compressed")))
+				if tc.contentType != "" {
+					req.Header.Set("Content-Type", tc.contentType)
+				}
+				req.Header.Set("Content-Encoding", "br")
 
-		appendable := &mockAppendable{}
-		handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, remoteapi.MessageTypes{remoteapi.WriteV2MessageType}, false, false)
+				appendable := &mockAppendable{}
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, appendable, tc.acceptedMsgs, false, false)
 
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
 
-		resp := rec.Result()
-		t.Cleanup(func() { _ = resp.Body.Close() })
-		require.Equal(t, http.StatusUnsupportedMediaType, resp.StatusCode)
-		require.NotEmpty(t, resp.Header.Get("Accept"))
-		require.Empty(t, resp.Header.Get("Accept-Encoding"))
+				resp := rec.Result()
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				require.Equal(t, http.StatusUnsupportedMediaType, resp.StatusCode)
+				require.NotEmpty(t, resp.Header.Get("Accept"))
+				require.Empty(t, resp.Header.Get("Accept-Encoding"))
+				require.Empty(t, appendable.samples)
+			})
+		}
 	})
 
 	t.Run("non-POST returns 405 even with unsupported Content-Encoding", func(t *testing.T) {
