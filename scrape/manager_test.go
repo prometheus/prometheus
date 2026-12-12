@@ -28,6 +28,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/prometheus/client_golang/prometheus"
+	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
@@ -858,9 +860,24 @@ scrape_configs:
 					InitialScrapeOffset: time.Hour,
 					fqdn:                synctestFQDN,
 				}
-				m, err := NewManager(opts, logger, nil, nil, teststorage.NewAppendable(), prometheus.NewRegistry())
+				reg := prometheus.NewRegistry()
+				m, err := NewManager(opts, logger, nil, nil, teststorage.NewAppendable(), reg)
 				require.NoError(t, err)
 				defer m.Stop()
+
+				checkGauge := func(want int) {
+					t.Helper()
+					expected := ""
+					if !tc.disabled {
+						expected = fmt.Sprintf(`# HELP prometheus_target_duplicates Number of active scrape targets beyond the first for each public label set after relabeling, as of the last target discovery sync.
+# TYPE prometheus_target_duplicates gauge
+prometheus_target_duplicates %d
+`, want)
+					}
+					require.NoError(t, prom_testutil.GatherAndCompare(reg, strings.NewReader(expected), "prometheus_target_duplicates"))
+				}
+				checkGauge(0)
+
 				cfg := loadConfiguration(t, tc.config)
 				require.NoError(t, m.ApplyConfig(cfg))
 
@@ -874,10 +891,13 @@ scrape_configs:
 				go func() {
 					require.NoError(t, m.Run(tsetsCh))
 				}()
-				tsetsCh <- targetSets
-				synctest.Wait()
-				time.Sleep(time.Second)
-				synctest.Wait()
+				updateTargets := func(sets map[string][]*targetgroup.Group) {
+					tsetsCh <- sets
+					synctest.Wait()
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+				updateTargets(targetSets)
 
 				var sources []source
 				for pool, targets := range m.TargetsActive() {
@@ -888,8 +908,10 @@ scrape_configs:
 				require.ElementsMatch(t, tc.wantSources, sources)
 				if tc.wantLabels == "" {
 					require.Empty(t, output.String())
+					checkGauge(0)
 					return
 				}
+				checkGauge(1)
 
 				var entry struct {
 					Level           string `json:"level"`
@@ -908,6 +930,16 @@ scrape_configs:
 					{entry.ScrapePool, entry.Target},
 					{entry.OtherScrapePool, entry.OtherTarget},
 				})
+
+				updateTargets(targetSets)
+				checkGauge(1)
+
+				emptyTargetSets := make(map[string][]*targetgroup.Group, len(targetSets))
+				for pool := range targetSets {
+					emptyTargetSets[pool] = nil
+				}
+				updateTargets(emptyTargetSets)
+				checkGauge(0)
 			})
 		})
 	}
@@ -1401,7 +1433,7 @@ func TestUnregisterMetrics(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	// Check that all metrics can be unregistered, allowing a second manager to be created.
 	for range 2 {
-		opts := Options{}
+		opts := Options{WarnDuplicateTargets: true}
 		manager, err := NewManager(&opts, nil, nil, nil, teststorage.NewAppendable(), reg)
 		require.NotNil(t, manager)
 		require.NoError(t, err)
