@@ -113,10 +113,11 @@ func TestQueryConcurrency(t *testing.T) {
 			wg.Go(func() {
 				q.Exec(ctx)
 			})
+			synctest.Wait()
 			select {
 			case <-processing:
 				// Expected.
-			case <-time.After(20 * time.Millisecond):
+			default:
 				require.Fail(t, "Query within concurrency threshold not being executed")
 			}
 		}
