@@ -122,7 +122,7 @@ type Head struct {
 	series *stripeSeries
 
 	walExpiriesMtx sync.Mutex
-	walExpiries    map[chunks.HeadSeriesRef]int64 // Series no longer in the head, and what time they must be kept until.
+	walExpiries    map[chunks.HeadSeriesRef]int64 // Series whose records WAL checkpoints must keep, and what time they must be kept until.
 
 	// walSeriesMtx serializes selecting and logging series records with their first data record.
 	// Lock order: walSeriesMtx, then the WAL's lock. Never take it while holding a series lock.
@@ -2241,6 +2241,12 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 
 	if h.wal != nil && (len(deleted) > 0 || len(removedOOOMaxTime) > 0) {
 		h.walExpiriesMtx.Lock()
+		// Samples for deleted series are likely still in the WAL, so flag that the deleted series records should be kept during
+		// WAL checkpointing while the WAL contains data through actualInOrderMint.
+		// If we didn't keep these series records then on start up when we replay the WAL, or any other code that reads the WAL,
+		// wouldn't be able to use those samples since we would have no labels for that ref ID.
+		// The same goes for out-of-order samples that were compacted into a block. They can be newer than actualInOrderMint, and
+		// their series can be deleted by a later GC, so the records are kept through the newest removed out-of-order sample.
 		for ref, maxt := range removedOOOMaxTime {
 			h.updateWALExpiryLocked(ref, maxt)
 		}
@@ -2733,6 +2739,9 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 			for _, ch := range series.ooo.oooMmappedChunks {
 				if ch.ref.GreaterThan(minOOOMmapRef) {
 					break
+				}
+				if ch.maxTime <= series.maxTime() {
+					continue
 				}
 				if removedOOOMaxTime == nil {
 					removedOOOMaxTime = map[chunks.HeadSeriesRef]int64{}
