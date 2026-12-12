@@ -1086,6 +1086,7 @@ func (h *Head) Init(minValidTime int64) error {
 		}
 		h.startWALReplayStatus(startFrom, endAt)
 
+		compactedRefs := loadCompactedSeriesRefs(h.logger, h.wbl.Dir(), startFrom, endAt)
 		for i := startFrom; i <= endAt; i++ {
 			s, err := wlog.OpenReadSegment(wlog.SegmentName(h.wbl.Dir(), i))
 			if err != nil {
@@ -1093,7 +1094,7 @@ func (h *Head) Init(minValidTime int64) error {
 			}
 
 			sr := wlog.NewSegmentBufReader(s)
-			err = h.loadWBL(wlog.NewReader(sr), syms, multiRef, lastMmapRef)
+			err = h.loadWBL(wlog.NewReader(sr), syms, multiRef, lastMmapRef, compactedRefs)
 			if err := sr.Close(); err != nil {
 				h.logger.Warn("Error while closing the wbl segments reader", "err", err)
 			}
@@ -1902,7 +1903,13 @@ func (h *Head) truncateWAL(mint int64) error {
 //
 // The caller is responsible for ensuring that no further queriers will be created that reference chunks less
 // than or equal to newMinOOOMmapRef before calling truncateOOO.
-func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMapperRef) error {
+func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMapperRef, compactedSeries []chunks.HeadSeriesRef) error {
+	if h.wbl != nil {
+		if err := writeCompactedSeriesRefs(h.wbl.Dir(), lastWBLFile, compactedSeries); err != nil {
+			return fmt.Errorf("write compacted WBL series refs: %w", err)
+		}
+	}
+
 	curMinOOOMmapRef := chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())
 	if newMinOOOMmapRef.GreaterThan(curMinOOOMmapRef) {
 		h.WaitForPendingReadersForOOOChunksAtOrBefore(newMinOOOMmapRef)
@@ -1924,7 +1931,7 @@ func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMap
 	// The truncated segments held every WBL record from before the last replay.
 	// No reference that the replay made is still necessary.
 	h.releaseWBLPinnedSeriesRefs()
-	return nil
+	return truncateCompactedSeriesRefs(h.wbl.Dir(), lastWBLFile)
 }
 
 // truncateSeriesAndChunkDiskMapper is a helper function for truncateMemory and truncateOOO.
