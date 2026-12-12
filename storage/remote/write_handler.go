@@ -320,7 +320,7 @@ func (h *writeHandler) writeV2(ctx context.Context, req *writev2.Request) (_ rem
 
 func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.Request, rs *remoteapi.WriteResponseStats) (samplesWithoutMetadata, errHTTPCode int, err error) {
 	var (
-		badRequestErrs                                   []error
+		badRequestErrs                                   badRequestErrors
 		outOfOrderExemplarErrs, samplesWithInvalidLabels int
 
 		b         = labels.NewScratchBuilder(0)
@@ -329,14 +329,14 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 	for _, ts := range req.Timeseries {
 		ls, err := ts.ToLabels(&b, req.Symbols)
 		if err != nil {
-			badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing labels for series %v: %w", ts.LabelsRefs, err))
+			badRequestErrs.add(func() error { return fmt.Errorf("parsing labels for series %v: %w", ts.LabelsRefs, err) })
 			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
 			continue
 		}
 
 		m, err := ts.ToMetadata(req.Symbols)
 		if err != nil {
-			badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing metadata for series %v: %w", ts.LabelsRefs, err))
+			badRequestErrs.add(func() error { return fmt.Errorf("parsing metadata for series %v: %w", ts.LabelsRefs, err) })
 			continue
 		}
 		if h.enableTypeAndUnitLabels && (m.Type != model.MetricTypeUnknown || m.Unit != "") {
@@ -357,18 +357,22 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 		// NOTE(bwplotka): While spec allows UTF-8, Prometheus Receiver may impose
 		// specific limits and follow https://prometheus.io/docs/specs/remote_write_spec_2_0/#invalid-samples case.
 		if !ls.Has(labels.MetricName) || !ls.IsValid(model.UTF8Validation) {
-			badRequestErrs = append(badRequestErrs, fmt.Errorf("invalid metric name or labels, got %v", ls.String()))
+			badRequestErrs.add(func() error { return fmt.Errorf("invalid metric name or labels, got %v", ls.String()) })
 			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
 			continue
 		} else if duplicateLabel, hasDuplicate := ls.HasDuplicateLabelNames(); hasDuplicate {
-			badRequestErrs = append(badRequestErrs, fmt.Errorf("invalid labels for series, labels %v, duplicated label %s", ls.String(), duplicateLabel))
+			badRequestErrs.add(func() error {
+				return fmt.Errorf("invalid labels for series, labels %v, duplicated label %s", ls.String(), duplicateLabel)
+			})
 			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
 			continue
 		}
 
 		// Validate that the TimeSeries has at least one sample or histogram.
 		if len(ts.Samples) == 0 && len(ts.Histograms) == 0 {
-			badRequestErrs = append(badRequestErrs, fmt.Errorf("TimeSeries must contain at least one sample or histogram for series %v", ls.String()))
+			badRequestErrs.add(func() error {
+				return fmt.Errorf("TimeSeries must contain at least one sample or histogram for series %v", ls.String())
+			})
 			continue
 		}
 
@@ -394,8 +398,10 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 				errors.Is(err, storage.ErrDuplicateSampleForTimestamp) ||
 				errors.Is(err, storage.ErrTooOldSample) {
 				// TODO(bwplotka): Not too spammy log?
-				h.logger.Error("Out of order sample from remote write", "err", err.Error(), "series", ls.String(), "timestamp", s.Timestamp)
-				badRequestErrs = append(badRequestErrs, fmt.Errorf("%w for series %v", err, ls.String()))
+				if badRequestErrs.keeping() {
+					h.logger.Error("Out of order sample from remote write", "err", err.Error(), "series", ls.String(), "timestamp", s.Timestamp)
+				}
+				badRequestErrs.add(func() error { return fmt.Errorf("%w for series %v", err, ls.String()) })
 				continue
 			}
 			return 0, http.StatusInternalServerError, err
@@ -420,13 +426,17 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 				errors.Is(err, storage.ErrDuplicateSampleForTimestamp) ||
 				errors.Is(err, storage.ErrTooOldSample) {
 				// TODO(bwplotka): Not too spammy log?
-				h.logger.Error("Out of order histogram from remote write", "err", err.Error(), "series", ls.String(), "timestamp", hp.Timestamp)
-				badRequestErrs = append(badRequestErrs, fmt.Errorf("%w for series %v", err, ls.String()))
+				if badRequestErrs.keeping() {
+					h.logger.Error("Out of order histogram from remote write", "err", err.Error(), "series", ls.String(), "timestamp", hp.Timestamp)
+				}
+				badRequestErrs.add(func() error { return fmt.Errorf("%w for series %v", err, ls.String()) })
 				continue
 			}
 			if isHistogramValidationError(err) {
-				h.logger.Error("Invalid histogram received", "err", err.Error(), "series", ls.String(), "timestamp", hp.Timestamp)
-				badRequestErrs = append(badRequestErrs, fmt.Errorf("%w for series %v", err, ls.String()))
+				if badRequestErrs.keeping() {
+					h.logger.Error("Invalid histogram received", "err", err.Error(), "series", ls.String(), "timestamp", hp.Timestamp)
+				}
+				badRequestErrs.add(func() error { return fmt.Errorf("%w for series %v", err, ls.String()) })
 				continue
 			}
 			return 0, http.StatusInternalServerError, err
@@ -442,7 +452,7 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 			for _, ep := range ts.Exemplars {
 				e, err := ep.ToExemplar(&b, req.Symbols)
 				if err != nil {
-					badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing exemplar for series %v: %w", ls.String(), err))
+					badRequestErrs.add(func() error { return fmt.Errorf("parsing exemplar for series %v: %w", ls.String(), err) })
 					continue
 				}
 				exemplars = append(exemplars, e)
@@ -467,18 +477,17 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 	}
 	h.samplesWithInvalidLabelsTotal.Add(float64(samplesWithInvalidLabels))
 
-	if len(badRequestErrs) == 0 {
+	if badRequestErrs.total == 0 {
 		return samplesWithoutMetadata, 0, nil
 	}
-	// TODO(bwplotka): Better concat formatting? Perhaps add size limit?
-	return samplesWithoutMetadata, http.StatusBadRequest, errors.Join(badRequestErrs...)
+	return samplesWithoutMetadata, http.StatusBadRequest, badRequestErrs.err()
 }
 
 // handleV2PartialErr checks if err is a storage.AppendPartialError. If so, it logs
 // and records any exemplar errors, and returns the number of failed exemplars
 // along with a nil error (since a partial error indicates the sample or histogram
 // itself was appended). Otherwise, it returns 0 and the original err.
-func (h *writeHandler) handleV2PartialErr(err error, ls labels.Labels, outOfOrderExemplarErrs *int, badRequestErrs *[]error) (failedExemplars int, _ error) {
+func (h *writeHandler) handleV2PartialErr(err error, ls labels.Labels, outOfOrderExemplarErrs *int, badRequestErrs *badRequestErrors) (failedExemplars int, _ error) {
 	if err == nil || !errors.Is(err, (*storage.AppendPartialError)(nil)) {
 		return 0, err
 	}
@@ -489,7 +498,7 @@ func (h *writeHandler) handleV2PartialErr(err error, ls labels.Labels, outOfOrde
 	for _, eErr := range pErr.ExemplarErrors {
 		if errors.Is(eErr, storage.ErrOutOfOrderExemplar) {
 			*outOfOrderExemplarErrs++
-			*badRequestErrs = append(*badRequestErrs, fmt.Errorf("%w for series %v", eErr, ls.String()))
+			badRequestErrs.add(func() error { return fmt.Errorf("%w for series %v", eErr, ls.String()) })
 			continue
 		}
 		// TODO(bwplotka): Add strict mode which would trigger rollback of everything if needed.
@@ -591,4 +600,37 @@ func (app *timeLimitExemplarAppenderV2) AppendExemplars(ref storage.SeriesRef, l
 		return ref, err
 	}
 	return ref, partialErr.ToError()
+}
+
+// maxBadRequestErrors bounds how many detailed errors a single Remote Write 2.0
+// request can collect. Most errors embed the full series labels, and a request
+// can reference the same large symbol from many samples, so without a bound the
+// joined error grows with samples times label size.
+const maxBadRequestErrors = 10
+
+// badRequestErrors collects the per-series and per-sample errors of one request.
+// It keeps the first maxBadRequestErrors errors and only counts the rest.
+type badRequestErrors struct {
+	errs  []error
+	total int
+}
+
+// keeping reports whether the next error will still be kept in detail.
+func (b *badRequestErrors) keeping() bool { return len(b.errs) < maxBadRequestErrors }
+
+// add counts one error. The mk function is only called while errors are still
+// kept, so labels are not formatted for errors that would be dropped.
+func (b *badRequestErrors) add(mk func() error) {
+	b.total++
+	if b.keeping() {
+		b.errs = append(b.errs, mk())
+	}
+}
+
+// err returns the kept errors joined, followed by a count of the omitted ones.
+func (b *badRequestErrors) err() error {
+	if dropped := b.total - len(b.errs); dropped > 0 {
+		return errors.Join(append(b.errs, fmt.Errorf("%d more errors omitted", dropped))...)
+	}
+	return errors.Join(b.errs...)
 }
