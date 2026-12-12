@@ -945,11 +945,13 @@ func statusTSDBResponseExamples() *orderedmap.Map[string, *base.Example] {
 			"status": "success",
 			"data": map[string]any{
 				"headStats": map[string]any{
-					"numSeries":     9925,
-					"numLabelPairs": 2512,
-					"chunkCount":    37525,
-					"minTime":       int64(1767362400712),
-					"maxTime":       int64(1767436620000),
+					"numSeries":              9925,
+					"numLabelPairs":          2512,
+					"chunkCount":             37525,
+					"minTime":                int64(1767362400712),
+					"maxTime":                int64(1767436620000),
+					"numExemplars":           1500,
+					"numSeriesWithExemplars": 120,
 				},
 				"seriesCountByMetricName": []map[string]any{
 					{
@@ -989,6 +991,26 @@ func statusTSDBResponseExamples() *orderedmap.Map[string, *base.Example] {
 					{
 						"name":  "instance=localhost:9090",
 						"value": 100,
+					},
+				},
+				"exemplarCountByMetricName": []map[string]any{
+					{
+						"name":  "http_request_duration_seconds_bucket",
+						"value": 1200,
+					},
+					{
+						"name":  "rpc_duration_seconds",
+						"value": 300,
+					},
+				},
+				"seriesWithExemplarsCountByMetricName": []map[string]any{
+					{
+						"name":  "http_request_duration_seconds_bucket",
+						"value": 90,
+					},
+					{
+						"name":  "rpc_duration_seconds",
+						"value": 30,
 					},
 				},
 			},

@@ -1877,10 +1877,16 @@ The `data` section of the query result consists of:
   - **chunkCount**: The number of chunks.
   - **minTime**: The current minimum timestamp in milliseconds.
   - **maxTime**: The current maximum timestamp in milliseconds.
+  - **numExemplars**: The number of exemplars in the exemplar storage.
+  - **numSeriesWithExemplars**: The number of series with at least one exemplar in the exemplar storage.
 - **seriesCountByMetricName:**  This will provide a list of metrics names and their series count.
 - **labelValueCountByLabelName:** This will provide a list of the label names and their value count.
 - **memoryInBytesByLabelName** This will provide a list of the label names and memory used in bytes. Memory usage is calculated by adding the length of all values for a given label name.
 - **seriesCountByLabelPair** This will provide a list of label value pairs and their series count.
+- **exemplarCountByMetricName:** This will provide a list of metric names and the number of their exemplars in the exemplar storage.
+- **seriesWithExemplarsCountByMetricName:** This will provide a list of metric names and the number of their series with at least one exemplar in the exemplar storage.
+
+The exemplar statistics only cover the exemplars that are currently in the exemplar storage, and are empty when exemplar storage is disabled. Metrics with the same count are ordered by name.
 
 ```bash
 curl http://localhost:9090/api/v1/status/tsdb
@@ -1895,6 +1901,8 @@ curl http://localhost:9090/api/v1/status/tsdb
       "chunkCount": 937,
       "minTime": 1591516800000,
       "maxTime": 1598896800143,
+      "numExemplars": 1500,
+      "numSeriesWithExemplars": 120
     },
     "seriesCountByMetricName": [
       {
@@ -1934,6 +1942,26 @@ curl http://localhost:9090/api/v1/status/tsdb
       {
         "name": "instance=localhost:9090",
         "value": 425
+      }
+    ],
+    "exemplarCountByMetricName": [
+      {
+        "name": "http_request_duration_seconds_bucket",
+        "value": 1200
+      },
+      {
+        "name": "rpc_duration_seconds",
+        "value": 300
+      }
+    ],
+    "seriesWithExemplarsCountByMetricName": [
+      {
+        "name": "http_request_duration_seconds_bucket",
+        "value": 90
+      },
+      {
+        "name": "rpc_duration_seconds",
+        "value": 30
       }
     ]
   }

@@ -1969,6 +1969,7 @@ type Stats struct {
 	NumSeries         uint64
 	MinTime, MaxTime  int64
 	IndexPostingStats *index.PostingsStats
+	ExemplarStats     *ExemplarStats
 }
 
 // Stats returns important current HEAD statistics. Note that it is expensive to
@@ -1979,7 +1980,17 @@ func (h *Head) Stats(statsByLabelName string, limit int) *Stats {
 		MaxTime:           h.MaxTime(),
 		MinTime:           h.MinTime(),
 		IndexPostingStats: h.PostingsCardinalityStats(statsByLabelName, limit),
+		ExemplarStats:     h.exemplarStats(limit),
 	}
+}
+
+// exemplarStats returns statistics about the exemplars in the head's exemplar
+// storage. Storages other than the circular one report no exemplars.
+func (h *Head) exemplarStats(limit int) *ExemplarStats {
+	if ce, ok := h.exemplars.(*CircularExemplarStorage); ok {
+		return ce.Stats(limit)
+	}
+	return &ExemplarStats{}
 }
 
 // evictedSeries is the set of series that truncateSeries is removing from the head.
