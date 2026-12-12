@@ -10,15 +10,15 @@ export const formatSeries = (labels: { [key: string]: string }): string => {
     return "scalar";
   }
 
-  if (metricContainsExtendedCharset(labels.__name__ || "")) {
-    return `{"${escapeString(labels.__name__)}",${Object.entries(labels)
-      .filter(([k]) => k !== "__name__")
-      .map(([k, v]) => `${maybeQuoteLabelName(k)}="${escapeString(v)}"`)
-      .join(", ")}}`;
-  }
-
-  return `${labels.__name__ || ""}{${Object.entries(labels)
+  const formattedLabels = Object.entries(labels)
     .filter(([k]) => k !== "__name__")
     .map(([k, v]) => `${maybeQuoteLabelName(k)}="${escapeString(v)}"`)
-    .join(", ")}}`;
+    .join(", ");
+
+  if (metricContainsExtendedCharset(labels.__name__ || "")) {
+    const metricPart = `"${escapeString(labels.__name__)}"`;
+    return `{${formattedLabels ? `${metricPart}, ${formattedLabels}` : metricPart}}`;
+  }
+
+  return `${labels.__name__ || ""}{${formattedLabels}}`;
 };
