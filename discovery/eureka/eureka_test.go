@@ -194,6 +194,7 @@ func TestEurekaSDSendGroup(t *testing.T) {
       <metadata>
         <project>meta-service</project>
         <management.port>8090</management.port>
+        <management.url>http://meta-service002.test.com:8090/manage?a=1&amp;b=2</management.url>
       </metadata>
       <homePageUrl>http://meta-service002.test.com:8080/</homePageUrl>
       <statusPageUrl>http://meta-service002.test.com:8080/info</statusPageUrl>
@@ -262,4 +263,6 @@ func TestEurekaSDSendGroup(t *testing.T) {
 
 	tgt = tg.Targets[2]
 	require.Equal(t, tgt[model.AddressLabel], model.LabelValue("meta-service002.test.com:8080"))
+	// XML escapes in metadata values are decoded.
+	require.Equal(t, model.LabelValue("http://meta-service002.test.com:8090/manage?a=1&b=2"), tgt[appInstanceMetadataPrefix+"management_url"])
 }
