@@ -88,7 +88,7 @@ func newServerDiscovery(conf *SDConfig, logger *slog.Logger) (*iaasDiscovery, er
 		UserAgent:  userAgent,
 		HTTPClient: d.httpClient,
 		Servers:    servers,
-		NoAuth:     conf.ServiceAccountKey == "" && conf.ServiceAccountKeyPath == "",
+		NoAuth:     conf.ServiceAccountKey == "" && conf.ServiceAccountKeyPath == "" && conf.CredentialsFilePath == "",
 
 		ServiceAccountKey:     string(conf.ServiceAccountKey),
 		PrivateKey:            string(conf.PrivateKey),
