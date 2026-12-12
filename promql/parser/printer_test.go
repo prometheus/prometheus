@@ -345,6 +345,31 @@ func TestExprString(t *testing.T) {
 			in: "foo offset (11574d1h46m40s5ms)",
 		},
 		{
+			in:  "foo offset (5m) @ 100 * 2",
+			out: "foo offset (5m) @ 100.000 * 2",
+		},
+		{
+			in: "foo offset (1h + 5m) @ end() - foo @ end()",
+		},
+		{
+			in:  "foo @ start() offset (5m) / 2",
+			out: "foo offset (5m) / 2 @ start()",
+		},
+		{
+			in: "foo offset (5m) anchored * 2",
+		},
+		{
+			in: "foo offset (5m) smoothed ^ 2",
+		},
+		{
+			in:  "foo @ 100 anchored offset (5m)",
+			out: "foo offset (5m) @ 100.000 anchored",
+		},
+		{
+			in:  "foo offset 5m @ 100 * 2",
+			out: "foo @ 100.000 offset 5m * 2",
+		},
+		{
 			in:  "foo offset +min_of(10s, 20s)",
 			out: "foo offset min_of(10s, 20s)",
 		},
@@ -405,6 +430,13 @@ func TestExprString(t *testing.T) {
 			}
 
 			require.Equal(t, exp, expr.String())
+
+			// The printed form must parse back to an expression of the same
+			// type that prints the same way.
+			reparsed, err := optsParser.ParseExpr(exp)
+			require.NoError(t, err)
+			require.IsType(t, expr, reparsed)
+			require.Equal(t, exp, reparsed.String())
 		})
 	}
 }
