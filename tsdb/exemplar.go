@@ -14,10 +14,12 @@
 package tsdb
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/index"
 )
 
 const (
@@ -52,6 +55,9 @@ type indexEntry struct {
 	oldest       int
 	newest       int
 	seriesLabels labels.Labels
+	// count is the number of exemplars of the series in the buffer. It lets
+	// Stats sum up exemplars per series without walking the buffer.
+	count uint64
 }
 
 type circularBufferEntry struct {
@@ -486,6 +492,8 @@ func (ce *CircularExemplarStorage) AddExemplar(l labels.Labels, e exemplar.Exemp
 		}
 	}
 
+	idx.count++
+
 	ce.nextIndex = (ce.nextIndex + 1) % len(ce.exemplars)
 
 	ce.metrics.exemplarsAppended.Inc()
@@ -516,6 +524,7 @@ func (ce *CircularExemplarStorage) removeExemplar(entry *circularBufferEntry) bo
 
 	// Mark this item as deleted.
 	entry.ref = nil
+	ref.count--
 
 	return ref.oldest == noExemplar && ref.newest == noExemplar
 }
@@ -563,6 +572,66 @@ func (ce *CircularExemplarStorage) computeMetrics() {
 	if ce.exemplars[0].ref != nil {
 		ce.metrics.lastExemplarsTs.Set(float64(ce.exemplars[0].exemplar.Ts) / 1000)
 	}
+}
+
+// ExemplarStats holds statistics about the exemplars in the circular storage.
+type ExemplarStats struct {
+	// NumExemplars is the number of exemplars in storage.
+	NumExemplars uint64
+	// NumSeriesWithExemplars is the number of series with at least one exemplar in storage.
+	NumSeriesWithExemplars uint64
+	// ExemplarCountByMetricName holds the metric names with the most exemplars in storage.
+	ExemplarCountByMetricName []index.Stat
+	// SeriesCountByMetricName holds the metric names with the most series with exemplars in storage.
+	SeriesCountByMetricName []index.Stat
+}
+
+// Stats returns statistics about the exemplars in storage. The lists by metric
+// name hold at most limit entries, ordered by count in descending order, then
+// by name. The totals cover all exemplars in storage.
+func (ce *CircularExemplarStorage) Stats(limit int) *ExemplarStats {
+	exemplarsByName := map[string]uint64{}
+	seriesByName := map[string]uint64{}
+	stats := &ExemplarStats{}
+
+	// Only the walk over the index needs the lock. It is one step per series
+	// with exemplars, not one per exemplar, as every entry carries its count.
+	ce.lock.RLock()
+	// Every index entry is a series with at least one exemplar in storage.
+	for _, idx := range ce.index {
+		stats.NumExemplars += idx.count
+		stats.NumSeriesWithExemplars++
+		name := idx.seriesLabels.Get(labels.MetricName)
+		if name == "" {
+			continue
+		}
+		exemplarsByName[name] += idx.count
+		seriesByName[name]++
+	}
+	ce.lock.RUnlock()
+
+	stats.ExemplarCountByMetricName = topStats(exemplarsByName, limit)
+	stats.SeriesCountByMetricName = topStats(seriesByName, limit)
+	return stats
+}
+
+// topStats returns at most limit entries of counts, ordered by count in
+// descending order, then by name in ascending order.
+func topStats(counts map[string]uint64, limit int) []index.Stat {
+	stats := make([]index.Stat, 0, len(counts))
+	for name, count := range counts {
+		stats = append(stats, index.Stat{Name: name, Count: count})
+	}
+	slices.SortFunc(stats, func(a, b index.Stat) int {
+		if a.Count != b.Count {
+			return cmp.Compare(b.Count, a.Count)
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	if len(stats) > limit {
+		stats = stats[:limit]
+	}
+	return stats
 }
 
 // IterateExemplars iterates through all the exemplars from oldest to newest appended and calls

@@ -3398,12 +3398,19 @@ paths:
                                     summary: TSDB statistics
                                     value:
                                         data:
+                                            exemplarCountByMetricName:
+                                                - name: http_request_duration_seconds_bucket
+                                                  value: 1200
+                                                - name: rpc_duration_seconds
+                                                  value: 300
                                             headStats:
                                                 chunkCount: 37525
                                                 maxTime: 1767436620000
                                                 minTime: 1767362400712
+                                                numExemplars: 1500
                                                 numLabelPairs: 2512
                                                 numSeries: 9925
+                                                numSeriesWithExemplars: 120
                                             labelValueCountByLabelName:
                                                 - name: __name__
                                                   value: 5
@@ -3424,6 +3431,11 @@ paths:
                                                   value: 100
                                                 - name: http_requests_total
                                                   value: 500
+                                            seriesWithExemplarsCountByMetricName:
+                                                - name: http_request_duration_seconds_bucket
+                                                  value: 90
+                                                - name: rpc_duration_seconds
+                                                  value: 30
                                         status: success
                 default:
                     description: Error retrieving TSDB status.
@@ -6026,12 +6038,20 @@ components:
                 maxTime:
                     type: integer
                     format: int64
+                numExemplars:
+                    type: integer
+                    format: int64
+                numSeriesWithExemplars:
+                    type: integer
+                    format: int64
             required:
                 - numSeries
                 - numLabelPairs
                 - chunkCount
                 - minTime
                 - maxTime
+                - numExemplars
+                - numSeriesWithExemplars
             additionalProperties: false
             description: TSDB head statistics.
         TSDBStat:
@@ -6068,12 +6088,22 @@ components:
                     type: array
                     items:
                         $ref: '#/components/schemas/TSDBStat'
+                exemplarCountByMetricName:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/TSDBStat'
+                seriesWithExemplarsCountByMetricName:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/TSDBStat'
             required:
                 - headStats
                 - seriesCountByMetricName
                 - labelValueCountByLabelName
                 - memoryInBytesByLabelName
                 - seriesCountByLabelValuePair
+                - exemplarCountByMetricName
+                - seriesWithExemplarsCountByMetricName
             additionalProperties: false
             description: TSDB status information.
         StatusTSDBOutputBody:

@@ -30,6 +30,7 @@ import (
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/index"
 )
 
 var eMetrics = NewExemplarMetrics(prometheus.DefaultRegisterer)
@@ -940,13 +941,277 @@ func TestIndexOverwrite(t *testing.T) {
 	// index entry for series l1 since we just wrote two exemplars for series l2.
 	_, ok := es.index[string(l1.Bytes(nil))]
 	require.False(t, ok)
-	require.Equal(t, &indexEntry{1, 0, l2}, es.index[string(l2.Bytes(nil))])
+	require.Equal(t, &indexEntry{oldest: 1, newest: 0, seriesLabels: l2, count: 2}, es.index[string(l2.Bytes(nil))])
 
 	err = es.AddExemplar(l1, exemplar.Exemplar{Value: 4, Ts: 4})
 	require.NoError(t, err)
 
 	i := es.index[string(l2.Bytes(nil))]
-	require.Equal(t, &indexEntry{0, 0, l2}, i)
+	require.Equal(t, &indexEntry{oldest: 0, newest: 0, seriesLabels: l2, count: 1}, i)
+}
+
+func TestCircularExemplarStorage_Stats(t *testing.T) {
+	httpA := labels.FromStrings(labels.MetricName, "http_request_duration_seconds_bucket", "path", "/a")
+	httpB := labels.FromStrings(labels.MetricName, "http_request_duration_seconds_bucket", "path", "/b")
+	httpC := labels.FromStrings(labels.MetricName, "http_request_duration_seconds_bucket", "path", "/c")
+	rpc := labels.FromStrings(labels.MetricName, "rpc_duration_seconds_bucket", "method", "get")
+	dbRead := labels.FromStrings(labels.MetricName, "db_query_duration_seconds_bucket", "op", "read")
+	dbWrite := labels.FromStrings(labels.MetricName, "db_query_duration_seconds_bucket", "op", "write")
+
+	// add is a series and the timestamps of the exemplars to add to it.
+	type add struct {
+		series labels.Labels
+		ts     []int64
+	}
+	// 14 exemplars: 7 in three http series, 5 in one rpc series and 2 in two
+	// db series, ingested in this order.
+	mixed := []add{
+		{httpA, []int64{1, 2, 3, 4}},
+		{httpB, []int64{1, 2}},
+		{httpC, []int64{1}},
+		{rpc, []int64{1, 2, 3, 4, 5}},
+		{dbRead, []int64{1}},
+		{dbWrite, []int64{1}},
+	}
+	resizeTo := func(n int64) *int64 { return &n }
+
+	testCases := []struct {
+		name string
+		size int64
+		adds []add
+		// resize, if set, is applied after adds and before addsAfterResize.
+		resize          *int64
+		addsAfterResize []add
+		limit           int
+		want            ExemplarStats
+	}{
+		{
+			name:  "no exemplars",
+			size:  100,
+			limit: 10,
+			want: ExemplarStats{
+				ExemplarCountByMetricName: []index.Stat{},
+				SeriesCountByMetricName:   []index.Stat{},
+			},
+		},
+		{
+			name:  "storage disabled",
+			size:  0,
+			limit: 10,
+			want: ExemplarStats{
+				ExemplarCountByMetricName: []index.Stat{},
+				SeriesCountByMetricName:   []index.Stat{},
+			},
+		},
+		{
+			name:  "several series per metric",
+			size:  100,
+			adds:  mixed,
+			limit: 10,
+			want: ExemplarStats{
+				NumExemplars:           14,
+				NumSeriesWithExemplars: 6,
+				ExemplarCountByMetricName: []index.Stat{
+					{Name: "http_request_duration_seconds_bucket", Count: 7},
+					{Name: "rpc_duration_seconds_bucket", Count: 5},
+					{Name: "db_query_duration_seconds_bucket", Count: 2},
+				},
+				SeriesCountByMetricName: []index.Stat{
+					{Name: "http_request_duration_seconds_bucket", Count: 3},
+					{Name: "db_query_duration_seconds_bucket", Count: 2},
+					{Name: "rpc_duration_seconds_bucket", Count: 1},
+				},
+			},
+		},
+		{
+			name:  "limit cuts the lists but not the totals",
+			size:  100,
+			adds:  mixed,
+			limit: 2,
+			want: ExemplarStats{
+				NumExemplars:           14,
+				NumSeriesWithExemplars: 6,
+				ExemplarCountByMetricName: []index.Stat{
+					{Name: "http_request_duration_seconds_bucket", Count: 7},
+					{Name: "rpc_duration_seconds_bucket", Count: 5},
+				},
+				SeriesCountByMetricName: []index.Stat{
+					{Name: "http_request_duration_seconds_bucket", Count: 3},
+					{Name: "db_query_duration_seconds_bucket", Count: 2},
+				},
+			},
+		},
+		{
+			name: "equal counts are ordered by name",
+			size: 100,
+			adds: []add{
+				{labels.FromStrings(labels.MetricName, "zeta"), []int64{1, 2}},
+				{labels.FromStrings(labels.MetricName, "alpha"), []int64{1, 2}},
+				{labels.FromStrings(labels.MetricName, "mid"), []int64{1, 2}},
+				{labels.FromStrings(labels.MetricName, "big"), []int64{1, 2, 3}},
+			},
+			limit: 10,
+			want: ExemplarStats{
+				NumExemplars:           9,
+				NumSeriesWithExemplars: 4,
+				ExemplarCountByMetricName: []index.Stat{
+					{Name: "big", Count: 3},
+					{Name: "alpha", Count: 2},
+					{Name: "mid", Count: 2},
+					{Name: "zeta", Count: 2},
+				},
+				SeriesCountByMetricName: []index.Stat{
+					{Name: "alpha", Count: 1},
+					{Name: "big", Count: 1},
+					{Name: "mid", Count: 1},
+					{Name: "zeta", Count: 1},
+				},
+			},
+		},
+		{
+			name: "series without a metric name only count towards the totals",
+			size: 100,
+			adds: []add{
+				{rpc, []int64{1, 2}},
+				{labels.FromStrings("service", "checkout"), []int64{1}},
+			},
+			limit: 10,
+			want: ExemplarStats{
+				NumExemplars:              3,
+				NumSeriesWithExemplars:    2,
+				ExemplarCountByMetricName: []index.Stat{{Name: "rpc_duration_seconds_bucket", Count: 2}},
+				SeriesCountByMetricName:   []index.Stat{{Name: "rpc_duration_seconds_bucket", Count: 1}},
+			},
+		},
+		{
+			name:  "duplicate exemplar is counted once",
+			size:  100,
+			adds:  []add{{rpc, []int64{1, 2, 2}}},
+			limit: 10,
+			want: ExemplarStats{
+				NumExemplars:              2,
+				NumSeriesWithExemplars:    1,
+				ExemplarCountByMetricName: []index.Stat{{Name: "rpc_duration_seconds_bucket", Count: 2}},
+				SeriesCountByMetricName:   []index.Stat{{Name: "rpc_duration_seconds_bucket", Count: 1}},
+			},
+		},
+		{
+			name:  "out-of-order exemplar",
+			size:  100,
+			adds:  []add{{rpc, []int64{1, 3, 2}}},
+			limit: 10,
+			want: ExemplarStats{
+				NumExemplars:              3,
+				NumSeriesWithExemplars:    1,
+				ExemplarCountByMetricName: []index.Stat{{Name: "rpc_duration_seconds_bucket", Count: 3}},
+				SeriesCountByMetricName:   []index.Stat{{Name: "rpc_duration_seconds_bucket", Count: 1}},
+			},
+		},
+		{
+			// 8 exemplars go into a buffer of 5, so httpA and dbRead lose all
+			// of theirs and drop out.
+			name: "overwritten exemplars are not counted",
+			size: 5,
+			adds: []add{
+				{httpA, []int64{1, 2}},
+				{dbRead, []int64{1}},
+				{dbWrite, []int64{1, 2}},
+				{rpc, []int64{1, 2, 3}},
+			},
+			limit: 10,
+			want: ExemplarStats{
+				NumExemplars:           5,
+				NumSeriesWithExemplars: 2,
+				ExemplarCountByMetricName: []index.Stat{
+					{Name: "rpc_duration_seconds_bucket", Count: 3},
+					{Name: "db_query_duration_seconds_bucket", Count: 2},
+				},
+				SeriesCountByMetricName: []index.Stat{
+					{Name: "db_query_duration_seconds_bucket", Count: 1},
+					{Name: "rpc_duration_seconds_bucket", Count: 1},
+				},
+			},
+		},
+		{
+			// The 4 exemplars ingested last are kept: 2 of rpc and the 2 db ones.
+			name:   "shrink",
+			size:   100,
+			adds:   mixed,
+			resize: resizeTo(4),
+			limit:  10,
+			want: ExemplarStats{
+				NumExemplars:           4,
+				NumSeriesWithExemplars: 3,
+				ExemplarCountByMetricName: []index.Stat{
+					{Name: "db_query_duration_seconds_bucket", Count: 2},
+					{Name: "rpc_duration_seconds_bucket", Count: 2},
+				},
+				SeriesCountByMetricName: []index.Stat{
+					{Name: "db_query_duration_seconds_bucket", Count: 2},
+					{Name: "rpc_duration_seconds_bucket", Count: 1},
+				},
+			},
+		},
+		{
+			name:   "shrink to zero",
+			size:   100,
+			adds:   mixed,
+			resize: resizeTo(0),
+			limit:  10,
+			want: ExemplarStats{
+				ExemplarCountByMetricName: []index.Stat{},
+				SeriesCountByMetricName:   []index.Stat{},
+			},
+		},
+		{
+			name:            "grow, then add",
+			size:            3,
+			adds:            []add{{httpA, []int64{1, 2, 3, 4}}},
+			resize:          resizeTo(10),
+			addsAfterResize: []add{{rpc, []int64{1, 2}}},
+			limit:           10,
+			want: ExemplarStats{
+				NumExemplars:           5,
+				NumSeriesWithExemplars: 2,
+				ExemplarCountByMetricName: []index.Stat{
+					{Name: "http_request_duration_seconds_bucket", Count: 3},
+					{Name: "rpc_duration_seconds_bucket", Count: 2},
+				},
+				SeriesCountByMetricName: []index.Stat{
+					{Name: "http_request_duration_seconds_bucket", Count: 1},
+					{Name: "rpc_duration_seconds_bucket", Count: 1},
+				},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			exs, err := NewCircularExemplarStorage(tc.size, eMetrics, 100)
+			require.NoError(t, err)
+			es := exs.(*CircularExemplarStorage)
+
+			addAll := func(adds []add) {
+				for _, a := range adds {
+					for _, ts := range a.ts {
+						require.NoError(t, es.AddExemplar(a.series, exemplar.Exemplar{
+							Labels: labels.FromStrings("trace_id", strconv.FormatInt(ts, 10)),
+							Value:  float64(ts),
+							Ts:     ts,
+						}))
+					}
+				}
+			}
+
+			addAll(tc.adds)
+			if tc.resize != nil {
+				es.Resize(*tc.resize)
+			}
+			addAll(tc.addsAfterResize)
+
+			require.Equal(t, &tc.want, es.Stats(tc.limit))
+		})
+	}
 }
 
 func TestResize(t *testing.T) {
