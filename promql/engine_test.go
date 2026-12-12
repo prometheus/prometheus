@@ -60,10 +60,13 @@ func TestMain(m *testing.M) {
 	testutil.TolerantVerifyLeak(m)
 }
 
+// TestQueryConcurrency verifies that the engine runs at most maxConcurrency
+// queries at once and starts a waiting query when a running one finishes.
+//
+// The test runs inside a synctest bubble: each 20ms wait expires only once
+// every goroutine in the bubble is blocked, so a slow runner can no longer
+// make a query miss it.
 func TestQueryConcurrency(t *testing.T) {
-	// Run on the fake clock of a synctest bubble. Each 20ms wait below then
-	// expires only once every goroutine in the bubble is blocked, so a slow
-	// runner can no longer make a query miss it.
 	synctest.Test(t, func(t *testing.T) {
 		maxConcurrency := 10
 
