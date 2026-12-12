@@ -1229,6 +1229,46 @@ func BenchmarkResizeExemplars(b *testing.B) {
 	}
 }
 
+var benchExemplarStorage ExemplarStorage
+
+func BenchmarkCircularExemplarStorage_Lifecycle(b *testing.B) {
+	const (
+		maxExemplars = 100000
+		numSeries    = 1000
+	)
+	exLabels := labels.FromStrings("trace_id", "89620921")
+	seriesLabels := make([]labels.Labels, numSeries)
+	for i := range seriesLabels {
+		seriesLabels[i] = labels.FromStrings("service", strconv.Itoa(i))
+	}
+
+	for _, appends := range []int{0, 100, maxExemplars} {
+		b.Run("appends="+strconv.Itoa(appends), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				exs, err := NewCircularExemplarStorage(maxExemplars, eMetrics, 0)
+				if err != nil {
+					b.Fatal(err)
+				}
+				// Retain the storage in a package-level sink so escape analysis
+				// cannot stack-allocate it when appends == 0.
+				benchExemplarStorage = exs
+				for i := range appends {
+					err = exs.AddExemplar(seriesLabels[i%numSeries], exemplar.Exemplar{
+						Labels: exLabels,
+						Value:  float64(i),
+						Ts:     int64(i),
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			require.NotNil(b, benchExemplarStorage)
+		})
+	}
+}
+
 // TestCircularExemplarStorage_Concurrent_AddExemplar_Resize tries to provoke a data race between AddExemplar and Resize.
 // Run with race detection enabled.
 func TestCircularExemplarStorage_Concurrent_AddExemplar_Resize(t *testing.T) {
