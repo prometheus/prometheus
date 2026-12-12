@@ -1597,6 +1597,17 @@ func TestMemPostings_LabelValuesLimitSmallest(t *testing.T) {
 }
 
 func TestMergeCancellation(t *testing.T) {
+	t.Run("before single-input merge", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		child := newListPostings(1)
+		p := Merge(ctx, child)
+		require.False(t, p.Next())
+		require.False(t, p.Seek(1))
+		require.ErrorIs(t, p.Err(), context.Canceled)
+		require.True(t, child.Next())
+		require.Equal(t, storage.SeriesRef(1), child.At())
+	})
 	t.Run("before merge", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -1679,6 +1690,26 @@ func TestWithoutSkipsExhaustedExclusion(t *testing.T) {
 
 func TestMergeStopsOnChildError(t *testing.T) {
 	t.Run("initialization", func(t *testing.T) {
+		child := &postingsFailingAfterNthCall{1, newListPostings(1)}
+		other := newListPostings(2, 3)
+		p := Merge[Postings](t.Context(), child, other)
+		require.Equal(t, storage.SeriesRef(2), other.At())
+		require.ErrorContains(t, p.Err(), "ttl exceeded")
+		require.False(t, p.Next())
+		require.ErrorContains(t, p.Err(), "ttl exceeded")
+	})
+	t.Run("non-winning child", func(t *testing.T) {
+		child := &postingsFailingAfterNthCall{2, newListPostings(3)}
+		p := Merge[Postings](t.Context(), newListPostings(1, 2), child)
+		require.True(t, p.Next())
+		require.Equal(t, storage.SeriesRef(1), p.At())
+		require.NoError(t, p.Err())
+
+		// Simulate an error reported independently of advancing the winner.
+		child.ttl = 0
+		require.ErrorContains(t, p.Err(), "ttl exceeded")
+	})
+	t.Run("initial error", func(t *testing.T) {
 		p := Merge(t.Context(), ErrPostings(context.Canceled), NewListPostings([]storage.SeriesRef{2}))
 		require.False(t, p.Next())
 		require.ErrorIs(t, p.Err(), context.Canceled)

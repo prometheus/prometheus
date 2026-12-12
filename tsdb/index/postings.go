@@ -686,25 +686,24 @@ func Merge[T Postings](ctx context.Context, its ...T) Postings {
 	if len(its) == 0 {
 		return EmptyPostings()
 	}
+	if err := ctx.Err(); err != nil {
+		return ErrPostings(err)
+	}
 	if len(its) == 1 {
 		return its[0]
 	}
 
-	if err := ctx.Err(); err != nil {
+	const maxVal = storage.SeriesRef(math.MaxUint64)
+	// loser.New primes every input. Check for errors before yielding any result.
+	it := &mergedPostings[T]{ctx: ctx, inputs: its, h: loser.New(its, maxVal)}
+	if err := it.Err(); err != nil {
 		return ErrPostings(err)
 	}
-	const maxVal = storage.SeriesRef(math.MaxUint64)
-	h := loser.New(its, maxVal)
-	// New primes every input. A failed input must not be treated as empty.
-	for _, p := range its {
-		if err := p.Err(); err != nil {
-			return ErrPostings(err)
-		}
-	}
-	return &mergedPostings[T]{ctx: ctx, h: h}
+	return it
 }
 
 type mergedPostings[T Postings] struct {
+	inputs     []T
 	ctx        context.Context
 	iterations uint64
 	err        error
@@ -776,7 +775,16 @@ func (it *mergedPostings[T]) At() storage.SeriesRef {
 }
 
 func (it *mergedPostings[T]) Err() error {
-	return it.err
+	if it.err != nil {
+		return it.err
+	}
+	// A child can report an error even when it is not the current winner.
+	for _, p := range it.inputs {
+		if err := p.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Without returns a new postings list that contains all elements from the full list that
