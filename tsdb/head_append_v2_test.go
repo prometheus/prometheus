@@ -2024,10 +2024,7 @@ func TestChunkSnapshot_AppenderV2(t *testing.T) {
 						require.NoError(t, err)
 
 						// Create multiple WAL records (commit).
-						if ts%10 == 0 {
-							require.NoError(t, app.Commit())
-							app = head.AppenderV2(context.Background())
-						}
+						app, _ = commitIfBatchIsFullV2(t, head, app, ts, 10)
 					}
 				}
 				require.NoError(t, app.Commit())
@@ -2102,10 +2099,7 @@ func TestChunkSnapshot_AppenderV2(t *testing.T) {
 						require.NoError(t, err)
 
 						// Create multiple WAL records (commit).
-						if ts%10 == 0 {
-							require.NoError(t, app.Commit())
-							app = head.AppenderV2(context.Background())
-						}
+						app, _ = commitIfBatchIsFullV2(t, head, app, ts, 10)
 					}
 				}
 				require.NoError(t, app.Commit())
