@@ -63,9 +63,9 @@ func TestMain(m *testing.M) {
 // TestQueryConcurrency verifies that the engine runs at most maxConcurrency
 // queries at once and starts a waiting query when a running one finishes.
 //
-// The test runs inside a synctest bubble: each 20ms wait expires only once
-// every goroutine in the bubble is blocked, so a slow runner can no longer
-// make a query miss it.
+// The test runs inside a synctest bubble: its timers use a fake clock and
+// synctest.Wait returns once every query goroutine is blocked, so a slow
+// runner can no longer change the outcome.
 func TestQueryConcurrency(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		maxConcurrency := 10
@@ -126,20 +126,22 @@ func TestQueryConcurrency(t *testing.T) {
 			q.Exec(ctx)
 		})
 
+		synctest.Wait()
 		select {
 		case <-processing:
 			require.Fail(t, "Query above concurrency threshold being executed")
-		case <-time.After(20 * time.Millisecond):
+		default:
 			// Expected.
 		}
 
 		// Terminate a running query.
 		block <- struct{}{}
 
+		synctest.Wait()
 		select {
 		case <-processing:
 			// Expected.
-		case <-time.After(20 * time.Millisecond):
+		default:
 			require.Fail(t, "Query within concurrency threshold not being executed")
 		}
 
