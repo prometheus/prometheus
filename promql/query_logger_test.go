@@ -15,6 +15,7 @@ package promql
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
@@ -63,35 +64,41 @@ func (w *syncErrorQueryLogWriter) Sync() error {
 }
 
 func TestQueryLogging(t *testing.T) {
-	fileAsBytes := make([]byte, 1+5*entrySize)
+	fileAsBytes := make([]byte, 1+6*entrySize)
 	queryLogger := ActiveQueryTracker{
 		mmappedFile:  fileAsBytes,
 		logger:       nil,
-		getNextIndex: make(chan int, 5),
+		getNextIndex: make(chan int, 6),
 	}
 
-	queryLogger.generateIndices(5)
+	queryLogger.generateIndices(6)
 	veryLongString := "MassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybeMassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybeMassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybeMassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybeMassiveQueryThatNeverEndsAndExceedsTwoHundredBytesWhichIsTheSizeOfEntrySizeAndShouldThusBeTruncatedAndIamJustGoingToRepeatTheSameCharactersAgainProbablyBecauseWeAreStillOnlyHalfWayDoneOrMaybeNotOrMaybe"
 	// JSON encodes each &, < and > as six bytes, so this matcher takes several
 	// times entrySize bytes once encoded and has to be trimmed to fit.
 	urlRegexQuery := `http_requests_total{path=~"` + strings.Repeat("/s?a=1&b=2<c>|", 80) + `"}`
-	trimmedURLRegexQuery := `http_requests_total{path=~\"` + strings.Repeat(`/s?a=1\u0026b=2\u003cc\u003e|`, 32) + `/s?a`
+	// Control characters expand the same way, most of them to six bytes, so
+	// the trimming turns on the encoded length rather than on HTML escaping.
+	controlCharQuery := "up{label=\"" + strings.Repeat("a\x01\x02\n", 200) + "\"}"
 	queries := []string{
 		"TestQuery",
 		veryLongString,
 		"",
 		"SpecialCharQuery{host=\"2132132\", id=123123}",
 		urlRegexQuery,
+		controlCharQuery,
 	}
 
+	// Where the encoding decides the cut point, pin the shape of the entry
+	// here and let the checks below assert the invariants the trimming is for:
+	// the entry fits its slot and stays a prefix of the query.
+	escapedQueryEntry := `^{"query":".+","timestamp_sec":\d+}\x00*,$`
 	want := []string{
 		`^{"query":"TestQuery","timestamp_sec":\d+}\x00*,$`,
 		`^{"query":"` + trimStringByBytes(veryLongString, entrySize-40) + `","timestamp_sec":\d+}\x00*,$`,
 		`^{"query":"","timestamp_sec":\d+}\x00*,$`,
 		`^{"query":"SpecialCharQuery{host=\\"2132132\\", id=123123}","timestamp_sec":\d+}\x00*,$`,
-		// An entry has to end inside its own slot, whatever the query encodes
-		// to, or it overwrites the record of the next running query.
-		`^{"query":"` + regexp.QuoteMeta(trimmedURLRegexQuery) + `","timestamp_sec":\d+}\x00*,$`,
+		escapedQueryEntry,
+		escapedQueryEntry,
 	}
 
 	// Check for inserts of queries.
@@ -104,6 +111,18 @@ func TestQueryLogging(t *testing.T) {
 		have := string(fileAsBytes[start:end])
 		require.True(t, regexp.MustCompile(want[i]).MatchString(have),
 			"Query not written correctly: %s", queries[i])
+
+		// Whatever the query encodes to, the entry has to end inside its own
+		// slot, or it overwrites the record of the query running in the next
+		// one, and what it records has to stay a prefix of that query.
+		entryJSON := strings.TrimRight(strings.TrimSuffix(have, ","), "\x00")
+		require.LessOrEqual(t, len(entryJSON), maxEntryJSONSize,
+			"Entry does not fit in its slot: %s", queries[i])
+
+		var entry Entry
+		require.NoError(t, json.Unmarshal([]byte(entryJSON), &entry))
+		require.True(t, strings.HasPrefix(queries[i], entry.Query),
+			"Logged query is not a prefix of: %s", queries[i])
 	}
 
 	// Check if all queries have been deleted.
