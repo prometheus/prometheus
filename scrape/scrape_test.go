@@ -11619,3 +11619,330 @@ func BenchmarkScrapeCacheStaleness(b *testing.B) {
 		})
 	}
 }
+
+// scrapedSampleLimitNativeHistogramBody returns a protobuf scrape response with
+// one native histogram series for each of the given sizes.
+func scrapedSampleLimitNativeHistogramBody(t *testing.T, sizes ...string) []byte {
+	t.Helper()
+
+	h := prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:                           "test_native_histogram",
+			Help:                           "Native histogram used to test the scraped sample limit.",
+			NativeHistogramBucketFactor:    1.1,
+			NativeHistogramMaxBucketNumber: 100,
+		},
+		[]string{"size"},
+	)
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(h))
+	for _, size := range sizes {
+		h.WithLabelValues(size).Observe(1.0)
+	}
+	gathered, err := reg.Gather()
+	require.NoError(t, err)
+	require.Len(t, gathered, 1)
+	body, err := MetricFamilyToProtobuf(gathered[0])
+	require.NoError(t, err)
+	return body
+}
+
+func TestScrapeLoopAppendScrapedSampleLimit(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		testScrapeLoopAppendScrapedSampleLimit(t, appV2)
+	})
+}
+
+func testScrapeLoopAppendScrapedSampleLimit(t *testing.T, appV2 bool) {
+	const (
+		text  = "text/plain"
+		proto = "application/vnd.google.protobuf"
+	)
+	droppedSeries := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, "dropped_metric{deleteme=\"yes\",id=\"%d\"} 1\n", i)
+		}
+		return b.String()
+	}
+
+	for _, tc := range []struct {
+		name            string
+		limit           int
+		sampleLimit     int
+		body            []byte
+		contentType     string
+		wantErr         error
+		wantTotal       int
+		wantAdded       int
+		wantDroppedSize int
+	}{
+		{
+			name:        "limit disabled",
+			limit:       0,
+			body:        []byte(droppedSeries(50) + "kept 1\n"),
+			contentType: text,
+			wantTotal:   51,
+			wantAdded:   1,
+			// All the dropped series are remembered, which is what the limit is for.
+			wantDroppedSize: 50,
+		},
+		{
+			name:        "under the limit",
+			limit:       10,
+			body:        []byte("metric_a 1\nmetric_b 1\n"),
+			contentType: text,
+			wantTotal:   2,
+			wantAdded:   2,
+		},
+		{
+			name:        "exactly at the limit",
+			limit:       3,
+			body:        []byte("metric_a 1\nmetric_b 1\nmetric_c 1\n"),
+			contentType: text,
+			wantTotal:   3,
+			wantAdded:   3,
+		},
+		{
+			name:        "one sample over the limit",
+			limit:       3,
+			body:        []byte("metric_a 1\nmetric_b 1\nmetric_c 1\nmetric_d 1\n"),
+			contentType: text,
+			wantErr:     errScrapedSampleLimit,
+			wantTotal:   4,
+			wantAdded:   3,
+		},
+		{
+			name:        "dropped samples count, so relabeling cannot hide a large scrape",
+			limit:       3,
+			body:        []byte(droppedSeries(20) + "kept 1\n"),
+			contentType: text,
+			wantErr:     errScrapedSampleLimit,
+			wantTotal:   4,
+			wantAdded:   0,
+			// The scrape stops at the first sample over the limit, so the cache
+			// of dropped series stays as small as the limit.
+			wantDroppedSize: 3,
+		},
+		{
+			name:        "at the limit with every sample dropped",
+			limit:       5,
+			body:        []byte(droppedSeries(5)),
+			contentType: text,
+			wantTotal:   5,
+			wantAdded:   0,
+
+			wantDroppedSize: 5,
+		},
+		{
+			name:        "comments and metadata do not count",
+			limit:       2,
+			body:        []byte("# HELP metric_a Help text.\n# TYPE metric_a gauge\nmetric_a 1\n# HELP metric_b Help text.\n# TYPE metric_b gauge\nmetric_b 1\n# EOF\n"),
+			contentType: "application/openmetrics-text",
+			wantTotal:   2,
+			wantAdded:   2,
+		},
+		{
+			name:  "every series of a classic histogram counts",
+			limit: 4,
+			body: []byte("# TYPE h histogram\n" +
+				"h_bucket{le=\"1\"} 1\nh_bucket{le=\"2\"} 2\nh_bucket{le=\"+Inf\"} 3\nh_sum 4\nh_count 3\n"),
+			contentType: text,
+			wantErr:     errScrapedSampleLimit,
+			wantTotal:   5,
+			wantAdded:   4,
+		},
+		{
+			name:        "native histograms count once each, under the limit",
+			limit:       3,
+			body:        scrapedSampleLimitNativeHistogramBody(t, "S", "M", "L"),
+			contentType: proto,
+			wantTotal:   3,
+			wantAdded:   3,
+		},
+		{
+			name:        "native histograms count once each, over the limit",
+			limit:       2,
+			body:        scrapedSampleLimitNativeHistogramBody(t, "S", "M", "L"),
+			contentType: proto,
+			wantErr:     errScrapedSampleLimit,
+			wantTotal:   3,
+			wantAdded:   2,
+		},
+		{
+			name:        "scraped limit takes precedence over sample_limit hit earlier in the scrape",
+			limit:       3,
+			sampleLimit: 1,
+			body:        []byte("metric_a 1\nmetric_b 1\nmetric_c 1\nmetric_d 1\n"),
+			contentType: text,
+			wantErr:     errScrapedSampleLimit,
+			wantTotal:   4,
+			wantAdded:   3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			appTest := teststorage.NewAppendable()
+			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
+				sl.enableNativeHistogramScraping = true
+				sl.sampleLimit = tc.sampleLimit
+				sl.scrapedSampleLimit = tc.limit
+				sl.sampleMutator = func(l labels.Labels) labels.Labels {
+					if l.Has("deleteme") {
+						return labels.EmptyLabels()
+					}
+					return l
+				}
+			})
+
+			before := prom_testutil.ToFloat64(sl.metrics.targetScrapeScrapedSampleLimit)
+			beforeSampleLimit := prom_testutil.ToFloat64(sl.metrics.targetScrapeSampleLimit)
+
+			app := sl.appender()
+			total, added, _, err := app.append(tc.body, tc.contentType, time.Now())
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.NoError(t, app.Rollback())
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+			}
+			require.Equal(t, tc.wantTotal, total, "samples scraped")
+			require.Equal(t, tc.wantAdded, added, "samples kept after relabeling")
+			require.Len(t, sl.cache.droppedSeries, tc.wantDroppedSize)
+
+			wantInc := 0.0
+			if tc.wantErr != nil {
+				wantInc = 1.0
+			}
+			// The counter moves once for the scrape, not once per sample.
+			require.Equal(t, wantInc, prom_testutil.ToFloat64(sl.metrics.targetScrapeScrapedSampleLimit)-before)
+			// The post relabeling limit is a separate counter and stays untouched.
+			require.Equal(t, 0.0, prom_testutil.ToFloat64(sl.metrics.targetScrapeSampleLimit)-beforeSampleLimit)
+
+			if tc.wantErr != nil {
+				// A failed scrape keeps nothing, not even the samples before the limit.
+				require.Empty(t, appTest.ResultSamples())
+			}
+		})
+	}
+}
+
+func TestScrapeLoopScrapedSampleLimitFailsTheScrape(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		testScrapeLoopScrapedSampleLimitFailsTheScrape(t, appV2)
+	})
+}
+
+func testScrapeLoopScrapedSampleLimitFailsTheScrape(t *testing.T, appV2 bool) {
+	appTest := teststorage.NewAppendable()
+	sl, scraper := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
+		sl.fallbackScrapeProtocol = "text/plain"
+		sl.scrapedSampleLimit = 3
+		sl.sampleMutator = func(l labels.Labels) labels.Labels {
+			if l.Has("deleteme") {
+				return labels.EmptyLabels()
+			}
+			return l
+		}
+	})
+
+	bodies := []string{
+		// Within the limit.
+		"metric_a 1\nmetric_b 1\n",
+		// Four samples exposed, of which relabeling would drop three. Only
+		// the sample limit that comes before relabeling can reject this.
+		"metric_a 2\nmetric_x{deleteme=\"1\"} 2\nmetric_y{deleteme=\"1\"} 2\nmetric_z{deleteme=\"1\"} 2\n",
+		// Within the limit again.
+		"metric_a 3\nmetric_b 3\n",
+	}
+	var numScrapes int
+	scraper.scrapeFunc = func(_ context.Context, w io.Writer) error {
+		_, err := w.Write([]byte(bodies[numScrapes]))
+		numScrapes++
+		return err
+	}
+
+	start := time.Unix(1600000000, 0)
+	valuesOf := func(name string) []float64 {
+		var vs []float64
+		for _, s := range appTest.ResultSamples() {
+			if s.L.Get(model.MetricNameLabel) == name {
+				vs = append(vs, s.V)
+			}
+		}
+		return vs
+	}
+
+	sl.scrapeAndReport(time.Time{}, start, nil)
+	require.NoError(t, scraper.lastError)
+
+	sl.scrapeAndReport(start, start.Add(15*time.Second), nil)
+	// The target health carries the reason.
+	require.ErrorIs(t, scraper.lastError, errScrapedSampleLimit)
+	require.EqualError(t, scraper.lastError, "scraped sample limit exceeded")
+
+	sl.scrapeAndReport(start.Add(15*time.Second), start.Add(30*time.Second), nil)
+	require.NoError(t, scraper.lastError)
+
+	// The failed scrape is rolled back, so metric_a has no value from it. No
+	// stale marker is written either, which is how sample_limit behaves too.
+	require.Equal(t, []float64{1, 3}, valuesOf("metric_a"))
+	require.Empty(t, valuesOf("metric_x"))
+	// The target is reported as down for the failed scrape only.
+	require.Equal(t, []float64{1, 0, 1}, valuesOf("up"))
+	require.Equal(t, 1.0, prom_testutil.ToFloat64(sl.metrics.targetScrapeScrapedSampleLimit))
+}
+
+func TestScrapePoolReloadScrapedSampleLimit(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		testScrapePoolReloadScrapedSampleLimit(t, appV2)
+	})
+}
+
+func testScrapePoolReloadScrapedSampleLimit(t *testing.T, appV2 bool) {
+	newCfg := func(limit uint) *config.ScrapeConfig {
+		return &config.ScrapeConfig{
+			JobName:                    "test",
+			ScrapeInterval:             model.Duration(time.Minute),
+			ScrapeTimeout:              model.Duration(time.Second),
+			MetricsPath:                "/metrics",
+			Scheme:                     "http",
+			ScrapedSampleLimit:         limit,
+			SampleLimit:                77,
+			MetricNameValidationScheme: model.UTF8Validation,
+			MetricNameEscapingScheme:   model.AllowUTF8,
+		}
+	}
+	sa := selectAppendable(teststorage.NewAppendable(), appV2)
+	sp, err := newScrapePool(newCfg(10), sa.V1(), sa.V2(), 0, nil, nil, &Options{}, newTestScrapeMetrics(t))
+	require.NoError(t, err)
+	defer sp.stop()
+
+	sp.Sync([]*targetgroup.Group{{Targets: []model.LabelSet{{model.AddressLabel: "127.0.0.1:9090"}}}})
+
+	limitsOfLoops := func() (scraped, post []int) {
+		sp.targetMtx.Lock()
+		defer sp.targetMtx.Unlock()
+		for _, l := range sp.loops {
+			sl := l.(*scrapeLoop)
+			scraped = append(scraped, sl.scrapedSampleLimit)
+			post = append(post, sl.sampleLimit)
+		}
+		return scraped, post
+	}
+
+	scraped, post := limitsOfLoops()
+	require.Equal(t, []int{10}, scraped)
+	require.Equal(t, []int{77}, post)
+
+	// A changed limit takes effect on the restarted loops.
+	require.NoError(t, sp.reload(newCfg(25)))
+	scraped, post = limitsOfLoops()
+	require.Equal(t, []int{25}, scraped)
+	require.Equal(t, []int{77}, post)
+
+	// And so does removing it.
+	require.NoError(t, sp.reload(newCfg(0)))
+	scraped, _ = limitsOfLoops()
+	require.Equal(t, []int{0}, scraped)
+}

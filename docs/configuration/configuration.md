@@ -137,6 +137,20 @@ global:
   # the entire scrape will be treated as failed. 0 means no limit.
   [ sample_limit: <int> | default = 0 ]
 
+  # Per-scrape limit on the number of samples in the response of a target,
+  # counted before metric relabeling. Samples that metric relabeling would drop
+  # still count, and each native histogram counts as one sample. If more than
+  # this number of samples are present, the entire scrape will be treated as
+  # failed, no sample is kept and the target is reported as down with the error
+  # "scraped sample limit exceeded". Use it to protect Prometheus from a target
+  # that exposes far more series than expected even when relabeling drops most
+  # of them, as dropped series still use memory in the cache of the target.
+  # It is checked independently of sample_limit, which applies after relabeling.
+  # The scrape stops at the first sample over the limit, so scrape_samples_scraped
+  # of a failed scrape is the limit plus one, not the size of the response.
+  # 0 means no limit.
+  [ scraped_sample_limit: <int> | default = 0 ]
+
   # Limit on the number of labels that will be accepted per sample. If more
   # than this number of labels are present on any sample post metric-relabeling,
   # the entire scrape will be treated as failed. 0 means no limit.
@@ -593,6 +607,20 @@ metric_relabel_configs:
 # If more than this number of samples are present after metric relabeling
 # the entire scrape will be treated as failed. 0 means no limit.
 [ sample_limit: <int> | default = 0 ]
+
+# Per-scrape limit on the number of samples in the response of a target,
+# counted before metric relabeling. Samples that metric relabeling would drop
+# still count, and each native histogram counts as one sample. If more than
+# this number of samples are present, the entire scrape will be treated as
+# failed, no sample is kept and the target is reported as down with the error
+# "scraped sample limit exceeded". Use it to protect Prometheus from a target
+# that exposes far more series than expected even when relabeling drops most
+# of them, as dropped series still use memory in the cache of the target.
+# It is checked independently of sample_limit, which applies after relabeling.
+# The scrape stops at the first sample over the limit, so scrape_samples_scraped
+# of a failed scrape is the limit plus one, not the size of the response.
+# 0 means no limit.
+[ scraped_sample_limit: <int> | default = 0 ]
 
 # Limit on the number of labels that will be accepted per sample. If more
 # than this number of labels are present on any sample post metric-relabeling,
