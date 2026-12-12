@@ -26,6 +26,7 @@ type scrapeMetrics struct {
 	targetMetadataCache     *MetadataMetricsCollector
 	targetScrapePools       prometheus.Counter
 	targetScrapePoolsFailed prometheus.Counter
+	targetDuplicates        prometheus.Gauge
 
 	// Used by scrapePool.
 	targetReloadIntervalLength          *prometheus.SummaryVec
@@ -59,7 +60,7 @@ type scrapeMetrics struct {
 	targetScrapeDuration                   prometheus.Histogram
 }
 
-func newScrapeMetrics(reg prometheus.Registerer) (*scrapeMetrics, error) {
+func newScrapeMetrics(reg prometheus.Registerer, warnDuplicateTargets bool) (*scrapeMetrics, error) {
 	sm := &scrapeMetrics{reg: reg}
 
 	// Manager metrics.
@@ -263,7 +264,7 @@ func newScrapeMetrics(reg prometheus.Registerer) (*scrapeMetrics, error) {
 		},
 	)
 
-	for _, collector := range []prometheus.Collector{
+	collectors := []prometheus.Collector{
 		// Used by Manager.
 		sm.targetMetadataCache,
 		sm.targetScrapePools,
@@ -295,7 +296,15 @@ func newScrapeMetrics(reg prometheus.Registerer) (*scrapeMetrics, error) {
 		sm.targetScrapePoolExceededLabelLimits,
 		sm.targetScrapeNativeHistogramBucketLimit,
 		sm.targetScrapeDuration,
-	} {
+	}
+	if warnDuplicateTargets {
+		sm.targetDuplicates = prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "prometheus_target_duplicates",
+			Help: "Number of active scrape targets beyond the first for each public label set after relabeling, as of the last target discovery sync.",
+		})
+		collectors = append(collectors, sm.targetDuplicates)
+	}
+	for _, collector := range collectors {
 		err := reg.Register(collector)
 		if err != nil {
 			return nil, fmt.Errorf("failed to register scrape metrics: %w", err)
@@ -313,6 +322,9 @@ func (sm *scrapeMetrics) Unregister() {
 	sm.reg.Unregister(sm.targetMetadataCache)
 	sm.reg.Unregister(sm.targetScrapePools)
 	sm.reg.Unregister(sm.targetScrapePoolsFailed)
+	if sm.targetDuplicates != nil {
+		sm.reg.Unregister(sm.targetDuplicates)
+	}
 	sm.reg.Unregister(sm.targetReloadIntervalLength)
 	sm.reg.Unregister(sm.targetScrapePoolReloads)
 	sm.reg.Unregister(sm.targetScrapePoolReloadsFailed)

@@ -70,7 +70,7 @@ func NewManager(
 		return nil, errors.New("scrape.NewManager: provide either appendable or appendableV2")
 	}
 
-	sm, err := newScrapeMetrics(registerer)
+	sm, err := newScrapeMetrics(registerer, o.WarnDuplicateTargets)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scrape manager due to error: %w", err)
 	}
@@ -116,7 +116,7 @@ type Options struct {
 	// Option to increase the interval used by scrape manager to throttle target groups updates.
 	DiscoveryReloadInterval model.Duration
 
-	// WarnDuplicateTargets enables warnings for duplicate public target label sets.
+	// WarnDuplicateTargets enables warnings and a metric for duplicate public target label sets.
 	WarnDuplicateTargets bool
 
 	// Option to enable the ingestion of the created timestamp as a synthetic zero sample.
@@ -322,12 +322,12 @@ func (m *Manager) reload() {
 	m.mtxScrape.Unlock()
 	wg.Wait()
 
-	if m.opts.WarnDuplicateTargets {
-		m.warnIfDuplicateTargetLabelSets()
+	if m.metrics.targetDuplicates != nil {
+		m.metrics.targetDuplicates.Set(float64(m.warnIfDuplicateTargetLabelSets()))
 	}
 }
 
-func (m *Manager) warnIfDuplicateTargetLabelSets() {
+func (m *Manager) warnIfDuplicateTargetLabelSets() int {
 	targetsByPool := m.TargetsActive()
 	totalTargets := 0
 	for _, targets := range targetsByPool {
@@ -364,6 +364,8 @@ func (m *Manager) warnIfDuplicateTargetLabelSets() {
 			)
 		}
 	}
+
+	return totalTargets - len(firstSourceByLabelSet)
 }
 
 // setOffsetSeed calculates a global offsetSeed per server relying on extra label set.
