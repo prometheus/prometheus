@@ -1595,3 +1595,135 @@ func TestMemPostings_LabelValuesLimitSmallest(t *testing.T) {
 	})
 	require.Equal(t, []string{"a", "b", "d"}, p.LabelValues(ctx, "lbl", &storage.LabelHints{Limit: 3, LimitSmallest: true}))
 }
+
+func TestMergeCancellation(t *testing.T) {
+	t.Run("before merge", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		a := newListPostings(1, 3)
+		p := Merge(ctx, a, newListPostings(2))
+		require.False(t, p.Next())
+		require.ErrorIs(t, p.Err(), context.Canceled)
+		require.True(t, a.Next())
+		require.Equal(t, storage.SeriesRef(1), a.At())
+	})
+	for _, seek := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seek=%t", seek), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			inputs := make([]Postings, 2*checkContextEveryNIterations)
+			for i := range inputs {
+				inputs[i] = newListPostings(1, 2)
+			}
+			p := Merge(ctx, inputs...)
+			require.True(t, p.Next())
+			cancel()
+			if seek {
+				require.False(t, p.Seek(2))
+			} else {
+				require.False(t, p.Next())
+			}
+			require.ErrorIs(t, p.Err(), context.Canceled)
+			require.False(t, p.Next())
+			require.False(t, p.Seek(1))
+		})
+	}
+}
+
+func TestWithoutStopsOnCanceledExclusion(t *testing.T) {
+	t.Run("before first result", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		p := Without(newListPostings(1, 2), Merge(ctx, newListPostings(1), newListPostings(2)))
+		require.False(t, p.Next())
+		require.ErrorIs(t, p.Err(), context.Canceled)
+		require.False(t, p.Seek(1))
+	})
+	for _, seek := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seek=%t", seek), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			inputs := make([]Postings, 2*checkContextEveryNIterations)
+			for i := range inputs {
+				inputs[i] = newListPostings(storage.SeriesRef(i + 2))
+			}
+			last := storage.SeriesRef(len(inputs) + 1)
+			p := Without(newListPostings(1, last, last+1), Merge(ctx, inputs...))
+			require.True(t, p.Next())
+			require.Equal(t, storage.SeriesRef(1), p.At())
+			cancel()
+			if seek {
+				require.False(t, p.Seek(last))
+			} else {
+				require.False(t, p.Next())
+			}
+			require.ErrorIs(t, p.Err(), context.Canceled)
+			require.False(t, p.Next())
+			require.False(t, p.Seek(1))
+			require.False(t, p.Seek(last+1))
+			require.ErrorIs(t, p.Err(), context.Canceled)
+		})
+	}
+}
+
+func TestWithoutSkipsExhaustedExclusion(t *testing.T) {
+	// The first seek exhausts the exclusion. A second advance would fail.
+	drop := &postingsFailingAfterNthCall{2, Merge(t.Context(), newListPostings(1), newListPostings(2))}
+	p := Without(newListPostings(1, 2, 3, 4, 5), drop)
+	for _, id := range []storage.SeriesRef{3, 4, 5, 5} {
+		require.True(t, p.Seek(id))
+		require.Equal(t, id, p.At())
+	}
+	require.False(t, p.Next())
+	require.NoError(t, p.Err())
+}
+
+func TestMergeStopsOnChildError(t *testing.T) {
+	t.Run("initialization", func(t *testing.T) {
+		p := Merge(t.Context(), ErrPostings(context.Canceled), NewListPostings([]storage.SeriesRef{2}))
+		require.False(t, p.Next())
+		require.ErrorIs(t, p.Err(), context.Canceled)
+	})
+	t.Run("advance", func(t *testing.T) {
+		child := &postingsFailingAfterNthCall{2, newListPostings(1, 2)}
+		p := Merge[Postings](t.Context(), child, newListPostings(3))
+		require.True(t, p.Next())
+		require.False(t, p.Next())
+		require.ErrorContains(t, p.Err(), "ttl exceeded")
+		require.False(t, p.Seek(3))
+	})
+	for _, seek := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nested exclusion seek=%t", seek), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			inputs := make([]Postings, 2*checkContextEveryNIterations)
+			for i := range inputs {
+				inputs[i] = newListPostings(storage.SeriesRef(i + 1))
+			}
+			last := storage.SeriesRef(len(inputs))
+			drop := Merge[Postings](ctx, Merge(ctx, inputs...), newListPostings(last+1))
+			p := Without(newListPostings(last, last+2), drop)
+			cancel()
+			if seek {
+				require.False(t, p.Seek(last))
+			} else {
+				require.False(t, p.Next())
+			}
+			require.ErrorIs(t, p.Err(), context.Canceled)
+		})
+	}
+}
+
+func TestMergeExhaustionIsFinal(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	refs := make([]storage.SeriesRef, checkContextEveryNIterations-2)
+	for i := range refs {
+		refs[i] = storage.SeriesRef(i + 1)
+	}
+	p := Merge(ctx, newListPostings(refs...), newListPostings())
+	got, err := ExpandPostings(p)
+	require.NoError(t, err)
+	require.Equal(t, refs, got)
+	cancel()
+	require.False(t, p.Next())
+	require.False(t, p.Seek(1))
+	require.NoError(t, p.Err())
+}
