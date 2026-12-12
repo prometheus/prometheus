@@ -25,13 +25,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestDedupe verifies that the Deduper suppresses identical log lines emitted
+// within its configured window and re-emits them once the window has elapsed.
+//
+// The test runs inside a synctest bubble so the dedupe window and the
+// subsequent sleep use a fake clock, avoiding flakes on loaded runners where
+// wall-clock time can exceed the window mid-loop.
 func TestDedupe(t *testing.T) {
-	// The dedupe window is measured with time.Now, so run on the fake clock of a
-	// synctest bubble. On a loaded runner the ten calls below can otherwise take
-	// longer than the window.
 	synctest.Test(t, func(t *testing.T) {
 		var buf bytes.Buffer
-		d := Dedupe(promslog.New(&promslog.Config{Writer: &buf}), 100*time.Millisecond)
+		d := Dedupe(promslog.New(&promslog.Config{Writer: &buf}), time.Minute)
 		dlog := slog.New(d)
 		defer d.Stop()
 
@@ -50,7 +53,7 @@ func TestDedupe(t *testing.T) {
 		require.Len(t, lines, 1)
 
 		// Wait, then log again, make sure it is logged.
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(2 * time.Minute)
 		dlog.Info("test", "hello", "world")
 		// Trim empty lines
 		lines = []string{}
