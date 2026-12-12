@@ -5579,3 +5579,103 @@ func TestCompactionSurvivesLateAppendWithErasedWatermarkEvidence(t *testing.T) {
 		})
 	}
 }
+
+// TestWALCheckpoint_KeepsSeriesRecordOfOOOSamples covers a series whose out-of-order sample is written to
+// a block while the head still holds older in-order data. The series is deleted, and a WAL checkpoint with a
+// mint below the sample keeps the sample, so it must keep the series record too.
+func TestWALCheckpoint_KeepsSeriesRecordOfOOOSamples(t *testing.T) {
+	const chunkRange = 1000 // Blocks and head chunks span 1000ms, to keep timestamps small.
+
+	for _, tc := range []struct {
+		name string
+		// hasInOrder gives the series an in-order sample at 1000, which keeps it in the head until the
+		// head compaction. Without it, the out-of-order compaction already deletes the series.
+		hasInOrder bool
+	}{
+		{name: "series deleted by the out-of-order compaction", hasInOrder: false},
+		{name: "series deleted after its out-of-order chunks", hasInOrder: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := newTestDB(t, withOpts(walExpiryTestOptions(chunkRange)))
+			// The test runs each compaction itself.
+			db.DisableCompactions()
+			series := labels.FromStrings("series", "x")
+			other := labels.FromStrings("series", "other")
+
+			// Step 1: in-order data of another series from 0 to 9000, so that the head spans nine blocks.
+			appendInOrderRange(t, db, other, 0, chunkRange)
+			if tc.hasInOrder {
+				appendInOrderRange(t, db, series, chunkRange, chunkRange)
+			}
+			appendInOrderRange(t, db, other, chunkRange+100, 9*chunkRange)
+
+			// Step 2: a sample of the series at 8200. It is out of order: it is more than half a block older
+			// than the newest sample in the head, at 9000. Its series record and sample go to the WAL.
+			app := db.AppenderV2(ctx)
+			_, err := app.Append(0, series, 0, 8200, 1, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+			fillWALSegments(t, db, 9*chunkRange)
+
+			// Step 3: the out-of-order compaction writes the sample to a block, and the head GC removes the
+			// series' out-of-order chunks. The series only stays in the head if it has in-order data.
+			require.NoError(t, db.CompactOOOHead(ctx))
+			require.Equal(t, tc.hasInOrder, db.head.series.getByHash(series.Hash(), series) != nil)
+
+			// Step 4: the head compaction writes in-order blocks up to 8000, and checkpoints the WAL with mint
+			// 8000. The checkpoint keeps the sample, at 8200, so it must keep the series record.
+			require.NoError(t, db.Compact(ctx))
+			require.Nil(t, db.head.series.getByHash(series.Hash(), series), "the head compaction must delete the series")
+			_, _, err = wlog.LastCheckpoint(db.head.wal.Dir())
+			require.NoError(t, err, "the head compaction must checkpoint the WAL")
+
+			// Step 5: restart. WAL replay finds the sample, which is newer than the last block, and must find
+			// its series record.
+			requireNoUnknownWALRefsAfterRestart(t, db)
+		})
+	}
+}
+
+func walExpiryTestOptions(chunkRange int64) *Options {
+	opts := DefaultOptions()
+	opts.MinBlockDuration = chunkRange
+	opts.MaxBlockDuration = chunkRange
+	opts.OutOfOrderTimeWindow = 10 * chunkRange
+	opts.WALSegmentSize = 32 * 1024
+	return opts
+}
+
+func appendInOrderRange(t *testing.T, db *DB, series labels.Labels, mint, maxt int64) {
+	t.Helper()
+	app := db.AppenderV2(t.Context())
+	for ts := mint; ts <= maxt; ts += 100 {
+		_, err := app.Append(0, series, 0, ts, 1, nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+}
+
+func fillWALSegments(t *testing.T, db *DB, ts int64) {
+	t.Helper()
+	for batch := range 40 {
+		app := db.AppenderV2(t.Context())
+		for i := range 100 {
+			_, err := app.Append(0, labels.FromStrings("series", "filler", "i", strconv.Itoa(batch*100+i)), 0, ts, 1, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+}
+
+func requireNoUnknownWALRefsAfterRestart(t *testing.T, db *DB) {
+	t.Helper()
+	dir, opts := db.Dir(), db.opts
+	require.NoError(t, db.Close())
+	db, err := Open(dir, nil, nil, opts, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	for _, kind := range []string{"series", "samples"} {
+		require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.walReplayUnknownRefsTotal.WithLabelValues(kind)), kind)
+	}
+}
