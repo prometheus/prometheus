@@ -1842,6 +1842,9 @@ func (r *Reader) LabelNamesFor(ctx context.Context, postings Postings) ([]string
 			offsetsMap[off] = struct{}{}
 		}
 	}
+	if err := postings.Err(); err != nil {
+		return nil, err
+	}
 
 	// Lookup the unique symbols.
 	names := make([]string, 0, len(offsetsMap))
