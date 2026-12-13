@@ -288,7 +288,8 @@ operators. Set operators match with all possible entries on either side by defau
 
 **One-to-one** finds a unique pair of entries from each side of the operation.
 In the default case, that is an operation following the format `vector1 <operator> vector2`.
-Two entries match if they have the exact same set of labels and corresponding values.
+Two entries match if they have the same set of labels. The metric name is not part of the
+match, so two entries that differ only in `__name__` do match.
 The `ignoring` keyword allows ignoring certain labels when matching, while the
 `on` keyword allows reducing the set of considered labels to a provided list:
 
