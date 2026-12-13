@@ -290,6 +290,8 @@ scrape_configs:
         client_id: 333333CC-3C33-3333-CCC3-33C3CCCCC33C
         client_secret: mysecret
         port: 9100
+        tls_config:
+          ca_file: valid_ca_file
 
   - job_name: service-nerve
     nerve_sd_configs:
