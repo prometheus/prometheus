@@ -18,12 +18,14 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"go.yaml.in/yaml/v2"
@@ -391,4 +393,59 @@ func TestSDConfigUnmarshalYAML(t *testing.T) {
 			require.Equal(t, c.expectErr, err != nil)
 		})
 	}
+}
+
+func TestLookupFromAnyServerTruncatedFallback(t *testing.T) {
+	// Server 1 returns a truncated UDP response and has no TCP listener,
+	// forcing TCP fallback to fail.
+	pc1, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := pc1.LocalAddr().(*net.UDPAddr).Port
+
+	// Server 2 serves UDP on the same port on 127.0.0.2 and has no TCP listener.
+	pc2, err := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.2", strconv.Itoa(port)))
+	require.NoError(t, err)
+
+	startServer := func(pc net.PacketConn, handler dns.HandlerFunc) {
+		ready := make(chan struct{})
+		srv := &dns.Server{
+			PacketConn:        pc,
+			Handler:           handler,
+			NotifyStartedFunc: func() { close(ready) },
+		}
+		go func() {
+			_ = srv.ActivateAndServe()
+		}()
+		<-ready
+		t.Cleanup(func() {
+			require.NoError(t, srv.Shutdown())
+		})
+	}
+
+	startServer(pc1, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Truncated = true
+		_ = w.WriteMsg(m)
+	})
+
+	startServer(pc2, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = []dns.RR{
+			&dns.A{
+				Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.IPv4(192, 0, 2, 1),
+			},
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	conf := &dns.ClientConfig{
+		Servers: []string{"127.0.0.1", "127.0.0.2"},
+		Port:    strconv.Itoa(port),
+	}
+	msg, err := lookupFromAnyServer("example.com", dns.TypeA, conf, promslog.NewNopLogger())
+	require.NoError(t, err)
+	require.Len(t, msg.Answer, 1)
 }
