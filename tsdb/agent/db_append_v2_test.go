@@ -812,7 +812,7 @@ func TestWALReplay_AppendV2(t *testing.T) {
 
 func Test_ExistingWAL_NextRef_AppendV2(t *testing.T) {
 	dbDir := t.TempDir()
-	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, false, false)
+	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, false, false, false)
 	defer func() {
 		require.NoError(t, rs.Close())
 	}()
@@ -1710,7 +1710,7 @@ func TestMetadataCheckpointing_AppenderV2(t *testing.T) {
 func TestAppenderV2_GetRef(t *testing.T) {
 	dir := t.TempDir()
 	opts := DefaultOptions()
-	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dir, 30*time.Second, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage)
+	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dir, 30*time.Second, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage, false)
 	t.Cleanup(func() {
 		require.NoError(t, rs.Close())
 	})

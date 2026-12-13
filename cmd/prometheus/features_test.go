@@ -177,3 +177,20 @@ func TestSetFeatureListOptions_OTLPDeltaToCumulativeDeprecated(t *testing.T) {
 	require.Contains(t, output.String(), "deprecated")
 	require.Contains(t, output.String(), "Use otlp-native-delta-ingestion instead")
 }
+
+func TestSetFeatureListOptions_OTLPOpenMetricsFloatLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		features []string
+		want     bool
+	}{
+		{name: "disabled by default", want: false},
+		{name: "enabled", features: []string{"otlp-openmetrics-float-labels"}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &flagConfig{featureList: tc.features}
+			require.NoError(t, c.setFeatureListOptions(promslog.NewNopLogger()))
+			require.Equal(t, tc.want, c.web.EnableOTLPOpenMetricsFloatLabels)
+		})
+	}
+}

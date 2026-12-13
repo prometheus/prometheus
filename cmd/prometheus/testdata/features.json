@@ -13,14 +13,17 @@
     "query_warnings": true,
     "remote_write_receiver": false,
     "search": false,
-    "search_fuzz_alg_jarowinkler": true,
-    "search_fuzz_alg_subsequence": true,
+    "search_algorithm_jarowinkler": true,
+    "search_algorithm_subsequence": true,
+    "search_algorithm_substring": true,
+    "search_algorithm_substring_left": true,
     "time_range_labels": true,
     "time_range_series": true
   },
   "otlp_receiver": {
     "delta_conversion": false,
-    "native_delta_ingestion": false
+    "native_delta_ingestion": false,
+    "openmetrics_float_labels": false
   },
   "prometheus": {
     "agent_mode": false,
@@ -275,6 +278,7 @@
     "delayed_compaction": false,
     "exemplar_storage": false,
     "histograms_st_encoding": false,
+    "index_v4": false,
     "isolation": true,
     "native_histograms": true,
     "st_storage": false,

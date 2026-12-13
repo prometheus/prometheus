@@ -99,6 +99,7 @@ func newTestAPI(t *testing.T, cfg testhelpers.APIConfig) *testhelpers.APIWrapper
 		false,                              // otlpEnabled
 		false,                              // otlpDeltaToCumulative
 		false,                              // otlpNativeDeltaIngestion
+		false,                              // otlpOpenMetricsFloatLabels
 		5*time.Minute,                      // lookbackDelta
 		false,                              // enableTypeAndUnitLabels
 		false,                              // appendMetadata

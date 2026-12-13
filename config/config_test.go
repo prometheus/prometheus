@@ -2637,6 +2637,10 @@ var expectedErrors = []struct {
 		errMsg:   `remote write queue capacity must be positive`,
 	},
 	{
+		filename: "remote_write_queue_batch_send_deadline_zero.bad.yml",
+		errMsg:   `remote write queue batch_send_deadline must be positive`,
+	},
+	{
 		filename: "remote_write_queue_min_shards_greater_than_max.bad.yml",
 		errMsg:   `remote write queue min_shards must not be greater than max_shards`,
 	},

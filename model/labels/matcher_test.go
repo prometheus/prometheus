@@ -16,8 +16,10 @@ package labels
 import (
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 
+	"github.com/grafana/regexp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -329,6 +331,65 @@ func BenchmarkNewMatcher(b *testing.B) {
 			NewMatcher(MatchRegexp, "foo", "((.*)(bar|b|buzz)(.+)|foo){10}")
 		}
 	})
+
+	joinAlternates := func(count int, quote bool, format func(int) string) string {
+		var sb strings.Builder
+		for i := range count {
+			if i > 0 {
+				sb.WriteByte('|')
+			}
+			v := format(i)
+			if quote {
+				v = regexp.QuoteMeta(v)
+			}
+			sb.WriteString(v)
+		}
+		return sb.String()
+	}
+
+	for _, tc := range []struct {
+		name         string
+		buildPattern func() string
+	}{
+		{
+			name: "255 quoted IPv4 literals",
+			buildPattern: func() string {
+				return joinAlternates(255, true, func(i int) string {
+					return fmt.Sprintf("10.%d.%d.%d:8080", (i*7)%256, (i*13)%256, (i*17)%256)
+				})
+			},
+		},
+		{
+			name: "255 quoted FQDN literals",
+			buildPattern: func() string {
+				return joinAlternates(255, true, func(i int) string {
+					return fmt.Sprintf("pod-%03d.svc-%02d.ns-%02d.cluster.local:8080", i, i%20, i%5)
+				})
+			},
+		},
+		{
+			name: "255 plain literals",
+			buildPattern: func() string {
+				return joinAlternates(255, false, func(i int) string {
+					return fmt.Sprintf("pod-%03d-svc-%02d-ns-%02d-cluster-local", i, i%20, i%5)
+				})
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			pattern := tc.buildPattern()
+			m, err := NewMatcher(MatchRegexp, "instance", pattern)
+			require.NoError(b, err)
+			require.True(b, m.re.HasSetMatches())
+
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := NewMatcher(MatchRegexp, "instance", pattern); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkMatcher_String(b *testing.B) {

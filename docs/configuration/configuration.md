@@ -1948,6 +1948,9 @@ This service discovery method only supports basic DNS A, AAAA, MX, NS and SRV
 record queries, but not the advanced DNS-SD approach specified in
 [RFC6763](https://tools.ietf.org/html/rfc6763).
 
+Names are resolved with unicast DNS queries only. Multicast DNS (mDNS) is not used, so `.local` names are not resolved unless the configured DNS servers can answer for them. To discover such targets, use
+[`file_sd_config`](#file_sd_config) or [`http_sd_config`](#http_sd_config).
+
 The following meta labels are available on targets during [relabeling](#relabel_config):
 
 * `__meta_dns_name`: the record name that produced the discovered target.
@@ -2687,6 +2690,22 @@ Available meta labels:
 * `__meta_kubernetes_pod_cronjob_name`: Name of the cronjob the pod belongs to. Requires `attach_metadata: {cronjob: true}`.
 * `__meta_kubernetes_pod_job_name`: Name of the job the pod belongs to. Requires `attach_metadata: {job: true}`.
 
+Completed Job pods can remain in discovery while Kubernetes retains their pod
+objects. If a retained target still points to an IP that Kubernetes has
+reassigned, Prometheus can scrape the new pod with the old pod's labels.
+The following scrape job relabeling rule drops targets for pods in a terminal
+phase.
+
+```yaml
+relabel_configs:
+  - source_labels: [__meta_kubernetes_pod_phase]
+    regex: Succeeded|Failed
+    action: drop
+```
+
+Prometheus drops the target once it processes the pod phase update, so a
+brief window remains if Kubernetes reassigns the IP before then.
+
 #### `endpoints`
 
 The `endpoints` role discovers targets from listed endpoints of a service. For each endpoint
@@ -2887,7 +2906,7 @@ server: <string>
 [ client_id: <string> ]
 
 # The time to wait between polling update requests.
-[ refresh_interval: <duration> | default = 30s ]
+[ refresh_interval: <duration> | default = 15s ]
 
 # The time after which the monitoring assignments are refreshed.
 [ fetch_timeout: <duration> | default = 2m ]
@@ -4300,6 +4319,7 @@ queue_config:
   [ max_samples_per_send: <int> | default = 2000 ]
   # Maximum time a sample will wait for a send. The sample might wait less
   # if the buffer is full. Further time might pass due to potential retries.
+  # Must be greater than 0s.
   [ batch_send_deadline: <duration> | default = 5s ]
   # Initial retry delay. Gets doubled for every retry.
   [ min_backoff: <duration> | default = 30ms ]
@@ -4312,6 +4332,16 @@ queue_config:
   # will not be sent to the remote storage. The default value is 0s,
   # which means that all samples are sent.
   [ sample_age_limit: <duration> | default = 0s ]
+  # EXPERIMENTAL: Optional list of label names used to assign series to shards
+  # instead of hashing by internal series reference ID. Evaluated after
+  # external_labels and write_relabel_configs are applied. Series sharing the
+  # same values for these labels are grouped into buckets of up to
+  # max_samples_per_send series, which improves batch locality and Remote Write
+  # 2.0 symbol-table deduplication while striping large targets or groups across
+  # shards. Series with only a subset of the specified labels are grouped by
+  # whichever specified labels are present; series with none of them fall back
+  # to sharding by series reference ID.
+  [ shard_by_labels: [ <labelname>, ... ] ]
 
 # Configures the sending of series metadata to remote storage
 # if the `prometheus.WriteRequest` message was chosen. When

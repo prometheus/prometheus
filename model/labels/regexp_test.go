@@ -67,6 +67,8 @@ var (
 		"(prometheus|api_prom)_api_v1_.+",
 		"10\\.0\\.(1|2)\\.+",
 		"10\\.0\\.(1|2).+",
+		`10\.0\.1\.20|10\.0\.2\.10`,
+		`\|foo\||report\.scheduled\.job_runscheduledreports`,
 		"((fo(bar))|.+foo)",
 		"(?i)report.scheduled.job_runscheduledreports",
 		"report.scheduled.job_runscheduledreports",
@@ -472,6 +474,237 @@ func TestNewFastRegexMatcher(t *testing.T) {
 			require.Equal(t, c.exp, matcher.stringMatcher)
 		})
 	}
+
+	t.Run("escaped alternating literals", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			pattern    string
+			wantFast   bool // Expects optimizeAlternatingLiterals to succeed without compiling m.re.
+			wantErr    bool
+			wantSet    []string
+			matches    []string
+			nonMatches []string
+		}{
+			{
+				name:       "single escaped IPv4 literal",
+				pattern:    `10\.0\.0\.1:8080`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1:8080"},
+				matches:    []string{"10.0.0.1:8080"},
+				nonMatches: []string{"10x0x0x1:8080", "10.0.0.2:8080"},
+			},
+			{
+				name:       "alternating escaped IPv4 literals",
+				pattern:    `10\.0\.0\.1:8080|10\.0\.0\.2:8080`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1:8080", "10.0.0.2:8080"},
+				matches:    []string{"10.0.0.1:8080", "10.0.0.2:8080"},
+				nonMatches: []string{"10x0x0x1:8080", "10.0.0.3:8080"},
+			},
+			{
+				name:       "alternating escaped IPv6 literals",
+				pattern:    `\[::1\]:9100|\[2001:db8::1\]:9100`,
+				wantFast:   true,
+				wantSet:    []string{"[::1]:9100", "[2001:db8::1]:9100"},
+				matches:    []string{"[::1]:9100", "[2001:db8::1]:9100"},
+				nonMatches: []string{"::1:9100", "[::2]:9100"},
+			},
+			{
+				// Escaped pipe must stay part of a single literal rather than splitting into alternates.
+				name:       "single literal with escaped pipe",
+				pattern:    `a\|b`,
+				wantFast:   true,
+				wantSet:    []string{"a|b"},
+				matches:    []string{"a|b"},
+				nonMatches: []string{"a", "b"},
+			},
+			{
+				name:       "escaped backslash before pipe",
+				pattern:    `a\\|b`,
+				wantFast:   true,
+				wantSet:    []string{`a\`, "b"},
+				matches:    []string{`a\`, "b"},
+				nonMatches: []string{"a|b", `a\\`},
+			},
+			{
+				// Consecutive escapes: an escaped backslash immediately followed by an escaped pipe.
+				name:       "consecutive escapes",
+				pattern:    `a\\\|b`,
+				wantFast:   true,
+				wantSet:    []string{`a\|b`},
+				matches:    []string{`a\|b`},
+				nonMatches: []string{"a|b", `a\\|b`},
+			},
+			{
+				name:       "all QuoteMeta metacharacters",
+				pattern:    regexp.QuoteMeta(`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`) + `|` + regexp.QuoteMeta(`x.y`),
+				wantFast:   true,
+				wantSet:    []string{`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`, `x.y`},
+				matches:    []string{`a.b+c*d?e(f)g|h[i]j{k}l^m$n\o`, `x.y`},
+				nonMatches: []string{"xay"},
+			},
+			{
+				name:       "escaped literal with empty alternate",
+				pattern:    `10\.0\.0\.1|`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1", ""},
+				matches:    []string{"10.0.0.1", ""},
+				nonMatches: []string{"10x0x0x1"},
+			},
+			{
+				// An empty alternate between escaped literals must yield an empty set match.
+				name:       "middle empty alternate",
+				pattern:    `10\.0\.0\.1||10\.0\.0\.2`,
+				wantFast:   true,
+				wantSet:    []string{"10.0.0.1", "", "10.0.0.2"},
+				matches:    []string{"10.0.0.1", "", "10.0.0.2"},
+				nonMatches: []string{"10x0x0x1", "10.0.0.3"},
+			},
+			{
+				// Multi-byte UTF-8 bytes (>= 0x80) must never collide with ASCII metacharacters.
+				name:       "multi-byte UTF-8 with escaped metacharacters",
+				pattern:    `café\.bar|日本語|🔥\|💧`,
+				wantFast:   true,
+				wantSet:    []string{"café.bar", "日本語", "🔥|💧"},
+				matches:    []string{"café.bar", "日本語", "🔥|💧"},
+				nonMatches: []string{"caféxbar", "🔥", "💧"},
+			},
+			{
+				// Non-metacharacter escape (\d) must fall back to RE2 parsing.
+				name:       "character class escape falls back",
+				pattern:    `\d|a`,
+				wantFast:   false,
+				matches:    []string{"5", "a"},
+				nonMatches: []string{"d", "55"},
+			},
+			{
+				// A metacharacter in a later alternate must fall back after multiMatcher is allocated.
+				name:       "late fallback",
+				pattern:    `a\.b|c\.d|e+f`,
+				wantFast:   false,
+				matches:    []string{"a.b", "c.d", "ef", "eef"},
+				nonMatches: []string{"e+f", "aXb"},
+			},
+			{
+				// Trailing dangling backslash must fall back so syntax.Parse reports the parse error.
+				name:    "dangling backslash errors",
+				pattern: `a\`,
+				wantErr: true,
+			},
+			{
+				// Backslash before a multi-byte UTF-8 rune must fall back so syntax.Parse rejects the invalid escape.
+				name:    "escaped multi-byte UTF-8 errors",
+				pattern: `\é`,
+				wantErr: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				m, err := NewFastRegexMatcher(tc.pattern)
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				if tc.wantFast {
+					require.Nil(t, m.re, "expected optimizeAlternatingLiterals fast path without compiling m.re")
+					require.True(t, m.HasSetMatches())
+					require.Equal(t, tc.wantSet, m.SetMatches())
+				} else {
+					require.NotNil(t, m.re)
+				}
+				// Cross-check against the RE2 engine, like the other matcher tests in this file.
+				re := regexp.MustCompile("^(?s:" + tc.pattern + ")$")
+				for _, s := range tc.matches {
+					require.True(t, m.MatchString(s), "expected %q to match %q", tc.pattern, s)
+					require.True(t, re.MatchString(s), "expected %q to match %q", tc.pattern, s)
+				}
+				for _, s := range tc.nonMatches {
+					require.False(t, m.MatchString(s), "expected %q not to match %q", tc.pattern, s)
+					require.False(t, re.MatchString(s), "expected %q not to match %q", tc.pattern, s)
+				}
+			})
+		}
+	})
+
+	t.Run("maxSetMatches boundary", func(t *testing.T) {
+		t.Parallel()
+		buildAlternates := func(n int, quoted bool) (pattern string, vals []string, nonMatch string) {
+			vals = make([]string, n)
+			var sb strings.Builder
+			for i := range n {
+				if quoted {
+					vals[i] = fmt.Sprintf("10.0.%d.%d:8080", i/256, i%256)
+				} else {
+					vals[i] = fmt.Sprintf("val-%d", i)
+				}
+				if i > 0 {
+					sb.WriteByte('|')
+				}
+				if quoted {
+					sb.WriteString(regexp.QuoteMeta(vals[i]))
+				} else {
+					sb.WriteString(vals[i])
+				}
+			}
+			if quoted {
+				return sb.String(), vals, "10x0x0x0:8080"
+			}
+			return sb.String(), vals, "val-other"
+		}
+
+		for _, tc := range []struct {
+			name    string
+			count   int
+			quoted  bool
+			wantSet bool
+		}{
+			{
+				name:    "plain at maxSetMatches",
+				count:   maxSetMatches,
+				quoted:  false,
+				wantSet: true,
+			},
+			{
+				name:    "plain above maxSetMatches",
+				count:   maxSetMatches + 1,
+				quoted:  false,
+				wantSet: false,
+			},
+			{
+				name:    "quoted at maxSetMatches",
+				count:   maxSetMatches,
+				quoted:  true,
+				wantSet: true,
+			},
+			{
+				name:    "quoted above maxSetMatches",
+				count:   maxSetMatches + 1,
+				quoted:  true,
+				wantSet: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pattern, vals, nonMatch := buildAlternates(tc.count, tc.quoted)
+				m, err := NewFastRegexMatcher(pattern)
+				require.NoError(t, err)
+				require.Nil(t, m.re, "expected optimizeAlternatingLiterals fast path without compiling m.re")
+				require.IsType(t, &equalMultiStringMapMatcher{}, m.stringMatcher)
+				if tc.wantSet {
+					require.True(t, m.HasSetMatches())
+					require.ElementsMatch(t, vals, m.SetMatches())
+				} else {
+					require.False(t, m.HasSetMatches())
+					require.Nil(t, m.SetMatches())
+				}
+				require.True(t, m.MatchString(vals[0]))
+				require.True(t, m.MatchString(vals[len(vals)-1]))
+				require.False(t, m.MatchString(nonMatch))
+			})
+		}
+	})
 }
 
 func TestStringMatcherFromRegexp_LiteralPrefix(t *testing.T) {
