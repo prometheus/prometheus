@@ -116,12 +116,24 @@ func writeLabels(b *bytes.Buffer, ss []string, unquotedUTF8Names bool) {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		if labelNameRequiresQuoting(s, unquotedUTF8Names) {
+		if labelNameRequiresQuoting(s, unquotedUTF8Names) || lexesAsNonLabel(s) {
 			b.Write(strconv.AppendQuote(b.AvailableBuffer(), s))
 		} else {
 			b.WriteString(s)
 		}
 	}
+}
+
+// lexesAsNonLabel reports whether the lexer reads s, in a grouping or vector
+// matching label list, as a token that the maybe_label grammar rule does not
+// accept. These are the numbers inf and nan and the keyword without, in any
+// case. Inside the braces of a selector they are plain label names.
+func lexesAsNonLabel(s string) bool {
+	switch strings.ToLower(s) {
+	case "inf", "nan", "without":
+		return true
+	}
+	return false
 }
 
 func labelNameRequiresQuoting(s string, unquotedUTF8Names bool) bool {

@@ -14,7 +14,10 @@
 package parser
 
 import (
+	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -603,6 +606,41 @@ func TestBinaryExpr_String(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.expected, tc.expr.String())
 		})
+	}
+}
+
+// A grouping or vector matching label is lexed outside of braces, where each
+// keyword, and inf and nan, is a token of its own. Whatever the label is
+// called, its printed form has to parse again.
+func TestExprStringKeywordLabels(t *testing.T) {
+	var names []string
+	for keyword := range key {
+		names = append(names, keyword, strings.ToUpper(keyword))
+	}
+	slices.Sort(names)
+
+	for _, opts := range []Options{{}, {EnableUnquotedUTF8Names: true}} {
+		p := NewParser(opts)
+		for _, name := range names {
+			for _, format := range []string{
+				`sum by (%q) (foo)`,
+				`sum without (%q) (foo)`,
+				`foo * on (%q) bar`,
+				`foo * ignoring (%q) bar`,
+				`foo * on (job) group_left (%q) bar`,
+				`foo * on (job) group_right (%q) bar`,
+			} {
+				input := fmt.Sprintf(format, name)
+				expr, err := p.ParseExpr(input)
+				require.NoError(t, err, input)
+
+				for _, printed := range []string{expr.String(), Prettify(expr)} {
+					reparsed, err := p.ParseExpr(printed)
+					require.NoError(t, err, "%s is printed as %s", input, printed)
+					require.Equal(t, expr.String(), reparsed.String())
+				}
+			}
+		}
 	}
 }
 
