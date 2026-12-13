@@ -352,6 +352,7 @@ func TestExprString(t *testing.T) {
 			in: "foo offset (1h + 5m) @ end() - foo @ end()",
 		},
 		{
+			// The / 2 is part of the offset expression, not a division of foo.
 			in:  "foo @ start() offset (5m) / 2",
 			out: "foo offset (5m) / 2 @ start()",
 		},

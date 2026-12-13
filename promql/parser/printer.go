@@ -504,6 +504,8 @@ func (node *VectorSelector) String() string {
 	case node.Smoothed:
 		b.WriteString(" smoothed")
 	}
+	// A plain duration offset can't take in a following operator, so it
+	// stays after the modifiers, where it has always been printed.
 	switch {
 	case node.OriginalOffsetExpr != nil:
 		// Printed above.
