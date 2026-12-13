@@ -606,6 +606,10 @@ func (app *timeLimitExemplarAppenderV2) AppendExemplars(ref storage.SeriesRef, l
 // request can collect. Most errors embed the full series labels, and a request
 // can reference the same large symbol from many samples, so without a bound the
 // joined error grows with samples times label size.
+// This bounds the number of errors only. A kept error still holds the full
+// label set of its series, so the size of a single error is not limited here.
+// All error kinds (labels, metadata, samples, histograms, exemplars) share the
+// same budget in request order. Per-sample error logs follow the same limit.
 const maxBadRequestErrors = 10
 
 // badRequestErrors collects the per-series and per-sample errors of one request.
