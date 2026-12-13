@@ -292,6 +292,14 @@ func TestRulesUnitTestRun(t *testing.T) {
 			},
 			want: 1,
 		},
+		{
+			name: "Invalid run regex",
+			args: args{
+				run:   []string{"[invalid"},
+				files: []string{"./testdata/rules_run.yml"},
+			},
+			want: 1,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
