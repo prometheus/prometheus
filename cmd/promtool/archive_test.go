@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -69,7 +70,13 @@ func TestTarGzFileWriterCloseClosesFileOnWriterError(t *testing.T) {
 
 	err = w.close()
 	require.Error(t, err)
-	require.ErrorIs(t, err, syscall.EPIPE)
+	expectedErr := syscall.EPIPE
+	if runtime.GOOS == "windows" {
+		// Windows returns ERROR_NO_DATA (232, "The pipe is being closed.") when writing to a closed pipe.
+		const errorNoData syscall.Errno = 232
+		expectedErr = errorNoData
+	}
+	require.ErrorIs(t, err, expectedErr)
 	// Verify w.file was closed despite earlier writer errors.
 	require.ErrorIs(t, pw.Close(), os.ErrClosed)
 }
