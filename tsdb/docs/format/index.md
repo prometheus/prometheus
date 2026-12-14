@@ -333,7 +333,11 @@ header CRC32C      <4b>
 
 The header CRC covers its preceding 24 bytes. The directory length includes
 its own trailing CRC. Between the header and directory are the value pages,
-in label-name and then label-value order. There is no whole-table uint32 length.
+in label-name and then label-value order, with no padding before the first page,
+between pages, or before the directory: page 0 starts immediately at
+`PostingsTable + 28`, and the directory starts immediately after the final page
+(or at `PostingsTable + 28` when there are zero groups). There is no whole-table
+uint32 length.
 
 Each page contains:
 
@@ -351,11 +355,14 @@ page CRC32C             <4b>
 
 The page CRC covers all preceding page bytes. The first value start is zero;
 starts are nondecreasing and the last equals the value byte length. Empty
-values are valid. Values must be strictly increasing. Each postings offset is
-the minimum plus the corresponding delta, without overflow, and must fall in
-the postings section. Page size must fit a uint32. Writers target 64 KiB with
-at most 32 entries; readers accept up to 128 entries per page. An oversized
-single value gets a dedicated page.
+values are valid. Values must be strictly increasing. The minimum postings
+offset must equal the page descriptor's first postings offset, so the first
+delta is zero. Each postings offset is the minimum plus the corresponding delta,
+without overflow, and must fall in the postings section. Postings frames do not
+overlap: for consecutive entries, `offset[i] + 8 + payloadLen[i] <= offset[i+1]`.
+Page size must fit a uint32. Writers target 64 KiB with at most 32 entries;
+readers accept up to 128 entries per page. An oversized single value gets a
+dedicated page.
 
 The directory is:
 
