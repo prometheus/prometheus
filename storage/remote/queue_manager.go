@@ -1872,7 +1872,7 @@ func (s *shards) start(n int) {
 
 	newQueues := make([]*queue, n)
 	for i := range n {
-		newQueues[i] = newQueue(s.qm.cfg.MaxSamplesPerSend, s.qm.cfg.Capacity)
+		newQueues[i] = newQueue(s.qm.cfg.MaxSamplesPerSend, s.qm.cfg.Capacity, s.qm.cfg.UniqueSeriesPerSend, s.qm.protoMsg, s.qm.mode)
 	}
 
 	s.queues = newQueues
@@ -1968,10 +1968,24 @@ func (s *shards) enqueue(shardKey uint64, data timeSeries) bool {
 	}
 }
 
+// Per-series datum kinds buffered in a queue's open batch, used when
+// unique_series_per_send is enabled to flush before emitting duplicate TimeSeries.
+const (
+	seenLiveData uint8 = 1 << iota
+	seenStaleData
+	seenExemplar
+)
+
 type queue struct {
+	// Immutable batching policy copied from QueueManager when the shard starts.
+	uniqueSeriesPerSend bool
+	protoMsg            remoteapi.WriteMessageType
+	mode                remoteapi.WriteMode
+
 	// batchMtx covers operations appending to or publishing the partial batch.
 	batchMtx   sync.Mutex
 	batch      []timeSeries
+	seenSeries map[uint64]uint8 // Nil unless uniqueSeriesPerSend is enabled; keyed by seriesLabels.Hash().
 	batchQueue chan []timeSeries
 
 	// Since we know there are a limited number of batches out, using a stack
@@ -2003,27 +2017,101 @@ const (
 	tMetadata
 )
 
-func newQueue(batchSize, capacity int) *queue {
+func newQueue(batchSize, capacity int, uniqueSeriesPerSend bool, protoMsg remoteapi.WriteMessageType, mode remoteapi.WriteMode) *queue {
 	batches := capacity / batchSize
 	// Always create an unbuffered channel even if capacity is configured to be
 	// less than max_samples_per_send.
 	if batches == 0 {
 		batches = 1
 	}
+	var seenSeries map[uint64]uint8
+	if uniqueSeriesPerSend {
+		seenSeries = make(map[uint64]uint8, batchSize)
+	}
 	return &queue{
-		batch:      make([]timeSeries, 0, batchSize),
-		batchQueue: make(chan []timeSeries, batches),
+		uniqueSeriesPerSend: uniqueSeriesPerSend,
+		protoMsg:            protoMsg,
+		mode:                mode,
+		batch:               make([]timeSeries, 0, batchSize),
+		seenSeries:          seenSeries,
+		batchQueue:          make(chan []timeSeries, batches),
 		// batchPool should have capacity for everything in the channel + 1 for
 		// the batch being processed.
 		batchPool: make([][]timeSeries, 0, batches+1),
 	}
 }
 
+// datumSeenKind classifies datum for per-batch duplicate-series detection.
+// Returns 0 for metadata records, which are not emitted as TimeSeries.
+func datumSeenKind(d *timeSeries) uint8 {
+	switch d.sType {
+	case tSample, tHistogram, tFloatHistogram:
+		if isStaleTimeSeries(d) {
+			return seenStaleData
+		}
+		return seenLiveData
+	case tExemplar:
+		return seenExemplar
+	default:
+		return 0
+	}
+}
+
+// seriesConflictsWithBatch reports whether appending a datum of kind into an open
+// batch that already contains prev for the same series would emit more than one
+// TimeSeries entry for that series.
+func (q *queue) seriesConflictsWithBatch(prev, kind uint8) bool {
+	if prev == 0 || kind == 0 {
+		return false
+	}
+	// Remote Write 1.0 emits a separate TimeSeries per buffered item (including exemplars).
+	if q.protoMsg == remoteapi.WriteV1MessageType {
+		return true
+	}
+	// Remote Write 2.0 emits one TimeSeries per sample/histogram in Pass 1 and
+	// coalesces exemplars onto a live TimeSeries in Pass 2 (dropping detached
+	// exemplars when mode != none).
+	if kind == seenExemplar {
+		if q.mode != remoteapi.WriteModeNone {
+			return false
+		}
+		return prev&seenLiveData == 0
+	}
+	if prev&(seenLiveData|seenStaleData) != 0 {
+		return true
+	}
+	// Only seenExemplar is present; a live datum absorbs it in Pass 2, whereas
+	// a stale datum in WriteModeNone leaves the exemplar as a second TimeSeries.
+	return kind == seenStaleData && q.mode == remoteapi.WriteModeNone
+}
+
 // Append the timeSeries to the buffered batch. Returns false if it
 // cannot be added and must be retried.
 func (q *queue) Append(datum timeSeries) bool {
+	var (
+		seriesHash uint64
+		seenKind   uint8
+	)
+	if q.uniqueSeriesPerSend {
+		// Hash outside batchMtx to keep the critical section small; a 64-bit
+		// collision at worst flushes a batch early without losing data.
+		if seenKind = datumSeenKind(&datum); seenKind != 0 {
+			seriesHash = datum.seriesLabels.Hash()
+		}
+	}
+
 	q.batchMtx.Lock()
 	defer q.batchMtx.Unlock()
+	if seenKind != 0 && q.seriesConflictsWithBatch(q.seenSeries[seriesHash], seenKind) {
+		select {
+		case q.batchQueue <- q.batch:
+			q.batch = q.newBatch(cap(q.batch))
+			clear(q.seenSeries)
+		default:
+			return false
+		}
+	}
+
 	// TODO(cstyan): Check if metadata now means we've reduced the total # of samples
 	// we can batch together here, and if so find a way to not include metadata
 	// in the batch size calculation.
@@ -2033,12 +2121,18 @@ func (q *queue) Append(datum timeSeries) bool {
 		select {
 		case q.batchQueue <- q.batch:
 			q.batch = q.newBatch(cap(q.batch))
+			if q.seenSeries != nil {
+				clear(q.seenSeries)
+			}
 			return true
 		default:
 			// Remove the sample we just appended. It will get retried.
 			q.batch = q.batch[:len(q.batch)-1]
 			return false
 		}
+	}
+	if seenKind != 0 {
+		q.seenSeries[seriesHash] |= seenKind
 	}
 	return true
 }
@@ -2057,6 +2151,9 @@ func (q *queue) Batch() []timeSeries {
 	default:
 		batch := q.batch
 		q.batch = q.newBatch(cap(batch))
+		if q.seenSeries != nil {
+			clear(q.seenSeries)
+		}
 		return batch
 	}
 }
@@ -2085,6 +2182,7 @@ loop:
 	q.batchMtx.Lock()
 	defer q.batchMtx.Unlock()
 	q.batch = nil
+	q.seenSeries = nil
 	close(q.batchQueue)
 }
 
