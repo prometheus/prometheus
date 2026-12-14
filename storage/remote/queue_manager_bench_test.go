@@ -154,6 +154,27 @@ func newHighCardinalityBenchFixture(b *testing.B, numSeries, samplesPerIter int)
 	}
 }
 
+// drainFullShardQueues waits until no shard's batchQueue channel is full so
+// QueueManager.Stop can enqueue partial batches immediately without hitting
+// queue.FlushAndShutdown's 1s retry sleep.
+func drainFullShardQueues(qm *QueueManager) {
+	for {
+		full := false
+		qm.shards.mtx.RLock()
+		for _, q := range qm.shards.queues {
+			if len(q.batchQueue) == cap(q.batchQueue) {
+				full = true
+				break
+			}
+		}
+		qm.shards.mtx.RUnlock()
+		if !full {
+			return
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
 // BenchmarkQueueManagerShardScaling reproduces the high-cardinality multi-shard contention
 // and throughput ceiling reported in https://github.com/prometheus/prometheus/issues/17277.
 //
@@ -244,7 +265,7 @@ func BenchmarkQueueManagerShardScaling(b *testing.B) {
 						require.True(b, qm.Append(fix.sampleRing[off:end]))
 					}
 					deadline := time.Now().Add(2 * time.Second)
-					for client.batchesSent.Load() < int64(numShards) && time.Now().Before(deadline) {
+					for (client.batchesSent.Load() < int64(numShards) || qm.shards.enqueuedSamples.Load() > 0) && time.Now().Before(deadline) {
 						time.Sleep(time.Millisecond)
 					}
 
@@ -252,7 +273,9 @@ func BenchmarkQueueManagerShardScaling(b *testing.B) {
 					b.ResetTimer()
 					var totalSamples int64
 					ringPos := 0
-					for b.Loop() {
+					// Use b.N rather than b.Loop so the timer includes draining buffered shard
+					// batches in qm.Stop before b.StopTimer.
+					for range b.N {
 						window := fix.sampleRing[ringPos : ringPos+samplesPerIter]
 						ringPos += samplesPerIter
 						if ringPos >= len(fix.sampleRing) {
@@ -263,6 +286,7 @@ func BenchmarkQueueManagerShardScaling(b *testing.B) {
 						}
 						totalSamples += int64(len(window))
 					}
+					drainFullShardQueues(qm)
 					qm.Stop()
 					b.StopTimer()
 
@@ -343,7 +367,9 @@ func BenchmarkQueueManagerCheckpointGCContention(b *testing.B) {
 	b.ResetTimer()
 	var totalSamples int64
 	ringPos := 0
-	for b.Loop() {
+	// Use b.N rather than b.Loop so the timer includes draining buffered shard
+	// batches in qm.Stop before b.StopTimer.
+	for range b.N {
 		window := fix.sampleRing[ringPos : ringPos+samplesPerIter]
 		ringPos += samplesPerIter
 		if ringPos >= len(fix.sampleRing) {
@@ -355,9 +381,10 @@ func BenchmarkQueueManagerCheckpointGCContention(b *testing.B) {
 		totalSamples += int64(len(window))
 	}
 	close(stopGC)
-	wg.Wait()
+	drainFullShardQueues(qm)
 	qm.Stop()
 	b.StopTimer()
+	wg.Wait()
 
 	elapsed := b.Elapsed().Seconds()
 	if elapsed > 0 {
