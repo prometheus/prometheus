@@ -2464,6 +2464,8 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			m := newTestQueueManager(t, cfg, metadataCfg, time.Second, c, protoMsg)
 
 			m.Start()
+			stop := sync.OnceFunc(m.Stop)
+			t.Cleanup(stop)
 
 			batchID := 0
 			appendData := func(numberOfSeries int, timeAdd time.Duration, shouldBeDropped bool) {
@@ -2523,8 +2525,10 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 
 			// The first full batch is now entirely too old. Even with the endpoint still down,
 			// it must stop retrying and move the highest sent timestamp, or the WAL can't be truncated.
+			// The batch's metrics are updated after highest sent, pending last.
 			require.Eventually(t, func() bool {
-				return m.metrics.highestSentTimestamp.Get() >= float64(secondBatchTime.Unix())
+				return m.metrics.highestSentTimestamp.Get() >= float64(secondBatchTime.Unix()) &&
+					client_testutil.ToFloat64(m.metrics.pendingSamples) == float64(maxSamplesPerSend/2)
 			}, sampleAgeLimit, 10*time.Millisecond, "highest sent timestamp did not advance past the dropped batch")
 			// Those samples count as dropped for their age, not as failed or sent.
 			require.Positive(t, client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
@@ -2539,7 +2543,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			time.Sleep(sampleAgeLimit / 2)
 			c.SetReturnError(nil)
 			appendData(5, timeShift, false)
-			m.Stop()
+			stop()
 
 			require.Equal(t, c.expectedSamples, c.receivedSamples)
 		})
@@ -2552,7 +2556,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
 	t.Parallel()
 	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
 		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
-			sampleAgeLimit := 2 * time.Second
+			sampleAgeLimit := 5 * time.Second
 
 			cfg := config.DefaultQueueConfig
 			cfg.MinShards = 2
@@ -2571,23 +2575,29 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
 				SamplesPerSeries: 1,
 			})
 			m.StoreSeries(recs.Series, 0)
-			sampleFor := func(ref int) record.RefSample {
-				s := recs.Samples[ref]
-				s.T = time.Now().UnixMilli()
-				return s
-			}
+			// Shard 0's sample ages out half a second in, shard 1's not until the end of the limit.
+			now := time.Now()
+			old, fresh := recs.Samples[0], recs.Samples[1]
+			old.T = now.Add(-sampleAgeLimit + 500*time.Millisecond).UnixMilli()
+			fresh.T = now.UnixMilli()
 
 			m.Start()
 			defer m.Stop()
 
 			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
-			start := time.Now()
-			require.True(t, m.Append([]record.RefSample{sampleFor(0)}))
-			time.Sleep(time.Until(start.Add(sampleAgeLimit / 2)))
-			fresh := sampleFor(1)
-			require.True(t, m.Append([]record.RefSample{fresh}))
-			// Shard 0's batch has been past the limit for 400ms, shard 1's has 600ms to go.
-			time.Sleep(time.Until(start.Add(sampleAgeLimit * 6 / 5)))
+			// Shard 1 builds its request after shard 0, so a trim timestamp shared across shards
+			// would hold shard 1's value when shard 0's batch ages out.
+			for i, s := range []record.RefSample{old, fresh} {
+				require.True(t, m.Append([]record.RefSample{s}))
+				require.Eventually(t, func() bool {
+					return client_testutil.ToFloat64(m.metrics.samplesTotal) >= float64(i+1)
+				}, 5*time.Second, 10*time.Millisecond, "shard %d did not try to send", i)
+			}
+			// Shard 0 trims its own batch while shard 1's is still fresh.
+			require.Eventually(t, func() bool {
+				return client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)) == 1 &&
+					client_testutil.ToFloat64(m.metrics.pendingSamples) == 1
+			}, sampleAgeLimit, 10*time.Millisecond, "shard 0 did not trim its batch")
 
 			// expectSamples resets what was received, so it runs before recovery to catch
 			// a stale batch sent right after.
@@ -2608,7 +2618,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 	t.Parallel()
 	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
 		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
-			sampleAgeLimit := 2 * time.Second
+			sampleAgeLimit := 5 * time.Second
 
 			cfg := config.DefaultQueueConfig
 			cfg.MaxShards = 1
@@ -2621,14 +2631,15 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			c.confirmStats = true
 			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, time.Second, c, protoMsg)
 
-			// One batch whose samples age out 800ms apart, at now+1s, now+1.8s and now+2.6s.
+			// One batch whose samples age out at now+0.5s, now+1.5s and now+5s.
 			now := time.Now()
+			ages := []time.Duration{sampleAgeLimit - 500*time.Millisecond, sampleAgeLimit - 1500*time.Millisecond, 0}
 			recs := testwal.GenerateRecords(recCase{
 				NoST:             protoMsg == remoteapi.WriteV1MessageType,
 				Series:           3,
 				SamplesPerSeries: 1,
 				TsFn: func(ref, _ int) int64 {
-					return now.Add(-time.Second + time.Duration(ref)*800*time.Millisecond).UnixMilli()
+					return now.Add(-ages[ref]).UnixMilli()
 				},
 			})
 			m.StoreSeries(recs.Series, 0)
@@ -2639,7 +2650,11 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
 			require.True(t, m.Append(recs.Samples))
 			// The first two samples are trimmed on separate retries, the last one is still fresh.
-			time.Sleep(time.Until(now.Add(2200 * time.Millisecond)))
+			for i := 1; i <= 2; i++ {
+				require.Eventually(t, func() bool {
+					return client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)) == float64(i)
+				}, sampleAgeLimit, 10*time.Millisecond, "trim %d did not happen on its own retry", i)
+			}
 
 			c.expectSamples(recs.Samples[2:], recs.Series)
 			c.SetReturnError(nil)
@@ -2671,7 +2686,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
 	t.Parallel()
 	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
 		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
-			sampleAgeLimit := 2 * time.Second
+			sampleAgeLimit := 5 * time.Second
 
 			cfg := config.DefaultQueueConfig
 			cfg.MaxShards = 1
@@ -2682,19 +2697,24 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
 			c := NewTestWriteClient(protoMsg)
 			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, 100*time.Millisecond, c, protoMsg)
 
-			// One batch where the first sample ages out a second before the second one.
+			// One batch whose first sample ages out at now+0.5s and the second at now+5s.
 			now := time.Now()
 			recs := testwal.GenerateRecords(recCase{
 				NoST:             protoMsg == remoteapi.WriteV1MessageType,
 				Series:           2,
 				SamplesPerSeries: 1,
 				TsFn: func(ref, _ int) int64 {
-					return now.Add(-time.Second + time.Duration(ref)*time.Second).UnixMilli()
+					if ref == 0 {
+						return now.Add(-sampleAgeLimit + 500*time.Millisecond).UnixMilli()
+					}
+					return now.UnixMilli()
 				},
 			})
 			m.StoreSeries(recs.Series, 0)
 
 			m.Start()
+			stop := sync.OnceFunc(m.Stop)
+			t.Cleanup(stop)
 			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
 			require.True(t, m.Append(recs.Samples))
 			require.Eventually(t, func() bool {
@@ -2702,7 +2722,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
 			}, sampleAgeLimit, 10*time.Millisecond)
 
 			// The endpoint is still down, so Stop hits the flush deadline and cancels the send.
-			m.Stop()
+			stop()
 			require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
 		})
 	}
