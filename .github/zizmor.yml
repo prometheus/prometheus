@@ -1,0 +1,8 @@
+###
+# This file is synced from https://github.com/prometheus/prometheus
+###
+rules:
+  dependabot-cooldown:
+    config:
+      # Use the GitHub recommended default of 3 days.
+      days: 3
