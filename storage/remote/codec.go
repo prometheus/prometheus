@@ -213,6 +213,7 @@ func NegotiateResponseType(accepted []prompb.ReadRequest_ResponseType) (prompb.R
 	supported := map[prompb.ReadRequest_ResponseType]struct{}{
 		prompb.ReadRequest_SAMPLES:             {},
 		prompb.ReadRequest_STREAMED_XOR_CHUNKS: {},
+		prompb.ReadRequest_STREAMED_CHUNKS_V2:  {},
 	}
 
 	for _, resType := range accepted {
