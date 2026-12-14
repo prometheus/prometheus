@@ -719,6 +719,42 @@ eval instant at 103m increase(series[2m] smoothed)
 
 clear
 
+# Tests for extended range selectors with histograms that have buckets or custom buckets,
+# combined with start timestamps.
+#
+# * implicit_zero_*: a single sample whose ST is inside the range is compared against an implicit zero.
+# * interpolated_zero_*: a single sample whose ST is before the range start. Smoothed interpolates
+#   between the implicit zero at ST and the sample.
+# * st_reset_with_buckets: an ST-only reset (no bucket decreases) followed by a reset that is visible
+#   through both ST and bucket decreases. Each reset must be counted once.
+load 1m
+    series{type="implicit_zero_exponential"}@st     _x100  _                                             -30s                                                                       _
+    series{type="implicit_zero_exponential"}        _x100  _                                             {{schema:0 z_bucket_w:0.001 z_bucket:4 sum:60 count:60 buckets:[16 40]}}   _
+    series{type="implicit_zero_custom_buckets"}@st  _x100  _                                             -30s                                                                       _
+    series{type="implicit_zero_custom_buckets"}     _x100  _                                             {{schema:-53 sum:60 count:60 custom_values:[1 5] buckets:[10 20 30]}}      _
+    series{type="interpolated_zero_exponential"}@st     _x100  _  -2m                                                                        _
+    series{type="interpolated_zero_exponential"}        _x100  _  {{schema:2 z_bucket_w:0.001 z_bucket:4 sum:60 count:60 buckets:[16 40]}}   _
+    series{type="interpolated_zero_custom_buckets"}@st  _x100  _  -2m                                                                        _
+    series{type="interpolated_zero_custom_buckets"}     _x100  _  {{schema:-53 sum:60 count:60 custom_values:[1 5] buckets:[10 20 30]}}      _
+    series{type="st_reset_with_buckets"}@st         _x100  -10m                                          -30s                                                                       -1m
+    series{type="st_reset_with_buckets"}            _x100  {{schema:0 sum:30 count:30 buckets:[10 20]}}  {{schema:0 sum:45 count:45 buckets:[15 30]}}                               {{schema:0 sum:15 count:15 buckets:[5 10]}}
+
+eval instant at 102m increase(series[2m] anchored)
+    {type="implicit_zero_exponential"}      {{schema:0 z_bucket_w:0.001 z_bucket:4 sum:60 count:60 buckets:[16 40]}}
+    {type="implicit_zero_custom_buckets"}   {{schema:-53 sum:60 count:60 custom_values:[1 5] buckets:[10 20 30]}}
+    {type="interpolated_zero_exponential"}     {{schema:2 z_bucket_w:0.001 z_bucket:4 sum:60 count:60 buckets:[16 40]}}
+    {type="interpolated_zero_custom_buckets"}  {{schema:-53 sum:60 count:60 custom_values:[1 5] buckets:[10 20 30]}}
+    {type="st_reset_with_buckets"}          {{schema:0 sum:60 count:60 buckets:[20 40]}}
+
+eval instant at 102m increase(series[2m] smoothed)
+    {type="implicit_zero_exponential"}      {{schema:0 z_bucket_w:0.001 z_bucket:4 sum:60 count:60 buckets:[16 40]}}
+    {type="implicit_zero_custom_buckets"}   {{schema:-53 sum:60 count:60 custom_values:[1 5] buckets:[10 20 30]}}
+    {type="interpolated_zero_exponential"}     {{schema:2 z_bucket_w:0.001 z_bucket:2 sum:30 count:30 buckets:[8 20]}}
+    {type="interpolated_zero_custom_buckets"}  {{schema:-53 sum:30 count:30 custom_values:[1 5] buckets:[5 10 15]}}
+    {type="st_reset_with_buckets"}          {{schema:0 sum:60 count:60 buckets:[20 40]}}
+
+clear
+
 # Tests for start timestamp overlap warnings.
 # Overlaps occur when: currST != 0 && currST < prevT && currST != prevST
 load 1m
