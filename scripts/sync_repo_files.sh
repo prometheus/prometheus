@@ -64,7 +64,10 @@ for org in ${orgs}; do
 done
 
 # List of files that should be synced.
-SYNC_FILES="CODE_OF_CONDUCT.md LICENSE Makefile.common SECURITY.md .dockerignore .yamllint scripts/dependabot.yml scripts/golangci-lint.yml .github/workflows/approve-workflows.yml .github/workflows/govulncheck.yml .github/workflows/scorecards.yml .github/workflows/container_description.yml .github/workflows/stale.yml .github/workflows/zizmor.yml"
+SYNC_FILES="CODE_OF_CONDUCT.md LICENSE Makefile.common SECURITY.md .dockerignore .yamllint scripts/dependabot.yml scripts/golangci-lint.yml .github/workflows/approve-workflows.yml .github/workflows/govulncheck.yml .github/workflows/scorecards.yml .github/workflows/container_description.yml .github/workflows/stale.yml"
+
+# List of files to remove.
+REMOVE_FILES=".github/workflows/zizmor.yml"
 
 source_dir="$(git rev-parse --show-toplevel)"
 
@@ -243,7 +246,7 @@ process_repo() {
     if [[ -z "${target_file}" ]]; then
       repo_log "${target_filename} doesn't exist in ${org_repo}"
       case "${source_file}" in
-        CODE_OF_CONDUCT.md | SECURITY.md | .dockerignore | .github/workflows/approve-workflows.yml | .github/workflows/container_description.yml | .github/workflows/govulncheck.yml | .github/workflows/zizmor.yml)
+        CODE_OF_CONDUCT.md | SECURITY.md | .dockerignore | .github/workflows/approve-workflows.yml | .github/workflows/container_description.yml | .github/workflows/govulncheck.yml)
           repo_log_yellow "${source_file} missing in ${org_repo}, force updating."
           needs_update+=("${source_file}")
           ;;
@@ -265,6 +268,14 @@ process_repo() {
     fi
     repo_log_yellow "${source_file} needs updating."
     needs_update+=("${source_file}")
+  done
+
+  for remove_file in ${REMOVE_FILES}; do
+    if [[ -f "${remove_file}" ]] ; then
+      git rm "${remove_file}"
+      repo_log_yellow "${remove_file} needs removing."
+      needs_update+=("${remove_file}")
+    fi
   done
 
   if [[ "${#needs_update[@]}" -eq 0 ]] ; then
