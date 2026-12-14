@@ -294,9 +294,11 @@ func zeroHistogramLike(h *histogram.FloatHistogram) *histogram.FloatHistogram {
 	}
 }
 
-// pickOrInterpolateLeftHistogram returns the histogram at the left boundary of the range.
+// pickOrInterpolateLeftHistogram returns the histogram at the left boundary of the range and its start timestamp.
 // If interpolation is needed (when smoothed is true and the first sample is before the range start),
 // it returns the interpolated histogram at the left boundary; otherwise, it returns a copy of the first sample's histogram.
+// For counters, a start timestamp reset near the boundary is modelled as an all-zero histogram at the start
+// timestamp, so the returned histogram can be all zero or interpolated from zero.
 // 'first' is expected to point to the most recent sample which is before or at 'rangeStart', or if no samples
 // satisfy this condition, the first sample in the slice.
 //
@@ -335,12 +337,12 @@ func pickOrInterpolateLeftHistogram(
 		// If that is not the case, then there are no other samples before it.
 
 		if !isCounter {
-			return firstDP.H.Copy(), firstST, false, nil
+			return firstDP.H.Copy(), returnedST, false, nil
 		}
 
 		if !isStartTimestampResetAfter(lookbackStart, firstST, firstDP.T) {
 			// Check if there's an ST reset in the visible lookback.
-			return firstDP.H.Copy(), firstST, true, nil
+			return firstDP.H.Copy(), returnedST, true, nil
 		}
 
 		if isStartTimestampResetAfter(rangeStart, firstST, firstDP.T) {
@@ -387,9 +389,11 @@ func pickOrInterpolateLeftHistogram(
 	return firstDP.H.Copy(), returnedST, false, nil
 }
 
-// pickOrInterpolateRightHistogram returns the histogram at the right boundary of the range.
+// pickOrInterpolateRightHistogram returns the histogram at the right boundary of the range and its start timestamp.
 // If interpolation is needed (when smoothed is true and the last sample is after the range end),
 // it returns the interpolated histogram at the right boundary; otherwise, it returns a copy of the last sample's histogram.
+// For counters, a start timestamp reset near the boundary is modelled as an all-zero histogram at the start
+// timestamp, so the returned histogram can be all zero or interpolated from zero.
 func pickOrInterpolateRightHistogram(
 	hists []HPoint,
 	startTimestamps []int64,
