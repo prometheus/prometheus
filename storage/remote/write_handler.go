@@ -43,7 +43,6 @@ import (
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/prompb"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
-	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/storage"
 )
 
@@ -613,30 +612,26 @@ func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.R
 		exemplars = make([]exemplar.Exemplar, 0, 1)
 	)
 	for _, ts := range req.Timeseries {
-		ls, err := ts.ToLabels(&b, req.Symbols)
+		// Labels errors are reported before metadata errors.
+		m, metaErr := ts.ToMetadata(req.Symbols)
+		var (
+			ls  labels.Labels
+			err error
+		)
+		if h.enableTypeAndUnitLabels && metaErr == nil {
+			// Incoming __type__ and __unit__ labels are replaced by the metadata ones, if any.
+			ls, err = ts.ToLabelsWithTypeAndUnit(&b, req.Symbols, m)
+		} else {
+			ls, err = ts.ToLabels(&b, req.Symbols)
+		}
 		if err != nil {
 			badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing labels for series %v: %w", ts.LabelsRefs, err))
 			samplesWithInvalidLabels += len(ts.Samples) + len(ts.Histograms)
 			continue
 		}
-
-		m, err := ts.ToMetadata(req.Symbols)
-		if err != nil {
-			badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing metadata for series %v: %w", ts.LabelsRefs, err))
+		if metaErr != nil {
+			badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing metadata for series %v: %w", ts.LabelsRefs, metaErr))
 			continue
-		}
-		if h.enableTypeAndUnitLabels && (m.Type != model.MetricTypeUnknown || m.Unit != "") {
-			slb := labels.NewScratchBuilder(ls.Len() + 2) // +2 for __type__ and __unit__
-			ls.Range(func(l labels.Label) {
-				// Skip __type__ and __unit__ labels if they exist in the incoming labels.
-				// They will be added from metadata to avoid duplicates.
-				if l.Name != model.MetricTypeLabel && l.Name != model.MetricUnitLabel {
-					slb.Add(l.Name, l.Value)
-				}
-			})
-			schema.Metadata{Type: m.Type, Unit: m.Unit}.AddToLabels(&slb)
-			slb.Sort()
-			ls = slb.Labels()
 		}
 
 		// Validate series labels early.
