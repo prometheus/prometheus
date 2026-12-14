@@ -523,6 +523,9 @@ func main() {
 	a.Flag("web.enable-otlp-receiver", "Enable API endpoint accepting OTLP write requests.").
 		Default("false").BoolVar(&cfg.web.EnableOTLPWriteReceiver)
 
+	a.Flag("web.enable-discovery-publishing", "Enable API endpoint publishing discovered targets.").
+		Default("false").BoolVar(&cfg.web.EnableTargetDiscoveryPublishing)
+
 	a.Flag("web.console.templates", "Path to the console template directory, available at /consoles.").
 		Default("consoles").StringVar(&cfg.web.ConsoleTemplatesPath)
 
