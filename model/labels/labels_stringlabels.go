@@ -23,10 +23,6 @@ import (
 	"github.com/cespare/xxhash/v2"
 )
 
-// MaxEncodableLabelLength is the maximum byte length of a label name or value
-// that stringlabels can encode (3-byte length encoding supports up to 2^24 - 1).
-const MaxEncodableLabelLength = (1 << 24) - 1
-
 // ImplementationName is the name of the labels implementation.
 const ImplementationName = "stringlabels"
 
