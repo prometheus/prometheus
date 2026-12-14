@@ -1795,8 +1795,10 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 				eh.CounterResetHint = histogram.UnknownCounterReset
 			}
 			exp[k2] = append(exp[k2], sample{t: ts, h: eh})
-			app = commitIfBatchIsFull(t, head, app, ts, 20)
 			if ts%20 == 0 {
+				require.NoError(t, app.Commit())
+				app = head.AppenderV2(context.Background())
+
 				// Add some float.
 				for range 10 {
 					ts++
@@ -1830,8 +1832,10 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 				eh.CounterResetHint = histogram.UnknownCounterReset
 			}
 			exp[k2] = append(exp[k2], sample{t: ts, fh: eh})
-			app = commitIfBatchIsFull(t, head, app, ts, 20)
 			if ts%20 == 0 {
+				require.NoError(t, app.Commit())
+				app = head.AppenderV2(context.Background())
+
 				// Add some float.
 				for range 10 {
 					ts++

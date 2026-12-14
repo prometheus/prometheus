@@ -33,7 +33,11 @@ func commitIfBatchIsFull(
 ) storage.AppenderV2 {
 	tb.Helper()
 
-	if n == 0 || n%batchSize != 0 {
+	if n <= 0 || batchSize <= 0 {
+		tb.Fatalf("commitIfBatchIsFull requires positive n (%d) and batchSize (%d)", n, batchSize)
+	}
+
+	if n%batchSize != 0 {
 		return app
 	}
 
