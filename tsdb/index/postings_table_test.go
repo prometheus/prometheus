@@ -904,6 +904,25 @@ func TestReader_V4SeriesBounds(t *testing.T) {
 		})
 		require.EqualError(t, err, "invalid postings page bounds")
 	})
+
+	t.Run("ReadPostingsOffsetTable rejects mismatched offset", func(t *testing.T) {
+		err := ReadPostingsOffsetTable(realByteSlice(data), toc.PostingsTable+1, func(_, _ []byte, _ uint64, _ int) error {
+			return nil
+		})
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+	})
+
+	t.Run("ReadPostingsOffsetTable rejects postings after postings table", func(t *testing.T) {
+		input := slices.Clone(data)
+		trailer := input[len(input)-indexTOCLen:]
+		binary.BigEndian.PutUint64(trailer[4*8:], toc.PostingsTable+1)
+		binary.BigEndian.PutUint32(trailer[len(trailer)-crc32.Size:], crc32.Checksum(trailer[:len(trailer)-crc32.Size], castagnoliTable))
+
+		err := ReadPostingsOffsetTable(realByteSlice(input), toc.PostingsTable, func(_, _ []byte, _ uint64, _ int) error {
+			return nil
+		})
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+	})
 }
 
 func TestWriter_V4SeriesAndPostingsMembership(t *testing.T) {

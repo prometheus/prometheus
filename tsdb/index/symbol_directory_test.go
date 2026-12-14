@@ -222,6 +222,7 @@ func TestIndexV4SymbolDirectory_UnsampledGroupCorruption(t *testing.T) {
 		}{
 			{name: "long-first-group", groups: []int{33, 31, 32}, want32: "a00033"},
 			{name: "short-first-group", groups: []int{31, 33, 32}, want32: "a00031"},
+			{name: "short-first-group-by-4", groups: []int{28, 36, 32}, want32: "a00028"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				// Split 96 fixed-width symbols across the three sampled spans. The

@@ -1624,6 +1624,7 @@ func (s Symbols) Iter() StringIter {
 	if err == nil {
 		cntInt = int(cnt)
 	}
+	// Defensive: NewSymbols rejects a zero symbol count with trailing payload bytes.
 	if err == nil && s.version == FormatV4 && cntInt == 0 && d.Len() != 0 {
 		err = errors.New("invalid symbol count")
 	}
@@ -1686,6 +1687,7 @@ func (s *symbolsIter) Next() bool {
 			return false
 		}
 		if s.cnt == 0 && s.d.Len() != 0 {
+			// Defensive: newSymbolsV4 verifies that the final group ends exactly at the payload boundary.
 			s.err = errors.New("invalid symbol count")
 			return false
 		}
@@ -1698,6 +1700,11 @@ func (s symbolsIter) Err() error { return s.err }
 
 // ReadPostingsOffsetTable reads the postings offset table and at the given position calls f for each
 // found entry.
+//
+// For V4 indexes, bs must be the complete index file because the TOC is read
+// from its end. Use ReadPostingsOffsetTableWithVersion for a table extracted
+// from its index.
+//
 // The name and value parameters passed to f reuse the backing memory of the underlying byte slice,
 // so they shouldn't be persisted without previously copying them.
 // If f returns an error it stops decoding and returns the received error.
