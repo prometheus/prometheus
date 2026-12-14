@@ -554,6 +554,7 @@ func getCounterValue(t testing.TB, reg prometheus.Gatherer, name string) float64
 			return val
 		}
 	}
+	t.Fatalf("metric %q not found", name)
 	return 0
 }
 
@@ -763,6 +764,21 @@ func TestRemoteWriteHandler_V2Message(t *testing.T) {
 			),
 			expectedCode:     http.StatusBadRequest,
 			expectedRespBody: "TimeSeries must contain at least one sample or histogram for series {__name__=\"test_metric1\"}\n",
+		},
+		{
+			desc: "Partial write; series with unsorted exemplar labels",
+			input: func() []writev2.TimeSeries {
+				f := proto.Clone(writeV2RequestFixture).(*writev2.Request)
+				f.Timeseries[0].Exemplars = append(f.Timeseries[0].Exemplars, writev2.Exemplar{
+					// Symbols: 9: "foo", 11: "f" (unsorted: "f" < "foo").
+					LabelsRefs: []uint32{9, 10, 11, 12},
+					Value:      1.0,
+					Timestamp:  1,
+				})
+				return f.Timeseries
+			}(),
+			expectedCode:     http.StatusBadRequest,
+			expectedRespBody: "parsing exemplar for series {__name__=\"test_metric1\", b=\"c\", baz=\"qux\", d=\"e\", foo=\"bar\"}: labels are not sorted lexicographically: f is not after foo\n",
 		},
 		{
 			desc: "Partial write; first series with one OOO sample",

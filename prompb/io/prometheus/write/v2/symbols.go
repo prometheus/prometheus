@@ -94,13 +94,11 @@ func desymbolizeLabels(b *labels.ScratchBuilder, labelRefs []uint32, symbols []s
 		name := symbols[nameRef]
 		value := symbols[valueRef]
 
-		if i > 0 {
+		if i > 0 && name <= prevName {
 			if name == prevName {
 				return labels.EmptyLabels(), fmt.Errorf("duplicate label with name: %s", name)
 			}
-			if name < prevName {
-				return labels.EmptyLabels(), fmt.Errorf("labels are not sorted lexicographically: %s is not after %s", name, prevName)
-			}
+			return labels.EmptyLabels(), fmt.Errorf("labels are not sorted lexicographically: %s is not after %s", name, prevName)
 		}
 		b.Add(name, value)
 		prevName = name

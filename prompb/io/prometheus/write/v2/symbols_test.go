@@ -93,64 +93,78 @@ func BenchmarkSymbolsTable(b *testing.B) {
 	}
 }
 
-func TestDesymbolizeLabels(t *testing.T) {
+func TestToLabelsAndToExemplar(t *testing.T) {
 	symbols := []string{"", "__name__", "test_metric", "foo", "bar", "f", "g", "b", "c"}
 	b := labels.NewScratchBuilder(0)
 
-	t.Run("valid sorted labels", func(t *testing.T) {
-		// __name__="test_metric", b="c", foo="bar" (sorted by name)
-		refs := []uint32{1, 2, 7, 8, 3, 4}
-		lbls, err := desymbolizeLabels(&b, refs, symbols)
-		require.NoError(t, err)
-		testutil.RequireEqual(t, labels.FromStrings("__name__", "test_metric", "b", "c", "foo", "bar"), lbls)
-	})
-
-	t.Run("sorted strings with decreasing symbol refs", func(t *testing.T) {
-		// Symbols: 1: "__name__", 7: "b", 5: "f". String order: __name__ < b < f. Refs: 1, 7, 5 (decreasing from 7 to 5).
-		refs := []uint32{1, 2, 7, 8, 5, 6}
-		lbls, err := desymbolizeLabels(&b, refs, symbols)
-		require.NoError(t, err)
-		testutil.RequireEqual(t, labels.FromStrings("__name__", "test_metric", "b", "c", "f", "g"), lbls)
-	})
-
-	t.Run("unsorted labels", func(t *testing.T) {
-		// __name__="test_metric", foo="bar", b="c" (unsorted: foo comes before b)
-		refs := []uint32{1, 2, 3, 4, 7, 8}
-		_, err := desymbolizeLabels(&b, refs, symbols)
-		require.EqualError(t, err, "labels are not sorted lexicographically: b is not after foo")
-	})
-
-	t.Run("duplicate label names", func(t *testing.T) {
-		// __name__="test_metric", foo="bar", foo="g"
-		refs := []uint32{1, 2, 3, 4, 3, 6}
-		_, err := desymbolizeLabels(&b, refs, symbols)
-		require.EqualError(t, err, "duplicate label with name: foo")
-	})
-
-	t.Run("odd number of label refs", func(t *testing.T) {
-		refs := []uint32{1, 2, 3}
-		_, err := desymbolizeLabels(&b, refs, symbols)
-		require.EqualError(t, err, "invalid labelRefs length 3")
-	})
-
-	t.Run("symbol ref out of bounds", func(t *testing.T) {
-		refs := []uint32{1, 2, 99, 2}
-		_, err := desymbolizeLabels(&b, refs, symbols)
-		require.EqualError(t, err, "labelRefs 99 (name) = 2 (value) outside of symbols table (size 9)")
-	})
-
-	t.Run("32-bit overflow symbol ref", func(t *testing.T) {
-		refs := []uint32{1, 2, 0x80000001, 2}
-		_, err := desymbolizeLabels(&b, refs, symbols)
-		require.EqualError(t, err, "labelRefs 2147483649 (name) = 2 (value) outside of symbols table (size 9)")
-	})
-
-	t.Run("empty label refs", func(t *testing.T) {
-		refs := []uint32{}
-		lbls, err := desymbolizeLabels(&b, refs, symbols)
-		require.NoError(t, err)
-		require.True(t, lbls.IsEmpty())
-	})
+	for _, tc := range []struct {
+		name        string
+		refs        []uint32
+		expected    labels.Labels
+		expectedErr string
+	}{
+		{
+			name:     "valid sorted labels",
+			refs:     []uint32{1, 2, 7, 8, 3, 4},
+			expected: labels.FromStrings("__name__", "test_metric", "b", "c", "foo", "bar"),
+		},
+		{
+			name:     "sorted strings with decreasing symbol refs",
+			refs:     []uint32{1, 2, 7, 8, 5, 6},
+			expected: labels.FromStrings("__name__", "test_metric", "b", "c", "f", "g"),
+		},
+		{
+			name:        "unsorted labels",
+			refs:        []uint32{1, 2, 3, 4, 7, 8},
+			expectedErr: "labels are not sorted lexicographically: b is not after foo",
+		},
+		{
+			name:        "duplicate label names",
+			refs:        []uint32{1, 2, 3, 4, 3, 6},
+			expectedErr: "duplicate label with name: foo",
+		},
+		{
+			name:        "odd number of label refs",
+			refs:        []uint32{1, 2, 3},
+			expectedErr: "invalid labelRefs length 3",
+		},
+		{
+			name:        "symbol ref out of bounds",
+			refs:        []uint32{1, 2, 99, 2},
+			expectedErr: "labelRefs 99 (name) = 2 (value) outside of symbols table (size 9)",
+		},
+		{
+			name:        "32-bit overflow symbol ref",
+			refs:        []uint32{1, 2, 0x80000001, 2},
+			expectedErr: "labelRefs 2147483649 (name) = 2 (value) outside of symbols table (size 9)",
+		},
+		{
+			name:     "empty label refs",
+			refs:     []uint32{},
+			expected: labels.EmptyLabels(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("TimeSeries.ToLabels", func(t *testing.T) {
+				lbls, err := (TimeSeries{LabelsRefs: tc.refs}).ToLabels(&b, symbols)
+				if tc.expectedErr != "" {
+					require.EqualError(t, err, tc.expectedErr)
+					return
+				}
+				require.NoError(t, err)
+				testutil.RequireEqual(t, tc.expected, lbls)
+			})
+			t.Run("Exemplar.ToExemplar", func(t *testing.T) {
+				ex, err := (Exemplar{LabelsRefs: tc.refs}).ToExemplar(&b, symbols)
+				if tc.expectedErr != "" {
+					require.EqualError(t, err, tc.expectedErr)
+					return
+				}
+				require.NoError(t, err)
+				testutil.RequireEqual(t, tc.expected, ex.Labels)
+			})
+		})
+	}
 }
 
 func BenchmarkTimeSeries_ToLabels(b *testing.B) {
@@ -161,15 +175,17 @@ func BenchmarkTimeSeries_ToLabels(b *testing.B) {
 	}
 	builder := labels.NewScratchBuilder(0)
 
-	b.ResetTimer()
+	var lbls labels.Labels
+	var err error
 	b.ReportAllocs()
+	b.ResetTimer()
 	for b.Loop() {
-		lbls, err := ts.ToLabels(&builder, symbols)
+		lbls, err = ts.ToLabels(&builder, symbols)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if lbls.Len() != 6 {
-			b.Fatalf("unexpected labels length %d", lbls.Len())
-		}
+	}
+	if lbls.Len() != 6 {
+		b.Fatalf("unexpected labels length %d", lbls.Len())
 	}
 }
