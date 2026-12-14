@@ -4342,6 +4342,14 @@ queue_config:
   # whichever specified labels are present; series with none of them fall back
   # to sharding by series reference ID.
   [ shard_by_labels: [ <labelname>, ... ] ]
+  # EXPERIMENTAL: Ensure each outgoing Remote Write request contains at most
+  # one TimeSeries entry per unique label set by flushing the open shard batch
+  # early when another sample or histogram arrives for a series already in
+  # that batch (for example during WAL backlog catch-up after restarts,
+  # network disruptions, or HTTP 429 retries). In Remote Write 2.0, exemplars
+  # that coalesce onto a live sample or histogram in the same batch do not
+  # trigger an early flush.
+  [ unique_series_per_send: <boolean> | default = false ]
 
 # Configures the sending of series metadata to remote storage
 # if the `prometheus.WriteRequest` message was chosen. When

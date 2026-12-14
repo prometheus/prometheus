@@ -1715,6 +1715,13 @@ type QueueConfig struct {
 	// specified labels are present; series with none of them fall back to sharding
 	// by series reference ID.
 	ShardByLabels model.LabelNames `yaml:"shard_by_labels,flow,omitempty"`
+
+	// EXPERIMENTAL: Ensure each outgoing Remote Write batch contains at most
+	// one TimeSeries entry per unique label set by flushing the open shard
+	// batch early when another datum arrives for a series already present in
+	// that batch. In Remote Write 2.0, exemplars that coalesce onto a live
+	// sample or histogram in the same batch do not trigger an early flush.
+	UniqueSeriesPerSend bool `yaml:"unique_series_per_send,omitempty"`
 }
 
 // Validate checks QueueConfig fields for invalid values.
