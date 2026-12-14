@@ -3774,51 +3774,96 @@ func TestGetScrapeConfigs_Loaded(t *testing.T) {
 
 func TestScrapeConfigLabelLengthLimits(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		cfg         string
-		expectedErr string
+		name               string
+		cfg                string
+		expectedErr        string
+		expectedGlobalVal  uint
+		expectedGlobalName uint
+		expectedScrapeVal  uint
+		expectedScrapeName uint
 	}{
 		{
-			name: "label_value_length_limit exceeds 16MB",
+			name: "scrape label_value_length_limit exceeds ceiling",
 			cfg: `
 scrape_configs:
   - job_name: test
-    label_value_length_limit: 16777217
+    label_value_length_limit: 16777216
     static_configs:
       - targets: ['localhost:9090']
 `,
-			expectedErr: "label_value_length_limit (16777217) cannot exceed maximum encodable size of 16MB",
+			expectedErr: `label_value_length_limit (16777216) cannot exceed maximum encodable size of 16777215 bytes for scrape config with job name "test"`,
 		},
 		{
-			name: "label_name_length_limit exceeds 16MB",
+			name: "scrape label_name_length_limit exceeds ceiling",
 			cfg: `
 scrape_configs:
   - job_name: test
-    label_name_length_limit: 16777217
+    label_name_length_limit: 16777216
     static_configs:
       - targets: ['localhost:9090']
 `,
-			expectedErr: "label_name_length_limit (16777217) cannot exceed maximum encodable size of 16MB",
+			expectedErr: `label_name_length_limit (16777216) cannot exceed maximum encodable size of 16777215 bytes for scrape config with job name "test"`,
 		},
 		{
-			name: "label length limits within 16MB boundary",
+			name: "global label_value_length_limit exceeds ceiling without scrape_configs",
+			cfg: `
+global:
+  label_value_length_limit: 16777216
+`,
+			expectedErr: "global label_value_length_limit (16777216) cannot exceed maximum encodable size of 16777215 bytes",
+		},
+		{
+			name: "global label_name_length_limit exceeds ceiling without scrape_configs",
+			cfg: `
+global:
+  label_name_length_limit: 16777216
+`,
+			expectedErr: "global label_name_length_limit (16777216) cannot exceed maximum encodable size of 16777215 bytes",
+		},
+		{
+			name: "label length limits at exact ceiling boundary",
 			cfg: `
 scrape_configs:
   - job_name: test
-    label_name_length_limit: 100
-    label_value_length_limit: 1048576
+    label_name_length_limit: 16777215
+    label_value_length_limit: 16777215
     static_configs:
       - targets: ['localhost:9090']
 `,
-			expectedErr: "",
+			expectedGlobalVal:  1048576,
+			expectedGlobalName: 0,
+			expectedScrapeVal:  16777215,
+			expectedScrapeName: 16777215,
+		},
+		{
+			name: "explicit 0 inherits default label_value_length_limit",
+			cfg: `
+global:
+  label_value_length_limit: 0
+scrape_configs:
+  - job_name: test
+    label_value_length_limit: 0
+    static_configs:
+      - targets: ['localhost:9090']
+`,
+			expectedGlobalVal:  1048576,
+			expectedGlobalName: 0,
+			expectedScrapeVal:  1048576,
+			expectedScrapeName: 0,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Load(tc.cfg, promslog.NewNopLogger())
+			cfg, err := Load(tc.cfg, promslog.NewNopLogger())
 			if tc.expectedErr != "" {
 				require.ErrorContains(t, err, tc.expectedErr)
-			} else {
-				require.NoError(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedGlobalVal, cfg.GlobalConfig.LabelValueLengthLimit)
+			require.Equal(t, tc.expectedGlobalName, cfg.GlobalConfig.LabelNameLengthLimit)
+			if len(cfg.ScrapeConfigs) > 0 {
+				require.Equal(t, tc.expectedScrapeVal, cfg.ScrapeConfigs[0].LabelValueLengthLimit)
+				require.Equal(t, tc.expectedScrapeName, cfg.ScrapeConfigs[0].LabelNameLengthLimit)
 			}
 		})
 	}
