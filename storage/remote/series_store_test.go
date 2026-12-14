@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
@@ -184,6 +185,8 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	store.reset(4, nil)
 	require.Equal(t, 0, store.metadataLen())
 	require.Nil(t, store.stripes[0].pages)
+	require.Nil(t, store.stripes[0].sparse)
+	require.Zero(t, store.stripes[0].maxSparseRef)
 
 	// Exercise high starting page allocation without empty intermediate entries on an empty stripe.
 	const (
@@ -310,7 +313,137 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 				s.reset(5, onDelete)
 				require.Equal(t, 0, s.activeLen())
 				require.Nil(t, s.stripes[5].pages)
+				require.Nil(t, s.stripes[5].sparse)
 			})
 		}
+	})
+
+	t.Run("sparse page demotion and compaction", func(t *testing.T) {
+		t.Parallel()
+		require.LessOrEqual(t, unsafe.Sizeof(seriesStripe{}), uintptr(64))
+
+		var s seriesStore
+		fullPage := make([]record.RefSeries, seriesPageSize)
+		for i := range seriesPageSize {
+			fullPage[i] = record.RefSeries{
+				Ref:    chunks.HeadSeriesRef(i),
+				Labels: labels.FromStrings("__name__", "m_"+strconv.Itoa(i)),
+			}
+		}
+		s.storeSeries(fullPage, 0, nil, nil, nil, nil)
+		require.Len(t, s.stripes[0].pages, 1)
+		require.Nil(t, s.stripes[0].sparse)
+
+		// Retaining one entry above the demotion threshold keeps the dense page intact.
+		aboveThreshold := seriesPageDemoteThreshold + 1
+		s.updateSeriesSegment(fullPage[:aboveThreshold], 2)
+		s.reset(2, nil)
+		require.Equal(t, aboveThreshold, s.activeLen())
+		require.Len(t, s.stripes[0].pages, 1)
+		require.Nil(t, s.stripes[0].sparse)
+		require.Equal(t, int32(2), s.stripes[0].pages[0].minSegment)
+
+		// Lowering minSegment on one dense entry and resetting drops occupancy to the
+		// threshold, demoting the remaining entries (including ref 0) into stripe.sparse.
+		s.updateSeriesSegment([]record.RefSeries{{Ref: 1}}, 1)
+		s.reset(2, nil)
+		require.Equal(t, seriesPageDemoteThreshold, s.activeLen())
+		require.Nil(t, s.stripes[0].pages)
+		require.Len(t, s.stripes[0].sparse, seriesPageDemoteThreshold)
+		require.Equal(t, seriesPageDemoteThreshold, s.stripes[0].sparsePeak)
+		require.Equal(t, chunks.HeadSeriesRef(aboveThreshold-1), s.stripes[0].maxSparseRef)
+		require.Equal(t, seriesStateUnknown, s.lookup(1).state)
+		require.Equal(t, "m_0", s.lookup(0).labels.Get("__name__"))
+
+		// Updates to demoted refs (metadata, segment, re-store, drop) stay in sparse
+		// without re-allocating a dense page.
+		s.storeMetadata([]record.RefMetadata{{Ref: 0, Type: uint8(record.Counter), Help: "demoted-help"}})
+		s.updateSeriesSegment([]record.RefSeries{{Ref: 0}}, 4)
+		s.storeSeries([]record.RefSeries{{Ref: 2, Labels: labels.FromStrings("__name__", "m_2_updated")}}, 2, nil, nil, nil, nil)
+		dropped := map[chunks.HeadSeriesRef]string{}
+		s.storeSeries(
+			[]record.RefSeries{{Ref: 3, Labels: labels.FromStrings("__name__", "drop_sparse")}},
+			2, extLabels, dropRule, nil,
+			func(ref chunks.HeadSeriesRef, lbls labels.Labels) { dropped[ref] = lbls.String() },
+		)
+		require.Nil(t, s.stripes[0].pages)
+		require.Equal(t, "demoted-help", s.lookup(0).metadata.Value().Help)
+		require.Equal(t, "m_2_updated", s.lookup(2).labels.Get("__name__"))
+		require.Equal(t, seriesStateDropped, s.lookup(3).state)
+		require.Contains(t, dropped, chunks.HeadSeriesRef(3))
+
+		// Allocating a new ref in the same page range must not shadow demoted entries in sparse.
+		const newPageRef = chunks.HeadSeriesRef(seriesPageSize - 1)
+		s.storeSeries([]record.RefSeries{{Ref: newPageRef, Labels: labels.FromStrings("__name__", "m_paged")}}, 4, nil, nil, nil, nil)
+		require.Len(t, s.stripes[0].pages, 1)
+
+		var shardKeyMtx sync.RWMutex
+		shardKeys := map[chunks.HeadSeriesRef]uint64{0: 111, newPageRef: 222}
+		probeSamples := make([]record.RefSample, 0, 20)
+		for range 4 {
+			probeSamples = append(probeSamples,
+				record.RefSample{Ref: 0},          // Demoted active with metadata.
+				record.RefSample{Ref: 1},          // Evicted unknown.
+				record.RefSample{Ref: 3},          // Demoted dropped.
+				record.RefSample{Ref: newPageRef}, // Newly paged in same page index.
+				record.RefSample{Ref: 9999},       // Unknown above maxSparseRef.
+			)
+		}
+		for _, n := range []int{5, len(probeSamples)} {
+			got := make([]seriesEntry, n)
+			gotKeys := make([]uint64, n)
+			for i := range got {
+				got[i] = sentinel
+				gotKeys[i] = 999
+			}
+			s.lookupSamples(probeSamples[:n], got, gotKeys, &shardKeyMtx, shardKeys)
+			for i, smpl := range probeSamples[:n] {
+				want, wantKey := s.lookupWithShardKey(smpl.Ref, &shardKeyMtx, shardKeys)
+				require.Equal(t, want, got[i], "n=%d sample %d (ref=%d)", n, i, smpl.Ref)
+				require.Equal(t, wantKey, gotKeys[i], "n=%d shardKey %d (ref=%d)", n, i, smpl.Ref)
+			}
+			// Also cover the nil-shardKeys fast path.
+			for i := range got {
+				got[i] = sentinel
+			}
+			s.lookupSamples(probeSamples[:n], got, nil, nil, nil)
+			for i, smpl := range probeSamples[:n] {
+				require.Equal(t, s.lookup(smpl.Ref), got[i], "nil-keys n=%d sample %d (ref=%d)", n, i, smpl.Ref)
+			}
+		}
+
+		// Resetting to segment 4 evicts old sparse entries and compacts stripe.sparse,
+		// while skipping page 0 whose minSegment (4) is not below 4.
+		evicted := map[chunks.HeadSeriesRef]struct{}{}
+		s.reset(4, func(ref chunks.HeadSeriesRef, _ labels.Labels) { evicted[ref] = struct{}{} })
+		require.NotContains(t, evicted, chunks.HeadSeriesRef(0))
+		require.NotContains(t, evicted, chunks.HeadSeriesRef(3), "dropped sparse ref must not trigger onDelete")
+		require.Contains(t, evicted, chunks.HeadSeriesRef(2))
+		require.Len(t, s.stripes[0].pages, 1)
+		require.Len(t, s.stripes[0].sparse, 1)
+		require.Equal(t, 1, s.stripes[0].sparsePeak)
+		require.Zero(t, s.stripes[0].maxSparseRef)
+		require.Equal(t, 2, s.activeLen())
+		require.Equal(t, 1, s.metadataLen())
+
+		// Promoting both refs to segment 5 and resetting to 5 scans page 0 (minSegment 4 < 5)
+		// and demotes newPageRef into stripe.sparse.
+		s.updateSeriesSegment([]record.RefSeries{{Ref: 0}, {Ref: newPageRef}}, 5)
+		s.reset(5, nil)
+		require.Nil(t, s.stripes[0].pages)
+		require.Len(t, s.stripes[0].sparse, 2)
+		require.Equal(t, 2, s.stripes[0].sparsePeak)
+		require.Equal(t, newPageRef, s.stripes[0].maxSparseRef)
+		require.Equal(t, 2, s.activeLen())
+		require.Equal(t, 1, s.metadataLen())
+
+		// Final reset reclaims sparse completely.
+		s.reset(6, nil)
+		require.Equal(t, 0, s.activeLen())
+		require.Equal(t, 0, s.metadataLen())
+		require.Nil(t, s.stripes[0].pages)
+		require.Nil(t, s.stripes[0].sparse)
+		require.Zero(t, s.stripes[0].sparsePeak)
+		require.Zero(t, s.stripes[0].maxSparseRef)
 	})
 }
