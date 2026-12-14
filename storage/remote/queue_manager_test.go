@@ -965,6 +965,8 @@ type TestWriteClient struct {
 	storeWait time.Duration
 	// confirmStats marks successful responses as confirmed, like a receiver that sends the written-count headers.
 	confirmStats bool
+	// receivedBytes is the total size of the requests stored without an error.
+	receivedBytes int
 	// TODO(npazosmendez): maybe replaceable with injectedErrs?
 	returnError error
 }
@@ -1171,6 +1173,7 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 	if c.returnError != nil {
 		return WriteResponseStats{}, c.returnError
 	}
+	c.receivedBytes += len(req)
 
 	reqBuf, err := compression.Decode(compression.Snappy, req, nil)
 	if err != nil {
@@ -2527,6 +2530,8 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			require.Positive(t, client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
 			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
 			require.Zero(t, client_testutil.ToFloat64(m.metrics.sentBytesTotal))
+			// Nothing was sent, so resharding must not see a send.
+			require.Zero(t, m.lastSendTimestamp.Load())
 
 			// Now send, quickly re-enable RW target and send another batch.
 			// We should expect all the data from those two below batches.
@@ -2649,6 +2654,56 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			defer c.mtx.Unlock()
 			require.Equal(t, c.expectedSamples, c.receivedSamples)
 			require.Zero(t, c.receivedEmptySeries)
+			// Only the request that's left after the trims counts as sent.
+			require.Equal(t, float64(c.receivedBytes), client_testutil.ToFloat64(m.metrics.sentBytesTotal))
+			// Every retry counts only what it retried, so the first attempt's full batch is the difference.
+			require.Equal(t, float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal))
+			// Resharding sees the trimmed samples as dropped and only the last one as sent.
+			require.Equal(t, int64(2), m.dataDropped.newEvents.Load())
+			require.Equal(t, int64(1), m.dataOut.newEvents.Load())
+		})
+	}
+}
+
+// Simulates a hard shutdown while the endpoint is down and part of a batch was already trimmed by the age limit.
+// Only the data that wasn't trimmed counts as failed.
+func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			sampleAgeLimit := 2 * time.Second
+
+			cfg := config.DefaultQueueConfig
+			cfg.MaxShards = 1
+			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+			cfg.BatchSendDeadline = model.Duration(50 * time.Millisecond)
+			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
+			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
+			c := NewTestWriteClient(protoMsg)
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, 100*time.Millisecond, c, protoMsg)
+
+			// One batch where the first sample ages out a second before the second one.
+			now := time.Now()
+			recs := testwal.GenerateRecords(recCase{
+				NoST:             protoMsg == remoteapi.WriteV1MessageType,
+				Series:           2,
+				SamplesPerSeries: 1,
+				TsFn: func(ref, _ int) int64 {
+					return now.Add(-time.Second + time.Duration(ref)*time.Second).UnixMilli()
+				},
+			})
+			m.StoreSeries(recs.Series, 0)
+
+			m.Start()
+			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			require.True(t, m.Append(recs.Samples))
+			require.Eventually(t, func() bool {
+				return client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)) == 1
+			}, sampleAgeLimit, 10*time.Millisecond)
+
+			// The endpoint is still down, so Stop hits the flush deadline and cancels the send.
+			m.Stop()
+			require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
 		})
 	}
 }

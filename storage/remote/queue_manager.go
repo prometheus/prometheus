@@ -2287,8 +2287,8 @@ func populateTimeSeries(batch []timeSeries, pendingData []prompb.TimeSeries, sen
 
 func (s *shards) sendSamples(ctx context.Context, samples []prompb.TimeSeries, sampleCount, exemplarCount, histogramCount int, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) error {
 	begin := time.Now()
-	rs, err := s.sendSamplesWithBackoff(ctx, samples, sampleCount, exemplarCount, histogramCount, pBuf, buf, compr)
-	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, rs, time.Since(begin))
+	accepted, tooOld, err := s.sendSamplesWithBackoff(ctx, samples, sampleCount, exemplarCount, histogramCount, pBuf, buf, compr)
+	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, accepted, tooOld, time.Since(begin))
 	return err
 }
 
@@ -2296,22 +2296,23 @@ func (s *shards) sendSamples(ctx context.Context, samples []prompb.TimeSeries, s
 // See https://github.com/prometheus/prometheus/issues/14409
 func (s *shards) sendV2Samples(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) error {
 	begin := time.Now()
-	rs, err := s.sendV2SamplesWithBackoff(ctx, samples, labels, sampleCount, exemplarCount, histogramCount, pBuf, buf, compr)
-	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, rs, time.Since(begin))
+	accepted, tooOld, err := s.sendV2SamplesWithBackoff(ctx, samples, labels, sampleCount, exemplarCount, histogramCount, pBuf, buf, compr)
+	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, accepted, tooOld, time.Since(begin))
 	return err
 }
 
-func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exemplarCount, histogramCount int, rs WriteResponseStats, duration time.Duration) {
-	// Partial errors may happen -- account for that.
-	sampleDiff := sampleCount - rs.Samples
+func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exemplarCount, histogramCount int, accepted, tooOld WriteResponseStats, duration time.Duration) {
+	// Partial errors may happen -- account for that. Data sample_age_limit dropped as too old
+	// is already counted as dropped, so it isn't failed either.
+	sampleDiff := sampleCount - accepted.Samples - tooOld.Samples
 	if sampleDiff > 0 {
 		s.qm.metrics.failedSamplesTotal.Add(float64(sampleDiff))
 	}
-	histogramDiff := histogramCount - rs.Histograms
+	histogramDiff := histogramCount - accepted.Histograms - tooOld.Histograms
 	if histogramDiff > 0 {
 		s.qm.metrics.failedHistogramsTotal.Add(float64(histogramDiff))
 	}
-	exemplarDiff := exemplarCount - rs.Exemplars
+	exemplarDiff := exemplarCount - accepted.Exemplars - tooOld.Exemplars
 	if exemplarDiff > 0 {
 		s.qm.metrics.failedExemplarsTotal.Add(float64(exemplarDiff))
 	}
@@ -2328,9 +2329,15 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 	// many times per metadata update, so counting those copies would distort the
 	// per-item send time and backlog estimates. Their actual cost is already
 	// included in dataOutDuration. Remote write v1 sends metadata separately.
-	s.qm.dataOut.incr(int64(sampleCount + exemplarCount + histogramCount))
-	s.qm.dataOutDuration.incr(int64(duration))
-	s.qm.lastSendTimestamp.Store(time.Now().Unix())
+	// Data sample_age_limit trimmed was dropped, not sent, and a batch trimmed away entirely
+	// must not look like a send.
+	nTooOld := tooOld.Samples + tooOld.Exemplars + tooOld.Histograms
+	s.qm.dataDropped.incr(int64(nTooOld))
+	if nSent := sampleCount + exemplarCount + histogramCount - nTooOld; nSent > 0 {
+		s.qm.dataOut.incr(int64(nSent))
+		s.qm.dataOutDuration.incr(int64(duration))
+		s.qm.lastSendTimestamp.Store(time.Now().Unix())
+	}
 
 	// Pending samples/exemplars/histograms also should be subtracted, as an error means
 	// they will not be retried.
@@ -2343,13 +2350,13 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 }
 
 // sendSamplesWithBackoff to the remote storage with backoff for recoverable errors.
-func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.TimeSeries, sampleCount, exemplarCount, histogramCount int, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
+func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.TimeSeries, sampleCount, exemplarCount, histogramCount int, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) (accepted, tooOld WriteResponseStats, _ error) {
 	// Build the WriteRequest with no metadata.
 	req, highest, lowest, err := buildWriteRequest(samples, nil, pBuf, buf, compr)
 	if err != nil {
 		// Failing to build the write request is non-recoverable, since it will
 		// only error if marshaling the proto to bytes fails.
-		return WriteResponseStats{}, err
+		return WriteResponseStats{}, WriteResponseStats{}, err
 	}
 
 	reqSize := len(req)
@@ -2392,19 +2399,26 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
 				s.qm.logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
 			}
-			req2, _, newLowest, err := buildWriteRequest(samples, nil, pBuf, buf, compr)
-			if err != nil {
-				return err
-			}
-			lowest = newLowest
-			// The stats start lowest at math.MaxInt64 (newTimeSeriesStats) and only lower it for
-			// data that survives the filter, so MaxInt64 means everything was too old and there is
-			// nothing left to retry.
-			if lowest == math.MaxInt64 {
+			if len(samples) == 0 {
 				trimmedAll = true
 				return nil
 			}
+			lowest = stats.lowest
+			req2, _, _, err := buildWriteRequest(samples, nil, pBuf, buf, compr)
+			if err != nil {
+				return err
+			}
 			req = req2
+			// Keep the sent and retried metrics to what's left after the trim.
+			reqSize = len(req)
+			sc.reqSize = reqSize
+			sc.sampleCount -= stats.droppedSamples
+			sc.exemplarCount -= stats.droppedExemplars
+			sc.histogramCount -= stats.droppedHistograms
+		}
+		// Record the retry here rather than in onRetry, after the trim, so it counts only what is retried.
+		if try > 0 {
+			metricsUpdater.recordRetry(sc)
 		}
 
 		cl := s.qm.client()
@@ -2428,15 +2442,11 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 		return err
 	}
 
-	onRetry := func() {
-		metricsUpdater.recordRetry(sc)
-	}
-
-	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, onRetry)
+	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, func() {})
 	if errors.Is(err, context.Canceled) {
 		// When there is resharding, we cancel the context for this queue, which means the data is not sent.
-		// So we exit early to not update the metrics.
-		return accumulatedStats, err
+		// So we exit early to not update the sent metrics.
+		return accumulatedStats, trimmedStats, err
 	}
 
 	if !trimmedAll {
@@ -2448,24 +2458,22 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 		// No 2.0 response headers, and we sent v1 message, so likely it's 1.0 Receiver.
 		// Assume success, don't rely on headers.
 		return WriteResponseStats{
-			Samples:    sampleCount,
-			Histograms: histogramCount,
-			Exemplars:  exemplarCount,
-		}, nil
+			Samples:    sampleCount - trimmedStats.Samples,
+			Histograms: histogramCount - trimmedStats.Histograms,
+			Exemplars:  exemplarCount - trimmedStats.Exemplars,
+		}, trimmedStats, nil
 	}
-	// Data trimmed for its age is already counted as dropped, so don't count it as failed too.
-	// Add keeps accumulatedStats.Confirmed.
-	return trimmedStats.Add(accumulatedStats), err
+	return accumulatedStats, trimmedStats, err
 }
 
 // sendV2SamplesWithBackoff to the remote storage with backoff for recoverable errors.
-func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
+func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (accepted, tooOld WriteResponseStats, _ error) {
 	// Build the WriteRequest with no metadata.
 	req, v2Req, highest, lowest, err := buildV2WriteRequest(samples, labels, pBuf, buf, compr)
 	if err != nil {
 		// Failing to build the write request is non-recoverable, since it will
 		// only error if marshaling the proto to bytes fails.
-		return WriteResponseStats{}, err
+		return WriteResponseStats{}, WriteResponseStats{}, err
 	}
 
 	reqSize := len(req)
@@ -2509,20 +2517,28 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 			if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
 				s.qm.logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
 			}
-			req2, v2Req2, _, newLowest, err := buildV2WriteRequest(samples, labels, pBuf, buf, compr)
-			if err != nil {
-				return err
-			}
-			lowest = newLowest
-			// The stats start lowest at math.MaxInt64 (newTimeSeriesStats) and only lower it for
-			// data that survives the filter, so MaxInt64 means everything was too old and there is
-			// nothing left to retry.
-			if lowest == math.MaxInt64 {
+			if len(samples) == 0 {
 				trimmedAll = true
 				return nil
 			}
+			lowest = stats.lowest
+			req2, v2Req2, _, _, err := buildV2WriteRequest(samples, labels, pBuf, buf, compr)
+			if err != nil {
+				return err
+			}
 			req = req2
 			v2Req = v2Req2
+			// Keep the sent and retried metrics to what's left after the trim.
+			reqSize = len(req)
+			sc.reqSize = reqSize
+			sc.sampleCount -= stats.droppedSamples
+			sc.exemplarCount -= stats.droppedExemplars
+			sc.histogramCount -= stats.droppedHistograms
+			withMetadataCounts = countV2DataWithMetadata(samples)
+		}
+		// Record the retry here rather than in onRetry, after the trim, so it counts only what is retried.
+		if try > 0 {
+			metricsUpdater.recordRetry(sc)
 		}
 
 		cl := s.qm.client()
@@ -2541,11 +2557,11 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		if err == nil {
 			// Check the case mentioned in PRW 2.0
 			// https://prometheus.io/docs/specs/remote_write_spec_2_0/#required-written-response-headers.
-			if sampleCount+histogramCount+exemplarCount > 0 && rs.NoDataWritten() {
+			if sc.sampleCount+sc.histogramCount+sc.exemplarCount > 0 && rs.NoDataWritten() {
 				err = fmt.Errorf(
 					"sent v2 request with %v samples, %v histograms and %v exemplars; got 2xx, but PRW 2.0 response header statistics indicate %v samples, %v histograms and %v exemplars were accepted;"+
 						" assuming failure e.g. the target only supports PRW 1.0 prometheus.WriteRequest, but does not check the Content-Type header correctly",
-					sampleCount, histogramCount, exemplarCount,
+					sc.sampleCount, sc.histogramCount, sc.exemplarCount,
 					rs.Samples, rs.Histograms, rs.Exemplars,
 				)
 				span.RecordError(err)
@@ -2563,24 +2579,18 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		return err
 	}
 
-	onRetry := func() {
-		metricsUpdater.recordRetry(sc)
-	}
-
-	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, onRetry)
+	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, func() {})
 	if errors.Is(err, context.Canceled) {
 		// When there is resharding, we cancel the context for this queue, which means the data is not sent.
-		// So we exit early to not update the metrics.
-		return accumulatedStats, err
+		// So we exit early to not update the sent metrics.
+		return accumulatedStats, trimmedStats, err
 	}
 
 	if !trimmedAll {
 		s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
 	}
 	s.qm.metrics.highestSentTimestamp.Set(float64(highest / 1000))
-	// Data trimmed for its age is already counted as dropped, so don't count it as failed too.
-	// Add keeps accumulatedStats.Confirmed.
-	return trimmedStats.Add(accumulatedStats), err
+	return accumulatedStats, trimmedStats, err
 }
 
 func initV2TimeSeriesMetadata(ts *writev2.TimeSeries, symbolTable *writev2.SymbolsTable, d *timeSeries, enableTypeAndUnitLabels bool) {
