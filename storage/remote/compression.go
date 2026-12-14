@@ -16,6 +16,7 @@ package remote
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -123,14 +124,49 @@ var allowedRW2Compressions = []remoteapi.Compression{
 	config.RemoteWriteZstdCompression,
 }
 
+// rw2EncodingSet is a bitmask of Remote-Write 2.0-rc.7 compression encodings,
+// avoiding map allocations when parsing Accept-Encoding headers or tracking
+// fallback attempts.
+type rw2EncodingSet uint8
+
+const (
+	rw2EncodingSnappy rw2EncodingSet = 1 << iota
+	rw2EncodingGzip
+	rw2EncodingZstd
+	rw2EncodingAll = rw2EncodingSnappy | rw2EncodingGzip | rw2EncodingZstd
+)
+
+func rw2EncodingBit(c remoteapi.Compression) rw2EncodingSet {
+	switch c {
+	case config.RemoteWriteSnappyCompression:
+		return rw2EncodingSnappy
+	case config.RemoteWriteGzipCompression:
+		return rw2EncodingGzip
+	case config.RemoteWriteZstdCompression:
+		return rw2EncodingZstd
+	default:
+		return 0
+	}
+}
+
+func (s rw2EncodingSet) has(c remoteapi.Compression) bool {
+	bit := rw2EncodingBit(c)
+	return bit != 0 && s&bit != 0
+}
+
+func (s *rw2EncodingSet) add(c remoteapi.Compression) {
+	*s |= rw2EncodingBit(c)
+}
+
 // parseAcceptEncodings parses RFC 9110 Section 12.5.3 Accept-Encoding header values
 // and returns the set of RW2 encodings accepted (q > 0) along with whether any
 // non-empty Accept-Encoding header element was present.
-func parseAcceptEncodings(values []string) (accepted map[remoteapi.Compression]bool, present bool) {
+func parseAcceptEncodings(values []string) (accepted rw2EncodingSet, present bool) {
 	var (
-		explicitQ = make(map[remoteapi.Compression]float64)
-		hasWild   bool
-		wildQ     float64
+		explicitSet      rw2EncodingSet
+		explicitAccepted rw2EncodingSet
+		hasWild          bool
+		wildAccepted     bool
 	)
 
 	for _, v := range values {
@@ -142,7 +178,7 @@ func parseAcceptEncodings(values []string) (accepted map[remoteapi.Compression]b
 			present = true
 
 			coding, params, hasParams := strings.Cut(item, ";")
-			coding = strings.ToLower(strings.Trim(coding, " \t"))
+			coding = strings.Trim(coding, " \t")
 			if coding == "" {
 				continue
 			}
@@ -157,7 +193,7 @@ func parseAcceptEncodings(values []string) (accepted map[remoteapi.Compression]b
 					}
 					if strings.EqualFold(strings.Trim(k, " \t"), "q") {
 						parsed, err := strconv.ParseFloat(strings.Trim(val, " \t"), 64)
-						if err != nil || parsed < 0 || parsed > 1 {
+						if err != nil || math.IsNaN(parsed) || parsed < 0 || parsed > 1 {
 							valid = false
 							break
 						}
@@ -169,31 +205,37 @@ func parseAcceptEncodings(values []string) (accepted map[remoteapi.Compression]b
 				continue
 			}
 
-			switch coding {
-			case "*":
+			var bit rw2EncodingSet
+			switch {
+			case coding == "*":
 				hasWild = true
-				wildQ = q
-			case string(config.RemoteWriteSnappyCompression),
-				string(config.RemoteWriteGzipCompression),
-				string(config.RemoteWriteZstdCompression):
-				explicitQ[remoteapi.Compression(coding)] = q
+				wildAccepted = q > 0
+				continue
+			case strings.EqualFold(coding, string(config.RemoteWriteSnappyCompression)):
+				bit = rw2EncodingSnappy
+			case strings.EqualFold(coding, string(config.RemoteWriteGzipCompression)):
+				bit = rw2EncodingGzip
+			case strings.EqualFold(coding, string(config.RemoteWriteZstdCompression)):
+				bit = rw2EncodingZstd
+			default:
+				continue
+			}
+			explicitSet |= bit
+			if q > 0 {
+				explicitAccepted |= bit
+			} else {
+				explicitAccepted &^= bit
 			}
 		}
 	}
 
 	if !present {
-		return nil, false
+		return 0, false
 	}
 
-	accepted = make(map[remoteapi.Compression]bool, len(allowedRW2Compressions))
-	for _, enc := range allowedRW2Compressions {
-		if q, ok := explicitQ[enc]; ok {
-			if q > 0 {
-				accepted[enc] = true
-			}
-		} else if hasWild && wildQ > 0 {
-			accepted[enc] = true
-		}
+	accepted = explicitAccepted
+	if hasWild && wildAccepted {
+		accepted |= rw2EncodingAll &^ explicitSet
 	}
 	return accepted, true
 }
@@ -201,8 +243,8 @@ func parseAcceptEncodings(values []string) (accepted map[remoteapi.Compression]b
 // selectFallbackEncoding chooses the next untried RW2 compression encoding after an
 // HTTP 415 response per Remote-Write 2.0-rc.7. Snappy is preferred whenever allowed
 // or when Accept-Encoding was omitted, otherwise another accepted untried encoding is chosen.
-func selectFallbackEncoding(tried, accepted map[remoteapi.Compression]bool, hasAcceptEncoding bool) (remoteapi.Compression, bool) {
-	if !tried[config.RemoteWriteSnappyCompression] && (!hasAcceptEncoding || accepted[config.RemoteWriteSnappyCompression]) {
+func selectFallbackEncoding(tried, accepted rw2EncodingSet, hasAcceptEncoding bool) (remoteapi.Compression, bool) {
+	if !tried.has(config.RemoteWriteSnappyCompression) && (!hasAcceptEncoding || accepted.has(config.RemoteWriteSnappyCompression)) {
 		return config.RemoteWriteSnappyCompression, true
 	}
 	if hasAcceptEncoding {
@@ -211,12 +253,12 @@ func selectFallbackEncoding(tried, accepted map[remoteapi.Compression]bool, hasA
 			config.RemoteWriteGzipCompression,
 			config.RemoteWriteSnappyCompression,
 		} {
-			if !tried[enc] && accepted[enc] {
+			if !tried.has(enc) && accepted.has(enc) {
 				return enc, true
 			}
 		}
 	}
-	if !tried[config.RemoteWriteSnappyCompression] {
+	if !tried.has(config.RemoteWriteSnappyCompression) {
 		return config.RemoteWriteSnappyCompression, true
 	}
 	return "", false

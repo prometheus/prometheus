@@ -277,7 +277,7 @@ type RecoverableError struct {
 // to a gzip or zstd request and an unsupported Content-Encoding may be a cause.
 type unsupportedEncodingError struct {
 	err               error
-	acceptedEncodings map[remoteapi.Compression]bool
+	acceptedEncodings rw2EncodingSet
 	hasAcceptEncoding bool
 }
 
@@ -287,7 +287,7 @@ func (e unsupportedEncodingError) Unwrap() error { return e.err }
 // storeWithEncodingClient is optionally implemented by WriteClient implementations
 // that support per-request Content-Encoding selection and Accept-Encoding negotiation.
 type storeWithEncodingClient interface {
-	storeWithEncoding(ctx context.Context, req []byte, enc remoteapi.Compression, attempt int) (WriteResponseStats, map[remoteapi.Compression]bool, error)
+	storeWithEncoding(ctx context.Context, req []byte, enc remoteapi.Compression, attempt int, parseAdvertised bool) (WriteResponseStats, rw2EncodingSet, error)
 }
 
 var _ storeWithEncodingClient = (*Client)(nil)
@@ -304,11 +304,11 @@ func hasNonEmptyHeaderValue(values []string) bool {
 // Store sends a batch of samples to the HTTP endpoint, the request is the proto marshalled
 // and encoded bytes from codec.go.
 func (c *Client) Store(ctx context.Context, req []byte, attempt int) (WriteResponseStats, error) {
-	rs, _, err := c.storeWithEncoding(ctx, req, c.writeCompression, attempt)
+	rs, _, err := c.storeWithEncoding(ctx, req, c.writeCompression, attempt, false)
 	return rs, err
 }
 
-func (c *Client) storeWithEncoding(ctx context.Context, req []byte, enc remoteapi.Compression, attempt int) (WriteResponseStats, map[remoteapi.Compression]bool, error) {
+func (c *Client) storeWithEncoding(ctx context.Context, req []byte, enc remoteapi.Compression, attempt int, parseAdvertised bool) (WriteResponseStats, rw2EncodingSet, error) {
 	if enc == "" {
 		enc = config.RemoteWriteSnappyCompression
 	}
@@ -316,7 +316,7 @@ func (c *Client) storeWithEncoding(ctx context.Context, req []byte, enc remoteap
 	if err != nil {
 		// Errors from NewRequest are from unparsable URLs, so are not
 		// recoverable.
-		return WriteResponseStats{}, nil, err
+		return WriteResponseStats{}, 0, err
 	}
 
 	httpReq.Header.Set("Content-Encoding", string(enc))
@@ -343,7 +343,7 @@ func (c *Client) storeWithEncoding(ctx context.Context, req []byte, enc remoteap
 	if err != nil {
 		// Errors from Client.Do are from (for example) network errors, so are
 		// recoverable.
-		return WriteResponseStats{}, nil, RecoverableError{err, defaultBackoff}
+		return WriteResponseStats{}, 0, RecoverableError{err, defaultBackoff}
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, httpResp.Body)
@@ -359,9 +359,13 @@ func (c *Client) storeWithEncoding(ctx context.Context, req []byte, enc remoteap
 	rs, _ := ParseWriteResponseStats(httpResp)
 
 	if httpResp.StatusCode/100 == 2 {
-		var advertised map[remoteapi.Compression]bool
-		if vals := httpResp.Header.Values("Accept-Encoding"); len(vals) > 0 {
-			advertised, _ = parseAcceptEncodings(vals)
+		var advertised rw2EncodingSet
+		// Only inspect Accept-Encoding on 2xx when running on a fallback encoding so
+		// steady-state requests skip header parsing altogether.
+		if parseAdvertised {
+			if vals := httpResp.Header.Values("Accept-Encoding"); len(vals) > 0 {
+				advertised, _ = parseAcceptEncodings(vals)
+			}
 		}
 		return rs, advertised, nil
 	}
@@ -377,7 +381,7 @@ func (c *Client) storeWithEncoding(ctx context.Context, req []byte, enc remoteap
 		hasAccept := hasNonEmptyHeaderValue(httpResp.Header.Values("Accept"))
 		acceptedEncs, hasAcceptEncoding := parseAcceptEncodings(httpResp.Header.Values("Accept-Encoding"))
 		if !hasAccept || hasAcceptEncoding {
-			return rs, nil, unsupportedEncodingError{
+			return rs, 0, unsupportedEncodingError{
 				err:               err,
 				acceptedEncodings: acceptedEncs,
 				hasAcceptEncoding: hasAcceptEncoding,
@@ -387,9 +391,9 @@ func (c *Client) storeWithEncoding(ctx context.Context, req []byte, enc remoteap
 
 	if httpResp.StatusCode/100 == 5 ||
 		(c.retryOnRateLimit && httpResp.StatusCode == http.StatusTooManyRequests) {
-		return rs, nil, RecoverableError{err, retryAfterDuration(httpResp.Header.Get("Retry-After"))}
+		return rs, 0, RecoverableError{err, retryAfterDuration(httpResp.Header.Get("Retry-After"))}
 	}
-	return rs, nil, err
+	return rs, 0, err
 }
 
 // retryAfterDuration returns the duration for the Retry-After header. In case of any errors, it

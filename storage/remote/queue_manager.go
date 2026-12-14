@@ -2497,7 +2497,7 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 	}
 
 	// Track encodings tried for this request so 415 fallback never loops.
-	var triedEncodings map[remoteapi.Compression]bool
+	var triedEncodings rw2EncodingSet
 
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
@@ -2537,20 +2537,17 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 
 		var (
 			rs         WriteResponseStats
-			advertised map[remoteapi.Compression]bool
+			advertised rw2EncodingSet
 			err        error
 		)
 		if encCl, ok := cl.(storeWithEncodingClient); ok {
 			for fallbackAttempt := 0; ; fallbackAttempt++ {
-				rs, advertised, err = encCl.storeWithEncoding(ctx, req, compr, try+fallbackAttempt)
+				rs, advertised, err = encCl.storeWithEncoding(ctx, req, compr, try+fallbackAttempt, compr != s.qm.configuredCompr)
 				var encErr unsupportedEncodingError
 				if !errors.As(err, &encErr) {
 					break
 				}
-				if triedEncodings == nil {
-					triedEncodings = make(map[remoteapi.Compression]bool, len(allowedRW2Compressions))
-				}
-				triedEncodings[compr] = true
+				triedEncodings.add(compr)
 				nextCompr, ok := selectFallbackEncoding(triedEncodings, encErr.acceptedEncodings, encErr.hasAcceptEncoding)
 				if !ok {
 					err = encErr.err
@@ -2578,7 +2575,7 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		addStats(rs)
 
 		if err == nil {
-			if compr != s.qm.configuredCompr && advertised[s.qm.configuredCompr] {
+			if compr != s.qm.configuredCompr && advertised.has(s.qm.configuredCompr) {
 				if s.qm.setActiveCompression(s.qm.configuredCompr) {
 					s.qm.logger.Info("Remote write receiver advertised configured Content-Encoding; restoring", "compression", s.qm.configuredCompr)
 				}

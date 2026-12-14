@@ -106,7 +106,7 @@ func TestParseAcceptEncodings(t *testing.T) {
 		name         string
 		values       []string
 		wantPresent  bool
-		wantAccepted map[remoteapi.Compression]bool
+		wantAccepted rw2EncodingSet
 	}{
 		{
 			name:        "empty",
@@ -119,55 +119,52 @@ func TestParseAcceptEncodings(t *testing.T) {
 			wantPresent: false,
 		},
 		{
-			name:        "snappy only",
-			values:      []string{"snappy"},
-			wantPresent: true,
-			wantAccepted: map[remoteapi.Compression]bool{
-				config.RemoteWriteSnappyCompression: true,
-			},
+			name:         "snappy only",
+			values:       []string{"snappy"},
+			wantPresent:  true,
+			wantAccepted: rw2EncodingSnappy,
 		},
 		{
-			name:        "all three mixed case with whitespace",
-			values:      []string{" SNAPPY , Gzip , zstd "},
-			wantPresent: true,
-			wantAccepted: map[remoteapi.Compression]bool{
-				config.RemoteWriteSnappyCompression: true,
-				config.RemoteWriteGzipCompression:   true,
-				config.RemoteWriteZstdCompression:   true,
-			},
+			name:         "all three mixed case with whitespace",
+			values:       []string{" SNAPPY , Gzip , zstd "},
+			wantPresent:  true,
+			wantAccepted: rw2EncodingAll,
 		},
 		{
-			name:        "q=0 excludes encoding",
-			values:      []string{"snappy;q=0, gzip;q=0.5, zstd;q=1.0"},
-			wantPresent: true,
-			wantAccepted: map[remoteapi.Compression]bool{
-				config.RemoteWriteGzipCompression: true,
-				config.RemoteWriteZstdCompression: true,
-			},
+			name:         "q=0 excludes encoding",
+			values:       []string{"snappy;q=0, gzip;q=0.5, zstd;q=1.0"},
+			wantPresent:  true,
+			wantAccepted: rw2EncodingGzip | rw2EncodingZstd,
 		},
 		{
-			name:        "wildcard accepts all except q=0",
-			values:      []string{"*, zstd;q=0"},
-			wantPresent: true,
-			wantAccepted: map[remoteapi.Compression]bool{
-				config.RemoteWriteSnappyCompression: true,
-				config.RemoteWriteGzipCompression:   true,
-			},
+			name:         "wildcard accepts all except q=0",
+			values:       []string{"*, zstd;q=0"},
+			wantPresent:  true,
+			wantAccepted: rw2EncodingSnappy | rw2EncodingGzip,
 		},
 		{
 			name:         "unknown encoding only still marks present",
 			values:       []string{"br"},
 			wantPresent:  true,
-			wantAccepted: map[remoteapi.Compression]bool{},
+			wantAccepted: 0,
 		},
 		{
-			name:        "multiple header lines",
-			values:      []string{"snappy", "zstd"},
-			wantPresent: true,
-			wantAccepted: map[remoteapi.Compression]bool{
-				config.RemoteWriteSnappyCompression: true,
-				config.RemoteWriteZstdCompression:   true,
-			},
+			name:         "multiple header lines",
+			values:       []string{"snappy", "zstd"},
+			wantPresent:  true,
+			wantAccepted: rw2EncodingSnappy | rw2EncodingZstd,
+		},
+		{
+			name:         "duplicate encoding uses last valid q value",
+			values:       []string{"snappy;q=1, snappy;q=0, gzip;q=0, gzip;q=0.5"},
+			wantPresent:  true,
+			wantAccepted: rw2EncodingGzip,
+		},
+		{
+			name:         "invalid NaN q value is ignored",
+			values:       []string{"snappy;q=NaN, gzip"},
+			wantPresent:  true,
+			wantAccepted: rw2EncodingGzip,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,6 +173,17 @@ func TestParseAcceptEncodings(t *testing.T) {
 			require.Equal(t, tc.wantAccepted, got)
 		})
 	}
+
+	t.Run("zero allocations", func(t *testing.T) {
+		values := []string{" SNAPPY , Gzip;q=0.5 , zstd;q=1.0 "}
+		allocs := testing.AllocsPerRun(100, func() {
+			got, present := parseAcceptEncodings(values)
+			if !present || got != rw2EncodingAll {
+				t.Fatalf("unexpected parse result: got=%v present=%v", got, present)
+			}
+		})
+		require.Zero(t, allocs)
+	})
 }
 
 func TestClient_StoreCompressionAnd415(t *testing.T) {
@@ -221,6 +229,33 @@ func TestClient_StoreCompressionAnd415(t *testing.T) {
 		}
 	})
 
+	t.Run("2xx only parses Accept-Encoding when parseAdvertised is true", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Accept-Encoding", "snappy, gzip, zstd")
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(server.Close)
+
+		u, err := url.Parse(server.URL)
+		require.NoError(t, err)
+		wc, err := NewWriteClient("test", &ClientConfig{
+			URL:              &config_util.URL{URL: u},
+			Timeout:          model.Duration(time.Second),
+			WriteProtoMsg:    remoteapi.WriteV2MessageType,
+			WriteCompression: config.RemoteWriteZstdCompression,
+		})
+		require.NoError(t, err)
+		c := wc.(*Client)
+
+		_, advertised, err := c.storeWithEncoding(t.Context(), []byte("payload"), config.RemoteWriteZstdCompression, 0, false)
+		require.NoError(t, err)
+		require.Equal(t, rw2EncodingSet(0), advertised)
+
+		_, advertised, err = c.storeWithEncoding(t.Context(), []byte("payload"), config.RemoteWriteSnappyCompression, 0, true)
+		require.NoError(t, err)
+		require.Equal(t, rw2EncodingAll, advertised)
+	})
+
 	t.Run("415 classification per RW2 rc.7", func(t *testing.T) {
 		for _, tc := range []struct {
 			name             string
@@ -229,7 +264,7 @@ func TestClient_StoreCompressionAnd415(t *testing.T) {
 			respAcceptEnc    string
 			wantUnsupported  bool
 			wantHasAcceptEnc bool
-			wantAccepted     map[remoteapi.Compression]bool
+			wantAccepted     rw2EncodingSet
 		}{
 			{
 				name:             "zstd with Accept-Encoding snappy triggers fallback",
@@ -237,7 +272,7 @@ func TestClient_StoreCompressionAnd415(t *testing.T) {
 				respAcceptEnc:    "snappy",
 				wantUnsupported:  true,
 				wantHasAcceptEnc: true,
-				wantAccepted:     map[remoteapi.Compression]bool{config.RemoteWriteSnappyCompression: true},
+				wantAccepted:     rw2EncodingSnappy,
 			},
 			{
 				name:             "gzip with bare 415 triggers fallback",
@@ -252,10 +287,7 @@ func TestClient_StoreCompressionAnd415(t *testing.T) {
 				respAcceptEnc:    "snappy, gzip",
 				wantUnsupported:  true,
 				wantHasAcceptEnc: true,
-				wantAccepted: map[remoteapi.Compression]bool{
-					config.RemoteWriteSnappyCompression: true,
-					config.RemoteWriteGzipCompression:   true,
-				},
+				wantAccepted:     rw2EncodingSnappy | rw2EncodingGzip,
 			},
 			{
 				name:            "zstd with Accept and no Accept-Encoding does not trigger fallback",
