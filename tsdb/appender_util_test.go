@@ -22,20 +22,21 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-// commitIfBatchIsFullV2 commits at a batch boundary and returns the appender
+// commitIfBatchIsFull commits at a batch boundary and returns the appender
 // to use for subsequent appends. n is the current batch position.
-func commitIfBatchIsFullV2(
+// The caller must pass a one-based sample counter as n.
+func commitIfBatchIsFull(
 	tb testing.TB,
 	db storage.AppendableV2,
 	app storage.AppenderV2,
 	n, batchSize int64,
-) (storage.AppenderV2, bool) {
+) storage.AppenderV2 {
 	tb.Helper()
 
 	if n == 0 || n%batchSize != 0 {
-		return app, false
+		return app
 	}
 
 	require.NoError(tb, app.Commit())
-	return db.AppenderV2(context.Background()), true
+	return db.AppenderV2(context.Background())
 }

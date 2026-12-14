@@ -3306,7 +3306,7 @@ func TestDBPanicOnMmappingHeadChunk_AppendV2(t *testing.T) {
 			ref, err = app.Append(ref, lbls, 0, lastTs, float64(lastTs), nil, nil, storage.AOptions{})
 			require.NoError(t, err)
 			lastTs += itvl
-			app, _ = commitIfBatchIsFullV2(t, db, app, int64(i), 10)
+			app = commitIfBatchIsFull(t, db, app, int64(i)+1, 10)
 		}
 		require.NoError(t, app.Commit())
 	}

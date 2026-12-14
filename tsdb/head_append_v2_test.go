@@ -1629,8 +1629,8 @@ func TestHeadAppenderV2_Append_Histogram(t *testing.T) {
 				_, err := app.Append(0, l, 0, ingestTs, 0, h, nil, storage.AOptions{})
 				require.NoError(t, err)
 				expHistograms = append(expHistograms, sample{t: ingestTs, h: h})
-				app, _ = commitIfBatchIsFullV2(t, head, app, ingestTs, 50)
 				ingestTs++
+				app = commitIfBatchIsFull(t, head, app, ingestTs, 50)
 			}
 
 			// Gauge integer histograms.
@@ -1638,8 +1638,8 @@ func TestHeadAppenderV2_Append_Histogram(t *testing.T) {
 				_, err := app.Append(0, l, 0, ingestTs, 0, h, nil, storage.AOptions{})
 				require.NoError(t, err)
 				expHistograms = append(expHistograms, sample{t: ingestTs, h: h})
-				app, _ = commitIfBatchIsFullV2(t, head, app, ingestTs, 50)
 				ingestTs++
+				app = commitIfBatchIsFull(t, head, app, ingestTs, 50)
 			}
 
 			expFloatHistograms := make([]chunks.Sample, 0, 2*numHistograms)
@@ -1649,8 +1649,8 @@ func TestHeadAppenderV2_Append_Histogram(t *testing.T) {
 				_, err := app.Append(0, l, 0, ingestTs, 0, nil, fh, storage.AOptions{})
 				require.NoError(t, err)
 				expFloatHistograms = append(expFloatHistograms, sample{t: ingestTs, fh: fh})
-				app, _ = commitIfBatchIsFullV2(t, head, app, ingestTs, 50)
 				ingestTs++
+				app = commitIfBatchIsFull(t, head, app, ingestTs, 50)
 			}
 
 			// Gauge float histograms.
@@ -1658,8 +1658,8 @@ func TestHeadAppenderV2_Append_Histogram(t *testing.T) {
 				_, err := app.Append(0, l, 0, ingestTs, 0, nil, fh, storage.AOptions{})
 				require.NoError(t, err)
 				expFloatHistograms = append(expFloatHistograms, sample{t: ingestTs, fh: fh})
-				app, _ = commitIfBatchIsFullV2(t, head, app, ingestTs, 50)
 				ingestTs++
+				app = commitIfBatchIsFull(t, head, app, ingestTs, 50)
 			}
 
 			require.NoError(t, app.Commit())
@@ -1733,8 +1733,8 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 			_, err := app.Append(0, s1, 0, ts, 0, h, nil, storage.AOptions{})
 			require.NoError(t, err)
 			exp[k1] = append(exp[k1], sample{t: ts, h: h.Copy()})
-			app, _ = commitIfBatchIsFullV2(t, head, app, ts, 5)
 			ts++
+			app = commitIfBatchIsFull(t, head, app, ts, 5)
 		}
 		require.NoError(t, app.Commit())
 	}
@@ -1752,8 +1752,8 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 			_, err := app.Append(0, s1, 0, ts, 0, nil, h, storage.AOptions{})
 			require.NoError(t, err)
 			exp[k1] = append(exp[k1], sample{t: ts, fh: h.Copy()})
-			app, _ = commitIfBatchIsFullV2(t, head, app, ts, 5)
 			ts++
+			app = commitIfBatchIsFull(t, head, app, ts, 5)
 		}
 		require.NoError(t, app.Commit())
 		head.mmapHeadChunks()
@@ -1795,9 +1795,8 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 				eh.CounterResetHint = histogram.UnknownCounterReset
 			}
 			exp[k2] = append(exp[k2], sample{t: ts, h: eh})
-			var committed bool
-			app, committed = commitIfBatchIsFullV2(t, head, app, ts, 20)
-			if committed {
+			app = commitIfBatchIsFull(t, head, app, ts, 20)
+			if ts%20 == 0 {
 				// Add some float.
 				for range 10 {
 					ts++
@@ -1831,9 +1830,8 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 				eh.CounterResetHint = histogram.UnknownCounterReset
 			}
 			exp[k2] = append(exp[k2], sample{t: ts, fh: eh})
-			var committed bool
-			app, committed = commitIfBatchIsFullV2(t, head, app, ts, 20)
-			if committed {
+			app = commitIfBatchIsFull(t, head, app, ts, 20)
+			if ts%20 == 0 {
 				// Add some float.
 				for range 10 {
 					ts++
@@ -2024,7 +2022,7 @@ func TestChunkSnapshot_AppenderV2(t *testing.T) {
 						require.NoError(t, err)
 
 						// Create multiple WAL records (commit).
-						app, _ = commitIfBatchIsFullV2(t, head, app, ts, 10)
+						app = commitIfBatchIsFull(t, head, app, ts, 10)
 					}
 				}
 				require.NoError(t, app.Commit())
@@ -2099,7 +2097,7 @@ func TestChunkSnapshot_AppenderV2(t *testing.T) {
 						require.NoError(t, err)
 
 						// Create multiple WAL records (commit).
-						app, _ = commitIfBatchIsFullV2(t, head, app, ts, 10)
+						app = commitIfBatchIsFull(t, head, app, ts, 10)
 					}
 				}
 				require.NoError(t, app.Commit())
@@ -3215,7 +3213,7 @@ func TestMmapPanicAfterMmapReplayCorruption_AppenderV2(t *testing.T) {
 		for i := range 250 {
 			ref, err = app.Append(ref, lbls, 0, lastTs, float64(lastTs), nil, nil, storage.AOptions{})
 			lastTs += interval
-			app, _ = commitIfBatchIsFullV2(t, h, app, int64(i), 10)
+			app = commitIfBatchIsFull(t, h, app, int64(i)+1, 10)
 		}
 		require.NoError(t, app.Commit())
 	}
@@ -3277,7 +3275,7 @@ func TestReplayAfterMmapReplayError_AppenderV2(t *testing.T) {
 			expSamples = append(expSamples, sample{t: lastTs, f: float64(lastTs)})
 			require.NoError(t, err)
 			lastTs += itvl
-			app, _ = commitIfBatchIsFullV2(t, h, app, int64(i), 10)
+			app = commitIfBatchIsFull(t, h, app, int64(i)+1, 10)
 		}
 		require.NoError(t, app.Commit())
 	}

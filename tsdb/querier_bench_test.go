@@ -310,7 +310,7 @@ func createHeadForBenchmarkSelect(b *testing.B, numSeries int, addSeries func(ap
 	app := h.AppenderV2(context.Background())
 	for i := range numSeries {
 		addSeries(app, i)
-		app, _ = commitIfBatchIsFullV2(b, h, app, int64(i)+1, 1000)
+		app = commitIfBatchIsFull(b, h, app, int64(i)+1, 1000)
 	}
 	require.NoError(b, app.Commit())
 	return h, db
