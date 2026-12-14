@@ -2496,8 +2496,12 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		accumulatedStatsMu.Unlock()
 	}
 
-	// Track encodings tried for this request so 415 fallback never loops.
-	var triedEncodings rw2EncodingSet
+	// Track encodings tried for this request so 415 fallback never loops, and keep
+	// Retry-Attempt monotonic across both 415 fallback and backoff retries.
+	var (
+		triedEncodings rw2EncodingSet
+		storeAttempt   int
+	)
 
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
@@ -2541,8 +2545,9 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 			err        error
 		)
 		if encCl, ok := cl.(storeWithEncodingClient); ok {
-			for fallbackAttempt := 0; ; fallbackAttempt++ {
-				rs, advertised, err = encCl.storeWithEncoding(ctx, req, compr, try+fallbackAttempt, compr != s.qm.configuredCompr)
+			for {
+				rs, advertised, err = encCl.storeWithEncoding(ctx, req, compr, storeAttempt, compr != s.qm.configuredCompr)
+				storeAttempt++
 				var encErr unsupportedEncodingError
 				if !errors.As(err, &encErr) {
 					break
@@ -2566,7 +2571,8 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 				sc.reqSize = reqSize
 			}
 		} else {
-			rs, err = cl.Store(ctx, req, try)
+			rs, err = cl.Store(ctx, req, storeAttempt)
+			storeAttempt++
 		}
 
 		metricsUpdater.recordLatency(begin)

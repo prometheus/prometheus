@@ -687,6 +687,61 @@ func TestQueueManager_RW2CompressionAnd415Fallback(t *testing.T) {
 		require.Equal(t, []string{"zstd", "snappy", "snappy", "zstd"}, gotEncodings)
 		require.Equal(t, []float64{1, 2, 3}, gotValues)
 	})
+
+	t.Run("415 fallback followed by recoverable error keeps Retry-Attempt monotonic", func(t *testing.T) {
+		var (
+			mu               sync.Mutex
+			gotEncodings     []string
+			gotRetryAttempts []string
+			gotValues        []float64
+			failedSnappy     bool
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			enc := r.Header.Get("Content-Encoding")
+			mu.Lock()
+			gotEncodings = append(gotEncodings, enc)
+			gotRetryAttempts = append(gotRetryAttempts, r.Header.Get("Retry-Attempt"))
+			shouldFailSnappy := enc == "snappy" && !failedSnappy
+			if shouldFailSnappy {
+				failedSnappy = true
+			}
+			mu.Unlock()
+
+			if enc != "snappy" {
+				w.Header().Set("Accept-Encoding", "snappy")
+				http.Error(w, "only snappy", http.StatusUnsupportedMediaType)
+				return
+			}
+			if shouldFailSnappy {
+				http.Error(w, "transient error", http.StatusServiceUnavailable)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			raw := decodePayloadForTest(t, enc, body)
+			var req writev2.Request
+			require.NoError(t, proto.Unmarshal(raw, &req))
+			mu.Lock()
+			for _, ts := range req.Timeseries {
+				for _, s := range ts.Samples {
+					gotValues = append(gotValues, s.Value)
+				}
+			}
+			mu.Unlock()
+			writeV2OK(w, &req)
+		}))
+		t.Cleanup(server.Close)
+
+		qm, _, stop := newV2HTTPQueueManager(t, server.URL, config.RemoteWriteZstdCompression)
+		sendOneSample(t, qm, 1000, 11)
+		stop()
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, []string{"zstd", "snappy", "snappy"}, gotEncodings)
+		require.Equal(t, []string{"", "1", "2"}, gotRetryAttempts)
+		require.Equal(t, []float64{11}, gotValues)
+	})
 }
 
 func TestWriteStorage_ApplyConfigCompressionReload(t *testing.T) {
