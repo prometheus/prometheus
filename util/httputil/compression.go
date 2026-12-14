@@ -71,37 +71,57 @@ func (c *compressedResponseWriter) Close() {
 // Constructs a new compressedResponseWriter based on client request headers.
 func newCompressedResponseWriter(writer http.ResponseWriter, req *http.Request) *compressedResponseWriter {
 	writer.Header().Add("Vary", acceptEncodingHeader)
-	raw := req.Header.Get(acceptEncodingHeader)
-	var (
-		encoding   string
-		commaFound bool
-	)
-	for {
-		encoding, raw, commaFound = strings.Cut(raw, ",")
-		switch strings.TrimSpace(encoding) {
-		case gzipEncoding:
-			h := writer.Header()
-			h.Set(contentEncodingHeader, gzipEncoding)
-			return &compressedResponseWriter{
-				ResponseWriter: writer,
-				writer:         gzip.NewWriter(writer),
+	for _, raw := range req.Header.Values(acceptEncodingHeader) {
+		for {
+			var encoding string
+			var commaFound bool
+			encoding, raw, commaFound = strings.Cut(raw, ",")
+			coding, params, _ := strings.Cut(encoding, ";")
+			coding = strings.TrimSpace(coding)
+			if !isZeroQuality(params) {
+				switch {
+				case strings.EqualFold(coding, gzipEncoding):
+					h := writer.Header()
+					h.Set(contentEncodingHeader, gzipEncoding)
+					return &compressedResponseWriter{
+						ResponseWriter: writer,
+						writer:         gzip.NewWriter(writer),
+					}
+				case strings.EqualFold(coding, deflateEncoding):
+					h := writer.Header()
+					h.Set(contentEncodingHeader, deflateEncoding)
+					return &compressedResponseWriter{
+						ResponseWriter: writer,
+						writer:         zlib.NewWriter(writer),
+					}
+				}
 			}
-		case deflateEncoding:
-			h := writer.Header()
-			h.Set(contentEncodingHeader, deflateEncoding)
-			return &compressedResponseWriter{
-				ResponseWriter: writer,
-				writer:         zlib.NewWriter(writer),
+			if !commaFound {
+				break
 			}
-		}
-		if !commaFound {
-			break
 		}
 	}
 	return &compressedResponseWriter{
 		ResponseWriter: writer,
 		writer:         writer,
 	}
+}
+
+func isZeroQuality(params string) bool {
+	for params != "" {
+		var param string
+		var semiFound bool
+		param, params, semiFound = strings.Cut(params, ";")
+		k, v, ok := strings.Cut(param, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+			v = strings.TrimSpace(v)
+			return v == "0" || (strings.HasPrefix(v, "0.") && strings.Trim(v[2:], "0") == "")
+		}
+		if !semiFound {
+			break
+		}
+	}
+	return false
 }
 
 // CompressionHandler is a wrapper around http.Handler which adds suitable
