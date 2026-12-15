@@ -968,6 +968,8 @@ func main() {
 
 	noStepSubqueryInterval := &safePromQLNoStepSubqueryInterval{}
 	noStepSubqueryInterval.Set(config.DefaultGlobalConfig.EvaluationInterval)
+	// Read by rule groups without their own query_offset; updated by the "rules" reloader.
+	ruleQueryOffset := atomic.NewDuration(time.Duration(cfgFile.GlobalConfig.RuleQueryOffset))
 
 	klogv2.SetSlogLogger(logger.With("component", "k8s_client_runtime"))
 	klog.SetOutputBySeverity("INFO", klogv1Writer{})
@@ -1110,23 +1112,21 @@ func main() {
 		queryEngine = promql.NewEngine(opts)
 
 		ruleManager = rules.NewManager(&rules.ManagerOptions{
-			NameValidationScheme:   cfgFile.GlobalConfig.MetricNameValidationScheme,
-			AppendableV2:           fanoutStorage,
-			Queryable:              localStorage,
-			QueryFunc:              rules.EngineQueryFunc(queryEngine, fanoutStorage),
-			NotifyFunc:             rules.SendAlerts(notifierManager, cfg.web.ExternalURL.String()),
-			Context:                ctxRule,
-			ExternalURL:            cfg.web.ExternalURL,
-			Registerer:             prometheus.DefaultRegisterer,
-			Logger:                 logger.With("component", "rule manager"),
-			OutageTolerance:        time.Duration(cfg.outageTolerance),
-			ForGracePeriod:         time.Duration(cfg.forGracePeriod),
-			ResendDelay:            time.Duration(cfg.resendDelay),
-			MaxConcurrentEvals:     cfg.maxConcurrentEvals,
-			ConcurrentEvalsEnabled: cfg.enableConcurrentRuleEval,
-			DefaultRuleQueryOffset: func() time.Duration {
-				return time.Duration(cfgFile.GlobalConfig.RuleQueryOffset)
-			},
+			NameValidationScheme:    cfgFile.GlobalConfig.MetricNameValidationScheme,
+			AppendableV2:            fanoutStorage,
+			Queryable:               localStorage,
+			QueryFunc:               rules.EngineQueryFunc(queryEngine, fanoutStorage),
+			NotifyFunc:              rules.SendAlerts(notifierManager, cfg.web.ExternalURL.String()),
+			Context:                 ctxRule,
+			ExternalURL:             cfg.web.ExternalURL,
+			Registerer:              prometheus.DefaultRegisterer,
+			Logger:                  logger.With("component", "rule manager"),
+			OutageTolerance:         time.Duration(cfg.outageTolerance),
+			ForGracePeriod:          time.Duration(cfg.forGracePeriod),
+			ResendDelay:             time.Duration(cfg.resendDelay),
+			MaxConcurrentEvals:      cfg.maxConcurrentEvals,
+			ConcurrentEvalsEnabled:  cfg.enableConcurrentRuleEval,
+			DefaultRuleQueryOffset:  ruleQueryOffset.Load,
 			FeatureRegistry:         features.DefaultRegistry,
 			Parser:                  promqlParser,
 			AppendMetadata:          cfg.scrape.AppendMetadata,
@@ -1299,6 +1299,7 @@ func main() {
 					}
 					files = append(files, fs...)
 				}
+				ruleQueryOffset.Store(time.Duration(cfg.GlobalConfig.RuleQueryOffset))
 				return ruleManager.Update(
 					time.Duration(cfg.GlobalConfig.EvaluationInterval),
 					files,

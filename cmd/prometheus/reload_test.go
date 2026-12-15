@@ -124,6 +124,70 @@ global:
 	runTestSteps(t, steps)
 }
 
+// TestRuleQueryOffsetReload checks that a change to global.rule_query_offset is
+// applied on reload to rule groups that don't set their own query_offset.
+func TestRuleQueryOffsetReload(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "rules.yml")
+	configPath := filepath.Join(dir, "prometheus.yml")
+	writeConfig := func(offset string) {
+		cfg := "global:\n  rule_query_offset: " + offset + "\nrule_files: [" + rulesPath + "]\n"
+		require.NoError(t, os.WriteFile(configPath, []byte(cfg), 0o644))
+	}
+	require.NoError(t, os.WriteFile(rulesPath, []byte(`
+groups:
+  - name: offset
+    interval: 1s
+    rules:
+      - record: t
+        expr: vector(1)
+`), 0o644))
+	writeConfig("1m")
+
+	port := testutil.RandomUnprivilegedPort(t)
+	prom := prometheusCommandWithLogging(t, configPath, port, "--web.enable-lifecycle", "--storage.tsdb.path="+filepath.Join(dir, "data"))
+	require.NoError(t, prom.Start())
+	waitForPrometheusReady(t, port)
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
+
+	// lag returns how far the newest sample of t is behind the query time.
+	lag := func() float64 {
+		resp, err := http.Get(baseURL + "/api/v1/query?query=time()-timestamp(t)")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		var r struct {
+			Data struct {
+				Result []struct {
+					Value [2]any `json:"value"`
+				} `json:"result"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&r))
+		if len(r.Data.Result) == 0 {
+			return -1
+		}
+		v, err := strconv.ParseFloat(r.Data.Result[0].Value[1].(string), 64)
+		require.NoError(t, err)
+		return v
+	}
+
+	require.Eventually(t, func() bool { return lag() >= 55 }, 30*time.Second, 500*time.Millisecond, "rules not evaluated with the initial offset")
+
+	// Lowering the offset avoids out-of-order rejects for the new samples.
+	writeConfig("0s")
+	reloadPrometheusConfig(t, baseURL+"/-/reload")
+
+	require.Eventually(t, func() bool {
+		l := lag()
+		return l >= 0 && l < 30
+	}, 30*time.Second, 500*time.Millisecond, "new rule_query_offset not applied after reload")
+}
+
 func runTestSteps(t *testing.T, steps []struct {
 	configText       string
 	expectedInterval string
