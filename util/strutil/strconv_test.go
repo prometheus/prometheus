@@ -87,6 +87,11 @@ func TestSanitizeLabelName(t *testing.T) {
 			expected: "barClient_LABEL____",
 		},
 		{
+			name:     "leading digits and invalid UTF-8",
+			input:    "9.\xff東京",
+			expected: "9____",
+		},
+		{
 			name:     "label starting with digit",
 			input:    "123label",
 			expected: "123label",
