@@ -5884,6 +5884,113 @@ func testScrapeLoopAppendEmptyWithNoContentType(t *testing.T, appV2 bool) {
 	require.NoError(t, app.Commit())
 }
 
+func TestScrapeLoopAppendStalenessPreservesHistogramType(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		for _, tc := range []struct {
+			name       string
+			markerType staleMarkerType
+			h          *histogram.Histogram
+			fh         *histogram.FloatHistogram
+			custom     bool
+		}{
+			{
+				name:       "integer exponential histogram",
+				markerType: staleMarkerHistogram,
+				h: &histogram.Histogram{
+					Schema:          0,
+					Count:           1,
+					Sum:             1,
+					PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+					PositiveBuckets: []int64{1},
+				},
+			},
+			{
+				name:       "float exponential histogram",
+				markerType: staleMarkerFloatHistogram,
+				fh: (&histogram.Histogram{
+					Schema:          0,
+					Count:           1,
+					Sum:             1,
+					PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+					PositiveBuckets: []int64{1},
+				}).ToFloat(nil),
+			},
+			{
+				name:       "integer custom buckets histogram",
+				markerType: staleMarkerCustomBucketsHistogram,
+				custom:     true,
+				h: &histogram.Histogram{
+					Schema:          histogram.CustomBucketsSchema,
+					Count:           1,
+					Sum:             1,
+					CustomValues:    []float64{1},
+					PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+					PositiveBuckets: []int64{0, 1},
+				},
+			},
+			{
+				name:       "float custom buckets histogram",
+				markerType: staleMarkerCustomBucketsFloatHistogram,
+				custom:     true,
+				fh: (&histogram.Histogram{
+					Schema:          histogram.CustomBucketsSchema,
+					Count:           1,
+					Sum:             1,
+					CustomValues:    []float64{1},
+					PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+					PositiveBuckets: []int64{0, 1},
+				}).ToFloat(nil),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				appTest := teststorage.NewAppendable()
+				sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2))
+				lset := labels.FromStrings(model.MetricNameLabel, "native_hist")
+
+				var (
+					ref storage.SeriesRef
+					err error
+				)
+				if appV2 {
+					app := appTest.AppenderV2(t.Context())
+					ref, err = app.Append(0, lset, 0, 100, 0, tc.h, tc.fh, storage.AOptions{})
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+				} else {
+					app := appTest.Appender(t.Context())
+					ref, err = app.AppendHistogram(0, lset, 100, tc.h, tc.fh)
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+				}
+
+				ce := sl.cache.addRef(xxhash.Sum64String("native_hist"), ref, lset, nil)
+				ce.setStaleMarkerType(tc.markerType)
+				sl.cache.series[xxhash.Sum64String("native_hist")] = ce
+				sl.cache.trackStaleness(xxhash.Sum64String("native_hist"))
+				sl.cache.iterDone(false)
+
+				app := sl.appender()
+				_, _, _, err = app.append(nil, "", time.UnixMilli(200))
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+
+				got := appTest.ResultSamples()
+				require.Len(t, got, 2)
+				require.True(t, got[1].IsStale())
+				if tc.fh == nil {
+					require.NotNil(t, got[1].H)
+					require.Nil(t, got[1].FH)
+					require.Equal(t, tc.custom, histogram.IsCustomBucketsSchema(got[1].H.Schema))
+				} else {
+					require.Nil(t, got[1].H)
+					require.NotNil(t, got[1].FH)
+					require.Equal(t, tc.custom, histogram.IsCustomBucketsSchema(got[1].FH.Schema))
+				}
+			})
+		}
+	})
+}
+
 func TestScrapeLoopAppendStaleness(t *testing.T) {
 	foreachAppendable(t, func(t *testing.T, appV2 bool) {
 		testScrapeLoopAppendStaleness(t, appV2)
