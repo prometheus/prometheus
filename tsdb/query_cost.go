@@ -21,16 +21,20 @@ import (
 )
 
 // CostSamplingQueryable returns a source restricted to incremental native readers.
+// It opens native readers even when Options.BlockChunkQuerierFunc is set: custom
+// queriers hide the reader type, so sampling could never be supported with them.
+// Block pinning and head truncation protection are unchanged.
 func (db *DB) CostSamplingQueryable() (storage.SampleAndChunkQueryable, bool) {
 	return costSamplingQueryable{db: db}, true
 }
 
+// costSamplingQueryable holds no function values, so sources stay comparable.
 type costSamplingQueryable struct {
 	db *DB
 }
 
 func (q costSamplingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
-	base, err := q.blockQuerier(mint, maxt)
+	base, err := q.blockQuerier(mint, maxt, NewBlockChunkQuerier)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +45,7 @@ func (q costSamplingQueryable) Querier(mint, maxt int64) (storage.Querier, error
 }
 
 func (q costSamplingQueryable) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	base, err := q.blockQuerier(mint, maxt)
+	base, err := q.blockQuerier(mint, maxt, NewBlockChunkQuerier)
 	if err != nil {
 		return nil, err
 	}
@@ -51,8 +55,8 @@ func (q costSamplingQueryable) ChunkQuerier(mint, maxt int64) (storage.ChunkQuer
 	return &blockChunkQuerier{blockBaseQuerier: base}, nil
 }
 
-func (q costSamplingQueryable) blockQuerier(mint, maxt int64) (*blockBaseQuerier, error) {
-	queriers, err := q.db.blockChunkQuerierForRange(mint, maxt)
+func (q costSamplingQueryable) blockQuerier(mint, maxt int64, newQuerier BlockChunkQuerierFunc) (*blockBaseQuerier, error) {
+	queriers, err := q.db.blockChunkQuerierForRange(mint, maxt, newQuerier)
 	if err != nil {
 		return nil, err
 	}

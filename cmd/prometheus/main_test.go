@@ -64,7 +64,7 @@ load 10s
   nh {{schema:0 sum:10 count:5 buckets:[1 2 2]}}x100
 `)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	remoteStorage := remote.NewStorage(nil, prometheus.NewRegistry(), nil, t.TempDir(), time.Second, nil, false, false, false)
+	remoteStorage := remote.NewStorage(nil, prometheus.NewRegistry(), nil, t.TempDir(), time.Second, nil, false, false, false, false)
 	t.Cleanup(func() { require.NoError(t, remoteStorage.Close()) })
 
 	for _, tc := range []struct {
@@ -1499,7 +1499,6 @@ remote_write:
 		configFile,
 		port,
 		fmt.Sprintf("--storage.tsdb.path=%s", tmpDir),
-		"--log.level=debug",
 	)
 	require.NoError(t, prom.Start())
 
@@ -1602,6 +1601,24 @@ func TestReloadConfigReceiveRelabelConfigs(t *testing.T) {
 			err := reloadConfig(configFile, false, false, logger, interval, level, func(bool) {})
 			require.ErrorContains(t, err, tc.field+" requires --enable-feature=receive-relabel-configs")
 			require.NoError(t, reloadConfig(configFile, false, true, logger, interval, level, func(bool) {}))
+		})
+	}
+}
+
+func TestIndexV4Feature(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			var c flagConfig
+			if enabled {
+				c.featureList = []string{"index-v4"}
+			}
+			require.NoError(t, c.setFeatureListOptions(promslog.NewNopLogger()))
+			opts := c.tsdb.ToTSDBOptions()
+			if enabled {
+				require.Equal(t, 4, opts.IndexFormatVersion)
+			} else {
+				require.Zero(t, opts.IndexFormatVersion)
+			}
 		})
 	}
 }

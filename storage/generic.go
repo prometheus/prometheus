@@ -20,6 +20,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"slices"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -253,9 +255,38 @@ const checkContextEveryNIterations = 128
 // ApplySearchHints filters, orders, and limits values using a non-nil ctx.
 // Values must be ascending unless hints specifies score ordering with a filter.
 // Nil hints use the zero-value defaults. Cancellation returns the context error.
+//
+// A non-empty ResumeAfter with a value ordering first trims the input with a
+// binary search, so the paths below see only the values after it. With
+// OrderByScoreDesc, a filter cannot trim the input by value, so the filter is
+// wrapped to reject the results at or before the resume point. An invalid
+// ScoreAfter with OrderByScoreDesc returns an error.
 func ApplySearchHints(ctx context.Context, values []string, hints *SearchHints) ([]SearchResult, error) {
 	if hints == nil {
 		hints = &SearchHints{}
+	}
+	if hints.OrderBy == OrderByScoreDesc {
+		if err := checkScoreAfter(hints); err != nil {
+			return nil, err
+		}
+		if hints.ResumeAfter != "" {
+			if hints.Filter == nil {
+				// Without a filter every value scores 1.0, so the order is by
+				// value and only a resume point at score 1.0 leaves values.
+				if hints.ScoreAfter < 1 {
+					return nil, nil
+				}
+				values = valuesAfter(values, hints.ResumeAfter, OrderByValueAsc)
+			} else {
+				// A copy, because the caller can share hints with other
+				// Searchers.
+				h := *hints
+				h.Filter = &scoreCursorFilter{inner: hints.Filter, afterScore: hints.ScoreAfter, after: hints.ResumeAfter}
+				hints = &h
+			}
+		}
+	} else {
+		values = valuesAfter(values, hints.ResumeAfter, hints.OrderBy)
 	}
 	if hints.Filter == nil {
 		return applySearchHintsNoFilter(ctx, values, hints)
@@ -271,11 +302,59 @@ func ApplySearchHints(ctx context.Context, values []string, hints *SearchHints) 
 	return applySearchHintsLinear(ctx, values, hints)
 }
 
+// checkScoreAfter returns an error if hints.ScoreAfter breaks the rules of
+// SearchHints.ScoreAfter.
+func checkScoreAfter(hints *SearchHints) error {
+	if math.IsNaN(hints.ScoreAfter) || hints.ScoreAfter < 0 || hints.ScoreAfter > 1 {
+		return fmt.Errorf("invalid search hints: ScoreAfter %v is not in [0, 1]", hints.ScoreAfter)
+	}
+	if hints.ResumeAfter == "" && hints.ScoreAfter != 0 {
+		return errors.New("invalid search hints: ScoreAfter must be 0 when ResumeAfter is empty")
+	}
+	return nil
+}
+
+// scoreCursorFilter rejects the results that come at or before the resume
+// point (afterScore, after) under OrderByScoreDesc.
+type scoreCursorFilter struct {
+	inner      Filter
+	afterScore float64
+	after      string
+}
+
+func (f *scoreCursorFilter) Accept(value string) (bool, float64) {
+	accepted, score := f.inner.Accept(value)
+	if !accepted || score > f.afterScore || (score == f.afterScore && value <= f.after) {
+		return false, 0
+	}
+	return true, score
+}
+
 func searchHintsContextErr(ctx context.Context, i int) error {
 	if i%checkContextEveryNIterations != 0 {
 		return nil
 	}
 	return ctx.Err()
+}
+
+// valuesAfter returns the sub-slice of the ascending values that come after
+// resumeAfter in order, without copying. See SearchHints.ResumeAfter.
+func valuesAfter(values []string, resumeAfter string, order Ordering) []string {
+	if resumeAfter == "" {
+		return values
+	}
+	switch order {
+	case OrderByValueAsc:
+		i, found := slices.BinarySearch(values, resumeAfter)
+		if found {
+			i++
+		}
+		return values[i:]
+	case OrderByValueDesc:
+		i, _ := slices.BinarySearch(values, resumeAfter)
+		return values[:i]
+	}
+	return values
 }
 
 // reverseFilterEarlyExit walks the input ascending-sorted slice from the tail,
@@ -411,6 +490,57 @@ func smallestNValues(values []string, n int) []string {
 	// over n entries, not over the whole input.
 	slices.Sort(h)
 	return h
+}
+
+// smallestNValuesAfter is smallestNValues over the values greater than after.
+// It is a separate function so that the extra comparison stays out of the
+// smallestNValues loop. n must be greater than zero.
+func smallestNValuesAfter(values []string, n int, after string) []string {
+	h := make(smallestNHeap, 0, min(n, len(values)))
+	i := 0
+	for ; i < len(values) && len(h) < n; i++ {
+		if values[i] > after {
+			h = append(h, values[i])
+		}
+	}
+	if len(h) == n {
+		h.init()
+		for _, v := range values[i:] {
+			if v < h[0] && v > after {
+				h[0] = v
+				h.siftDown(0)
+			}
+		}
+	}
+	slices.Sort(h)
+	return h
+}
+
+// valuesGreaterThan returns the values greater than after, in input order. A
+// limit greater than zero keeps only the first limit of them. It does not
+// modify values.
+func valuesGreaterThan(values []string, after string, limit int) []string {
+	n := limit
+	if n <= 0 {
+		// Counting first costs less than the append growth, which allocates
+		// about five times the result for a large slice.
+		n = 0
+		for _, v := range values {
+			if v > after {
+				n++
+			}
+		}
+	}
+	out := make([]string, 0, min(n, len(values)))
+	for _, v := range values {
+		if v > after {
+			out = append(out, v)
+			if limit > 0 && len(out) == limit {
+				break
+			}
+		}
+	}
+	return out
 }
 
 // smallestNHeap is a typed binary max-heap over label values, so heap[0] is the

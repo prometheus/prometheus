@@ -64,7 +64,7 @@ func (r *ewmaRate) tick() {
 	}
 }
 
-// inc counts one event.
+// incr adds the given number of events.
 func (r *ewmaRate) incr(incr int64) {
 	r.newEvents.Add(incr)
 }

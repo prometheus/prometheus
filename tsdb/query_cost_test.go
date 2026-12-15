@@ -27,13 +27,17 @@ func TestDB_CostSamplingQueryable(t *testing.T) {
 	t.Parallel()
 	t.Run("layouts", func(t *testing.T) {
 		for _, tc := range []struct {
-			name                   string
-			blocks                 [][2]int64
-			head, ooo, unsupported bool
+			name   string
+			blocks [][2]int64
+			// custom configures a custom chunk querier, which hides the native
+			// reader type from ordinary queries.
+			head, ooo, custom, unsupported bool
 		}{
 			{name: "empty"},
 			{name: "in-order head", head: true},
 			{name: "single block", blocks: [][2]int64{{0, 100}}},
+			{name: "in-order head with custom chunk querier", head: true, custom: true},
+			{name: "single block with custom chunk querier", blocks: [][2]int64{{0, 100}}, custom: true},
 			{name: "adjacent blocks", blocks: [][2]int64{{0, 50}, {50, 100}}, unsupported: true},
 			{name: "overlapping blocks", blocks: [][2]int64{{0, 80}, {20, 100}}, unsupported: true},
 			{name: "head and block", blocks: [][2]int64{{0, 50}}, head: true, unsupported: true},
@@ -46,6 +50,17 @@ func TestDB_CostSamplingQueryable(t *testing.T) {
 				}
 				opts := DefaultOptions()
 				opts.OutOfOrderTimeWindow = 1000
+				customOpens := 0
+				if tc.custom {
+					opts.BlockChunkQuerierFunc = func(b BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
+						customOpens++
+						q, err := NewBlockChunkQuerier(b, mint, maxt)
+						if err != nil {
+							return nil, err
+						}
+						return wrappedChunkQuerier{ChunkQuerier: q}, nil
+					}
+				}
 				db := newTestDB(t, withDir(dir), withOpts(opts))
 				db.DisableCompactions()
 				if tc.head {
@@ -75,9 +90,18 @@ func TestDB_CostSamplingQueryable(t *testing.T) {
 							require.Nil(t, q)
 						} else {
 							require.NoError(t, err)
+							require.NotNil(t, q)
 							require.NoError(t, q.Close())
 						}
 					})
+				}
+				if tc.custom {
+					require.Zero(t, customOpens, "cost sampling must open native readers")
+					// Ordinary queries keep using the custom chunk querier.
+					q, err := db.ChunkQuerier(25, 90)
+					require.NoError(t, err)
+					require.NoError(t, q.Close())
+					require.Equal(t, 1, customOpens)
 				}
 			})
 		}
@@ -124,56 +148,52 @@ func TestDB_CostSamplingQueryable(t *testing.T) {
 
 	t.Run("reader_cleanup", func(t *testing.T) {
 		for _, failure := range []string{"unsupported", "close failure", "opening failure"} {
-			for _, chunkQuery := range []bool{false, true} {
-				t.Run(failure+map[bool]string{false: "/point", true: "/chunk"}[chunkQuery], func(t *testing.T) {
-					dir := t.TempDir()
-					createBlock(t, dir, genSeries(1, 1, 0, 50))
-					createBlock(t, dir, genSeries(1, 1, 50, 100))
-					db := newTestDB(t, withDir(dir))
-					db.DisableCompactions()
-					opens, closes := 0, 0
-					want := errors.New("reader failure")
-					db.blockChunkQuerierFunc = func(b BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
-						opens++
-						if failure == "opening failure" && opens == 2 {
-							return nil, want
-						}
-						q, err := NewBlockChunkQuerier(b, mint, maxt)
-						if err != nil {
-							return nil, err
-						}
-						var closeErr error
-						if failure == "close failure" {
-							closeErr = want
-						}
-						return costSamplingCloseQuerier{ChunkQuerier: q, closes: &closes, closeErr: closeErr}, nil
+			t.Run(failure, func(t *testing.T) {
+				dir := t.TempDir()
+				createBlock(t, dir, genSeries(1, 1, 0, 50))
+				createBlock(t, dir, genSeries(1, 1, 50, 100))
+				db := newTestDB(t, withDir(dir))
+				db.DisableCompactions()
+				opens, closes := 0, 0
+				want := errors.New("reader failure")
+				newQuerier := func(b BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
+					opens++
+					if failure == "opening failure" && opens == 2 {
+						return nil, want
 					}
-					source, _ := db.CostSamplingQueryable()
-					var q storage.LabelQuerier
-					var err error
-					if chunkQuery {
-						q, err = source.ChunkQuerier(25, 75)
+					q, err := NewBlockChunkQuerier(b, mint, maxt)
+					if err != nil {
+						return nil, err
+					}
+					var closeErr error
+					if failure == "close failure" {
+						closeErr = want
+					}
+					return costSamplingCloseQuerier{ChunkQuerier: q, closes: &closes, closeErr: closeErr}, nil
+				}
+				// Querier and ChunkQuerier only wrap this helper's result.
+				q, err := costSamplingQueryable{db: db}.blockQuerier(25, 75, newQuerier)
+				require.Nil(t, q)
+				if failure == "unsupported" {
+					require.ErrorIs(t, err, storage.ErrCostSamplingUnsupported)
+					require.Equal(t, 2, closes)
+				} else {
+					require.ErrorIs(t, err, want)
+					require.NotErrorIs(t, err, storage.ErrCostSamplingUnsupported, "reader failures must never trigger advisory fallback")
+					if failure == "opening failure" {
+						require.Equal(t, 1, closes)
 					} else {
-						q, err = source.Querier(25, 75)
-					}
-					require.Nil(t, q)
-					if failure == "unsupported" {
-						require.ErrorIs(t, err, storage.ErrCostSamplingUnsupported)
 						require.Equal(t, 2, closes)
-					} else {
-						require.ErrorIs(t, err, want)
-						require.NotErrorIs(t, err, storage.ErrCostSamplingUnsupported, "reader failures must never trigger advisory fallback")
-						if failure == "opening failure" {
-							require.Equal(t, 1, closes)
-						} else {
-							require.Equal(t, 2, closes)
-						}
 					}
-					require.Equal(t, 2, opens)
-				})
-			}
+				}
+				require.Equal(t, 2, opens)
+			})
 		}
 	})
+}
+
+type wrappedChunkQuerier struct {
+	storage.ChunkQuerier
 }
 
 type costSamplingCloseQuerier struct {

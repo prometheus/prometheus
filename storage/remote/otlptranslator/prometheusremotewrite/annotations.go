@@ -45,6 +45,10 @@ const (
 	// point defines +Inf as an explicit bound; its le="+Inf" series is taken
 	// from count instead.
 	WarningCategoryHistogramPlusInfBound WarningCategory = "histogram_plus_inf_bound"
+	// WarningCategoryHistogramMissingSum is set when an exponential or NHCB
+	// histogram data point has no sum set and NoRecordedValue is false, and is
+	// dropped.
+	WarningCategoryHistogramMissingSum WarningCategory = "histogram_missing_sum"
 	// WarningCategoryOther is the fallback for any warning that has not been
 	// assigned a category. It keeps the label space bounded.
 	WarningCategoryOther WarningCategory = "other"

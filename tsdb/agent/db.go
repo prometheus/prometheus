@@ -511,7 +511,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				series := db.walReplaySeriesPool.Get()[:0]
 				series, err = dec.Series(rec, series)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode series: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -523,7 +523,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				samples := db.walReplaySamplesPool.Get()[:0]
 				samples, err = dec.Samples(rec, samples)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -535,7 +535,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				histograms := db.walReplayHistogramsPool.Get()[:0]
 				histograms, err = dec.HistogramSamples(rec, histograms)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode histogram samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -547,7 +547,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				floatHistograms := db.walReplayFloatHistogramsPool.Get()[:0]
 				floatHistograms, err = dec.FloatHistogramSamples(rec, floatHistograms)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode float histogram samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -559,7 +559,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				meta := db.walReplayMetadataPool.Get()[:0]
 				meta, err = dec.Metadata(rec, meta)
 				if err != nil {
-					errCh <- &wlog.CorruptionErr{
+					errCh <- &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode metadata: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -846,7 +846,7 @@ func (db *DB) truncate(mint int64) error {
 
 	if err != nil {
 		db.metrics.checkpointCreationFail.Inc()
-		if _, ok := errors.AsType[*wlog.CorruptionErr](err); ok {
+		if _, ok := errors.AsType[*wlog.WLCorruptionErr](err); ok {
 			db.metrics.walCorruptionsTotal.Inc()
 		}
 		return fmt.Errorf("create checkpoint: %w", err)
