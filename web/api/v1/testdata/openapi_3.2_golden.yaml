@@ -1672,7 +1672,7 @@ paths:
                             - '{job="prometheus"}'
                 - name: search
                   in: query
-                  description: Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms.
+                  description: Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms. Required unless cursor is set.
                   required: false
                   explode: false
                   schema:
@@ -1923,7 +1923,7 @@ paths:
                             - '{__name__="up"}'
                 - name: search
                   in: query
-                  description: Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms.
+                  description: Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms. Required unless cursor is set.
                   required: false
                   explode: false
                   schema:
@@ -4952,7 +4952,7 @@ components:
                         - '{job="prometheus"}'
                 search:
                     type: string
-                    description: 'Form field: Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms.'
+                    description: 'Form field: Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms. Required unless cursor is set.'
                     example: http AND NOT bucket
                 threshold:
                     type: integer
@@ -5030,7 +5030,7 @@ components:
                         - '{__name__="up"}'
                 search:
                     type: string
-                    description: 'Form field: Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms.'
+                    description: 'Form field: Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms. Required unless cursor is set.'
                     example: inst OR job
                 threshold:
                     type: integer

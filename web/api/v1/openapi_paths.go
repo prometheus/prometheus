@@ -300,7 +300,7 @@ func (b *OpenAPIBuilder) searchMetricNamesPath() *v3.PathItem {
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 		}), []example{{"example", []string{"{job=\"prometheus\"}"}}}),
-		queryParamWithExample("search", "Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms.", false, stringSchema(), []example{{"example", "http AND NOT bucket"}}),
+		queryParamWithExample("search", "Search expression matched against metric names. Supports AND, OR, NOT, parentheses and double-quoted terms. Required unless cursor is set.", false, stringSchema(), []example{{"example", "http AND NOT bucket"}}),
 	}, commonSearchParams()...)
 	params = append(params,
 		queryParamWithExample("include_metadata", "Include metric metadata in each result.", false, booleanSchema(), []example{{"example", true}}),
@@ -333,7 +333,7 @@ func (b *OpenAPIBuilder) searchLabelNamesPath() *v3.PathItem {
 			Type:  []string{"array"},
 			Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 		}), []example{{"example", []string{"{__name__=\"up\"}"}}}),
-		queryParamWithExample("search", "Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms.", false, stringSchema(), []example{{"example", "inst OR job"}}),
+		queryParamWithExample("search", "Search expression matched against label names. Supports AND, OR, NOT, parentheses and double-quoted terms. Required unless cursor is set.", false, stringSchema(), []example{{"example", "inst OR job"}}),
 	}, commonSearchParams()...)
 	params = append(params,
 		queryParamWithExample("start", "Start timestamp for label name search.", false, timestampSchema(), timestampExamples(exampleTime.Add(-1*time.Hour))),

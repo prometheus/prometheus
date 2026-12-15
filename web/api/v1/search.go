@@ -148,6 +148,9 @@ type searchParams struct {
 	includeScore  bool   // Include relevance score in each result record.
 	start, end    time.Time
 	rangeWarning  error
+	// unknownParams names the request parameters that the search endpoints
+	// do not read. It is nil when there are none.
+	unknownParams error
 	limit         int     // Default 100.
 	batchSize     int     // Default 100.
 	resumeAfter   string  // Set only from a cursor.
@@ -523,6 +526,42 @@ func encodeSearchCursor(c searchCursor, resumeAfter string, scoreAfter float64) 
 	return base64.RawURLEncoding.EncodeToString(data), nil
 }
 
+// unknownSearchParamsWarning returns a warning that names each parameter in
+// form that is not in searchRequestParams and is not cursor, or nil if there
+// is none. The endpoints do not reject these parameters, because some clients
+// add their own parameters to every request.
+func unknownSearchParamsWarning(form url.Values) error {
+	var unknown []string
+	for name := range form {
+		if name != "cursor" && !slices.Contains(searchRequestParams, name) {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	// Map order changes between requests.
+	slices.Sort(unknown)
+	names := []byte("ignored unknown parameters: ")
+	for i, name := range unknown {
+		if i > 0 {
+			names = append(names, ", "...)
+		}
+		names = strconv.AppendQuote(names, name)
+	}
+	return errors.New(string(names))
+}
+
+// respondSearchRequestError writes apiErr for a request that the endpoint
+// rejects. The response has no warnings, and a misspelled parameter can cause
+// the error, so the error also names the unknown parameters.
+func (api *API) respondSearchRequestError(w http.ResponseWriter, apiErr *apiError, unknownParams error) {
+	if unknownParams != nil {
+		apiErr = &apiError{apiErr.typ, fmt.Errorf("%w; %w", apiErr.err, unknownParams)}
+	}
+	api.respondError(w, apiErr, nil)
+}
+
 func allValidUTF8(ss []string) bool {
 	for _, s := range ss {
 		if !utf8.ValidString(s) {
@@ -821,16 +860,22 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 		return
 	}
 
-	// The range warning goes in the first batch only, not in the trailer. A
-	// stream can end with an error line or an abrupt EOF and no trailer, but
-	// the client still has results from the defaulted range. The trailer
-	// carries only storage warnings that appear during iteration, and the
-	// range is known before iteration starts. The range warning is not part
-	// of firstWarnings, because the trailer dedup below compares against the
-	// storage warnings only.
+	// The range and unknown parameter warnings go in the first batch only,
+	// not in the trailer. A stream can end with an error line or an abrupt
+	// EOF and no trailer, but the client still has results of this request.
+	// The trailer carries only storage warnings that appear during
+	// iteration, and these warnings are known before iteration starts. They
+	// are not part of firstWarnings, because the trailer dedup below
+	// compares against the storage warnings only.
 	batchWarnings := firstWarnings
-	if sp.rangeWarning != nil {
-		batchWarnings = append([]string{sp.rangeWarning.Error()}, firstWarnings...)
+	if sp.rangeWarning != nil || sp.unknownParams != nil {
+		batchWarnings = slices.Clone(firstWarnings)
+		if sp.rangeWarning != nil {
+			batchWarnings = append(batchWarnings, sp.rangeWarning.Error())
+		}
+		if sp.unknownParams != nil {
+			batchWarnings = append(batchWarnings, sp.unknownParams.Error())
+		}
 		slices.Sort(batchWarnings)
 	}
 
@@ -1055,11 +1100,14 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 		return nil
 	}
 
+	// The cursor replaces r.Form, so check the parameters of the request first.
+	unknownParams := unknownSearchParamsWarning(r.Form)
+
 	var cursor *searchCursor
 	if _, ok := r.Form["cursor"]; ok {
 		c, err := decodeSearchCursor(r.Form, endpoint)
 		if err != nil {
-			api.respondError(w, &apiError{errorBadData, err}, nil)
+			api.respondSearchRequestError(w, &apiError{errorBadData, err}, unknownParams)
 			return nil
 		}
 		// The handlers and parseSearchParams read r.Form, so replacing it
@@ -1069,20 +1117,27 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 	}
 
 	sp, apiErr := api.parseSearchParams(r)
+	// Without a search, metric_names and label_names list every name, so a
+	// misspelled search parameter would look like a search that matches
+	// everything.
+	if apiErr == nil && sp.search == nil && endpoint != "label_values" {
+		apiErr = &apiError{errorBadData, errors.New("missing required parameter \"search\"")}
+	}
 	if apiErr != nil {
 		if cursor != nil {
 			apiErr = &apiError{errorBadData, fmt.Errorf("invalid cursor: %w", apiErr.err)}
 		}
-		api.respondError(w, apiErr, nil)
+		api.respondSearchRequestError(w, apiErr, unknownParams)
 		return nil
 	}
+	sp.unknownParams = unknownParams
 	if cursor != nil {
 		sp.start, sp.end = timestamp.Time(*cursor.Start), timestamp.Time(*cursor.End)
 		// formValues omits start and end, so the parser reports a default
 		// range that this request does not use.
 		sp.rangeWarning = nil
 		if sp.end.Before(sp.start) {
-			api.respondError(w, &apiError{errorBadData, errors.New("invalid cursor: end timestamp must not be before start timestamp")}, nil)
+			api.respondSearchRequestError(w, &apiError{errorBadData, errors.New("invalid cursor: end timestamp must not be before start timestamp")}, unknownParams)
 			return nil
 		}
 		sp.resumeAfter = cursor.ResumeAfter
@@ -1092,7 +1147,7 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 	}
 
 	if sp.sortBy != "" && sp.sortBy != "alpha" && sp.sortBy != "score" {
-		api.respondError(w, &apiError{errorBadData, fmt.Errorf("invalid sort_by %q for %s: must be \"alpha\" or \"score\"", sp.sortBy, endpoint)}, nil)
+		api.respondSearchRequestError(w, &apiError{errorBadData, fmt.Errorf("invalid sort_by %q for %s: must be \"alpha\" or \"score\"", sp.sortBy, endpoint)}, unknownParams)
 		return nil
 	}
 
@@ -1101,7 +1156,7 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 		var err error
 		filter, err = buildSearchFilter(sp.search, sp.threshold, sp.algorithm, sp.caseSensitive)
 		if err != nil {
-			api.respondError(w, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}, nil)
+			api.respondSearchRequestError(w, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}, unknownParams)
 			return nil
 		}
 	}
@@ -1162,7 +1217,7 @@ func (api *API) searchMetricNames(w http.ResponseWriter, r *http.Request) {
 
 	includeMetadata, apiErr := parseSearchBoolParam(r, "include_metadata", false)
 	if apiErr != nil {
-		api.respondError(w, apiErr, nil)
+		api.respondSearchRequestError(w, apiErr, req.sp.unknownParams)
 		return
 	}
 
@@ -1230,7 +1285,7 @@ func (api *API) searchLabelValues(w http.ResponseWriter, r *http.Request) {
 
 	labelName := r.FormValue("label")
 	if labelName == "" {
-		api.respondError(w, &apiError{errorBadData, errors.New("missing required parameter \"label\"")}, nil)
+		api.respondSearchRequestError(w, &apiError{errorBadData, errors.New("missing required parameter \"label\"")}, req.sp.unknownParams)
 		return
 	}
 
