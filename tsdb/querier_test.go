@@ -2712,7 +2712,7 @@ func BenchmarkQueryIterator(b *testing.B) {
 		{
 			numBlocks:                   20,
 			numSeries:                   1000,
-			numSamplesPerSeriesPerBlock: 20000,
+			numSamplesPerSeriesPerBlock: 2000,
 			overlapPercentages:          []int{0, 10, 30},
 		},
 	}
@@ -3541,10 +3541,6 @@ func BenchmarkQueries(b *testing.B) {
 		"Eq Matcher: Expansion - 1": {
 			labels.MustNewMatcher(labels.MatchEqual, "la", "va"),
 		},
-		"Eq Matcher: Expansion - 2": {
-			labels.MustNewMatcher(labels.MatchEqual, "la", "va"),
-			labels.MustNewMatcher(labels.MatchEqual, "lb", "vb"),
-		},
 
 		"Eq Matcher: Expansion - 3": {
 			labels.MustNewMatcher(labels.MatchEqual, "la", "va"),
@@ -3553,10 +3549,6 @@ func BenchmarkQueries(b *testing.B) {
 		},
 		"Regex Matcher: Expansion - 1": {
 			labels.MustNewMatcher(labels.MatchRegexp, "la", ".*va"),
-		},
-		"Regex Matcher: Expansion - 2": {
-			labels.MustNewMatcher(labels.MatchRegexp, "la", ".*va"),
-			labels.MustNewMatcher(labels.MatchRegexp, "lb", ".*vb"),
 		},
 		"Regex Matcher: Expansion - 3": {
 			labels.MustNewMatcher(labels.MatchRegexp, "la", ".*va"),
@@ -3581,7 +3573,7 @@ func BenchmarkQueries(b *testing.B) {
 
 	for title, selectors := range cases {
 		for _, nSeries := range []int{10} {
-			for _, nSamples := range []int64{1000, 10000, 100000} {
+			for _, nSamples := range []int64{1000, 100000} {
 				dir := b.TempDir()
 				firstQuery := len(queryTypes)
 
@@ -3620,7 +3612,6 @@ func BenchmarkQueries(b *testing.B) {
 					qs = append(qs, q)
 				}
 
-				queryTypes = append(queryTypes, qt{"_1-Block", storage.NewMergeQuerier(qs[:1], nil, storage.ChainedSeriesMerge)})
 				queryTypes = append(queryTypes, qt{"_3-Blocks", storage.NewMergeQuerier(qs[0:3], nil, storage.ChainedSeriesMerge)})
 				queryTypes = append(queryTypes, qt{"_10-Blocks", storage.NewMergeQuerier(qs, nil, storage.ChainedSeriesMerge)})
 
@@ -3630,7 +3621,7 @@ func BenchmarkQueries(b *testing.B) {
 				require.NoError(b, err)
 				queryTypes = append(queryTypes, qt{"_Head", qHead})
 
-				for _, oooPercentage := range []int{1, 3, 5, 10} {
+				for _, oooPercentage := range []int{3, 10} {
 					chunkDir := b.TempDir()
 					totalOOOSamples := oooPercentage * int(nSamples) / 100
 					oooSampleFrequency := int(nSamples) / totalOOOSamples
