@@ -213,6 +213,7 @@ process_repo() {
   repo_log "Default branch: ${default_branch}"
 
   local needs_update=()
+  local needs_remove=()
   for source_file in ${SYNC_FILES}; do
     source_checksum="$(sha256sum "${source_dir}/${source_file}" | cut -d' ' -f1)"
     if ! check_go "${org_repo}" "${default_branch}" ; then
@@ -272,13 +273,12 @@ process_repo() {
 
   for remove_file in ${REMOVE_FILES}; do
     if [[ -f "${remove_file}" ]] ; then
-      git rm "${remove_file}"
       repo_log_yellow "${remove_file} needs removing."
-      needs_update+=("${remove_file}")
+      needs_remove+=("${remove_file}")
     fi
   done
 
-  if [[ "${#needs_update[@]}" -eq 0 ]] ; then
+  if [[ "${#needs_update[@]}" -eq 0 ]] && [[ "${#needs_remove[@]}" -eq 0 ]] ; then
     repo_log_green "No files need sync."
     return
   fi
@@ -308,6 +308,12 @@ process_repo() {
   done
 
   repo_log "File sync complete"
+
+  for remove_file in in "${needs_remove[@]}"; do
+    git rm "${remove_file}"
+  done
+
+  repo_log "File remove complete"
 
   if [[ -n "$(git status --porcelain)" ]]; then
     git config user.email "${git_mail}"
