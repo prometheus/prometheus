@@ -327,3 +327,14 @@ func BenchmarkSanitizeFullLabelName(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkSanitizeLabelName(b *testing.B) {
+	for _, name := range []string{"environment", "app.kubernetes.io/name", "topology.kubernetes.io/zone", "region_東京"} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				SanitizeLabelName(name)
+			}
+		})
+	}
+}
