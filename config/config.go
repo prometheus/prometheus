@@ -1708,6 +1708,10 @@ type MetadataConfig struct {
 	SendInterval model.Duration `yaml:"send_interval"`
 	// Maximum number of samples per send.
 	MaxSamplesPerSend int `yaml:"max_samples_per_send,omitempty"`
+	// OmitUnchangedHelp controls whether Remote Write 2.0 only sends the help text of a series when it
+	// changed or when SendInterval has passed since it was last sent.
+	// The JSON tag keeps the JSON based config hash that Alloy static mode uses for generated names stable.
+	OmitUnchangedHelp bool `yaml:"omit_unchanged_help,omitempty" json:"omit_unchanged_help,omitempty"`
 }
 
 const (

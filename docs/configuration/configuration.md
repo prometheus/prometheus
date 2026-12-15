@@ -4150,9 +4150,16 @@ metadata_config:
   # Whether metric metadata is sent to remote storage or not.
   [ send: <boolean> | default = true ]
   # How frequently metric metadata is sent to remote storage.
+  # With omit_unchanged_help, how frequently the help text of every series is sent again.
   [ send_interval: <duration> | default = 1m ]
   # Maximum number of samples per send.
   [ max_samples_per_send: <int> | default = 2000]
+  # EXPERIMENTAL: Only for Remote Write 2.0. Only send the help text of a series
+  # when it changes or when send_interval has passed since it was last sent,
+  # instead of in every request. Otherwise the help_ref is left empty, which
+  # receivers that retain help text read as "unchanged". The receiver has to
+  # support this, see the Remote Write 2.0 specification.
+  [ omit_unchanged_help: <boolean> | default = false ]
 
 # EXPERIMENTAL: Converts native histograms with custom buckets (NHCB)
 # to classic histograms after applying write_relabel_configs. This enables

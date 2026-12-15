@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"sync"
@@ -448,6 +449,11 @@ type QueueManager struct {
 	watcher                 *wlog.Watcher
 	metadataWatcher         *MetadataWatcher
 
+	// With Remote Write 2.0 and metadata_config.omit_unchanged_help enabled, the help text of a series
+	// is only sent when it changes or when helpResendInterval has passed.
+	omitUnchangedHelp  bool
+	helpResendInterval time.Duration
+
 	clientMtx   sync.RWMutex
 	storeClient WriteClient
 	protoMsg    remoteapi.WriteMessageType
@@ -455,7 +461,7 @@ type QueueManager struct {
 
 	seriesMtx        sync.Mutex // Covers seriesLabels, seriesMetadata, droppedSeries, the NHCB fields and builder.
 	seriesLabels     map[chunks.HeadSeriesRef]labels.Labels
-	seriesMetadata   map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]
+	seriesMetadata   map[chunks.HeadSeriesRef]seriesMeta
 	droppedSeries    map[chunks.HeadSeriesRef]struct{}
 	nhcbSeriesBounds map[chunks.HeadSeriesRef]*nhcbLayout // Layout of each converted NHCB series.
 	nhcbLayouts      map[string]*nhcbLayout               // Keyed by the encoded bounds.
@@ -533,7 +539,7 @@ func NewQueueManager(
 		failedRequestLogging:    failedRequestLogging,
 
 		seriesLabels:         make(map[chunks.HeadSeriesRef]labels.Labels),
-		seriesMetadata:       make(map[chunks.HeadSeriesRef]unique.Handle[metadata.Metadata]),
+		seriesMetadata:       make(map[chunks.HeadSeriesRef]seriesMeta),
 		seriesSegmentIndexes: make(map[chunks.HeadSeriesRef]int),
 		droppedSeries:        make(map[chunks.HeadSeriesRef]struct{}),
 		nhcbSeriesBounds:     make(map[chunks.HeadSeriesRef]*nhcbLayout),
@@ -571,6 +577,15 @@ func NewQueueManager(
 	if t.mcfg.Send && t.protoMsg != remoteapi.WriteV1MessageType {
 		logger.Warn("'metadata_config.send' is ignored when using Remote Write 2.0; metadata is sent when --enable-feature=metadata-wal-records or --enable-feature=type-and-unit-labels is enabled")
 		t.mcfg.Send = false
+	}
+
+	if t.mcfg.OmitUnchangedHelp {
+		if t.protoMsg == remoteapi.WriteV1MessageType {
+			logger.Warn("'metadata_config.omit_unchanged_help' is ignored when using Remote Write 1.0")
+		} else {
+			t.omitUnchangedHelp = true
+			t.helpResendInterval = time.Duration(t.mcfg.SendInterval)
+		}
 	}
 
 	if t.mcfg.Send {
@@ -942,7 +957,7 @@ func (t *QueueManager) releaseNHCBLayout(layout *nhcbLayout) {
 // into classic _bucket, _count, and _sum samples while holding seriesMtx, then enqueues them
 // after releasing the lock. Caller must hold t.seriesMtx on entry; this method unlocks it.
 // A replacement follows the converted stale markers when changing sample type.
-func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts int64, nhcb any, customValues []float64, isStale bool, lbls labels.Labels, meta unique.Handle[metadata.Metadata], replacement *timeSeries) bool {
+func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts int64, nhcb any, customValues []float64, isStale bool, lbls labels.Labels, meta seriesMeta, replacement *timeSeries) bool {
 	prev, wasActive := t.nhcbSeriesBounds[ref]
 	var prevBounds []float64
 	if wasActive {
@@ -966,10 +981,13 @@ func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts in
 		capacity++
 	}
 	classicSeries := make([]timeSeries, 0, capacity)
+	// The classic series share the metadata of the NHCB series but are different series, so they do
+	// not share its help state and always send the full help text.
+	classicMeta := seriesMeta{handle: meta.handle}
 	emit := func(bucketLabels labels.Labels, value float64) {
 		classicSeries = append(classicSeries, timeSeries{
 			seriesLabels:   bucketLabels,
-			metadata:       meta,
+			metadata:       classicMeta,
 			startTimestamp: st,
 			timestamp:      ts,
 			value:          value,
@@ -1017,7 +1035,7 @@ func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, st, ts in
 			// Retired buckets get no start time; st belongs to the new layout.
 			classicSeries = append(classicSeries, timeSeries{
 				seriesLabels:   t.builder.Labels(),
-				metadata:       meta,
+				metadata:       classicMeta,
 				startTimestamp: 0,
 				timestamp:      ts,
 				value:          staleVal,
@@ -1344,11 +1362,16 @@ func (t *QueueManager) StoreMetadata(meta []record.RefMetadata) {
 	t.seriesMtx.Lock()
 	defer t.seriesMtx.Unlock()
 	for _, m := range meta {
-		t.seriesMetadata[m.Ref] = unique.Make(metadata.Metadata{
+		sm := t.seriesMetadata[m.Ref]
+		sm.handle = unique.Make(metadata.Metadata{
 			Type: record.ToMetricType(m.Type),
 			Unit: m.Unit,
 			Help: m.Help,
 		})
+		if t.omitUnchangedHelp && sm.help == nil {
+			sm.help = &helpState{}
+		}
+		t.seriesMetadata[m.Ref] = sm
 	}
 }
 
@@ -1718,7 +1741,7 @@ type timeSeries struct {
 	value                     float64
 	histogram                 *histogram.Histogram
 	floatHistogram            *histogram.FloatHistogram
-	metadata                  unique.Handle[metadata.Metadata]
+	metadata                  seriesMeta
 	startTimestamp, timestamp int64
 	exemplarLabels            labels.Labels
 	// The type of series: sample, exemplar, or histogram.
@@ -1914,7 +1937,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 			}
 			_ = s.sendSamples(ctx, pendingData[:n], nPendingSamples, nPendingExemplars, nPendingHistograms, pBuf, encBuf, compr)
 		case remoteapi.WriteV2MessageType:
-			nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata := populateV2TimeSeries(&symbolTable, batch, pendingDataV2, s.qm.sendExemplars, s.qm.sendNativeHistograms, s.qm.enableTypeAndUnitLabels)
+			nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata := populateV2TimeSeries(&symbolTable, batch, pendingDataV2, s.qm.sendExemplars, s.qm.sendNativeHistograms, s.qm.enableTypeAndUnitLabels, time.Now(), s.qm.helpResendInterval)
 			n := nPendingSamples + nPendingExemplars + nPendingHistograms
 			if nUnexpectedMetadata > 0 {
 				s.qm.logger.Warn("unexpected metadata sType in populateV2TimeSeries", "count", nUnexpectedMetadata)
@@ -2282,7 +2305,53 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 	return accumulatedStats, err
 }
 
-func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries, pendingData []writev2.TimeSeries, sendExemplars, sendNativeHistograms, enableTypeAndUnitLabels bool) (int, int, int, int) {
+// seriesMeta is the metadata of a series, together with the state needed to omit its unchanged help text.
+type seriesMeta struct {
+	handle unique.Handle[metadata.Metadata]
+	// help is nil when unchanged help text is not omitted for the series.
+	help *helpState
+}
+
+// clearedHelp is the help text sent for a series with an empty help, as Remote Write 2.0 reserves
+// an empty help_ref for help that is unchanged.
+const clearedHelp = `""`
+
+// helpState tracks the help text last sent for a series. A series is only processed by one shard at
+// a time, so it needs no locking.
+type helpState struct {
+	help string
+	// nextDue is the time in UnixNano after which the help text must be sent again. Zero means that the
+	// help text was never sent.
+	nextDue int64
+}
+
+// helpRef returns the help_ref to send for a series with the given help text. Without a state it
+// always carries the help text. With one, it is only non-zero when the help text changed or when the
+// resend interval has passed since it was last sent.
+func helpRef(symbolTable *writev2.SymbolsTable, st *helpState, help string, now time.Time, resendInterval time.Duration) uint32 {
+	if st == nil {
+		return symbolTable.Symbolize(help)
+	}
+	nowNanos := now.UnixNano()
+	if st.nextDue != 0 && st.help == help && nowNanos < st.nextDue {
+		return 0
+	}
+	nextDue := nowNanos + int64(resendInterval)
+	if st.nextDue == 0 {
+		// Spread the resends of series that are first seen together over the second half of the interval.
+		if half := resendInterval / 2; half > 0 {
+			nextDue = nowNanos + int64(half+rand.N(half))
+		}
+	}
+	st.help = help
+	st.nextDue = nextDue
+	if help == "" {
+		help = clearedHelp
+	}
+	return symbolTable.Symbolize(help)
+}
+
+func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries, pendingData []writev2.TimeSeries, sendExemplars, sendNativeHistograms, enableTypeAndUnitLabels bool, now time.Time, helpResendInterval time.Duration) (int, int, int, int) {
 	var nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata int
 	for nPending, d := range batch {
 		pendingData[nPending].Samples = pendingData[nPending].Samples[:0]
@@ -2293,13 +2362,13 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 			pendingData[nPending].Metadata.UnitRef = symbolTable.Symbolize(m.Unit)
 			pendingData[nPending].Metadata.HelpRef = 0 // Type and unit does not give us help.
 			// Use Help from d.metadata if available.
-			if !metadata.IsZeroHandle(d.metadata) {
-				pendingData[nPending].Metadata.HelpRef = symbolTable.Symbolize(d.metadata.Value().Help)
+			if !metadata.IsZeroHandle(d.metadata.handle) {
+				pendingData[nPending].Metadata.HelpRef = helpRef(symbolTable, d.metadata.help, d.metadata.handle.Value().Help, now, helpResendInterval)
 			}
-		case !metadata.IsZeroHandle(d.metadata):
-			meta := d.metadata.Value()
+		case !metadata.IsZeroHandle(d.metadata.handle):
+			meta := d.metadata.handle.Value()
 			pendingData[nPending].Metadata.Type = writev2.FromMetadataType(meta.Type)
-			pendingData[nPending].Metadata.HelpRef = symbolTable.Symbolize(meta.Help)
+			pendingData[nPending].Metadata.HelpRef = helpRef(symbolTable, d.metadata.help, meta.Help, now, helpResendInterval)
 			pendingData[nPending].Metadata.UnitRef = symbolTable.Symbolize(meta.Unit)
 		default:
 			// Safeguard against sending garbage in case of not having metadata

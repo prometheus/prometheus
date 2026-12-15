@@ -458,6 +458,57 @@ func TestSampleDeliveryOrder(t *testing.T) {
 	}
 }
 
+func TestSampleDeliveryOmitUnchangedHelp(t *testing.T) {
+	const (
+		nSeries          = 10
+		samplesPerSeries = 20
+	)
+
+	for _, tc := range []struct {
+		name              string
+		send              bool
+		omitUnchangedHelp bool
+		// The number of series with a help text, out of nSeries*samplesPerSeries.
+		wantHelpSent int
+	}{
+		{name: "default always sends help", send: true, omitUnchangedHelp: false, wantHelpSent: nSeries * samplesPerSeries},
+		{name: "omit unchanged help", send: true, omitUnchangedHelp: true, wantHelpSent: nSeries},
+		{name: "omit unchanged help does not depend on metadata send", send: false, omitUnchangedHelp: true, wantHelpSent: nSeries},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recs := testwal.GenerateRecords(recCase{Series: nSeries, SamplesPerSeries: samplesPerSeries})
+
+			c := NewTestWriteClient(remoteapi.WriteV2MessageType)
+			mcfg := config.DefaultMetadataConfig
+			mcfg.Send = tc.send
+			mcfg.OmitUnchangedHelp = tc.omitUnchangedHelp
+			m := newTestQueueManager(t, testDefaultQueueConfig(), mcfg, defaultFlushDeadline, c, remoteapi.WriteV2MessageType)
+			m.StoreSeries(recs.Series, 0)
+			m.StoreMetadata(recs.Metadata)
+			c.expectSamples(recs.Samples, recs.Series)
+			c.expectMetadataForBatch(recs.Metadata, recs.Series, recs.Samples, nil, nil, nil)
+
+			m.Start()
+			defer m.Stop()
+			m.Append(recs.Samples)
+			c.waitForExpectedData(t, 30*time.Second)
+
+			c.mtx.Lock()
+			defer c.mtx.Unlock()
+			require.Equal(t, tc.wantHelpSent, c.helpSent)
+			require.Equal(t, nSeries*samplesPerSeries-tc.wantHelpSent, c.helpOmitted)
+
+			// A receiver that retains help text ends up with the right help for every received series.
+			for ts, expected := range c.expectedMetadata {
+				require.Len(t, c.receivedMetadata[ts], samplesPerSeries, ts)
+				for _, received := range c.receivedMetadata[ts] {
+					require.Equal(t, expected[0].Help, received.Help, ts)
+				}
+			}
+		})
+	}
+}
+
 func TestShutdown(t *testing.T) {
 	t.Parallel()
 	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
@@ -939,6 +990,8 @@ type TestWriteClient struct {
 	expectedFloatHistograms map[string][]writev2.Histogram
 	receivedMetadata        map[string][]prompb.MetricMetadata
 	expectedMetadata        map[string][]prompb.MetricMetadata
+	retainedHelp            map[string]string // Last help text received per series, as a retaining Remote Write 2.0 receiver keeps it.
+	helpSent, helpOmitted   int               // Number of Remote Write 2.0 series with metadata that did and did not carry a help text.
 	writesReceived          int
 	mtx                     sync.Mutex
 	protoMsg                remoteapi.WriteMessageType
@@ -964,6 +1017,7 @@ func NewTestWriteClient(protoMsg remoteapi.WriteMessageType) *TestWriteClient {
 		expectedFloatHistograms: map[string][]writev2.Histogram{},
 		receivedMetadata:        map[string][]prompb.MetricMetadata{},
 		expectedMetadata:        map[string][]prompb.MetricMetadata{},
+		retainedHelp:            map[string]string{},
 		protoMsg:                protoMsg,
 		storeWait:               0,
 		returnError:             nil,
@@ -1181,7 +1235,18 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 		reqProtoV2 = &writev2.Request{}
 		err = proto.Unmarshal(reqBuf, reqProtoV2)
 		if err == nil {
-			reqProto, err = v2RequestToWriteRequest(reqProtoV2)
+			reqProto, err = v2RequestToWriteRequest(reqProtoV2, c.retainedHelp)
+		}
+		if err == nil {
+			for _, ts := range reqProtoV2.Timeseries {
+				switch {
+				case ts.Metadata.Type == writev2.Metadata_METRIC_TYPE_UNSPECIFIED:
+				case ts.Metadata.HelpRef == 0:
+					c.helpOmitted++
+				default:
+					c.helpSent++
+				}
+			}
 		}
 	}
 	if err != nil {
@@ -1245,7 +1310,9 @@ func (*TestWriteClient) Endpoint() string {
 	return "http://test-remote.com/1234"
 }
 
-func v2RequestToWriteRequest(v2Req *writev2.Request) (*prompb.WriteRequest, error) {
+// v2RequestToWriteRequest converts a v2 request to v1. The retainedHelp map holds the last help text received
+// per series, which is used when the request omits an unchanged help text.
+func v2RequestToWriteRequest(v2Req *writev2.Request, retainedHelp map[string]string) (*prompb.WriteRequest, error) {
 	req := &prompb.WriteRequest{
 		Timeseries: make([]prompb.TimeSeries, len(v2Req.Timeseries)),
 		Metadata:   []prompb.MetricMetadata{},
@@ -1308,10 +1375,21 @@ func v2RequestToWriteRequest(v2Req *writev2.Request) (*prompb.WriteRequest, erro
 
 			metricFamilyName := labels.String()
 
+			help := metadata.Help
+			switch help {
+			case "":
+				help = retainedHelp[metricFamilyName]
+			case clearedHelp:
+				help = ""
+				retainedHelp[metricFamilyName] = ""
+			default:
+				retainedHelp[metricFamilyName] = help
+			}
+
 			req.Metadata = append(req.Metadata, prompb.MetricMetadata{
 				MetricFamilyName: metricFamilyName,
 				Type:             prompb.FromMetadataType(metadata.Type),
-				Help:             metadata.Help,
+				Help:             help,
 				Unit:             metadata.Unit,
 			})
 		}
@@ -2201,7 +2279,7 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 
 		totalSize := 0
 		for b.Loop() {
-			populateV2TimeSeries(&symbolTable, batch, seriesBuff, true, true, false)
+			populateV2TimeSeries(&symbolTable, batch, seriesBuff, true, true, false, time.Time{}, 0)
 			req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff, symbolTable.Symbols(), &pBuf, nil, cEnc, "snappy")
 			if err != nil {
 				b.Fatal(err)
@@ -2599,7 +2677,7 @@ func TestPopulateV2TimeSeries_UnexpectedMetadata(t *testing.T) {
 	}
 
 	nSamples, nExemplars, nHistograms, nUnexpected := populateV2TimeSeries(
-		&symbolTable, batch, pendingData, false, false, false,
+		&symbolTable, batch, pendingData, false, false, false, time.Time{}, 0,
 	)
 
 	require.Equal(t, 2, nSamples, "Should count 2 samples")
@@ -2719,6 +2797,8 @@ func TestPopulateV2TimeSeries_TypeAndUnitLabels(t *testing.T) {
 				false, // sendExemplars
 				false, // sendNativeHistograms
 				true,  // enableTypeAndUnitLabels
+				time.Time{},
+				0,
 			)
 
 			require.Equal(t, 1, nSamples, "Should have 1 sample")
@@ -2830,7 +2910,7 @@ func TestPopulateV2TimeSeries_MetadataAndTypeAndUnit(t *testing.T) {
 				value:        123.45,
 				timestamp:    time.Now().UnixMilli(),
 				sType:        tSample,
-				metadata:     metaHandle,
+				metadata:     seriesMeta{handle: metaHandle},
 			}
 
 			pendingData := make([]writev2.TimeSeries, 1)
@@ -2843,6 +2923,8 @@ func TestPopulateV2TimeSeries_MetadataAndTypeAndUnit(t *testing.T) {
 				false,
 				false,
 				tc.enableTypeAndUnit,
+				time.Time{},
+				0,
 			)
 
 			require.Equal(t, 1, nSamples, "Should have 1 sample")
@@ -2863,6 +2945,139 @@ func TestPopulateV2TimeSeries_MetadataAndTypeAndUnit(t *testing.T) {
 			require.Equal(t, tc.expectedUnit, actualUnit, "Unit should match for %s", tc.name)
 			if tc.metadata != nil && tc.enableTypeAndUnit {
 				require.Equal(t, tc.metadata.Help, symbols[pendingData[0].Metadata.HelpRef])
+			}
+		})
+	}
+}
+
+func TestPopulateV2TimeSeries_OmitUnchangedHelp(t *testing.T) {
+	const interval = time.Minute
+	const cleared = `""`
+
+	type step struct {
+		series int           // Index of the series sending in this step.
+		at     time.Duration // Time since the start of the test.
+		help   string
+		// want is the expected help text on the wire. Empty means that the help is omitted.
+		want string
+	}
+
+	testCases := []struct {
+		name                    string
+		enableTypeAndUnitLabels bool
+		zeroInterval            bool
+		steps                   []step
+	}{
+		{
+			name: "unchanged help is omitted until the interval has passed",
+			steps: []step{
+				{at: 0, help: "Help.", want: "Help."},
+				{at: 1 * time.Second, help: "Help.", want: ""},
+				{at: interval/2 - 1, help: "Help.", want: ""},
+				// The first resend is due at the latest after one interval.
+				{at: interval, help: "Help.", want: "Help."},
+				// Resends are exactly one interval apart.
+				{at: 2*interval - 1, help: "Help.", want: ""},
+				{at: 2 * interval, help: "Help.", want: "Help."},
+			},
+		},
+		{
+			name:                    "unchanged help is omitted with type and unit labels",
+			enableTypeAndUnitLabels: true,
+			steps: []step{
+				{at: 0, help: "Help.", want: "Help."},
+				{at: 1 * time.Second, help: "Help.", want: ""},
+				{at: interval, help: "Help.", want: "Help."},
+			},
+		},
+		{
+			name: "changed help is sent immediately",
+			steps: []step{
+				{at: 0, help: "Help.", want: "Help."},
+				{at: 1 * time.Second, help: "New help.", want: "New help."},
+				{at: 2 * time.Second, help: "New help.", want: ""},
+				// Going back to the old text is a change too.
+				{at: 3 * time.Second, help: "Help.", want: "Help."},
+			},
+		},
+		{
+			name: "cleared help is sent as two double quotes",
+			steps: []step{
+				{at: 0, help: "Help.", want: "Help."},
+				{at: 1 * time.Second, help: "", want: cleared},
+				{at: 2 * time.Second, help: "", want: ""},
+				{at: 3 * time.Second, help: "Help.", want: "Help."},
+			},
+		},
+		{
+			name: "empty help is sent as two double quotes when first seen and when resent",
+			steps: []step{
+				{at: 0, help: "", want: cleared},
+				{at: 1 * time.Second, help: "", want: ""},
+				{at: interval, help: "", want: cleared},
+				{at: interval + 1*time.Second, help: "", want: ""},
+			},
+		},
+		{
+			name:         "zero interval always sends the help",
+			zeroInterval: true,
+			steps: []step{
+				{at: 0, help: "Help.", want: "Help."},
+				{at: 0, help: "Help.", want: "Help."},
+				{at: 1 * time.Second, help: "Help.", want: "Help."},
+			},
+		},
+		{
+			name: "series with the same metadata do not share the help state",
+			steps: []step{
+				{series: 0, at: 0, help: "Help.", want: "Help."},
+				{series: 1, at: 0, help: "Help.", want: "Help."},
+				{series: 0, at: 1 * time.Second, help: "Help.", want: ""},
+				{series: 1, at: 1 * time.Second, help: "Help.", want: ""},
+				{series: 1, at: 2 * time.Second, help: "New help.", want: "New help."},
+				{series: 0, at: 2 * time.Second, help: "Help.", want: ""},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resendInterval := interval
+			if tc.zeroInterval {
+				resendInterval = 0
+			}
+			start := time.Now()
+			states := []*helpState{{}, {}}
+			symbolTable := writev2.NewSymbolTable()
+
+			for i, s := range tc.steps {
+				batch := []timeSeries{{
+					seriesLabels: labels.FromStrings("__name__", "test_metric"),
+					value:        1,
+					timestamp:    start.Add(s.at).UnixMilli(),
+					sType:        tSample,
+					metadata: seriesMeta{
+						handle: unique.Make(metadata.Metadata{Type: model.MetricTypeGauge, Unit: "bytes", Help: s.help}),
+						help:   states[s.series],
+					},
+				}}
+				pendingData := make([]writev2.TimeSeries, 1)
+
+				symbolTable.Reset()
+				populateV2TimeSeries(&symbolTable, batch, pendingData, false, false, tc.enableTypeAndUnitLabels, start.Add(s.at), resendInterval)
+
+				helpRef := pendingData[0].Metadata.HelpRef
+				if s.want == "" {
+					require.Zero(t, helpRef, "step %d: help should be omitted", i)
+				} else {
+					require.NotZero(t, helpRef, "step %d: help should be sent", i)
+					require.Equal(t, s.want, symbolTable.Symbols()[helpRef], "step %d", i)
+				}
+				if !tc.enableTypeAndUnitLabels {
+					// Type and unit are always sent, whether the help is omitted or not.
+					require.Equal(t, writev2.Metadata_METRIC_TYPE_GAUGE, pendingData[0].Metadata.Type, "step %d", i)
+					require.Equal(t, "bytes", symbolTable.Symbols()[pendingData[0].Metadata.UnitRef], "step %d", i)
+				}
 			}
 		})
 	}
