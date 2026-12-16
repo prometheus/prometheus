@@ -95,7 +95,7 @@ func (v *durationVisitor) calculateDuration(expr parser.Expr, allowZeroOrNegativ
 		return 0, fmt.Errorf("%d:%d: duration is NaN or infinite", expr.PositionRange().Start, expr.PositionRange().End)
 	}
 	if duration <= 0 && !allowZeroOrNegative {
-		return 0, fmt.Errorf("%d:%d: duration must be greater than 0", expr.PositionRange().Start, expr.PositionRange().End)
+		return 0, fmt.Errorf("%d:%d: duration must be at least 1ms", expr.PositionRange().Start, expr.PositionRange().End)
 	}
 	// Duration expressions are carried as float64 seconds, and a value such
 	// as 1.001 (from 1s1ms) is stored as 1.0009999999999998898..., so round
@@ -114,7 +114,7 @@ func (v *durationVisitor) calculateDuration(expr parser.Expr, allowZeroOrNegativ
 	// explicit subquery steps that is equivalent to the rejected literal 0s, so
 	// reject it after the conversion as well. Offsets may legitimately be zero.
 	if result <= 0 && !allowZeroOrNegative {
-		return 0, fmt.Errorf("%d:%d: duration must be greater than 0", expr.PositionRange().Start, expr.PositionRange().End)
+		return 0, fmt.Errorf("%d:%d: duration must be at least 1ms", expr.PositionRange().Start, expr.PositionRange().End)
 	}
 	return result, nil
 }

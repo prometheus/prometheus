@@ -3880,13 +3880,10 @@ func BenchmarkHeadChunkQuerier(b *testing.B) {
 	for i := range 120 * 6 {
 		for j := range numTimeseries {
 			lbls := labels.FromStrings("foo", fmt.Sprintf("bar%d", j))
-			if i%10 == 0 {
-				require.NoError(b, app.Commit())
-				app = db.AppenderV2(context.Background())
-			}
 			_, err := app.Append(0, lbls, 0, int64(i*15)*time.Second.Milliseconds(), float64(i*100), nil, nil, storage.AOptions{})
 			require.NoError(b, err)
 		}
+		app = commitIfBatchIsFull(b, db, app, int64(i)+1, 10)
 	}
 	require.NoError(b, app.Commit())
 
@@ -3922,13 +3919,10 @@ func BenchmarkHeadQuerier(b *testing.B) {
 	for i := range 120 * 6 {
 		for j := range numTimeseries {
 			lbls := labels.FromStrings("foo", fmt.Sprintf("bar%d", j))
-			if i%10 == 0 {
-				require.NoError(b, app.Commit())
-				app = db.AppenderV2(context.Background())
-			}
 			_, err := app.Append(0, lbls, 0, int64(i*15)*time.Second.Milliseconds(), float64(i*100), nil, nil, storage.AOptions{})
 			require.NoError(b, err)
 		}
+		app = commitIfBatchIsFull(b, db, app, int64(i)+1, 10)
 	}
 	require.NoError(b, app.Commit())
 

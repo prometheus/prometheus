@@ -69,6 +69,8 @@ func newTestShardLabelsQueueManager(
 		record.NewBuffersPool(),
 		false,
 		convertNHCBToClassic,
+		-1,
+		false,
 	)
 	return m
 }
@@ -704,7 +706,7 @@ func TestQueueManagerShardByLabelsNHCBConversion(t *testing.T) {
 func TestWriteStorageApplyConfigShardByLabelsReload(t *testing.T) {
 	t.Parallel()
 
-	s := NewWriteStorage(nil, nil, t.TempDir(), defaultFlushDeadline, nil, false, false, false)
+	s := NewWriteStorage(nil, nil, t.TempDir(), defaultFlushDeadline, nil, false, false, false, false)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 
 	rw := baseRemoteWriteConfig("http://test-storage.com")
@@ -848,7 +850,7 @@ func BenchmarkStoreSeriesShardByLabels(b *testing.B) {
 					defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
 					nil, false, false, false,
 					remoteapi.WriteV2MessageType, remoteapi.WriteModeNone,
-					record.NewBuffersPool(), false, false,
+					record.NewBuffersPool(), false, false, -1, false,
 				)
 				b.StartTimer()
 				m.StoreSeries(series, 0)
