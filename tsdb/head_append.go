@@ -1539,10 +1539,11 @@ func (acc *appenderCommitContext) collectOOORecords(a *headAppenderBase) {
 		}
 	}
 
-	acc.wblSamples = nil
-	acc.wblHistograms = nil
-	acc.wblFloatHistograms = nil
-	acc.oooMmapMarkers = nil
+	acc.wblSamples = acc.wblSamples[:0]
+	acc.wblHistograms = acc.wblHistograms[:0]
+	acc.wblFloatHistograms = acc.wblFloatHistograms[:0]
+	clear(acc.oooMmapMarkers)
+	acc.oooMmapMarkersCount = 0
 }
 
 // errConflictingSample is storage.ErrDuplicateSampleForTimestamp boxed once into an error
