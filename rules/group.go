@@ -1010,6 +1010,13 @@ func (g *Group) Equals(ng *Group) bool {
 		if gr.String() != ng.rules[i].String() {
 			return false
 		}
+
+		// Alert templates use external labels, which are not part of the rule's YAML.
+		a, aOK := gr.(*AlertingRule)
+		b, bOK := ng.rules[i].(*AlertingRule)
+		if aOK != bOK || (aOK && !maps.Equal(a.externalLabels, b.externalLabels)) {
+			return false
+		}
 	}
 
 	return true
