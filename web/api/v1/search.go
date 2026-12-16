@@ -33,10 +33,11 @@ package v1
 //
 // Pagination: when "has_more" is true, the trailer carries a "next_cursor".
 // The client sends it back as the "cursor" parameter, without the other search
-// parameters, to get the next page. Like the other endpoints, the search
-// endpoints ignore unknown parameters. The cursor holds every parameter of the
-// search that produced it, so it is only valid for that search. It is unsigned: the server parses every field
-// again with the same validation as a fresh request. For sort_by=score, the
+// parameters, to get the next page. Unknown parameters are ignored with a
+// warning in the first batch (or appended to HTTP 400 errors). The cursor holds
+// every parameter of the search that produced it, so it is only valid for that
+// search. It is unsigned: the server parses every field again with the same
+// validation as a fresh request. For sort_by=score, the
 // cursor also holds the score of the last result. The trailer carries a
 // warning instead of a cursor when the cursor would exceed
 // maxSearchCursorBytes, holds invalid UTF-8, or would resume after an empty
@@ -99,8 +100,8 @@ const maxSearchCursorBytes = 16 << 10
 
 // searchRequestParams lists every parameter that the search endpoints read. A
 // cursor stands for all of them, so a cursor request must not carry any of
-// them. Like the other endpoints, a cursor request ignores any other
-// parameter.
+// them. Any other parameter is ignored with a warning in the first batch (or
+// appended to HTTP 400 errors).
 var searchRequestParams = []string{
 	"start",
 	"end",
