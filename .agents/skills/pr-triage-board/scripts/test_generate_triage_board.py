@@ -258,6 +258,78 @@ class TestGenerateTriageBoard(unittest.TestCase):
         )
         self.assertLess(md.index("[#11]("), md.index("[#10]("))
 
+    def test_mentions_only_authors_needing_action(self):
+        now = datetime.datetime(2026, 11, 2, 5, 0, tzinfo=datetime.timezone.utc)
+
+        def make_pr(number, author, bucket, ci_state="SUCCESS", loc=20, last_actor=None, last_type="commit"):
+            return {
+                "repo_full": "prometheus/prometheus",
+                "repo": "prometheus",
+                "number": number,
+                "title": f"test: PR #{number}",
+                "url": f"https://github.com/prometheus/prometheus/pull/{number}",
+                "author": author,
+                "author_cell": gtb.format_pr_author_cell(
+                    author,
+                    {"role": "Contributor", "weighted_rma": 1.0},
+                    mention=gtb.should_mention_author(bucket, ci_state),
+                ),
+                "trust_score": 27.0,
+                "priority_score": 27.0,
+                "waitingSince": "2026-11-01T05:00:00Z",
+                "updatedEpoch": now.timestamp(),
+                "owners_cell": "`@SuperQ`",
+                "status_bucket": bucket,
+                "ci_state": ci_state,
+                "ci_explained": False,
+                "hygiene": [],
+                "additions": loc,
+                "deletions": 0,
+                "loc": loc,
+                "changedFiles": 1,
+                "updatedAt": "2026-11-01T05:00:00Z",
+                "commitDate": "2026-11-01T05:00:00Z",
+                "lastActor": last_actor or author,
+                "lastEventType": last_type,
+                "approved": False,
+                "touchesWorkflow": False,
+            }
+
+        prs = [
+            make_pr(1, "ready-qw", "Waiting on Maintainer", ci_state="SUCCESS", loc=20),
+            make_pr(2, "ready-updated", "Updated After Review", ci_state="SUCCESS", loc=100),
+            make_pr(3, "ready-approve", "Needs /workflow-approve", ci_state="PENDING_APPROVAL", loc=100),
+            make_pr(4, "ready-wait", "Waiting on Maintainer", ci_state="SUCCESS", loc=100),
+            make_pr(5, "needs-reply", "Waiting on Author", ci_state="SUCCESS", loc=100, last_actor="SuperQ", last_type="review-thread"),
+            make_pr(6, "ci-failed", "Failing CI", ci_state="FAILURE", loc=100, last_actor="ci-failed", last_type="commit"),
+            make_pr(7, "ci-running", "Failing CI", ci_state="PENDING", loc=100, last_actor="ci-running", last_type="commit"),
+            make_pr(8, "needs-rebase", "Needs Rebase", ci_state="SUCCESS", loc=100, last_actor="bwplotka", last_type="comment"),
+        ]
+
+        md = gtb.render_markdown(
+            ["prometheus/prometheus"],
+            now,
+            {"prometheus/prometheus": len(prs)},
+            prs,
+            100,
+        )
+
+        # Ready / maintainer-actionable buckets and running CI must backtick author handles.
+        for handle in ("ready-qw", "ready-updated", "ready-approve", "ready-wait", "ci-running"):
+            self.assertIn(f"`@{handle}`", md)
+            self.assertNotIn(f"| @{handle}<br>", md)
+
+        # Author-actionable buckets must emit live @mentions for the PR author.
+        for handle in ("needs-reply", "ci-failed", "needs-rebase"):
+            self.assertIn(f"| @{handle}<br>", md)
+
+        # Last Actor and Owners must always be backticked so reviewers/maintainers are never pinged.
+        self.assertIn("`@SuperQ` (review-thread)", md)
+        self.assertNotIn("| @SuperQ (review-thread)", md)
+        self.assertIn("`@bwplotka` (comment)", md)
+        self.assertNotIn("| @bwplotka (comment)", md)
+        self.assertIn("`@ci-running` (commit)", md)
+
     def test_standalone_without_contributor_trust_skill(self):
         src_script = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "generate_triage_board.py"
@@ -310,6 +382,21 @@ class TestGenerateTriageBoard(unittest.TestCase):
             )
             score = mod.sc.compute_trust_score(15.0, merged_count=8, reviewed_count=0, window_days=90)
             self.assertAlmostEqual(score["trust_score"], 37.5, places=1)
+            self.assertEqual(
+                mod.sc.format_author_cell("alice", {"role": "Contributor", "weighted_rma": 2.7}),
+                "`@alice`<br>*(Contributor, 2.7/mo)*",
+            )
+            self.assertEqual(
+                mod.sc.format_author_cell(
+                    "alice", {"role": "Contributor", "weighted_rma": 2.7}, mention=True
+                ),
+                "@alice<br>*(Contributor, 2.7/mo)*",
+            )
+            self.assertTrue(mod.should_mention_author("Waiting on Author", "SUCCESS"))
+            self.assertTrue(mod.should_mention_author("Needs Rebase", "SUCCESS"))
+            self.assertTrue(mod.should_mention_author("Failing CI", "FAILURE"))
+            self.assertFalse(mod.should_mention_author("Failing CI", "PENDING"))
+            self.assertFalse(mod.should_mention_author("Waiting on Maintainer", "SUCCESS"))
             self.assertEqual(
                 mod.sc.compute_priority_score(score["trust_score"], waiting_days=10.0),
                 52.5,
