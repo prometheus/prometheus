@@ -31,7 +31,11 @@ function stack(
     }
   }
 
-  bands = bands.filter((b) => (b.series[1] ?? -1) > -1);
+  // Drop the band generated for the topmost series: it has no series above
+  // it, so its upper edge is the -1 returned by findIndex. Current uPlot
+  // throws during drawing when a band references a series index of -1,
+  // which blanks the whole chart.
+  bands = bands.filter((b) => b.series[0] > -1);
 
   return {
     data: [data[0]].concat(data2) as uPlot.AlignedData,

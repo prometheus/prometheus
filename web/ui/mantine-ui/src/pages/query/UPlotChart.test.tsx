@@ -141,6 +141,15 @@ describe("uPlot lifecycle", () => {
       });
       expect(widths()).toEqual([undefined, 1.5, 1.5]);
       expect(chart.redraw).not.toHaveBeenCalled();
+
+      if (displayMode === GraphDisplayMode.Stacked) {
+        // Restacking on a visibility toggle must never add a band whose
+        // upper edge is the -1 that findIndex returns for the topmost
+        // series: uPlot throws while drawing such a band, blanking the
+        // whole chart.
+        expect(chart.addBand).toHaveBeenCalledTimes(1);
+        expect(chart.addBand).toHaveBeenCalledWith({ series: [2, 1] });
+      }
     },
   );
 
@@ -236,6 +245,9 @@ describe("uPlot lifecycle", () => {
       [1, 2],
       [4, 6],
     ]);
+    // Only one band between the two series; the topmost series gets no band
+    // (a band with a -1 edge would make uPlot blank the chart).
+    expect(chart.options.bands).toEqual([{ series: [2, 1] }]);
     expect(data).toEqual(before);
     const selection = {
       select: { left: 10, width: 30 },
