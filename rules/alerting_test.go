@@ -1254,25 +1254,19 @@ func TestAlertingRuleKeepFiringForSurvivesLongerFor(t *testing.T) {
 		load 1m
 			test_metric 1 1 0
 	`)
-
 	expr, err := testParser.ParseExpr(`test_metric > 0`)
 	require.NoError(t, err)
-
-	rule := NewAlertingRule(
-		"TestAlert",
-		expr,
-		time.Minute,
-		10*time.Minute,
-		labels.EmptyLabels(),
-		labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil,
-	)
-
 	ng := testEngine(t)
-	baseTime := time.Unix(0, 0)
 
+	// newRule is the same rule with a different for duration, so the only
+	// thing that changes across the reload is the hold duration.
+	newRule := func(hold time.Duration) *AlertingRule {
+		return NewAlertingRule("TestAlert", expr, hold, 10*time.Minute,
+			labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil)
+	}
+	// stateAt evaluates r at the given minute and returns the ALERTS state.
 	stateAt := func(r *AlertingRule, minute int) string {
-		evalTime := baseTime.Add(time.Duration(minute) * time.Minute)
-		res, err := r.Eval(context.TODO(), 0, evalTime, EngineQueryFunc(ng, storage), nil, 0)
+		res, err := r.Eval(context.TODO(), 0, time.Unix(0, 0).Add(time.Duration(minute)*time.Minute), EngineQueryFunc(ng, storage), nil, 0)
 		require.NoError(t, err)
 		for _, smpl := range res {
 			if smpl.Metric.Get("__name__") == "ALERTS" {
@@ -1282,27 +1276,18 @@ func TestAlertingRuleKeepFiringForSurvivesLongerFor(t *testing.T) {
 		return ""
 	}
 
-	require.Equal(t, "pending", stateAt(rule, 0))
-	require.Equal(t, "firing", stateAt(rule, 1))
-	// The series is gone from minute 2 on; keepFiringFor holds the alert.
-	require.Equal(t, "firing", stateAt(rule, 2))
+	rule := newRule(time.Minute)
+	require.Equal(t, []string{"pending", "firing", "firing"},
+		[]string{stateAt(rule, 0), stateAt(rule, 1), stateAt(rule, 2)})
 
 	// A reload raises the for duration. RuleGroup.Update copies the active
 	// alerts of the old rule onto the new one.
-	reloaded := NewAlertingRule(
-		"TestAlert",
-		expr,
-		time.Hour,
-		10*time.Minute,
-		labels.EmptyLabels(),
-		labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil,
-	)
+	reloaded := newRule(time.Hour)
 	maps.Copy(reloaded.active, rule.active)
 
-	// The alert no longer matches anything and is only alive because
-	// keepFiringFor holds it. The longer for must not demote it to pending:
-	// pending is dropped on the next evaluation, so the alert would disappear
-	// without ever being resolved.
-	require.Equal(t, "firing", stateAt(reloaded, 3))
-	require.Equal(t, "firing", stateAt(reloaded, 4))
+	// The series is gone from minute 2 on, so the alert is only alive because
+	// keepFiringFor holds it. A longer for must not demote it to pending,
+	// which would drop it without ever sending a resolution.
+	require.Equal(t, []string{"firing", "firing"},
+		[]string{stateAt(reloaded, 3), stateAt(reloaded, 4)})
 }
