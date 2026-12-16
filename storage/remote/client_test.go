@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -177,6 +178,16 @@ func TestRetryAfterDuration(t *testing.T) {
 	}
 	for _, c := range tc {
 		require.Equal(t, c.expected, retryAfterDuration(c.tInput), c.name)
+	}
+
+	for _, layout := range []string{http.TimeFormat, time.RFC850, time.ANSIC} {
+		t.Run(layout, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(250 * time.Millisecond)
+				retryAt := time.Now().Truncate(time.Second).Add(2 * time.Second)
+				require.Equal(t, model.Duration(1750*time.Millisecond), retryAfterDuration(retryAt.UTC().Format(layout)))
+			})
+		})
 	}
 }
 
