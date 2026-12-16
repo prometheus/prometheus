@@ -784,6 +784,18 @@ func (*OpenAPIBuilder) notificationsPath() *v3.PathItem {
 	}
 }
 
+func (*OpenAPIBuilder) discoveryPath() *v3.PathItem {
+	return &v3.PathItem{
+		Get: &v3.Operation{
+			OperationId: "discoveryPublish",
+			Summary:     "Published discovery targets",
+			Description: "http_sd endpoint containing all targets discovered by this instance",
+			Tags:        []string{"targets"},
+			Responses:   responsesWithErrorExamples("HTTPSDBody", httpsdResponseExamples(), errorResponseExamples(), "Succesfull publishing of discovered targets.", "Error fetching discovered tagets."),
+		},
+	}
+}
+
 // notificationsLivePath defines the /notifications/live endpoint.
 // This endpoint uses OpenAPI 3.2's itemSchema feature for documenting SSE streams.
 // It is excluded from the OpenAPI 3.1 specification.
