@@ -122,6 +122,13 @@ var (
 		".*(?i:k)",
 		"a.*(?i:sk)",
 		"(?i:some)-pattern.*",
+		// Case-insensitive alternations and character classes with enough
+		// members to be matched through equalMultiStringMapMatcher, which
+		// looks values and literal prefixes up in a map instead of comparing
+		// them one by one.
+		"(?i)(\u03c3z|az|bz|cz|dz|ez|fz|gz|hz|iz|jz|kz|lz|mz|nz|oz)",
+		"(?i)[a-z]",
+		"(?i)(\ufb01a.*|aqrs.*|bqrs.*|cqrs.*|dqrs.*|eqrs.*|fqrs.*|gqrs.*|hqrs.*|iqrs.*|jqrs.*|kqrs.*|lqrs.*|mqrs.*|nqrs.*|oqrs.*)",
 	}
 	values = []string{
 		"foo", " foo bar", "bar", "buzz\nbar", "bar foo", "bfoo", "\n", "\nfoo", "foo\n", "hello foo world", "hello foo\n world", "",
@@ -145,6 +152,12 @@ var (
 		// Values with runes whose case folding changes their encoded length.
 		"\u212a", "\u212aa", "\u212ab", "\u212a-a", "\u212a-abc", "\u212aelvin", "abc\u212a", "a\u212a", "axſk", "axs\u212a",
 		"ſome-pattern", "SOME-pattern", "ſk", "kſ",
+
+		// Runes that are compatibility equivalent to an ASCII letter or to a pair
+		// of them but do not fold with either ('Ａ', 'ℛ', 'ﬁ'), and a rune
+		// that folds with another rune it is not compatibility equivalent to
+		// ('ς' folds with 'σ').
+		"\uff21", "\u211b", "\u03c2z", "\u03c3z", "\uff21z", "\ufb01axyz",
 
 		// Invalid utf8
 		"\xfefoo",
@@ -345,7 +358,7 @@ func BenchmarkFastRegexMatcher(b *testing.B) {
 	}
 }
 
-func BenchmarkToNormalizedLower(b *testing.B) {
+func BenchmarkToCaseFoldedKey(b *testing.B) {
 	benchCase := func(l int, uppercase string, asciiOnly bool, alt int) string {
 		chars := "abcdefghijklmnopqrstuvwxyz"
 		if !asciiOnly {
@@ -382,7 +395,7 @@ func BenchmarkToNormalizedLower(b *testing.B) {
 							b.ResetTimer()
 							for n := 0; b.Loop(); n++ {
 								var a [256]byte
-								toNormalisedLower(inputs[n%len(inputs)], a[:])
+								toCaseFoldedKey(inputs[n%len(inputs)], a[:])
 							}
 						})
 					}
@@ -1745,7 +1758,7 @@ func visitStringMatcher(matcher StringMatcher, callback func(matcher StringMatch
 	}
 }
 
-func TestToNormalisedLower(t *testing.T) {
+func TestToCaseFoldedKey(t *testing.T) {
 	testCases := map[string]string{
 		"foo":                      "foo",
 		"FOO":                      "foo",
@@ -1756,9 +1769,21 @@ func TestToNormalisedLower(t *testing.T) {
 		"cccccccccccccccccccccccC": "cccccccccccccccccccccccc",
 		"ſſſſſſſſſſſſſſſſſſſſſſſſS": "sssssssssssssssssssssssss",
 		"ſſAſſa": "ssassa",
+		// 'K' (Kelvin sign) folds with 'k', and 'ς' and 'σ' fold with 'Σ'.
+		"\u212a":  "k",
+		"\u03c2":  "\u03a3",
+		"\u03c3":  "\u03a3",
+		"\u03a3":  "\u03a3",
+		"a\u03c2": "a\u03a3",
+		// 'Ａ' and 'ℛ' are compatibility equivalent to 'A' and 'R' but do
+		// not fold with them, so they are left as they are.
+		"\uff21": "\uff21",
+		"\u211b": "\u211b",
+		// Bytes that are not valid UTF-8 decode to the replacement character.
+		"\xff": "\ufffd",
 	}
 	for input, expectedOutput := range testCases {
-		require.Equal(t, expectedOutput, toNormalisedLower(input, nil))
+		require.Equal(t, expectedOutput, toCaseFoldedKey(input, nil))
 	}
 }
 
