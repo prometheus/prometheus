@@ -162,8 +162,43 @@ func TestNonPositiveIntervalDoesNotPanic(t *testing.T) {
 			default:
 			}
 			require.Contains(t, logs.String(), "Refresh interval must be positive")
+			require.Contains(t, logs.String(), "used to crash the process")
+			require.Contains(t, logs.String(), "targets delivered by the initial refresh stay frozen until a config reload")
+			require.Contains(t, logs.String(), "the only signal is this error log")
 			require.Contains(t, logs.String(), "interval="+interval.String())
 			require.NotContains(t, logs.String(), "mech=")
+		})
+	}
+}
+
+func TestRunReturnsPromptlyForNonPositiveInterval(t *testing.T) {
+	for _, interval := range []time.Duration{0, -time.Second} {
+		t.Run(interval.String(), func(t *testing.T) {
+			metrics := discovery.NewRefreshMetrics(prometheus.NewRegistry())
+			require.NoError(t, metrics.Register())
+			defer metrics.Unregister()
+
+			d := NewDiscovery(Options{
+				Mech:     "test",
+				SetName:  "nonpositive-return",
+				Interval: interval,
+				RefreshF: func(context.Context) ([]*targetgroup.Group, error) {
+					return []*targetgroup.Group{{Source: "unexpected"}}, nil
+				},
+				MetricsInstantiator: metrics,
+			})
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				d.Run(t.Context(), make(chan []*targetgroup.Group, 1))
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("Run did not return promptly for a non-positive refresh interval")
+			}
 		})
 	}
 }
