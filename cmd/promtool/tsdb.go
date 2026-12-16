@@ -161,7 +161,7 @@ func (b *writeBenchmark) ingestScrapes(lbls []labels.Labels, scrapeCount int) (u
 			lbls = lbls[l:]
 
 			wg.Go(func() {
-				n, err := b.ingestScrapesShard(batch, 100, int64(timeDelta*i))
+				n, err := b.ingestScrapesShard(batch, min(100, scrapeCount-i), int64(timeDelta*i))
 				if err != nil {
 					// exitWithError(err)
 					fmt.Println(" err", err)
