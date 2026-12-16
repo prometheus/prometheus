@@ -17,8 +17,10 @@ package googleiam
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
@@ -27,6 +29,24 @@ import (
 
 type Config struct {
 	CredentialsFile string `yaml:"credentials_file,omitempty"`
+}
+
+func detectCredentialsType(credBytes []byte) (option.CredentialsType, error) {
+	var raw struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(credBytes, &raw); err != nil {
+		return "", fmt.Errorf("error parsing Google credentials file: %w", err)
+	}
+	switch credType := option.CredentialsType(raw.Type); credType {
+	case option.ServiceAccount,
+		option.AuthorizedUser,
+		option.ImpersonatedServiceAccount,
+		option.ExternalAccount:
+		return credType, nil
+	default:
+		return "", fmt.Errorf("unsupported Google credentials type %q", raw.Type)
+	}
 }
 
 // NewRoundTripper creates a round tripper that adds Google Cloud Monitoring authorization to calls
@@ -41,7 +61,17 @@ func NewRoundTripper(cfg *Config, next http.RoundTripper) (http.RoundTripper, er
 		option.WithScopes(scopes),
 	}
 	if cfg.CredentialsFile != "" {
-		opts = append(opts, option.WithAuthCredentialsFile(option.ServiceAccount, cfg.CredentialsFile))
+		credBytes, err := os.ReadFile(cfg.CredentialsFile)
+		if err != nil {
+			return nil, fmt.Errorf("error reading Google credentials file: %w", err)
+		}
+		credType, err := detectCredentialsType(credBytes)
+		if err != nil {
+			return nil, err
+		}
+		// Credentials files are operator-supplied via Prometheus configuration,
+		// so all supported Google ADC JSON types are accepted.
+		opts = append(opts, option.WithAuthCredentialsJSON(credType, credBytes))
 	} else {
 		creds, err := google.FindDefaultCredentials(ctx, scopes)
 		if err != nil {
