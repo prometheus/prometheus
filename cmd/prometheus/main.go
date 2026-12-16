@@ -1046,7 +1046,6 @@ func main() {
 		notifierManager = notifier.NewManager(&cfg.notifier, cfgFile.GlobalConfig.MetricNameValidationScheme, logger.With("component", "notifier"))
 		discoveryManagerNotify = discovery.NewManager(ctxNotify, logger.With("component", "discovery manager notify"), prometheus.DefaultRegisterer, sdMetrics, discovery.Name("notify"), discovery.FeatureRegistry(features.DefaultRegistry))
 		if discoveryManagerNotify == nil {
-			cancelNotify()
 			logger.Error("failed to create a discovery manager notify")
 			os.Exit(1)
 		}
