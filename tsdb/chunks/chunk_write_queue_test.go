@@ -271,3 +271,31 @@ func BenchmarkChunkWriteQueue_addJob(b *testing.B) {
 		})
 	}
 }
+
+func TestChunkWriteQueue_WaitEmpty(t *testing.T) {
+	t.Parallel()
+	block := make(chan struct{})
+	q := newChunkWriteQueue(nil, 10, func(HeadSeriesRef, int64, int64, chunkenc.Chunk, ChunkDiskMapperRef, bool, bool) error {
+		<-block
+		return nil
+	})
+	defer q.stop()
+	require.NoError(t, q.addJob(chunkWriteJob{ref: 1}))
+
+	done := make(chan struct{})
+	go func() {
+		q.waitEmpty()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("waitEmpty returned while a job was in flight")
+	case <-time.After(10 * time.Millisecond):
+	}
+	close(block)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("waitEmpty did not return after the queue drained")
+	}
+}

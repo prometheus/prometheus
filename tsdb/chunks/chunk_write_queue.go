@@ -54,6 +54,7 @@ type chunkWriteQueue struct {
 
 	chunkRefMapMtx        sync.RWMutex
 	chunkRefMap           map[ChunkDiskMapperRef]chunkenc.Chunk
+	idleCond              *sync.Cond
 	chunkRefMapPeakSize   int       // Largest size that chunkRefMap has grown to since the last time we shrank it.
 	chunkRefMapLastShrink time.Time // When the chunkRefMap has been shrunk the last time.
 
@@ -101,6 +102,7 @@ func newChunkWriteQueue(reg prometheus.Registerer, size int, writeChunk writeChu
 		completed: counters.WithLabelValues("complete"),
 		shrink:    counters.WithLabelValues("shrink"),
 	}
+	q.idleCond = sync.NewCond(&q.chunkRefMapMtx)
 
 	if reg != nil {
 		reg.MustRegister(counters)
@@ -141,6 +143,9 @@ func (c *chunkWriteQueue) processJob(job chunkWriteJob) {
 	c.completed.Inc()
 
 	c.shrinkChunkRefMap()
+	if len(c.chunkRefMap) == 0 {
+		c.idleCond.Broadcast()
+	}
 }
 
 // shrinkChunkRefMap checks whether the conditions to shrink the chunkRefMap are met,
@@ -240,6 +245,15 @@ func (c *chunkWriteQueue) stop() {
 
 func (c *chunkWriteQueue) queueIsEmpty() bool {
 	return c.queueSize() == 0
+}
+
+// waitEmpty blocks until every queued and in-flight write has completed.
+func (c *chunkWriteQueue) waitEmpty() {
+	c.chunkRefMapMtx.Lock()
+	defer c.chunkRefMapMtx.Unlock()
+	for len(c.chunkRefMap) > 0 {
+		c.idleCond.Wait()
+	}
 }
 
 func (c *chunkWriteQueue) queueIsFull() bool {
