@@ -2673,8 +2673,8 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			require.Equal(t, float64(c.receivedBytes), client_testutil.ToFloat64(m.metrics.sentBytesTotal))
 			// Every retry counts only what it retried, so the first attempt's full batch is the difference.
 			require.Equal(t, float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal))
-			// Resharding sees the trimmed samples as dropped and only the last one as sent.
-			require.Equal(t, int64(2), m.dataDropped.newEvents.Load())
+			// Trims stay out of dataDropped, so resharding sees them as pending, and only the last sample as sent.
+			require.Zero(t, m.dataDropped.newEvents.Load())
 			require.Equal(t, int64(1), m.dataOut.newEvents.Load())
 		})
 	}

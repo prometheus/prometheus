@@ -2329,10 +2329,10 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 	// many times per metadata update, so counting those copies would distort the
 	// per-item send time and backlog estimates. Their actual cost is already
 	// included in dataOutDuration. Remote write v1 sends metadata separately.
-	// Data sample_age_limit trimmed was dropped, not sent, and a batch trimmed away entirely
-	// must not look like a send.
+	// Data sample_age_limit trimmed was not sent, and a batch trimmed away entirely must not
+	// look like a send. It stays out of dataDropped too: trims mean the queue is behind, and
+	// counting them as dropped would lower dataKeptRatio and hold shards down.
 	nTooOld := tooOld.Samples + tooOld.Exemplars + tooOld.Histograms
-	s.qm.dataDropped.incr(int64(nTooOld))
 	if nSent := sampleCount + exemplarCount + histogramCount - nTooOld; nSent > 0 {
 		s.qm.dataOut.incr(int64(nSent))
 		s.qm.dataOutDuration.incr(int64(duration))
