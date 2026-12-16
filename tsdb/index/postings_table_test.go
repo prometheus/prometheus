@@ -408,10 +408,13 @@ func TestIndexV4Corruption(t *testing.T) {
 	// with a non-empty common prefix ("v00").
 	r, err = NewReader(realByteSlice(data), DecodePostingsRaw)
 	require.NoError(t, err)
-	xPage := &r.paged.groups["x"].pages[1]
+	xGroup := r.paged.groups["x"]
+	require.Equal(t, "v00", xGroup.prefix)
+	xPage := &xGroup.pages[1]
 	xOff, xSize, xCount := xPage.offset, uint64(xPage.size), xPage.count
 	require.NoError(t, r.Close())
 	xWidth := int(data[xOff+16])
+	require.Equal(t, 2, xWidth)
 	startsOff := xOff + 20
 	deltasOff := startsOff + uint64(4*(xCount+1))
 	valuesOff := deltasOff + uint64(xWidth*xCount)
@@ -428,11 +431,55 @@ func TestIndexV4Corruption(t *testing.T) {
 			wantErr: "invalid postings value offsets",
 		},
 		{
+			name: "first-start-out-of-bounds",
+			mutate: func(bad []byte) {
+				binary.BigEndian.PutUint32(bad[startsOff+4:], math.MaxUint32)
+			},
+			wantErr: "invalid postings value offsets",
+		},
+		{
+			name: "first-entry-prefix-mismatch",
+			mutate: func(bad []byte) {
+				bad[valuesOff] = 'z'
+			},
+			wantErr: "unsorted postings values",
+		},
+		{
+			name: "first-entry-shorter-than-prefix",
+			mutate: func(bad []byte) {
+				binary.BigEndian.PutUint32(bad[startsOff+4:], 1)
+			},
+			wantErr: "unsorted postings values",
+		},
+		{
+			name: "interior-start-out-of-bounds",
+			mutate: func(bad []byte) {
+				binary.BigEndian.PutUint32(bad[startsOff+8:], math.MaxUint32)
+			},
+			wantErr: "invalid postings value offsets",
+		},
+		{
+			name: "interior-start-decreasing",
+			mutate: func(bad []byte) {
+				firstEnd := binary.BigEndian.Uint32(bad[startsOff+4:])
+				binary.BigEndian.PutUint32(bad[startsOff+8:], firstEnd-1)
+			},
+			wantErr: "invalid postings value offsets",
+		},
+		{
 			name: "prefix-mismatch",
 			mutate: func(bad []byte) {
 				// Break the shared "v00" prefix on the second entry while keeping offsets valid.
 				second := binary.BigEndian.Uint32(bad[startsOff+4:])
 				bad[valuesOff+uint64(second)] = 'z'
+			},
+			wantErr: "unsorted postings values",
+		},
+		{
+			name: "entry-shorter-than-prefix",
+			mutate: func(bad []byte) {
+				second := binary.BigEndian.Uint32(bad[startsOff+4:])
+				binary.BigEndian.PutUint32(bad[startsOff+8:], second+1)
 			},
 			wantErr: "unsorted postings values",
 		},
@@ -470,6 +517,16 @@ func TestIndexV4Corruption(t *testing.T) {
 			},
 			wantErr: "postings page does not match routing",
 		},
+		{
+			name: "lower-routing-fence-equal",
+			mutate: func(bad []byte) {
+				// Overwrite the first entry ("v00032") with the previous page's end ("v00031")
+				// while keeping prefix, ordering, and upper routing fence valid.
+				firstEnd := binary.BigEndian.Uint32(bad[startsOff+4:])
+				copy(bad[valuesOff:valuesOff+uint64(firstEnd)], "v00031")
+			},
+			wantErr: "postings page does not match routing",
+		},
 	} {
 		t.Run("prefixed-page/"+tc.name, func(t *testing.T) {
 			bad := slices.Clone(data)
@@ -479,6 +536,88 @@ func TestIndexV4Corruption(t *testing.T) {
 			require.NoError(t, err)
 			defer r.Close()
 			_, err = r.Postings(t.Context(), "x", "v00032")
+			require.EqualError(t, err, tc.wantErr)
+		})
+	}
+
+	// Verify fused value/offset/routing checks on a multi-page group with an empty
+	// common prefix (the prefixLen == 0 path in loadPage).
+	unprefixedSeries := make([]labels.Labels, 0, 64)
+	for i := range 32 {
+		unprefixedSeries = append(unprefixedSeries, labels.FromStrings("y", fmt.Sprintf("a%04d", i)))
+	}
+	for i := range 32 {
+		unprefixedSeries = append(unprefixedSeries, labels.FromStrings("y", fmt.Sprintf("b%04d", i+32)))
+	}
+	uData, err := os.ReadFile(writeFormatFixture(t, FormatV4, unprefixedSeries))
+	require.NoError(t, err)
+	r, err = NewReader(realByteSlice(uData), DecodePostingsRaw)
+	require.NoError(t, err)
+	yGroup := r.paged.groups["y"]
+	require.Empty(t, yGroup.prefix)
+	require.Len(t, yGroup.pages, 2)
+	yPage := &yGroup.pages[1]
+	yOff, ySize, yCount := yPage.offset, uint64(yPage.size), yPage.count
+	require.NoError(t, r.Close())
+	yWidth := int(uData[yOff+16])
+	yStartsOff := yOff + 20
+	yValuesOff := yStartsOff + uint64(4*(yCount+1)) + uint64(yWidth*yCount)
+	for _, tc := range []struct {
+		name    string
+		mutate  func(bad []byte)
+		wantErr string
+	}{
+		{
+			name: "interior-start-out-of-bounds",
+			mutate: func(bad []byte) {
+				binary.BigEndian.PutUint32(bad[yStartsOff+8:], math.MaxUint32)
+			},
+			wantErr: "invalid postings value offsets",
+		},
+		{
+			name: "interior-start-decreasing",
+			mutate: func(bad []byte) {
+				firstEnd := binary.BigEndian.Uint32(bad[yStartsOff+4:])
+				binary.BigEndian.PutUint32(bad[yStartsOff+8:], firstEnd-1)
+			},
+			wantErr: "invalid postings value offsets",
+		},
+		{
+			name: "duplicate-value",
+			mutate: func(bad []byte) {
+				first := binary.BigEndian.Uint32(bad[yStartsOff:])
+				second := binary.BigEndian.Uint32(bad[yStartsOff+4:])
+				third := binary.BigEndian.Uint32(bad[yStartsOff+8:])
+				copy(bad[yValuesOff+uint64(second):yValuesOff+uint64(third)], bad[yValuesOff+uint64(first):yValuesOff+uint64(second)])
+			},
+			wantErr: "unsorted postings values",
+		},
+		{
+			name: "out-of-order-value",
+			mutate: func(bad []byte) {
+				second := binary.BigEndian.Uint32(bad[yStartsOff+4:])
+				third := binary.BigEndian.Uint32(bad[yStartsOff+8:])
+				copy(bad[yValuesOff+uint64(second):yValuesOff+uint64(third)], "b0031")
+			},
+			wantErr: "unsorted postings values",
+		},
+		{
+			name: "lower-routing-fence-equal",
+			mutate: func(bad []byte) {
+				firstEnd := binary.BigEndian.Uint32(bad[yStartsOff+4:])
+				copy(bad[yValuesOff:yValuesOff+uint64(firstEnd)], "a0031")
+			},
+			wantErr: "postings page does not match routing",
+		},
+	} {
+		t.Run("unprefixed-page/"+tc.name, func(t *testing.T) {
+			bad := slices.Clone(uData)
+			tc.mutate(bad)
+			binary.BigEndian.PutUint32(bad[yOff+ySize-4:], crc32.Checksum(bad[yOff:yOff+ySize-4], castagnoliTable))
+			r, err := NewReader(realByteSlice(bad), DecodePostingsRaw)
+			require.NoError(t, err)
+			defer r.Close()
+			_, err = r.Postings(t.Context(), "y", "b0032")
 			require.EqualError(t, err, tc.wantErr)
 		})
 	}
