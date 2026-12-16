@@ -14,7 +14,9 @@
 package tsdb
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"os"
 	"path/filepath"
@@ -97,7 +99,7 @@ func TestRecoverSnapshotSeries(t *testing.T) {
 					required[ref] = snapshotRequiredMapped
 				}
 			}
-			aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, 0)
+			aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, nil, 0)
 			if tc.failScan {
 				var corruption *wlog.WLCorruptionErr
 				require.ErrorAs(t, err, &corruption)
@@ -212,6 +214,10 @@ func TestSnapshotSeriesRecovery(t *testing.T) {
 			original, err := os.ReadFile(prefix)
 			require.NoError(t, err)
 			restoreFiles := map[string][]byte{prefix: original}
+			if tc.failure != "" {
+				// Exercise the legacy WAL-history recovery path.
+				require.NoError(t, os.Remove(filepath.Join(snapshotDir, snapshotAliasesFilename)))
+			}
 			switch tc.failure {
 			case "corrupt":
 				bad := append([]byte(nil), original...)
@@ -435,6 +441,27 @@ func TestSnapshotSeriesRecoveryWithoutCanonicalDefinition(t *testing.T) {
 	bad := append([]byte(nil), original...)
 	bad[0] = 255
 	require.NoError(t, os.WriteFile(prefix, bad, 0o600))
+
+	// The snapshot sidecar carries the alias mapping, so the obsolete corrupt
+	// checkpoint does not need to be read.
+	db = openDB()
+	q, err := db.Querier(math.MinInt64, math.MaxInt64)
+	require.NoError(t, err)
+	requireEqualSeries(t, map[string][]chunks.Sample{ls.String(): {
+		sample{t: 100 * time.Minute.Milliseconds(), f: float64(100 * time.Minute.Milliseconds())},
+		sample{t: 250 * time.Minute.Milliseconds(), f: float64(250 * time.Minute.Milliseconds())},
+		sample{t: 300 * time.Minute.Milliseconds(), f: float64(300 * time.Minute.Milliseconds())},
+	}}, query(t, q, labels.MustNewMatcher(labels.MatchEqual, "foo", "bar")), true)
+	require.NoError(t, db.Close())
+
+	// A malformed sidecar falls back to legacy recovery, which must fail on the
+	// corrupt required checkpoint without repairing or replacing persisted state.
+	snapshotDir, _, _, err := LastChunkSnapshot(dir)
+	require.NoError(t, err)
+	sidecarPath := filepath.Join(snapshotDir, snapshotAliasesFilename)
+	sidecarData, err := os.ReadFile(sidecarPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(sidecarPath, []byte("corrupt sidecar"), 0o600))
 	before := snapshotReplayFiles(t, dir)
 	failed, err := Open(dir, nil, nil, opts, nil)
 	require.Nil(t, failed)
@@ -448,9 +475,152 @@ func TestSnapshotSeriesRecoveryWithoutCanonicalDefinition(t *testing.T) {
 	for path, content := range before {
 		require.Equal(t, content, after[path], path)
 	}
+	require.NoError(t, os.WriteFile(sidecarPath, sidecarData, 0o600))
 	require.NoError(t, os.WriteFile(prefix, original, 0o600))
 	db = openDB()
 	require.NoError(t, db.Close())
+}
+
+func TestSnapshotAliasesSidecarFormat(t *testing.T) {
+	aliases := []snapshotAliasEntry{{Ref: 2, Canonical: 1}, {Ref: 42, Canonical: 7}}
+	const lastSeriesID = uint64(100)
+	encoded := encodeSnapshotAliases(lastSeriesID, aliases)
+	gotLastSeriesID, decoded, err := decodeSnapshotAliases(encoded)
+	require.NoError(t, err)
+	require.Equal(t, lastSeriesID, gotLastSeriesID)
+	require.Equal(t, aliases, decoded)
+
+	for name, mutate := range map[string]func([]byte) []byte{
+		"bad magic": func(b []byte) []byte { b[0] = 'X'; return b },
+		"truncated": func(b []byte) []byte { return b[:len(b)-1] },
+		"bad checksum": func(b []byte) []byte {
+			b[len(b)-1] ^= 1
+			return b
+		},
+		"unsupported version": func(b []byte) []byte {
+			payload := b[len(snapshotAliasesMagic)+4:]
+			payload[3]++
+			binary.BigEndian.PutUint32(b[len(snapshotAliasesMagic):], crc32.ChecksumIEEE(payload))
+			return b
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := append([]byte(nil), encoded...)
+			data = mutate(data)
+			_, _, err := decodeSnapshotAliases(data)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestSnapshotAliasesSidecarReadByOldSnapshotReader(t *testing.T) {
+	dir := t.TempDir()
+	opts := DefaultOptions()
+	opts.EnableMemorySnapshotOnShutdown = true
+	db := newTestDB(t, withDir(dir), withOpts(opts))
+	app := db.Appender(t.Context())
+	_, err := app.Append(0, labels.FromStrings("foo", "bar"), 100, 1)
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+	require.NoError(t, db.Close())
+
+	snapshotDir, _, _, err := LastChunkSnapshot(dir)
+	require.NoError(t, err)
+	require.FileExists(t, filepath.Join(snapshotDir, snapshotAliasesFilename))
+	sr, err := wlog.NewSegmentsReader(snapshotDir)
+	require.NoError(t, err)
+	r := wlog.NewReader(sr)
+	require.True(t, r.Next())
+	require.NoError(t, r.Err())
+	require.NoError(t, sr.Close())
+}
+
+func TestSnapshotAliasesSidecarMaterializedWithoutWALWrites(t *testing.T) {
+	h, wal := newTestHead(t, 10000, compression.None, false)
+	var enc record.Encoder
+	require.NoError(t, wal.Log(enc.Series([]record.RefSeries{{Ref: 1, Labels: labels.FromStrings("foo", "bar")}}, nil)))
+	_, err := h.ChunkSnapshot()
+	require.NoError(t, err)
+
+	snapshotDir, _, _, err := LastChunkSnapshot(h.opts.ChunkDirRoot)
+	require.NoError(t, err)
+	sidecarPath := filepath.Join(snapshotDir, snapshotAliasesFilename)
+	require.NoError(t, os.Remove(sidecarPath))
+
+	_, err = h.ChunkSnapshot()
+	require.NoError(t, err)
+	data, err := os.ReadFile(sidecarPath)
+	require.NoError(t, err)
+	lastSeriesID, aliases, err := decodeSnapshotAliases(data)
+	require.NoError(t, err)
+	require.Zero(t, lastSeriesID)
+	require.Empty(t, aliases)
+}
+
+func TestRestoreSnapshotSeriesAliasesAdvancesLastSeriesID(t *testing.T) {
+	h, _ := newTestHead(t, 10000, compression.None, false)
+	ls := labels.FromStrings("foo", "bar")
+	ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+	require.NoError(t, err)
+	h.lastSeriesID.Store(1)
+	snapshotSeries := map[chunks.HeadSeriesRef]*memSeries{1: ms}
+	entries := []snapshotAliasEntry{{Ref: 2, Canonical: 1}, {Ref: 12, Canonical: 1}}
+	restored, ok := h.restoreSnapshotSeriesAliases(10, entries, snapshotSeries, nil, nil, 100)
+	require.True(t, ok)
+	require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{2: 1, 12: 1}, restored)
+	require.Equal(t, uint64(12), h.lastSeriesID.Load())
+
+	newLabels := labels.FromStrings("new", "series")
+	next, _, err := h.getOrCreate(newLabels.Hash(), newLabels, false)
+	require.NoError(t, err)
+	require.Greater(t, next.ref, chunks.HeadSeriesRef(12))
+}
+
+func TestRestoreSnapshotSeriesAliasesPreservesDefinitionOrder(t *testing.T) {
+	h, _ := newTestHead(t, 10000, compression.None, false)
+	ls := labels.FromStrings("foo", "bar")
+	ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+	require.NoError(t, err)
+	ms.mmappedChunks = []*mmappedChunk{{ref: 10, minTime: 0, maxTime: 100, numSamples: 1}}
+	snapshotSeries := map[chunks.HeadSeriesRef]*memSeries{1: ms}
+	entries := []snapshotAliasEntry{{Ref: 30, Canonical: 1}, {Ref: 20, Canonical: 1}}
+	mapped := map[chunks.HeadSeriesRef][]*mmappedChunk{
+		20: {{ref: 30, minTime: 60, maxTime: 160, numSamples: 1}},
+		30: {{ref: 20, minTime: 50, maxTime: 150, numSamples: 1}},
+	}
+	lastMmapRef := chunks.ChunkDiskMapperRef(100)
+	_, ok := h.restoreSnapshotSeriesAliases(30, entries, snapshotSeries, mapped, nil, lastMmapRef)
+	require.True(t, ok)
+	require.Len(t, ms.mmappedChunks, 1)
+	require.Equal(t, chunks.ChunkDiskMapperRef(30), ms.mmappedChunks[0].ref)
+
+	// Sidecar round-trip retains the entry order.
+	lastID, decoded, err := decodeSnapshotAliases(encodeSnapshotAliases(30, entries))
+	require.NoError(t, err)
+	require.Equal(t, uint64(30), lastID)
+	require.Equal(t, entries, decoded)
+}
+
+func TestRestoreSnapshotSeriesAliasesIgnoresObsoleteMappedRefs(t *testing.T) {
+	h, _ := newTestHead(t, 10000, compression.None, false)
+	ls := labels.FromStrings("foo", "bar")
+	ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+	require.NoError(t, err)
+	snapshotSeries := map[chunks.HeadSeriesRef]*memSeries{1: ms}
+	entries := []snapshotAliasEntry{{Ref: 2, Canonical: 1}}
+	mapped := map[chunks.HeadSeriesRef][]*mmappedChunk{
+		2: {{ref: chunks.ChunkDiskMapperRef(uint64(1) << 32), minTime: 10, maxTime: 20, numSamples: 1}},
+		3: {{ref: chunks.ChunkDiskMapperRef(uint64(1)<<32 | 1), minTime: 5, maxTime: 6, numSamples: 1}},
+	}
+	oooMapped := map[chunks.HeadSeriesRef][]*mmappedChunk{
+		4: {{ref: chunks.ChunkDiskMapperRef(uint64(2) << 32), minTime: 1, maxTime: 2, numSamples: 1}},
+	}
+	restored, ok := h.restoreSnapshotSeriesAliases(10, entries, snapshotSeries, mapped, oooMapped, chunks.ChunkDiskMapperRef(uint64(3)<<32))
+	require.True(t, ok)
+	require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{2: 1}, restored)
+	require.Contains(t, ms.aliasRefs, chunks.HeadSeriesRef(2))
+	require.Contains(t, mapped, chunks.HeadSeriesRef(3))
+	require.Contains(t, oooMapped, chunks.HeadSeriesRef(4))
 }
 
 func TestSnapshotReplaySegmentBounds(t *testing.T) {
@@ -509,11 +679,13 @@ func TestSnapshotReplayEmptyAndMissing(t *testing.T) {
 			opts := DefaultOptions()
 			opts.EnableMemorySnapshotOnShutdown = snapshot
 			db := newTestDB(t, withDir(dir), withOpts(opts))
-			idx, offset, refs, err := db.head.loadChunkSnapshot()
+			idx, offset, refs, aliases, lastSeriesID, err := db.head.loadChunkSnapshot()
 			require.NoError(t, err)
 			require.Equal(t, -1, idx)
 			require.Zero(t, offset)
 			require.Empty(t, refs)
+			require.Nil(t, aliases)
+			require.Zero(t, lastSeriesID)
 			require.NoError(t, db.Close())
 			// An untouched initial WAL has position (0, 0), so its first close skips
 			// snapshot creation. The next close writes a valid empty snapshot.
@@ -549,13 +721,13 @@ func TestRecoverSnapshotSeriesLegacyOOOOnlyRequiredRef(t *testing.T) {
 	// Without a persisted OOO GC watermark, OOO-only obsolete refs preserve the
 	// legacy behavior of ignoring missing definitions.
 	h.oooGCWatermarkPersisted = false
-	aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, 0)
+	aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, nil, 0)
 	require.NoError(t, err)
 	require.Empty(t, aliases)
 
 	// Once the watermark is established, unresolved OOO refs are fatal.
 	h.oooGCWatermarkPersisted = true
-	aliases, err = h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, 0)
+	aliases, err = h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, nil, 0)
 	require.Error(t, err)
 	require.Nil(t, aliases)
 }
@@ -603,12 +775,12 @@ func TestRecoverSnapshotSeriesAllowsTailUncertainRefs(t *testing.T) {
 	require.NoError(t, err)
 
 	required := map[chunks.HeadSeriesRef]snapshotRequiredRefSource{99: snapshotRequiredWBL | snapshotRequiredTailUncertain}
-	aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, 0)
+	aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, nil, 0)
 	require.NoError(t, err)
 	require.Empty(t, aliases)
 
 	required[99] = snapshotRequiredWBL
-	aliases, err = h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, 0)
+	aliases, err = h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, nil, 0)
 	require.Error(t, err)
 	require.Nil(t, aliases)
 }
@@ -695,7 +867,7 @@ func TestRecoverSnapshotSeriesRetainsMappedAliases(t *testing.T) {
 			beforeCreated := prom_testutil.ToFloat64(h.metrics.chunksCreated)
 			beforeRemoved := prom_testutil.ToFloat64(h.metrics.chunksRemoved)
 			beforeChunks := prom_testutil.ToFloat64(h.metrics.chunks)
-			aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, mapped, oooMapped, lastMmapRef)
+			aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, mapped, oooMapped, lastMmapRef)
 			require.NoError(t, err)
 			require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{alias: ms.ref}, aliases)
 			require.Contains(t, ms.aliasRefs, alias)
@@ -742,7 +914,7 @@ func TestRecoverSnapshotSeriesRetainsMappedAliases(t *testing.T) {
 		beforeCreated := prom_testutil.ToFloat64(h.metrics.chunksCreated)
 		beforeRemoved := prom_testutil.ToFloat64(h.metrics.chunksRemoved)
 		beforeChunks := prom_testutil.ToFloat64(h.metrics.chunks)
-		aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, canonicalRef)
+		aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, nil, canonicalRef)
 		require.NoError(t, err)
 		require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{2: 1}, aliases)
 		require.Equal(t, []*mmappedChunk{{ref: canonicalRef, minTime: 10, maxTime: 20, numSamples: 1}}, ms.mmappedChunks)
@@ -782,7 +954,7 @@ func TestRecoverSnapshotSeriesFiltersCollectedOOOChunks(t *testing.T) {
 				},
 			}
 			required := map[chunks.HeadSeriesRef]snapshotRequiredRefSource{alias: snapshotRequiredOOOMapped}
-			aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, oooMapped, 200)
+			aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, oooMapped, 200)
 			require.NoError(t, err)
 			require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{alias: 1}, aliases)
 			require.NotNil(t, ms.ooo)
@@ -800,4 +972,110 @@ func TestRecoverSnapshotSeriesFiltersCollectedOOOChunks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRestoreSnapshotSeriesAliasesFiltersCollectedOOOChunks(t *testing.T) {
+	h, _ := newTestHead(t, 10000, compression.None, false)
+	ls := labels.FromStrings("foo", "bar")
+	ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+	require.NoError(t, err)
+	h.oooGCWatermark.Store(100)
+	snapshotSeries := map[chunks.HeadSeriesRef]*memSeries{1: ms}
+	entries := []snapshotAliasEntry{{Ref: 2, Canonical: 1}}
+	oooMapped := map[chunks.HeadSeriesRef][]*mmappedChunk{
+		2: {
+			{ref: 100, minTime: 1, maxTime: 2, numSamples: 1},
+			{ref: 101, minTime: 3, maxTime: 4, numSamples: 1},
+		},
+	}
+	restored, ok := h.restoreSnapshotSeriesAliases(100, entries, snapshotSeries, nil, oooMapped, 200)
+	require.True(t, ok)
+	require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{2: 1}, restored)
+	require.NotNil(t, ms.ooo)
+	require.Len(t, ms.ooo.oooMmappedChunks, 1)
+	require.Equal(t, chunks.ChunkDiskMapperRef(101), ms.ooo.oooMmappedChunks[0].ref)
+	require.True(t, h.isMappedPinnedSeriesRef(2))
+}
+
+func TestFastStartupPreservesRestoredLastSeriesID(t *testing.T) {
+	for _, clean := range []bool{true, false} {
+		t.Run(strconv.FormatBool(clean), func(t *testing.T) {
+			dir := t.TempDir()
+			opts := DefaultOptions()
+			opts.EnableMemorySnapshotOnShutdown = true
+			db := newTestDB(t, withDir(dir), withOpts(opts))
+			ls := labels.FromStrings("foo", "bar")
+			app := db.Appender(t.Context())
+			_, err := app.Append(0, ls, 100, 1)
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+			db.head.lastSeriesID.Store(100)
+			db.head.series.getByHash(ls.Hash(), ls).addAlias(150)
+			require.NoError(t, db.Close())
+
+			state := `{"last_series_id":1,"last_wal_segment":0,"clean_shutdown":true}`
+			if !clean {
+				state = `{"last_series_id":1,"last_wal_segment":0,"clean_shutdown":false}`
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "wal", seriesStateFilename), []byte(state), 0o600))
+
+			opts.EnableFastStartup = true
+			db = newTestDB(t, withDir(dir), withOpts(opts))
+			require.Equal(t, uint64(150), db.head.lastSeriesID.Load())
+			newLabels := labels.FromStrings("new", "series")
+			next, _, err := db.head.getOrCreate(newLabels.Hash(), newLabels, false)
+			require.NoError(t, err)
+			require.Greater(t, next.ref, chunks.HeadSeriesRef(150))
+			require.NoError(t, db.Close())
+		})
+	}
+}
+
+func TestSnapshotRequiredSeriesRefsRespectsKnownAliases(t *testing.T) {
+	h, wal := newTestHead(t, 10000, compression.None, false)
+	ls := labels.FromStrings("foo", "bar")
+	ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+	require.NoError(t, err)
+	var enc record.Encoder
+	require.NoError(t, wal.Log(enc.Series([]record.RefSeries{{Ref: 1, Labels: ls}}, nil)))
+	idx, offset, err := wal.LastSegmentAndOffset()
+	require.NoError(t, err)
+
+	snapshotSeries := map[chunks.HeadSeriesRef]*memSeries{1: ms}
+	knownAliases := map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{2: 1}
+	mapped := map[chunks.HeadSeriesRef][]*mmappedChunk{
+		2: {{ref: 10, minTime: 0, maxTime: 1}},
+		3: {{ref: 11, minTime: 0, maxTime: 1}},
+	}
+	required := h.snapshotRequiredSeriesRefs(idx, offset, idx, snapshotSeries, knownAliases, mapped, nil)
+	require.NotContains(t, required, chunks.HeadSeriesRef(2))
+	require.Contains(t, required, chunks.HeadSeriesRef(3))
+}
+
+func TestRecoverSnapshotSeriesSkipsAlreadyRestoredChunks(t *testing.T) {
+	h, wal := newTestHead(t, 10000, compression.None, false)
+	ls := labels.FromStrings("foo", "bar")
+	ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+	require.NoError(t, err)
+	ms.mmappedChunks = []*mmappedChunk{{ref: 10, minTime: 0, maxTime: 100, numSamples: 1}}
+	var enc record.Encoder
+	require.NoError(t, wal.Log(enc.Series([]record.RefSeries{
+		{Ref: 1, Labels: ls},
+		{Ref: 2, Labels: ls},
+	}, nil)))
+	idx, offset, err := wal.LastSegmentAndOffset()
+	require.NoError(t, err)
+	required := map[chunks.HeadSeriesRef]snapshotRequiredRefSource{2: snapshotRequiredMapped}
+	alreadyRestored := map[chunks.HeadSeriesRef]struct{}{2: {}}
+	mapped := map[chunks.HeadSeriesRef][]*mmappedChunk{
+		2: {{ref: 20, minTime: 50, maxTime: 150, numSamples: 1}},
+	}
+	before := prom_testutil.ToFloat64(h.metrics.chunksCreated)
+	aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, alreadyRestored, mapped, nil, 100)
+	require.NoError(t, err)
+	require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{2: 1}, aliases)
+	require.Len(t, ms.mmappedChunks, 1)
+	require.Equal(t, chunks.ChunkDiskMapperRef(10), ms.mmappedChunks[0].ref)
+	require.Equal(t, before, prom_testutil.ToFloat64(h.metrics.chunksCreated))
+	require.Contains(t, ms.aliasRefs, chunks.HeadSeriesRef(2))
 }

@@ -916,6 +916,8 @@ func (h *Head) Init(minValidTime int64) error {
 
 	snapIdx, snapOffset := -1, 0
 	refSeries := make(map[chunks.HeadSeriesRef]*memSeries)
+	var snapshotAliases []snapshotAliasEntry
+	var snapshotLastSeriesID uint64
 
 	snapshotLoaded := false
 	var chunkSnapshotLoadDuration time.Duration
@@ -946,7 +948,7 @@ func (h *Head) Init(minValidTime int64) error {
 		}
 		if loadSnapshot {
 			var err error
-			snapIdx, snapOffset, refSeries, err = h.loadChunkSnapshot()
+			snapIdx, snapOffset, refSeries, snapshotAliases, snapshotLastSeriesID, err = h.loadChunkSnapshot()
 			if err == nil {
 				snapshotLoaded = snapIdx >= 0
 				chunkSnapshotLoadDuration = time.Since(start)
@@ -954,6 +956,8 @@ func (h *Head) Init(minValidTime int64) error {
 			} else {
 				snapIdx, snapOffset = -1, 0
 				refSeries = make(map[chunks.HeadSeriesRef]*memSeries)
+				snapshotAliases = nil
+				snapshotLastSeriesID = 0
 
 				h.metrics.snapshotReplayErrorTotal.Inc()
 				h.logger.Error("Failed to load chunk snapshot", "err", err)
@@ -1000,6 +1004,18 @@ func (h *Head) Init(minValidTime int64) error {
 		h.logger.Info("On-disk memory mappable chunks replay completed", "duration", mmapChunkReplayDuration.String())
 	}
 
+	multiRef := map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{}
+	sidecarAliasesRestored := false
+	if snapshotLoaded && snapshotAliases != nil {
+		restored, ok := h.restoreSnapshotSeriesAliases(snapshotLastSeriesID, snapshotAliases, refSeries, mmappedChunks, oooMmappedChunks, lastMmapRef)
+		if ok {
+			multiRef = restored
+			sidecarAliasesRestored = true
+		} else {
+			h.logger.Warn("Chunk snapshot aliases could not be restored, falling back to WAL history recovery")
+		}
+	}
+
 	if h.wal == nil {
 		h.logger.Info("WAL not found")
 		return nil
@@ -1027,14 +1043,16 @@ func (h *Head) Init(minValidTime int64) error {
 		}
 		if err == nil {
 			if state.CleanShutdown {
-				h.lastSeriesID.Store(state.LastSeriesID)
-				h.logger.Info("Fast startup: clean shutdown detected, restored last series ID", "last_series_id", state.LastSeriesID)
+				id := max(h.lastSeriesID.Load(), state.LastSeriesID)
+				h.lastSeriesID.Store(id)
+				h.logger.Info("Fast startup: clean shutdown detected, restored last series ID", "last_series_id", id)
 			} else {
 				h.logger.Info("Fast startup: unclean shutdown detected, performing WAL scan", "from_segment", state.LastWALSegment, "to_segment", endAt)
-				id, scanErr := h.findLastSeriesID(state, endAt)
+				scannedID, scanErr := h.findLastSeriesID(state, endAt)
 				if scanErr != nil {
 					h.logger.Error("Fast startup: WAL scan failed, skipping fast startup", "err", scanErr)
 				} else {
+					id := max(h.lastSeriesID.Load(), scannedID)
 					h.lastSeriesID.Store(id)
 					h.logger.Info("Fast startup: WAL scan completed", "last_series_id", id)
 				}
@@ -1045,18 +1063,28 @@ func (h *Head) Init(minValidTime int64) error {
 	h.startWALReplayStatus(startFrom, endAt)
 
 	syms := labels.NewSymbolTable() // One table for the whole WAL.
-	multiRef := map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{}
 	if snapshotLoaded && (err != nil || startFrom < snapIdx) {
-		required := h.snapshotRequiredSeriesRefs(snapIdx, snapOffset, endAt, refSeries, mmappedChunks, oooMmappedChunks)
+		required := h.snapshotRequiredSeriesRefs(snapIdx, snapOffset, endAt, refSeries, multiRef, mmappedChunks, oooMmappedChunks)
 		if len(required) > 0 {
 			checkpoint := dir
 			if err != nil {
 				checkpoint = ""
 			}
-			multiRef, e = h.recoverSnapshotSeries(checkpoint, startFrom, snapIdx, snapOffset, required, mmappedChunks, oooMmappedChunks, lastMmapRef)
-			if e != nil {
+			alreadyRestored := make(map[chunks.HeadSeriesRef]struct{})
+			if sidecarAliasesRestored {
+				for ref := range multiRef {
+					alreadyRestored[ref] = struct{}{}
+				}
+			}
+			recovered, recoverErr := h.recoverSnapshotSeries(checkpoint, startFrom, snapIdx, snapOffset, required, alreadyRestored, mmappedChunks, oooMmappedChunks, lastMmapRef)
+			if recoverErr != nil {
 				h.snapshotSeriesRecoveryFailed = true
-				return &errSnapshotSeriesRecovery{err: e}
+				return &errSnapshotSeriesRecovery{err: recoverErr}
+			}
+			for ref, canonical := range recovered {
+				if _, ok := multiRef[ref]; !ok {
+					multiRef[ref] = canonical
+				}
 			}
 		}
 	}
