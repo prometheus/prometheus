@@ -47,6 +47,8 @@ func isNonRepairableStartupError(err error) bool {
 	return ok
 }
 
+var errSnapshotScanStop = errors.New("snapshot replay scan complete")
+
 // errSnapshotSeriesRecovery prevents repair of WAL history skipped by a valid snapshot.
 type errSnapshotSeriesRecovery struct{ err error }
 
@@ -100,6 +102,9 @@ func (h *Head) readSnapshotReplaySegment(dir string, segment, offset, end int, s
 	dec := record.NewDecoder(nil, h.logger)
 	for r.Next() {
 		if err := visit(r, &dec); err != nil {
+			if errors.Is(err, errSnapshotScanStop) {
+				return errSnapshotScanStop
+			}
 			return &wlog.WLCorruptionErr{Dir: dir, Segment: segment, Offset: input.offset, Err: err}
 		}
 	}
@@ -135,7 +140,83 @@ func (h *Head) snapshotRequiredSeriesRefs(snapIdx, snapOffset, endAt int, snapsh
 	for ref := range knownAliases {
 		known[ref] = struct{}{}
 	}
+	candidates := make(map[chunks.HeadSeriesRef]snapshotRequiredRefSource)
+	for ref := range mapped {
+		if _, ok := known[ref]; !ok {
+			candidates[ref] |= snapshotRequiredMapped
+		}
+	}
+	oooWatermark := chunks.ChunkDiskMapperRef(h.oooGCWatermark.Load())
+	for ref, chunkList := range oooMapped {
+		live := false
+		for _, ch := range chunkList {
+			if oooWatermark == 0 || ch.ref.GreaterThan(oooWatermark) {
+				live = true
+				break
+			}
+		}
+		if !live {
+			continue
+		}
+		if _, ok := known[ref]; !ok {
+			candidates[ref] |= snapshotRequiredOOOMapped
+		}
+	}
+	if h.wbl != nil {
+		first, last, err := wlog.Segments(h.wbl.Dir())
+		if err == nil {
+			var (
+				samples    []record.RefSample
+				hists      []record.RefHistogramSample
+				floatHists []record.RefFloatHistogramSample
+				markers    []record.RefMmapMarker
+			)
+			check := func(ref chunks.HeadSeriesRef) {
+				if _, ok := known[ref]; !ok {
+					candidates[ref] |= snapshotRequiredWBL
+				}
+			}
+			for segment := first; segment <= last; segment++ {
+				sealed := segment < last
+				err := h.readSnapshotReplaySegment(h.wbl.Dir(), segment, 0, -1, sealed, func(r *wlog.Reader, dec *record.Decoder) error {
+					var err error
+					switch dec.Type(r.Record()) {
+					case record.Samples, record.SamplesV2:
+						samples, err = dec.Samples(r.Record(), samples[:0])
+						for _, s := range samples {
+							check(s.Ref)
+						}
+					case record.HistogramSamples, record.CustomBucketsHistogramSamples, record.HistogramSamplesV2:
+						hists, err = dec.HistogramSamples(r.Record(), hists[:0])
+						for _, s := range hists {
+							check(s.Ref)
+						}
+						clear(hists)
+					case record.FloatHistogramSamples, record.CustomBucketsFloatHistogramSamples, record.FloatHistogramSamplesV2:
+						floatHists, err = dec.FloatHistogramSamples(r.Record(), floatHists[:0])
+						for _, s := range floatHists {
+							check(s.Ref)
+						}
+						clear(floatHists)
+					case record.MmapMarkers:
+						markers, err = dec.MmapMarkers(r.Record(), markers[:0])
+						for _, m := range markers {
+							check(m.Ref)
+						}
+					}
+					return err
+				})
+				if err != nil {
+					break
+				}
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return required
+	}
 	var series []record.RefSeries
+	remaining := len(candidates)
 	tailScanIncomplete := false
 	for segment := snapIdx; segment <= endAt; segment++ {
 		offset := 0
@@ -153,101 +234,32 @@ func (h *Head) snapshotRequiredSeriesRefs(snapIdx, snapOffset, endAt int, snapsh
 				return err
 			}
 			for _, s := range series {
-				known[s.Ref] = struct{}{}
+				if _, ok := candidates[s.Ref]; ok {
+					delete(candidates, s.Ref)
+					remaining--
+				}
 			}
 			clear(series)
+			if remaining == 0 {
+				return errSnapshotScanStop
+			}
 			return nil
 		})
 		if err != nil {
-			// Preserve references preceding corruption; normal replay owns tail repair.
-			tailScanIncomplete = true
+			if !errors.Is(err, errSnapshotScanStop) {
+				tailScanIncomplete = true
+			}
 			break
 		}
 	}
-	for ref := range mapped {
-		if _, ok := known[ref]; !ok {
-			required[ref] |= snapshotRequiredMapped
-		}
+	for ref, source := range candidates {
+		required[ref] |= source
 	}
-	oooWatermark := chunks.ChunkDiskMapperRef(h.oooGCWatermark.Load())
-	for ref, chunks := range oooMapped {
-		live := false
-		for _, ch := range chunks {
-			if oooWatermark == 0 || ch.ref.GreaterThan(oooWatermark) {
-				live = true
-				break
-			}
-		}
-		if !live {
-			continue
-		}
-		if _, ok := known[ref]; !ok {
-			required[ref] |= snapshotRequiredOOOMapped
-		}
-	}
-	markUncertain := func() {
-		if !tailScanIncomplete {
-			return
-		}
+	if tailScanIncomplete {
 		for ref := range required {
 			required[ref] |= snapshotRequiredTailUncertain
 		}
 	}
-	if h.wbl == nil {
-		markUncertain()
-		return required
-	}
-	first, last, err := wlog.Segments(h.wbl.Dir())
-	if err != nil {
-		markUncertain()
-		return required
-	}
-	var (
-		samples    []record.RefSample
-		hists      []record.RefHistogramSample
-		floatHists []record.RefFloatHistogramSample
-		markers    []record.RefMmapMarker
-	)
-	check := func(ref chunks.HeadSeriesRef) {
-		if _, ok := known[ref]; !ok {
-			required[ref] |= snapshotRequiredWBL
-		}
-	}
-	for segment := first; segment <= last; segment++ {
-		sealed := segment < last
-		err := h.readSnapshotReplaySegment(h.wbl.Dir(), segment, 0, -1, sealed, func(r *wlog.Reader, dec *record.Decoder) error {
-			var err error
-			switch dec.Type(r.Record()) {
-			case record.Samples, record.SamplesV2:
-				samples, err = dec.Samples(r.Record(), samples[:0])
-				for _, s := range samples {
-					check(s.Ref)
-				}
-			case record.HistogramSamples, record.CustomBucketsHistogramSamples, record.HistogramSamplesV2:
-				hists, err = dec.HistogramSamples(r.Record(), hists[:0])
-				for _, s := range hists {
-					check(s.Ref)
-				}
-				clear(hists)
-			case record.FloatHistogramSamples, record.CustomBucketsFloatHistogramSamples, record.FloatHistogramSamplesV2:
-				floatHists, err = dec.FloatHistogramSamples(r.Record(), floatHists[:0])
-				for _, s := range floatHists {
-					check(s.Ref)
-				}
-				clear(floatHists)
-			case record.MmapMarkers:
-				markers, err = dec.MmapMarkers(r.Record(), markers[:0])
-				for _, m := range markers {
-					check(m.Ref)
-				}
-			}
-			return err
-		})
-		if err != nil {
-			break
-		}
-	}
-	markUncertain()
 	return required
 }
 
@@ -384,6 +396,7 @@ func (h *Head) recoverSnapshotSeries(checkpoint string, checkpointIdx, snapIdx, 
 		}
 	}
 	var missing []chunks.HeadSeriesRef
+	obsolete := 0
 	uncertain := 0
 	for ref := range required {
 		if _, ok := aliases[ref]; ok {
@@ -393,6 +406,7 @@ func (h *Head) recoverSnapshotSeries(checkpoint string, checkpointIdx, snapIdx, 
 			continue
 		}
 		if d := disposition[ref]; d == snapshotRefRetired || d == snapshotRefInactive {
+			obsolete++
 			continue
 		}
 		source := required[ref]
@@ -408,6 +422,9 @@ func (h *Head) recoverSnapshotSeries(checkpoint string, checkpointIdx, snapIdx, 
 	if len(missing) > 0 {
 		slices.Sort(missing)
 		return nil, fmt.Errorf("unresolved required series references: %v", missing)
+	}
+	if obsolete > 0 {
+		h.logger.Info("Ignoring retired series references during snapshot recovery", "refs", obsolete)
 	}
 	if uncertain > 0 {
 		h.logger.Warn("Ignoring unresolved series references possibly defined in corrupt WAL tail", "refs", uncertain)

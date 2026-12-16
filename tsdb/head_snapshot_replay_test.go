@@ -1079,3 +1079,31 @@ func TestRecoverSnapshotSeriesSkipsAlreadyRestoredChunks(t *testing.T) {
 	require.Equal(t, before, prom_testutil.ToFloat64(h.metrics.chunksCreated))
 	require.Contains(t, ms.aliasRefs, chunks.HeadSeriesRef(2))
 }
+
+func BenchmarkSnapshotRequiredSeriesRefsLegacy(b *testing.B) {
+	h, wal := newTestHead(b, 10000, compression.None, false)
+	ls := labels.FromStrings("foo", "bar")
+	ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+	require.NoError(b, err)
+	var enc record.Encoder
+	require.NoError(b, wal.Log(enc.Series([]record.RefSeries{{Ref: 1, Labels: ls}}, nil)))
+	idx, offset, err := wal.LastSegmentAndOffset()
+	require.NoError(b, err)
+	samples := make([]record.RefSample, 500)
+	for i := range samples {
+		samples[i] = record.RefSample{Ref: 1, T: int64(i), V: float64(i)}
+	}
+	require.NoError(b, wal.Log(enc.Samples(samples, nil)))
+	require.NoError(b, wal.Log(enc.Series([]record.RefSeries{{Ref: 2, Labels: ls}}, nil)))
+	snapshotSeries := map[chunks.HeadSeriesRef]*memSeries{1: ms}
+	mapped := map[chunks.HeadSeriesRef][]*mmappedChunk{2: {{ref: 1, minTime: 0, maxTime: 1}}}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		required := h.snapshotRequiredSeriesRefs(idx, offset, idx, snapshotSeries, nil, mapped, nil)
+		if len(required) != 0 {
+			b.Fatalf("unexpected required refs: %v", required)
+		}
+	}
+}
