@@ -1128,6 +1128,42 @@ func TestChunkedSeriesIterator(t *testing.T) {
 		require.Nil(t, it.cur)
 	})
 
+	t.Run("chunk shorter than its header error", func(t *testing.T) {
+		for _, enc := range []prompb.Chunk_Encoding{
+			prompb.Chunk_XOR,
+			prompb.Chunk_HISTOGRAM,
+			prompb.Chunk_FLOAT_HISTOGRAM,
+			prompb.Chunk_XOR2,
+			prompb.Chunk_HISTOGRAM_ST,
+			prompb.Chunk_FLOAT_HISTOGRAM_ST,
+		} {
+			t.Run(enc.String(), func(t *testing.T) {
+				// One byte is shorter than the header of every encoding.
+				short := prompb.Chunk{MinTimeMs: 5000, MaxTimeMs: 10000, Type: enc, Data: []byte{0x00}}
+
+				it := newChunkedSeriesIterator([]prompb.Chunk{short}, 0, 14000)
+
+				require.Equal(t, chunkenc.ValNone, it.Next())
+				require.Equal(t, chunkenc.ValNone, it.Seek(5000))
+
+				require.ErrorContains(t, it.err, "is shorter than its")
+				require.Nil(t, it.cur)
+
+				// Behind a valid chunk the short chunk is only decoded once the
+				// iterator advances onto it.
+				it = newChunkedSeriesIterator([]prompb.Chunk{buildTestChunks(t)[0], short}, 0, 14000)
+
+				for range numSamplesPerTestChunk {
+					require.Equal(t, chunkenc.ValFloat, it.Next())
+					require.NoError(t, it.Err())
+				}
+
+				require.Equal(t, chunkenc.ValNone, it.Next())
+				require.ErrorContains(t, it.err, "is shorter than its")
+			})
+		}
+	})
+
 	t.Run("empty chunks", func(t *testing.T) {
 		emptyChunks := make([]prompb.Chunk, 0)
 
