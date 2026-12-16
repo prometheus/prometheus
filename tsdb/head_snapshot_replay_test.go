@@ -653,3 +653,151 @@ func TestInitSequenceFloorFailureUsesStartupMetadataError(t *testing.T) {
 	require.Len(t, entries, 5)
 	require.NoError(t, h.Close())
 }
+
+func TestRecoverSnapshotSeriesRetainsMappedAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ioChunks bool
+		ooo      bool
+		noChunks bool
+	}{
+		{name: "in-order mapped chunks", ioChunks: true},
+		{name: "OOO mapped chunks", ooo: true},
+		{name: "alias without mapped chunks", noChunks: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, wal := newTestHead(t, 10000, compression.None, false)
+			ls := labels.FromStrings("foo", "bar")
+			ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+			require.NoError(t, err)
+			h.lastSeriesID.Store(1)
+			var enc record.Encoder
+			require.NoError(t, wal.Log(enc.Series([]record.RefSeries{
+				{Ref: 1, Labels: ls},
+				{Ref: 2, Labels: ls},
+			}, nil)))
+			idx, offset, err := wal.LastSegmentAndOffset()
+			require.NoError(t, err)
+
+			const alias = chunks.HeadSeriesRef(2)
+			ioRef := chunks.ChunkDiskMapperRef(uint64(1)<<32 | 1)
+			oooRef := chunks.ChunkDiskMapperRef(uint64(2)<<32 | 2)
+			lastMmapRef := chunks.ChunkDiskMapperRef(uint64(3)<<32 | 3)
+			required := map[chunks.HeadSeriesRef]snapshotRequiredRefSource{alias: snapshotRequiredMapped | snapshotRequiredOOOMapped}
+			mapped := map[chunks.HeadSeriesRef][]*mmappedChunk{}
+			oooMapped := map[chunks.HeadSeriesRef][]*mmappedChunk{}
+			if tc.ioChunks {
+				mapped[alias] = []*mmappedChunk{{ref: ioRef, minTime: 100, maxTime: 200, numSamples: 1}}
+			}
+			if tc.ooo {
+				oooMapped[alias] = []*mmappedChunk{{ref: oooRef, minTime: 150, maxTime: 150, numSamples: 1}}
+			}
+			beforeCreated := prom_testutil.ToFloat64(h.metrics.chunksCreated)
+			beforeRemoved := prom_testutil.ToFloat64(h.metrics.chunksRemoved)
+			beforeChunks := prom_testutil.ToFloat64(h.metrics.chunks)
+			aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, mapped, oooMapped, lastMmapRef)
+			require.NoError(t, err)
+			require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{alias: ms.ref}, aliases)
+			require.Contains(t, ms.aliasRefs, alias)
+			if tc.noChunks {
+				require.Equal(t, beforeCreated, prom_testutil.ToFloat64(h.metrics.chunksCreated))
+				require.Equal(t, beforeRemoved, prom_testutil.ToFloat64(h.metrics.chunksRemoved))
+				require.Equal(t, beforeChunks, prom_testutil.ToFloat64(h.metrics.chunks))
+			}
+
+			keep := h.keepSeriesInWALCheckpointFn(math.MaxInt64)
+			if tc.ioChunks {
+				expiry, ok := h.getWALExpiry(alias)
+				require.True(t, ok)
+				require.Equal(t, int64(200), expiry)
+				require.True(t, h.keepSeriesInWALCheckpointFn(200)(alias))
+				require.False(t, h.keepSeriesInWALCheckpointFn(201)(alias))
+			}
+			if tc.ooo {
+				require.True(t, h.isMappedPinnedSeriesRef(alias))
+				require.True(t, keep(alias))
+				h.releaseMappedSeriesRefs(oooRef)
+				require.False(t, h.isMappedPinnedSeriesRef(alias))
+				require.False(t, h.keepSeriesInWALCheckpointFn(201)(alias))
+			}
+		})
+	}
+
+	t.Run("canonical chunks are not remerged", func(t *testing.T) {
+		h, wal := newTestHead(t, 10000, compression.None, false)
+		ls := labels.FromStrings("foo", "bar")
+		ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+		require.NoError(t, err)
+		canonicalRef := chunks.ChunkDiskMapperRef(uint64(1) << 32)
+		ms.mmappedChunks = []*mmappedChunk{{ref: canonicalRef, minTime: 10, maxTime: 20, numSamples: 1}}
+		h.lastSeriesID.Store(1)
+		var enc record.Encoder
+		require.NoError(t, wal.Log(enc.Series([]record.RefSeries{
+			{Ref: 1, Labels: ls},
+			{Ref: 2, Labels: ls},
+		}, nil)))
+		idx, offset, err := wal.LastSegmentAndOffset()
+		require.NoError(t, err)
+		required := map[chunks.HeadSeriesRef]snapshotRequiredRefSource{2: snapshotRequiredMapped}
+		beforeCreated := prom_testutil.ToFloat64(h.metrics.chunksCreated)
+		beforeRemoved := prom_testutil.ToFloat64(h.metrics.chunksRemoved)
+		beforeChunks := prom_testutil.ToFloat64(h.metrics.chunks)
+		aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, nil, canonicalRef)
+		require.NoError(t, err)
+		require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{2: 1}, aliases)
+		require.Equal(t, []*mmappedChunk{{ref: canonicalRef, minTime: 10, maxTime: 20, numSamples: 1}}, ms.mmappedChunks)
+		require.Equal(t, beforeCreated, prom_testutil.ToFloat64(h.metrics.chunksCreated))
+		require.Equal(t, beforeRemoved, prom_testutil.ToFloat64(h.metrics.chunksRemoved))
+		require.Equal(t, beforeChunks, prom_testutil.ToFloat64(h.metrics.chunks))
+	})
+}
+
+func TestRecoverSnapshotSeriesFiltersCollectedOOOChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		watermark chunks.ChunkDiskMapperRef
+		wantRefs  []chunks.ChunkDiskMapperRef
+	}{
+		{name: "no watermark", wantRefs: []chunks.ChunkDiskMapperRef{100, 101}},
+		{name: "filters collected chunks", watermark: 100, wantRefs: []chunks.ChunkDiskMapperRef{101}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, wal := newTestHead(t, 10000, compression.None, false)
+			ls := labels.FromStrings("foo", "bar")
+			ms, _, err := h.getOrCreateWithOptionalID(1, ls.Hash(), ls, false)
+			require.NoError(t, err)
+			h.oooGCWatermark.Store(uint64(tc.watermark))
+			var enc record.Encoder
+			require.NoError(t, wal.Log(enc.Series([]record.RefSeries{
+				{Ref: 1, Labels: ls},
+				{Ref: 2, Labels: ls},
+			}, nil)))
+			idx, offset, err := wal.LastSegmentAndOffset()
+			require.NoError(t, err)
+			const alias = chunks.HeadSeriesRef(2)
+			oooMapped := map[chunks.HeadSeriesRef][]*mmappedChunk{
+				alias: {
+					{ref: 100, minTime: 1, maxTime: 2, numSamples: 1},
+					{ref: 101, minTime: 3, maxTime: 4, numSamples: 1},
+				},
+			}
+			required := map[chunks.HeadSeriesRef]snapshotRequiredRefSource{alias: snapshotRequiredOOOMapped}
+			aliases, err := h.recoverSnapshotSeries("", -1, idx, offset, required, nil, oooMapped, 200)
+			require.NoError(t, err)
+			require.Equal(t, map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{alias: 1}, aliases)
+			require.NotNil(t, ms.ooo)
+			refs := make([]chunks.ChunkDiskMapperRef, 0, len(ms.ooo.oooMmappedChunks))
+			for _, ch := range ms.ooo.oooMmappedChunks {
+				refs = append(refs, ch.ref)
+			}
+			require.ElementsMatch(t, tc.wantRefs, refs)
+			if tc.watermark == 0 {
+				require.True(t, h.isMappedPinnedSeriesRef(alias))
+			} else {
+				require.True(t, h.isMappedPinnedSeriesRef(alias))
+				h.releaseMappedSeriesRefs(101)
+				require.False(t, h.isMappedPinnedSeriesRef(alias))
+			}
+		})
+	}
+}

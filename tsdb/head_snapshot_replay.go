@@ -257,6 +257,23 @@ const (
 	snapshotRefInactive
 )
 
+func (h *Head) filterOOOChunksByWatermark(oooChunks []*mmappedChunk) []*mmappedChunk {
+	if len(oooChunks) == 0 {
+		return oooChunks
+	}
+	watermark := chunks.ChunkDiskMapperRef(h.oooGCWatermark.Load())
+	if watermark == 0 {
+		return oooChunks
+	}
+	filtered := make([]*mmappedChunk, 0, len(oooChunks))
+	for _, ch := range oooChunks {
+		if ch.ref.GreaterThan(watermark) {
+			filtered = append(filtered, ch)
+		}
+	}
+	return filtered
+}
+
 // recoverSnapshotSeries restores skipped aliases without replaying historical samples.
 func (h *Head) recoverSnapshotSeries(checkpoint string, checkpointIdx, snapIdx, snapOffset int, required map[chunks.HeadSeriesRef]snapshotRequiredRefSource, mmapped, oooMapped map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, error) {
 	active := make(map[*memSeries]*snapshotSeriesGeneration)
@@ -387,20 +404,42 @@ func (h *Head) recoverSnapshotSeries(checkpoint string, checkpointIdx, snapIdx, 
 	if uncertain > 0 {
 		h.logger.Warn("Ignoring unresolved series references possibly defined in corrupt WAL tail", "refs", uncertain)
 	}
+	mappedPins := make(map[chunks.HeadSeriesRef]chunks.ChunkDiskMapperRef)
 	for ms, g := range active {
-		canonicalIO := ms.mmappedChunks
-		var canonicalOOO []*mmappedChunk
-		if ms.ooo != nil {
-			canonicalOOO = ms.ooo.oooMmappedChunks
-		}
 		for _, ref := range g.refs {
-			ioChunks, oooChunks := mmapped[ref], oooMapped[ref]
 			if ref == ms.ref {
-				ioChunks, oooChunks = canonicalIO, canonicalOOO
+				// Canonical chunks were already attached by loadMmappedChunks.
+				continue
 			}
-			h.mergeSeriesMMappedChunks(ms, ioChunks, oooChunks, lastMmapRef)
+			ioChunks, oooChunks := mmapped[ref], h.filterOOOChunksByWatermark(oooMapped[ref])
+			ms.addAlias(ref)
+			if len(ioChunks) > 0 {
+				maxTime := ioChunks[0].maxTime
+				for _, ch := range ioChunks[1:] {
+					if ch.maxTime > maxTime {
+						maxTime = ch.maxTime
+					}
+				}
+				h.updateWALExpiry(ref, maxTime)
+			}
+			if len(oooChunks) > 0 {
+				latestRef := oooChunks[0].ref
+				for _, ch := range oooChunks[1:] {
+					if ch.ref.GreaterThan(latestRef) {
+						latestRef = ch.ref
+					}
+				}
+				if current, ok := mappedPins[ref]; !ok || latestRef.GreaterThan(current) {
+					mappedPins[ref] = latestRef
+				}
+			}
+			if len(ioChunks) > 0 || len(oooChunks) > 0 {
+				h.mergeSeriesMMappedChunks(ms, ioChunks, oooChunks, lastMmapRef)
+			}
 		}
 	}
+	h.pinMappedSeriesRefs(mappedPins)
+
 	h.lastSeriesID.Store(lastID)
 	return aliases, nil
 }

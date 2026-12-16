@@ -136,6 +136,11 @@ type Head struct {
 	// out-of-order compaction writes the WBL into a block.
 	wblPinnedSeriesRefs map[chunks.HeadSeriesRef]struct{}
 
+	mappedPinnedSeriesRefsMtx sync.Mutex
+	// Recovered alias references with persisted OOO mapped chunks. Each entry
+	// is retained until OOO truncation has removed chunks up to its reference.
+	mappedPinnedSeriesRefs map[chunks.HeadSeriesRef]chunks.ChunkDiskMapperRef
+
 	// TODO(codesome): Extend MemPostings to return only OOOPostings, Set OOOStatus, ... Like an additional map of ooo postings.
 	postings *index.MemPostings // Postings lists for terms.
 	// seriesCreationMtx serialises series ID assignment with the postings insert.
@@ -525,6 +530,7 @@ func (h *Head) resetInMemoryState() error {
 	h.tombstones = tombstones.NewMemTombstones()
 	h.walExpiries = map[chunks.HeadSeriesRef]int64{}
 	h.wblPinnedSeriesRefs = map[chunks.HeadSeriesRef]struct{}{}
+	h.mappedPinnedSeriesRefs = map[chunks.HeadSeriesRef]chunks.ChunkDiskMapperRef{}
 	h.chunkRange.Store(h.opts.ChunkRange)
 	h.minTime.Store(math.MaxInt64)
 	h.maxTime.Store(math.MinInt64)
@@ -1837,6 +1843,41 @@ func (h *Head) releaseWBLPinnedSeriesRefs() {
 	h.wblPinnedSeriesRefs = map[chunks.HeadSeriesRef]struct{}{}
 }
 
+// pinMappedSeriesRefs marks recovered alias references whose OOO mapped chunks
+// still need their series records retained in WAL checkpoints.
+func (h *Head) pinMappedSeriesRefs(refs map[chunks.HeadSeriesRef]chunks.ChunkDiskMapperRef) {
+	h.mappedPinnedSeriesRefsMtx.Lock()
+	defer h.mappedPinnedSeriesRefsMtx.Unlock()
+
+	for ref, latest := range refs {
+		if current, ok := h.mappedPinnedSeriesRefs[ref]; !ok || latest.GreaterThan(current) {
+			h.mappedPinnedSeriesRefs[ref] = latest
+		}
+	}
+}
+
+// isMappedPinnedSeriesRef reports whether an alias reference still has persisted
+// OOO mapped chunks that require its series record.
+func (h *Head) isMappedPinnedSeriesRef(id chunks.HeadSeriesRef) bool {
+	h.mappedPinnedSeriesRefsMtx.Lock()
+	defer h.mappedPinnedSeriesRefsMtx.Unlock()
+
+	_, ok := h.mappedPinnedSeriesRefs[id]
+	return ok
+}
+
+// releaseMappedSeriesRefs removes pins whose OOO mapped chunks were collected.
+func (h *Head) releaseMappedSeriesRefs(latest chunks.ChunkDiskMapperRef) {
+	h.mappedPinnedSeriesRefsMtx.Lock()
+	defer h.mappedPinnedSeriesRefsMtx.Unlock()
+
+	for ref, pinned := range h.mappedPinnedSeriesRefs {
+		if !pinned.GreaterThan(latest) {
+			delete(h.mappedPinnedSeriesRefs, ref)
+		}
+	}
+}
+
 // keepSeriesInWALCheckpointFn returns a function that is used to determine whether a series record should be kept in the checkpoint.
 // mint is the time before which data in the WAL is being truncated.
 func (h *Head) keepSeriesInWALCheckpointFn(mint int64) func(id chunks.HeadSeriesRef) bool {
@@ -1851,7 +1892,7 @@ func (h *Head) keepSeriesInWALCheckpointFn(mint int64) func(id chunks.HeadSeries
 		// it. The mint parameter cannot express this lifetime. An out-of-order
 		// sample has a timestamp below the in-order data that the checkpoint
 		// truncates.
-		if h.isWBLPinnedSeriesRef(id) {
+		if h.isWBLPinnedSeriesRef(id) || h.isMappedPinnedSeriesRef(id) {
 			return true
 		}
 
@@ -2020,6 +2061,7 @@ func (h *Head) truncateSeriesAndChunkDiskMapper(caller string) error {
 	if err := h.chunkDiskMapper.Truncate(uint32(minMmapFile)); err != nil {
 		return fmt.Errorf("truncate chunks.HeadReadWriter by file number: %w", err)
 	}
+	h.releaseMappedSeriesRefs(chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load()))
 	return nil
 }
 
@@ -3330,6 +3372,20 @@ type memSeries struct {
 
 	// txs is nil if isolation is disabled.
 	txs *txRing
+
+	// aliasRefs holds other series references merged into this series during
+	// startup. It is only mutated during initialization.
+	aliasRefs []chunks.HeadSeriesRef
+}
+
+func (s *memSeries) addAlias(ref chunks.HeadSeriesRef) {
+	if ref == s.ref {
+		return
+	}
+	if slices.Contains(s.aliasRefs, ref) {
+		return
+	}
+	s.aliasRefs = append(s.aliasRefs, ref)
 }
 
 // Layout of memSeries.state. After construction, it is only read or written with

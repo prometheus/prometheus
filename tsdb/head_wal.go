@@ -283,6 +283,7 @@ Outer:
 				}
 				if !created {
 					multiRef[walSeries.Ref] = mSeries.ref
+					mSeries.addAlias(walSeries.Ref)
 				}
 
 				idx := uint64(mSeries.ref) % uint64(concurrency)
