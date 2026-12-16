@@ -163,7 +163,7 @@ func TestNonPositiveIntervalDoesNotPanic(t *testing.T) {
 			}
 			require.Contains(t, logs.String(), "Refresh interval must be positive")
 			require.Contains(t, logs.String(), "used to crash the process")
-			require.Contains(t, logs.String(), "targets delivered by the initial refresh stay frozen until a config reload")
+			require.Contains(t, logs.String(), "no targets are delivered until a config reload")
 			require.Contains(t, logs.String(), "the only signal is this error log")
 			require.Contains(t, logs.String(), "interval="+interval.String())
 			require.NotContains(t, logs.String(), "mech=")
