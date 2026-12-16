@@ -1247,3 +1247,63 @@ func TestFiringAlertResetToPendingOnHoldDurationIncrease(t *testing.T) {
 		}
 	}
 }
+
+func TestAlertingRuleKeepFiringForSurvivesLongerFor(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1m
+			test_metric 1 1 0
+	`)
+
+	expr, err := testParser.ParseExpr(`test_metric > 0`)
+	require.NoError(t, err)
+
+	rule := NewAlertingRule(
+		"TestAlert",
+		expr,
+		time.Minute,
+		10*time.Minute,
+		labels.EmptyLabels(),
+		labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil,
+	)
+
+	ng := testEngine(t)
+	baseTime := time.Unix(0, 0)
+
+	stateAt := func(r *AlertingRule, minute int) string {
+		evalTime := baseTime.Add(time.Duration(minute) * time.Minute)
+		res, err := r.Eval(context.TODO(), 0, evalTime, EngineQueryFunc(ng, storage), nil, 0)
+		require.NoError(t, err)
+		for _, smpl := range res {
+			if smpl.Metric.Get("__name__") == "ALERTS" {
+				return smpl.Metric.Get("alertstate")
+			}
+		}
+		return ""
+	}
+
+	require.Equal(t, "pending", stateAt(rule, 0))
+	require.Equal(t, "firing", stateAt(rule, 1))
+	// The series is gone from minute 2 on; keepFiringFor holds the alert.
+	require.Equal(t, "firing", stateAt(rule, 2))
+
+	// A reload raises the for duration. RuleGroup.Update copies the active
+	// alerts of the old rule onto the new one.
+	reloaded := NewAlertingRule(
+		"TestAlert",
+		expr,
+		time.Hour,
+		10*time.Minute,
+		labels.EmptyLabels(),
+		labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil,
+	)
+	for fp, alert := range rule.active {
+		reloaded.active[fp] = alert
+	}
+
+	// The alert no longer matches anything and is only alive because
+	// keepFiringFor holds it. The longer for must not demote it to pending:
+	// pending is dropped on the next evaluation, so the alert would disappear
+	// without ever being resolved.
+	require.Equal(t, "firing", stateAt(reloaded, 3))
+	require.Equal(t, "firing", stateAt(reloaded, 4))
+}
