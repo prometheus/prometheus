@@ -1094,7 +1094,7 @@ func TestCircularExemplarStorage_LazyAllocation(t *testing.T) {
 	require.Nil(t, es.exemplars)
 	require.Nil(t, es.index)
 
-	// Raising and lowering maxSize while unallocated updates max_exemplars
+	// Raising and lowering requestedSize while unallocated updates max_exemplars
 	// without allocating or reporting phantom stored exemplars.
 	require.Equal(t, 0, es.Resize(200000))
 	require.Equal(t, float64(200000), testutil.ToFloat64(m.maxExemplars))
@@ -1104,7 +1104,7 @@ func TestCircularExemplarStorage_LazyAllocation(t *testing.T) {
 	require.Nil(t, es.exemplars)
 	require.Nil(t, es.index)
 
-	// First valid append allocates the buffer at the latest maxSize and stores the exemplar.
+	// First valid append allocates the buffer at the latest requestedSize and stores the exemplar.
 	require.NoError(t, es.AddExemplar(l0, validEx))
 	require.Len(t, es.exemplars, 5)
 	require.NotNil(t, es.index)

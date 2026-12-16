@@ -39,7 +39,7 @@ const (
 type CircularExemplarStorage struct {
 	lock                sync.RWMutex
 	exemplars           []circularBufferEntry
-	maxSize             int64
+	requestedSize       int64
 	nextIndex           int
 	metrics             *ExemplarMetrics
 	oooTimeWindowMillis int64
@@ -129,7 +129,7 @@ func NewCircularExemplarStorage(length int64, m *ExemplarMetrics, oooTimeWindowM
 		oooTimeWindowMillis = 0
 	}
 	c := &CircularExemplarStorage{
-		maxSize:             length,
+		requestedSize:       length,
 		metrics:             m,
 		oooTimeWindowMillis: oooTimeWindowMillis,
 	}
@@ -231,7 +231,7 @@ func (ce *CircularExemplarStorage) ValidateExemplar(l labels.Labels, e exemplar.
 // Not thread safe. The appended parameters tells us whether this is an external validation, or internal
 // as a result of an AddExemplar call, in which case we should update any relevant metrics.
 func (ce *CircularExemplarStorage) validateExemplar(idx *indexEntry, e exemplar.Exemplar, appended bool) error {
-	if ce.maxSize <= 0 {
+	if ce.requestedSize <= 0 {
 		return storage.ErrExemplarsDisabled
 	}
 
@@ -307,13 +307,13 @@ func (ce *CircularExemplarStorage) Resize(l int64) int {
 	ce.lock.Lock()
 	defer ce.lock.Unlock()
 
-	if l == ce.maxSize {
+	if l == ce.requestedSize {
 		// NOOP.
 		return 0
 	}
 
 	oldSize := int64(len(ce.exemplars))
-	ce.maxSize = l
+	ce.requestedSize = l
 	migrated := 0
 	switch {
 	case oldSize == 0:
@@ -403,7 +403,7 @@ func (ce *CircularExemplarStorage) AddExemplar(l labels.Labels, e exemplar.Exemp
 	ce.lock.Lock()
 	defer ce.lock.Unlock()
 
-	if ce.maxSize <= 0 {
+	if ce.requestedSize <= 0 {
 		return storage.ErrExemplarsDisabled
 	}
 
@@ -422,8 +422,8 @@ func (ce *CircularExemplarStorage) AddExemplar(l labels.Labels, e exemplar.Exemp
 
 	// Lazily allocate the backing buffer and index on the first valid append.
 	if len(ce.exemplars) == 0 {
-		ce.exemplars = make([]circularBufferEntry, ce.maxSize)
-		ce.index = make(map[string]*indexEntry, ce.maxSize/estimatedExemplarsPerSeries)
+		ce.exemplars = make([]circularBufferEntry, ce.requestedSize)
+		ce.index = make(map[string]*indexEntry, ce.requestedSize/estimatedExemplarsPerSeries)
 	}
 
 	// If we insert an out-of-order exemplar, we preemptively find the insertion
