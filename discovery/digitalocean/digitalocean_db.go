@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/prometheus/discovery/targetgroup"
+	"github.com/prometheus/prometheus/util/strutil"
 )
 
 const (
@@ -84,7 +85,7 @@ func (d *databasesDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group,
 		}
 
 		for _, tag := range cluster.Tags {
-			labels[dbLabelTagPrefix+model.LabelName(tag)] = "true"
+			labels[dbLabelTagPrefix+model.LabelName(strutil.SanitizeLabelName(tag))] = "true"
 		}
 
 		tg.Targets = append(tg.Targets, labels)

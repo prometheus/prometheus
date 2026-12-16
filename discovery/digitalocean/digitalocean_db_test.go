@@ -70,6 +70,7 @@ func TestDigitalOceanDBRefresh(t *testing.T) {
 				"__meta_digitalocean_db_host":       "do-fra1-pg-trading-001-do-user-XXXXX-0.f.db.ondigitalocean.com",
 				"__meta_digitalocean_db_tag_prod":   "true",
 				"__meta_digitalocean_db_tag_market": "true",
+				"__meta_digitalocean_db_tag_web_db": "true",
 			},
 		},
 		{

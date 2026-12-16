@@ -672,7 +672,7 @@ func (m *SDMock) HandleDatabasesList() {
         "database": "defaultdb",
         "ssl": true
       },
-      "tags": ["prod", "market"]
+      "tags": ["prod", "market", "web-db"]
     }
   ],
   "links": {
