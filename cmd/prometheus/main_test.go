@@ -737,15 +737,16 @@ func TestAlertmanagerDiscoveryMetric(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		agentMode  bool
 		configFile string
 	}{
-		{name: "server", configFile: promConfig},
-		{name: "agent", configFile: agentConfig},
+		{name: "server", agentMode: false, configFile: promConfig},
+		{name: "agent", agentMode: true, configFile: agentConfig},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			storageDir := t.TempDir()
 			args := []string{"--storage.tsdb.path=" + storageDir}
-			if tc.name == "agent" {
+			if tc.agentMode {
 				args = []string{"--agent", "--storage.agent.path=" + storageDir}
 			}
 			port := testutil.RandomUnprivilegedPort(t)
@@ -762,7 +763,7 @@ func TestAlertmanagerDiscoveryMetric(t *testing.T) {
 
 			const metric = "prometheus_notifications_alertmanagers_discovered"
 			exposed := strings.Contains(string(body), "\n"+metric+" ")
-			require.Equal(t, tc.name == "server", exposed, "unexpected exposure of %s", metric)
+			require.Equal(t, !tc.agentMode, exposed, "unexpected exposure of %s", metric)
 		})
 	}
 }
