@@ -4156,6 +4156,10 @@ url: <string>
 #   https://github.com/prometheus/prometheus/issues/20289.
 # * `stateless-st`: appends `;mode=stateless-st` to the Content-Type header, includes all `stateless` rules,
 #   additionally requires `--enable-feature=st-storage`, and drops cumulative metrics missing a start timestamp.
+#   Recording rule outputs do not currently carry start timestamps. Rules that aggregate counters should generally
+#   record a gauge result (for example, `rate()` or `increase()`) rather than a cumulative counter. If a recording
+#   rule output is classified as cumulative, `stateless-st` drops it because its start timestamp is missing;
+#   `--enable-feature=st-synthesis` does not synthesize start timestamps for recording rule outputs.
 #
 # Support for metadata relabeling (https://github.com/prometheus/proposals/pull/104) is coming to allow relabeling
 # untyped series (such as recording rule outputs) to `counter` or `gauge` (relabeling `__type__` already works when
