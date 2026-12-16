@@ -382,7 +382,7 @@ func TestCheckConfigSyntax(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, config, target, wantError string
-		link bool
+		link                            bool
 	}{
 		{"authorization directory", "authorization:\n    credentials_file: token", "directory", "is a directory, not a file", false},
 		{"authorization file", "authorization:\n    credentials_file: token", "file", "", false},
