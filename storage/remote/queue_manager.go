@@ -277,7 +277,7 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 			Namespace:   namespace,
 			Subsystem:   subsystem,
 			Name:        "queue_highest_sent_timestamp_seconds",
-			Help:        "Highest timestamp successfully sent by this queue, in seconds since epoch. Initialized to 0 when no data has been sent yet.",
+			Help:        "Highest timestamp sent by this queue, in seconds since epoch, including batches that failed with a non-recoverable error or were dropped by sample_age_limit. Initialized to 0 when no data has been sent yet.",
 			ConstLabels: constLabels,
 		}),
 	}
@@ -703,6 +703,7 @@ func (t *QueueManager) sendMetadataWithBackoff(ctx context.Context, metadata []p
 		// Attributes defined by OpenTelemetry semantic conventions.
 		if try > 0 {
 			span.SetAttributes(semconv.HTTPResendCount(try))
+			t.metrics.retriedMetadataTotal.Add(float64(metadataCount))
 		}
 
 		begin := time.Now()
@@ -718,10 +719,7 @@ func (t *QueueManager) sendMetadataWithBackoff(ctx context.Context, metadata []p
 		return nil
 	}
 
-	retry := func() {
-		t.metrics.retriedMetadataTotal.Add(float64(len(metadata)))
-	}
-	err = t.sendWriteRequestWithBackoff(ctx, attemptStore, retry)
+	err = t.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if err != nil {
 		return err
 	}
@@ -2329,9 +2327,9 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 	// many times per metadata update, so counting those copies would distort the
 	// per-item send time and backlog estimates. Their actual cost is already
 	// included in dataOutDuration. Remote write v1 sends metadata separately.
-	// Data sample_age_limit trimmed was not sent, and a batch trimmed away entirely must not
-	// look like a send. It stays out of dataDropped too: trims mean the queue is behind, and
-	// counting them as dropped would lower dataKeptRatio and hold shards down.
+	// Data trimmed by sample_age_limit counts in neither dataOut nor dataDropped, even when
+	// the whole batch is trimmed. A trim suggests the queue is lagging, and counting it as
+	// dropped could keep shards low when we need to scale up to stop further trims.
 	nTooOld := tooOld.Samples + tooOld.Exemplars + tooOld.Histograms
 	if nSent := sampleCount + exemplarCount + histogramCount - nTooOld; nSent > 0 {
 		s.qm.dataOut.incr(int64(nSent))
@@ -2416,7 +2414,7 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			sc.exemplarCount -= stats.droppedExemplars
 			sc.histogramCount -= stats.droppedHistograms
 		}
-		// Record the retry here rather than in onRetry, after the trim, so it counts only what is retried.
+		// Record the retry after the trim, so it counts only what is retried.
 		if try > 0 {
 			metricsUpdater.recordRetry(sc)
 		}
@@ -2442,7 +2440,7 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 		return err
 	}
 
-	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, func() {})
+	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if errors.Is(err, context.Canceled) {
 		// When there is resharding, we cancel the context for this queue, which means the data is not sent.
 		// So we exit early to not update the sent metrics.
@@ -2536,7 +2534,7 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 			sc.histogramCount -= stats.droppedHistograms
 			withMetadataCounts = countV2DataWithMetadata(samples)
 		}
-		// Record the retry here rather than in onRetry, after the trim, so it counts only what is retried.
+		// Record the retry after the trim, so it counts only what is retried.
 		if try > 0 {
 			metricsUpdater.recordRetry(sc)
 		}
@@ -2579,7 +2577,7 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		return err
 	}
 
-	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, func() {})
+	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if errors.Is(err, context.Canceled) {
 		// When there is resharding, we cancel the context for this queue, which means the data is not sent.
 		// So we exit early to not update the sent metrics.
@@ -2816,7 +2814,7 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 	return nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars
 }
 
-func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt func(int) error, onRetry func()) error {
+func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt func(int) error) error {
 	backoff := t.cfg.MinBackoff
 	sleepDuration := model.Duration(0)
 	try := 0
@@ -2872,7 +2870,6 @@ func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt 
 		}
 
 		// If we make it this far, we've encountered a recoverable error and will retry.
-		onRetry()
 		t.logger.Warn("Failed to send batch, retrying", "err", err)
 
 		backoff = min(sleepDuration*2, t.cfg.MaxBackoff)

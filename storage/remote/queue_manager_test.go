@@ -345,6 +345,8 @@ func testDefaultQueueConfig() config.QueueConfig {
 
 func TestMetadataDelivery(t *testing.T) {
 	c, m := newTestClientAndQueueManager(t, defaultFlushDeadline, remoteapi.WriteV1MessageType)
+	// Fail the first send once so it's retried.
+	c.injectErrors([]error{RecoverableError{errors.New("pretend 500"), 1}, nil})
 	m.Start()
 	defer m.Stop()
 
@@ -362,6 +364,7 @@ func TestMetadataDelivery(t *testing.T) {
 	m.AppendWatcherMetadata(context.Background(), metadata)
 
 	require.Equal(t, float64(numMetadata), client_testutil.ToFloat64(m.metrics.metadataTotal))
+	require.Equal(t, float64(numMetadata), client_testutil.ToFloat64(m.metrics.retriedMetadataTotal))
 	require.Equal(t, 0.0, client_testutil.ToFloat64(m.metrics.failedMetadataTotal))
 	require.Positive(t, client_testutil.ToFloat64(m.metrics.metadataBytesTotal))
 	require.Len(t, c.receivedMetadata, numMetadata)
@@ -967,6 +970,8 @@ type TestWriteClient struct {
 	confirmStats bool
 	// receivedBytes is the total size of the requests stored without an error.
 	receivedBytes int
+	// failedSamples is the total number of samples in requests rejected with returnError.
+	failedSamples int
 	// TODO(npazosmendez): maybe replaceable with injectedErrs?
 	returnError error
 }
@@ -1164,6 +1169,34 @@ func (c *TestWriteClient) SetReturnError(err error) {
 	c.returnError = err
 }
 
+// countRequestSamples returns the number of samples in a compressed write request, or -1 if it can't be decoded.
+func countRequestSamples(protoMsg remoteapi.WriteMessageType, req []byte) int {
+	reqBuf, err := compression.Decode(compression.Snappy, req, nil)
+	if err != nil {
+		return -1
+	}
+	n := 0
+	switch protoMsg {
+	case remoteapi.WriteV1MessageType:
+		var r prompb.WriteRequest
+		if err := proto.Unmarshal(reqBuf, &r); err != nil {
+			return -1
+		}
+		for _, ts := range r.Timeseries {
+			n += len(ts.Samples)
+		}
+	case remoteapi.WriteV2MessageType:
+		var r writev2.Request
+		if err := proto.Unmarshal(reqBuf, &r); err != nil {
+			return -1
+		}
+		for _, ts := range r.Timeseries {
+			n += len(ts.Samples)
+		}
+	}
+	return n
+}
+
 func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResponseStats, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
@@ -1171,6 +1204,7 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 		time.Sleep(c.storeWait)
 	}
 	if c.returnError != nil {
+		c.failedSamples += countRequestSamples(c.protoMsg, req)
 		return WriteResponseStats{}, c.returnError
 	}
 	c.receivedBytes += len(req)
@@ -2590,7 +2624,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
 			for i, s := range []record.RefSample{old, fresh} {
 				require.True(t, m.Append([]record.RefSample{s}))
 				require.Eventually(t, func() bool {
-					return client_testutil.ToFloat64(m.metrics.samplesTotal) >= float64(i+1)
+					return client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal) >= float64(i+1)
 				}, 5*time.Second, 10*time.Millisecond, "shard %d did not try to send", i)
 			}
 			// Shard 0 trims its own batch while shard 1's is still fresh.
@@ -2643,6 +2677,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 				},
 			})
 			m.StoreSeries(recs.Series, 0)
+			m.StoreMetadata(recs.Metadata)
 
 			m.Start()
 			defer m.Stop()
@@ -2671,8 +2706,17 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			require.Zero(t, c.receivedEmptySeries)
 			// Only the request that's left after the trims counts as sent.
 			require.Equal(t, float64(c.receivedBytes), client_testutil.ToFloat64(m.metrics.sentBytesTotal))
-			// Every retry counts only what it retried, so the first attempt's full batch is the difference.
-			require.Equal(t, float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal))
+			// Every attempt counts only the samples it carried after the trim: the failed ones plus
+			// the last sample sent. Every attempt but the first full batch is a retry.
+			require.Positive(t, c.failedSamples)
+			attempted := float64(c.failedSamples + 1)
+			require.Equal(t, attempted, client_testutil.ToFloat64(m.metrics.samplesTotal))
+			require.Equal(t, attempted-float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.retriedSamplesTotal))
+			if protoMsg == remoteapi.WriteV2MessageType {
+				for _, field := range []string{metadataFieldType, metadataFieldUnit, metadataFieldHelp} {
+					require.Equal(t, attempted, client_testutil.ToFloat64(m.metrics.samplesMetadataTotal.WithLabelValues(field)), field)
+				}
+			}
 			// Trims stay out of dataDropped, so resharding sees them as pending, and only the last sample as sent.
 			require.Zero(t, m.dataDropped.newEvents.Load())
 			require.Equal(t, int64(1), m.dataOut.newEvents.Load())
