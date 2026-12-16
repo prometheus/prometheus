@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,6 +26,12 @@ import (
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/util/junitxml"
 )
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
 
 func TestRulesUnitTest(t *testing.T) {
 	t.Parallel()
@@ -175,6 +182,20 @@ func TestRulesUnitTest(t *testing.T) {
 			if got := RulesUnitTest(tt.queryOpts, parser.NewParser(tt.parserOpts), nil, false, false, false, tt.args.files...); got != tt.want {
 				t.Errorf("RulesUnitTest() = %v, want %v", got, tt.want)
 			}
+		})
+	}
+	for _, tt := range []struct {
+		name    string
+		results io.Writer
+		want    int
+	}{
+		{name: "JUnit XML write succeeds", results: &bytes.Buffer{}, want: 0},
+		{name: "JUnit XML write fails", results: failingWriter{}, want: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := RulesUnitTestResult(tt.results, promqltest.LazyLoaderOpts{}, parser.NewParser(parser.Options{}), nil, false, false, false, "./testdata/no-test-group-interval.yml")
+			require.Equal(t, tt.want, got)
 		})
 	}
 	t.Run("Junit xml output ", func(t *testing.T) {
