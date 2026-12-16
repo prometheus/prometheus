@@ -16,6 +16,7 @@ package rules
 import (
 	"context"
 	"errors"
+	"maps"
 	"runtime"
 	"testing"
 	"time"
@@ -1296,9 +1297,7 @@ func TestAlertingRuleKeepFiringForSurvivesLongerFor(t *testing.T) {
 		labels.EmptyLabels(),
 		labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil,
 	)
-	for fp, alert := range rule.active {
-		reloaded.active[fp] = alert
-	}
+	maps.Copy(reloaded.active, rule.active)
 
 	// The alert no longer matches anything and is only alive because
 	// keepFiringFor holds it. The longer for must not demote it to pending:
