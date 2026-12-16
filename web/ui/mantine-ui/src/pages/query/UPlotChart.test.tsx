@@ -121,21 +121,21 @@ describe("uPlot lifecycle", () => {
         );
       const widths = () => chart.series.map((series) => series.width);
 
+      // With focus.promote enabled, uPlot redraws the chart itself on focus
+      // changes, so the hook must only mutate the series widths and never
+      // trigger a manual redraw.
+      expect(options.focus).toEqual({ alpha: 1, promote: true });
       expect(widths()).toEqual([undefined, 1.5, 1.5]);
       focus(1);
       expect(widths()).toEqual([undefined, 3, 1.5]);
-      expect(chart.redraw).toHaveBeenLastCalledWith(false, false);
-      focus(1);
-      expect(chart.redraw).toHaveBeenCalledTimes(1);
       focus(2);
       expect(widths()).toEqual([undefined, 1.5, 3]);
       expect(chart.setData).not.toHaveBeenCalled();
       expect(chart.delBand).not.toHaveBeenCalled();
       focus(null);
       expect(widths()).toEqual([undefined, 1.5, 1.5]);
-      expect(chart.redraw).toHaveBeenCalledTimes(3);
+      expect(chart.redraw).not.toHaveBeenCalled();
 
-      chart.redraw.mockClear();
       runHook(options.hooks!.setSeries, chart as unknown as uPlot, 1, {
         show: false,
       });
@@ -271,7 +271,7 @@ describe("uPlot lifecycle", () => {
     runHook(hooks.init, second, options, data);
     const overlays = document.querySelectorAll<HTMLDivElement>(".u-tooltip");
     expect(overlays).toHaveLength(2);
-    first.over.dispatchEvent(new Event("mouseenter"));
+    first.over!.dispatchEvent(new Event("mouseenter"));
     expect(overlays[0].style.display).toBe("block");
     expect(overlays[1].style.display).toBe("none");
     let finish!: (result: Awaited<ReturnType<typeof computePosition>>) => void;
@@ -285,7 +285,7 @@ describe("uPlot lifecycle", () => {
     runHook(hooks.setCursor, first);
     expect(overlays[0].textContent).toContain("up");
     runHook(hooks.destroy, first);
-    first.over.dispatchEvent(new Event("mouseleave"));
+    first.over!.dispatchEvent(new Event("mouseleave"));
     expect(overlays[0].style.display).toBe("block");
     await act(async () =>
       finish({

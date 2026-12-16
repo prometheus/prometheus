@@ -1,5 +1,5 @@
 import { lighten } from "@mantine/core";
-import uPlot, { AlignedData, TypedArray } from "uplot";
+import uPlot from "uplot";
 
 // Stacking code adapted from https://leeoniya.github.io/uPlot/demos/stack.js
 function stack(
@@ -19,7 +19,7 @@ function stack(
     data2.push(
       (omit(i)
         ? data[i]
-        : data[i].map((v, i) => (accum[i] += +(v || 0)))) as TypedArray
+        : data[i].map((v, i) => (accum[i] += +(v || 0)))) as uPlot.TypedArray
     );
   }
 
@@ -31,10 +31,10 @@ function stack(
     }
   }
 
-  bands = bands.filter((b) => b.series[1] > -1);
+  bands = bands.filter((b) => (b.series[1] ?? -1) > -1);
 
   return {
-    data: [data[0]].concat(data2) as AlignedData,
+    data: [data[0]].concat(data2) as uPlot.AlignedData,
     bands,
   };
 }
@@ -80,7 +80,7 @@ export function setStackedOpts(opts: uPlot.Options, data: uPlot.AlignedData) {
   opts.scales = opts.scales || {};
   opts.scales.y = {
     range: (_u, _min, max) => {
-      const minMax = uPlot.rangeNum(0, max, 0.1, true);
+      const minMax = uPlot.rangeNum(0, max ?? 0, 0.1, true);
       return [0, minMax[1]];
     },
   };

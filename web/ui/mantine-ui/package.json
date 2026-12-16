@@ -49,7 +49,7 @@
     "react-redux": "^9.3.0",
     "react-router-dom": "^7.18.4",
     "sanitize-html": "^2.18.1",
-    "uplot": "^1.6.32",
+    "uplot": "github:leeoniya/uPlot#2efafc94528c01c0c6da9486b0477d524c588d57",
     "use-query-params": "^2.2.2"
   },
   "devDependencies": {
