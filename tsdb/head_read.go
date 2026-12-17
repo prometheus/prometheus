@@ -184,14 +184,18 @@ func (h *headIndexReader) ShardedPostings(ctx context.Context, p index.Postings,
 	// the shard count exceeds the bucket count, the bucket candidates need a
 	// final shard-hash filter.
 	lists, needsShardHashFilter := h.head.shardBuckets.postingsFor(shardIndex, shardCount)
-	// The input's underlying merge is drained lazily by the caller through the
-	// context-checking wrapper below, so keep the bucket merge uncancelled.
-	shardPostings := index.Intersect(p, index.Merge(context.Background(), lists...))
+	// Wrap the caller's postings so intersection Next and Seek loops check
+	// cancellation even when they make no progress. Keep the bucket merge
+	// uncancelled so iteration remains caller-controlled.
+	shardPostings := index.Intersect(
+		withContextCheck(ctx, p),
+		index.Merge(context.Background(), lists...),
+	)
 	if needsShardHashFilter {
 		h.head.metrics.shardedPostingsSubfiltered.Inc()
-		return withContextCheck(ctx, newShardHashLookupFilterPostings(shardPostings, h.head.series, shardIndex, shardCount))
+		return newShardHashLookupFilterPostings(shardPostings, h.head.series, shardIndex, shardCount)
 	}
-	return withContextCheck(ctx, shardPostings)
+	return shardPostings
 }
 
 // contextCheckedPostings checks the context periodically while postings are

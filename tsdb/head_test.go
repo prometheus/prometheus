@@ -3102,6 +3102,21 @@ func TestHeadLabelNamesWithMatchers(t *testing.T) {
 	}
 }
 
+type callCountingPostings struct {
+	index.Postings
+	calls int
+}
+
+func (p *callCountingPostings) Next() bool {
+	p.calls++
+	return p.Postings.Next()
+}
+
+func (p *callCountingPostings) Seek(v storage.SeriesRef) bool {
+	p.calls++
+	return p.Postings.Seek(v)
+}
+
 func TestHeadShardedPostings(t *testing.T) {
 	newShardingHead := func(t *testing.T, configure func(*HeadOptions)) *Head {
 		t.Helper()
@@ -3508,9 +3523,36 @@ func TestHeadShardedPostings(t *testing.T) {
 			require.ErrorIs(t, p.Err(), context.Canceled)
 
 			cancelCtx = &testutil.MockContextErrAfter{FailAfter: 1}
+			p = ir.ShardedPostings(cancelCtx, index.NewListPostings(expected), 0, 4)
+			require.False(t, p.Seek(expected[0]))
+			require.ErrorIs(t, p.Err(), context.Canceled)
+
+			cancelCtx = &testutil.MockContextErrAfter{FailAfter: 1}
 			p = ir.SortedPostings(cancelCtx, index.NewListPostings(expected))
 			require.False(t, p.Next())
 			require.ErrorIs(t, p.Err(), context.Canceled)
+		})
+
+		t.Run("canceled during disjoint intersection scan", func(t *testing.T) {
+			head := newShardingHead(t, nil)
+			appendConstSeries(t, head, 2000, 100)
+			ir := head.indexRange(0, 200)
+			input, err := index.ExpandPostings(ir.ShardedPostings(t.Context(), constPostings(t, ir), 1, 4))
+			require.NoError(t, err)
+			require.NotEmpty(t, input)
+
+			full := &callCountingPostings{Postings: index.NewListPostings(input)}
+			p := ir.ShardedPostings(t.Context(), full, 0, 4)
+			require.False(t, p.Next())
+			require.NoError(t, p.Err())
+			require.Positive(t, full.calls)
+
+			canceled := &callCountingPostings{Postings: index.NewListPostings(input)}
+			cancelCtx := &testutil.MockContextErrAfter{FailAfter: 2}
+			p = ir.ShardedPostings(cancelCtx, canceled, 0, 4)
+			require.False(t, p.Next())
+			require.ErrorIs(t, p.Err(), context.Canceled)
+			require.Less(t, canceled.calls, full.calls)
 		})
 	})
 }
@@ -4223,7 +4265,7 @@ func TestStripeSeries_gc(t *testing.T) {
 			{mint: 151, minFile: 2, remaining: 1},
 			{mint: 251, minFile: math.MaxInt32, remaining: 0},
 		} {
-			_, _, _, _, _, _, _, _, _, minFile := s.gc(tc.mint, 0)
+			_, _, _, _, _, _, _, _, _, minFile := s.gc(tc.mint, 0, false)
 			require.Equal(t, tc.minFile, minFile, "mint=%d", tc.mint)
 			require.Len(t, series.mmappedChunks, tc.remaining)
 		}
@@ -4233,7 +4275,7 @@ func TestStripeSeries_gc(t *testing.T) {
 		s, ms1, ms2 := stripeSeriesWithCollidingSeries(t)
 		hash := ms1.lset.Hash()
 
-		s.gc(0, 0)
+		s.gc(0, 0, false)
 
 		// Verify that we can get neither ms1 nor ms2 after garbage collection.
 		require.Nil(t, s.getByHash(hash, ms1.lset))
@@ -4257,7 +4299,7 @@ func TestStripeSeries_gc(t *testing.T) {
 			_, created, _ := s.setUnlessAlreadySet(lset.Hash(), lset, series)
 			require.True(t, created)
 
-			s.gc(mint, 0)
+			s.gc(mint, 0, false)
 
 			require.Nil(t, s.getByHash(lset.Hash(), lset),
 				"a series with no chunks and no exemplar must be collected at mint=%d, regardless of how it was constructed", mint)
@@ -4275,10 +4317,10 @@ func TestStripeSeries_gc(t *testing.T) {
 			series.updateExemplarTimestamp(ts)
 			// An older exemplar must not shorten the lifetime of the series.
 			series.updateExemplarTimestamp(ts - 1)
-			s.gc(ts, 0)
+			s.gc(ts, 0, false)
 			require.Same(t, series, s.getByID(series.ref), "exemplar timestamp=%d", ts)
 
-			s.gc(ts+1, 0)
+			s.gc(ts+1, 0, false)
 			require.Nil(t, s.getByID(series.ref), "exemplar timestamp=%d", ts)
 		}
 	})
@@ -4298,14 +4340,14 @@ func TestStripeSeries_gc(t *testing.T) {
 		require.True(t, created)
 		require.Same(t, series, got)
 
-		deleted, _, _, _, _, _, _, _, _, _ := s.gc(0, 0)
+		deleted, _, _, _, _, _, _, _, _, _ := s.gc(0, 0, false)
 		require.Empty(t, deleted)
 		require.Same(t, series, s.getByID(series.ref))
 
 		series.Lock()
 		require.True(t, series.unmarkPendingCommit())
 		series.Unlock()
-		deleted, _, _, _, _, _, _, _, _, _ = s.gc(0, 0)
+		deleted, _, _, _, _, _, _, _, _, _ = s.gc(0, 0, false)
 		require.Contains(t, deleted, storage.SeriesRef(series.ref))
 		require.Nil(t, s.getByID(series.ref))
 	})

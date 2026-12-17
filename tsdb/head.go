@@ -2263,7 +2263,7 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 
 	// Drop old chunks and remember series IDs and hashes if they can be
 	// deleted entirely.
-	deleted, deletedShardHashes, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef)
+	deleted, deletedShardHashes, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef, h.shardBuckets != nil)
 	seriesRemoved := len(deleted)
 
 	h.metrics.seriesRemoved.Add(float64(seriesRemoved))
@@ -2768,10 +2768,10 @@ func newStripeSeries(stripeSize int, seriesCallback SeriesLifecycleCallback) *st
 // but the returned map goes into Head.deletePostingsForSeries() which expects a map[storage.SeriesRef]struct
 // and there's no easy way to cast maps.
 // minMmapFile is the min mmap file number seen in the series (in-order and out-of-order) after gc'ing the series.
-func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[storage.SeriesRef]uint64, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int) {
+func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef, collectShardHashes bool) (_ map[storage.SeriesRef]struct{}, _ map[storage.SeriesRef]uint64, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int) {
 	var (
-		deleted                       = map[storage.SeriesRef]struct{}{}
-		deletedShardHashes            = map[storage.SeriesRef]uint64{}
+		deleted                 = map[storage.SeriesRef]struct{}{}
+		deletedShardHashes      map[storage.SeriesRef]uint64
 		affected                      = map[labels.Label]struct{}{}
 		rmChunks                      = 0
 		staleSeriesDeleted            = 0
@@ -2780,6 +2780,9 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		actualMint              int64 = math.MaxInt64
 		minOOOTime              int64 = math.MaxInt64
 	)
+	if collectShardHashes {
+		deletedShardHashes = map[storage.SeriesRef]uint64{}
+	}
 	minMmapFile = math.MaxInt32
 
 	// For one series, truncate old chunks and check if any chunks left. If not, mark as deleted and collect the ID.
@@ -2854,7 +2857,9 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 
 		ref := storage.SeriesRef(series.ref)
 		deleted[ref] = struct{}{}
-		deletedShardHashes[ref] = series.shardHash
+		if deletedShardHashes != nil {
+			deletedShardHashes[ref] = series.shardHash
+		}
 		series.setGCed()
 		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 		s.hashes[hashShard].del(hash, series.ref)
@@ -2887,7 +2892,7 @@ func (h *Head) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict 
 		h.series.pendingTombstones.reserve(len(seriesRefs))
 		defer h.series.pendingTombstones.releaseAll()
 	}
-	deleted, deletedShardHashes, affected, lastExemplarTs, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted := h.series.gcSeries(seriesRefs, maxt, shouldEvict)
+	deleted, deletedShardHashes, affected, lastExemplarTs, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted := h.series.gcSeries(seriesRefs, maxt, shouldEvict, h.shardBuckets != nil)
 
 	// Record the deleted series refs in the WAL so that we can ignore them during replay. This is done as soon as
 	// the series are unlinked, before deleting them from the postings, which takes long: the creation of series
@@ -2944,7 +2949,7 @@ func (h *Head) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict 
 func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 	var (
 		deleted                 = map[storage.SeriesRef]struct{}{}
-		deletedShardHashes      = map[storage.SeriesRef]uint64{}
+		deletedShardHashes      map[storage.SeriesRef]uint64
 		deletedForCallback      = map[chunks.HeadSeriesRef]labels.Labels{}
 		affected                = map[labels.Label]struct{}{}
 		staleSeriesDeleted      = 0
@@ -2952,6 +2957,9 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 		histogramBucketsDeleted = 0
 		chunksRemoved           = 0
 	)
+	if h.shardBuckets != nil {
+		deletedShardHashes = map[storage.SeriesRef]uint64{}
+	}
 
 	for _, ref := range refs {
 		// Delete the reference from the series map.
@@ -3010,7 +3018,9 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 
 		deletedRef := storage.SeriesRef(series.ref)
 		deleted[deletedRef] = struct{}{}
-		deletedShardHashes[deletedRef] = series.shardHash
+		if deletedShardHashes != nil {
+			deletedShardHashes[deletedRef] = series.shardHash
+		}
 		deletedForCallback[series.ref] = series.lset
 		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 	}
@@ -3039,10 +3049,10 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 // shard hashes, the set of label-name/value pairs whose postings are affected, the last
 // exemplar timestamp of the deleted series whose exemplars are after maxt, the count of
 // removed chunks, and the number of deleted series that carried a stale-NaN last value.
-func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict func(*memSeries) bool) (_ map[storage.SeriesRef]struct{}, _ map[storage.SeriesRef]uint64, _ map[labels.Label]struct{}, _ map[chunks.HeadSeriesRef]int64, _, _, _, _ int) {
+func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict func(*memSeries) bool, collectShardHashes bool) (_ map[storage.SeriesRef]struct{}, _ map[storage.SeriesRef]uint64, _ map[labels.Label]struct{}, _ map[chunks.HeadSeriesRef]int64, _, _, _, _ int) {
 	var (
 		deleted                 = map[storage.SeriesRef]struct{}{}
-		deletedShardHashes      = map[storage.SeriesRef]uint64{}
+		deletedShardHashes      map[storage.SeriesRef]uint64
 		affected                = map[labels.Label]struct{}{}
 		lastExemplarTs          map[chunks.HeadSeriesRef]int64
 		rmChunks                = 0
@@ -3050,6 +3060,9 @@ func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shou
 		histogramSeriesDeleted  = 0
 		histogramBucketsDeleted = 0
 	)
+	if collectShardHashes {
+		deletedShardHashes = map[storage.SeriesRef]uint64{}
+	}
 
 	refsSet := map[storage.SeriesRef]struct{}{}
 	for _, ref := range seriesRefs {
@@ -3093,7 +3106,9 @@ func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shou
 
 		ref := storage.SeriesRef(series.ref)
 		deleted[ref] = struct{}{}
-		deletedShardHashes[ref] = series.shardHash
+		if deletedShardHashes != nil {
+			deletedShardHashes[ref] = series.shardHash
+		}
 		// Exemplar timestamps are not bounded by sample timestamps.
 		if series.hasExemplar && series.lastExemplarTs > maxt {
 			if lastExemplarTs == nil {
