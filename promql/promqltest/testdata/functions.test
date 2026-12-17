@@ -1651,6 +1651,7 @@ load 10s
 	data{test="two samples"} 0 1
 	data{test="three samples"} 0 1 2
 	data{test="uneven samples"} 0 1 4
+	data{test="one sample"} 0
 	data_histogram{test="only histogram samples"} {{schema:0 sum:1 count:2}}x4
 	data_histogram{test="mix samples"} 0 1 2 {{schema:0 sum:1 count:2}}x2
 
@@ -1660,6 +1661,7 @@ eval instant at 1m quantile_over_time(0, data[2m])
 	{test="two samples"} 0
 	{test="three samples"} 0
 	{test="uneven samples"} 0
+	{test="one sample"} 0
 
 eval instant at 1m quantile_over_time(0.5, data[2m])
 	expect no_info
@@ -1667,6 +1669,7 @@ eval instant at 1m quantile_over_time(0.5, data[2m])
 	{test="two samples"} 0.5
 	{test="three samples"} 1
 	{test="uneven samples"} 1
+	{test="one sample"} 0
 
 eval instant at 1m quantile_over_time(0.75, data[2m])
 	expect no_info
@@ -1674,6 +1677,7 @@ eval instant at 1m quantile_over_time(0.75, data[2m])
 	{test="two samples"} 0.75
 	{test="three samples"} 1.5
 	{test="uneven samples"} 2.5
+	{test="one sample"} 0
 
 eval instant at 1m quantile_over_time(0.8, data[2m])
 	expect no_info
@@ -1681,6 +1685,7 @@ eval instant at 1m quantile_over_time(0.8, data[2m])
 	{test="two samples"} 0.8
 	{test="three samples"} 1.6
 	{test="uneven samples"} 2.8
+	{test="one sample"} 0
 
 eval instant at 1m quantile_over_time(1, data[2m])
 	expect no_info
@@ -1688,6 +1693,7 @@ eval instant at 1m quantile_over_time(1, data[2m])
 	{test="two samples"} 1
 	{test="three samples"} 2
 	{test="uneven samples"} 4
+	{test="one sample"} 0
 
 eval instant at 1m quantile_over_time(-1, data[2m])
 	expect no_info
@@ -1695,6 +1701,7 @@ eval instant at 1m quantile_over_time(-1, data[2m])
 	{test="two samples"} -Inf
 	{test="three samples"} -Inf
 	{test="uneven samples"} -Inf
+	{test="one sample"} -Inf
 
 eval instant at 1m quantile_over_time(2, data[2m])
 	expect no_info
@@ -1702,6 +1709,7 @@ eval instant at 1m quantile_over_time(2, data[2m])
 	{test="two samples"} +Inf
 	{test="three samples"} +Inf
 	{test="uneven samples"} +Inf
+	{test="one sample"} +Inf
 
 eval instant at 1m (quantile_over_time(2, (data[2m])))
 	expect no_info
@@ -1709,6 +1717,15 @@ eval instant at 1m (quantile_over_time(2, (data[2m])))
 	{test="two samples"} +Inf
 	{test="three samples"} +Inf
 	{test="uneven samples"} +Inf
+	{test="one sample"} +Inf
+
+eval instant at 1m quantile_over_time(NaN, data[2m])
+	expect no_info
+	expect warn
+	{test="two samples"} NaN
+	{test="three samples"} NaN
+	{test="uneven samples"} NaN
+	{test="one sample"} NaN
 
 eval instant at 1m quantile_over_time(0.5, data_histogram{test="only histogram samples"}[2m])
 	expect no_info
@@ -1752,6 +1769,46 @@ eval instant at 1m quantile_over_time(0, data{test="negative infinity"}[2m])
 	expect no_info
 	expect no_warn
 	{test="negative infinity"} -Inf
+
+# Quantile scratch must be overwritten across series and steps, including
+# sparse windows and a scalar quantile that changes between steps.
+clear
+load 1m
+  quantile_scratch{series="a"} 1 4 2 8 3 9
+  quantile_scratch{series="b"} 10 40 _ 80 30 90
+  quantile_scratch{series="c"} 5 _ _ 7 _ 11
+
+eval range from 2m to 5m step 1m quantile_over_time(0.5, quantile_scratch[3m])
+  {series="a"} 2 4 3 8
+  {series="b"} 25 60 55 80
+  {series="c"} 5 7 7 9
+
+eval range from 2m to 5m step 1m quantile_over_time((time() % 120) / 60, quantile_scratch[3m])
+  {series="a"} 1 8 2 9
+  {series="b"} 10 80 30 90
+  {series="c"} 5 7 7 11
+
+# Quantile sorting must also handle larger windows and repeated NaN values.
+clear
+load 1m
+  quantile_sort{case="descending"} 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1
+  quantile_sort{case="NaNs"} NaN NaN 13 12 11 10 9 8 7 6 5 4 3 2 1
+
+eval instant at 14m quantile_over_time(0, quantile_sort[15m])
+  {case="descending"} 1
+  {case="NaNs"} NaN
+
+eval instant at 14m quantile_over_time(0.5, quantile_sort[15m])
+  {case="descending"} 8
+  {case="NaNs"} 6
+
+eval instant at 14m quantile_over_time(1, quantile_sort[15m])
+  {case="descending"} 15
+  {case="NaNs"} 13
+
+eval instant at 14m mad_over_time(quantile_sort[15m])
+  {case="descending"} 4
+  {case="NaNs"} NaN
 
 clear
 

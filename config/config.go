@@ -813,6 +813,11 @@ type ScrapeConfig struct {
 	ScrapeInterval model.Duration `yaml:"scrape_interval,omitempty"`
 	// The timeout for scraping targets of this config.
 	ScrapeTimeout model.Duration `yaml:"scrape_timeout,omitempty"`
+
+	// globalScrapeTimeout keeps the uncapped global timeout when ScrapeTimeout
+	// was inherited. ScrapeTimeout itself remains capped for configuration
+	// output and jobs whose targets do not override the interval.
+	globalScrapeTimeout model.Duration
 	// The protocols to negotiate during a scrape. It tells clients what
 	// protocol are accepted by Prometheus and with what preference (most wanted is first).
 	// Supported values (case sensitive): PrometheusProto, OpenMetricsText0.0.1,
@@ -948,6 +953,7 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 		return fmt.Errorf("scrape timeout greater than scrape interval for scrape config with job name %q", c.JobName)
 	}
 	if c.ScrapeTimeout == 0 {
+		c.globalScrapeTimeout = globalConfig.ScrapeTimeout
 		c.ScrapeTimeout = min(globalConfig.ScrapeTimeout, c.ScrapeInterval)
 	}
 	if c.BodySizeLimit == 0 {
@@ -1087,6 +1093,21 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 	}
 
 	return nil
+}
+
+// ScrapeTimeoutForInterval returns the timeout for a target interval.
+// An inherited global timeout is resolved against an interval overridden per target.
+func (c *ScrapeConfig) ScrapeTimeoutForInterval(interval model.Duration) model.Duration {
+	if c.globalScrapeTimeout > 0 && interval > 0 {
+		return min(c.globalScrapeTimeout, interval)
+	}
+	return c.ScrapeTimeout
+}
+
+// ClearScrapeTimeout unsets the timeout, including one inherited from the global config.
+func (c *ScrapeConfig) ClearScrapeTimeout() {
+	c.ScrapeTimeout = 0
+	c.globalScrapeTimeout = 0
 }
 
 // MarshalYAML implements the yaml.Marshaler interface.
@@ -1566,6 +1587,9 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if c.URL == nil {
 		return errors.New("url for remote_write is empty")
 	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_write must be positive")
+	}
 	for _, rlcfg := range c.WriteRelabelConfigs {
 		if rlcfg == nil {
 			return errors.New("empty or null relabeling rule in remote write config")
@@ -1614,6 +1638,14 @@ func (c *RemoteWriteConfig) Validate(nameValidationScheme model.ValidationScheme
 	for _, rc := range c.WriteRelabelConfigs {
 		if err := rc.Validate(nameValidationScheme); err != nil {
 			return err
+		}
+	}
+	if nameValidationScheme == model.UnsetValidation {
+		nameValidationScheme = DefaultGlobalConfig.MetricNameValidationScheme
+	}
+	for _, ln := range c.QueueConfig.ShardByLabels {
+		if !nameValidationScheme.IsValidLabelName(string(ln)) {
+			return fmt.Errorf("invalid label name %q in remote write queue shard_by_labels", ln)
 		}
 	}
 
@@ -1697,6 +1729,16 @@ type QueueConfig struct {
 
 	// Samples older than the limit will be dropped.
 	SampleAgeLimit model.Duration `yaml:"sample_age_limit,omitempty"`
+
+	// EXPERIMENTAL: Optional list of label names used to assign series to shards
+	// instead of hashing by internal series reference ID. Series sharing the same
+	// values for these labels are grouped into buckets of up to
+	// max_samples_per_send series, improving batch locality and Remote Write 2.0
+	// symbol-table deduplication while striping large groups across shards. Series
+	// with only a subset of the specified labels are grouped by whichever
+	// specified labels are present; series with none of them fall back to sharding
+	// by series reference ID.
+	ShardByLabels model.LabelNames `yaml:"shard_by_labels,flow,omitempty"`
 }
 
 // Validate checks QueueConfig fields for invalid values.
@@ -1716,8 +1758,21 @@ func (c *QueueConfig) Validate() error {
 	if c.Capacity <= 0 {
 		return errors.New("remote write queue capacity must be positive")
 	}
+	if c.BatchSendDeadline <= 0 {
+		return errors.New("remote write queue batch_send_deadline must be positive")
+	}
 	if c.MaxBackoff < c.MinBackoff {
 		return errors.New("remote write queue max_backoff must not be less than min_backoff")
+	}
+	seenShardLabels := make(map[model.LabelName]struct{}, len(c.ShardByLabels))
+	for _, ln := range c.ShardByLabels {
+		if ln == "" {
+			return errors.New("remote write queue shard_by_labels must not contain empty label names")
+		}
+		if _, ok := seenShardLabels[ln]; ok {
+			return fmt.Errorf("duplicate label name %q in remote write queue shard_by_labels", ln)
+		}
+		seenShardLabels[ln] = struct{}{}
 	}
 	return nil
 }
@@ -1774,6 +1829,9 @@ func (c *RemoteReadConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	if c.URL == nil {
 		return errors.New("url for remote_read is empty")
+	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_read must be positive")
 	}
 	if err := validateHeaders(c.Headers); err != nil {
 		return err

@@ -39,7 +39,7 @@ In blocks, series are lexicographically ordered by labels and the byte offset in
 
 They are not sequential because index entries may be multiples of 16 bytes. And they don't start from 0 because the byte offset is absolute and includes the magic number, symbols table, etc.
 
-`BlockSeriesRef` are only 32 bits for now, because 64 bits would slow down the postings lists disk access. (note: this limits the index size to 2^32 * 16 = 64 GB)
+`BlockSeriesRef` are only 32 bits for now, because 64 bits would slow down the postings lists disk access. (note: this limits series record start offsets to 16 * (2^32 - 1), i.e., 64 GiB - 16 bytes, which also capped total V2 index size at 64 GiB)
 
 
 See also:

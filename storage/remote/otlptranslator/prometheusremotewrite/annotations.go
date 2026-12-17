@@ -29,6 +29,10 @@ const (
 	// WarningCategoryEmptyDataPoints is set when an OTLP metric has no data
 	// points and is dropped.
 	WarningCategoryEmptyDataPoints WarningCategory = "empty_data_points"
+	// WarningCategoryInvalidTemporality is set when an OTLP metric has an
+	// aggregation temporality that is not accepted, such as delta without
+	// native delta ingestion, and is dropped.
+	WarningCategoryInvalidTemporality WarningCategory = "invalid_temporality"
 	// WarningCategoryLabelNameCollision is set when two or more OTLP attribute
 	// names map to the same label name after sanitization and their values are
 	// concatenated.
@@ -41,6 +45,10 @@ const (
 	// point defines +Inf as an explicit bound; its le="+Inf" series is taken
 	// from count instead.
 	WarningCategoryHistogramPlusInfBound WarningCategory = "histogram_plus_inf_bound"
+	// WarningCategoryHistogramMissingSum is set when an exponential or NHCB
+	// histogram data point has no sum set and NoRecordedValue is false, and is
+	// dropped.
+	WarningCategoryHistogramMissingSum WarningCategory = "histogram_missing_sum"
 	// WarningCategoryOther is the fallback for any warning that has not been
 	// assigned a category. It keeps the label space bounded.
 	WarningCategoryOther WarningCategory = "other"

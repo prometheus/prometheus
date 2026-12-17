@@ -46,6 +46,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
@@ -151,7 +152,7 @@ func TestBasicContentNegotiation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			s := NewStorage(nil, nil, nil, dir, defaultFlushDeadline, nil, false, false, false)
+			s := NewStorage(nil, nil, nil, dir, defaultFlushDeadline, nil, false, false, false, false)
 			defer s.Close()
 
 			recs := testwal.GenerateRecords(recCase{
@@ -243,7 +244,7 @@ func TestSampleDelivery(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("proto=%s/case=%s", protoMsg, rc.Name), func(t *testing.T) {
 				dir := t.TempDir()
-				s := NewStorage(nil, nil, nil, dir, defaultFlushDeadline, nil, false, false, false)
+				s := NewStorage(nil, nil, nil, dir, defaultFlushDeadline, nil, false, false, false, false)
 				defer s.Close()
 
 				rc.NoST = protoMsg == remoteapi.WriteV1MessageType // RW1 does not support ST.
@@ -330,7 +331,7 @@ func newTestClientAndQueueManager(t testing.TB, flushDeadline time.Duration, pro
 func newTestQueueManager(t testing.TB, cfg config.QueueConfig, mcfg config.MetadataConfig, deadline time.Duration, c WriteClient, protoMsg remoteapi.WriteMessageType) *QueueManager {
 	dir := t.TempDir()
 	metrics := newQueueManagerMetrics(nil, "", "")
-	m := NewQueueManager(metrics, nil, nil, nil, dir, newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, c, deadline, newPool(), newHighestTimestampMetric(), nil, false, false, false, protoMsg, remoteapi.WriteModeNone, record.NewBuffersPool(), false, false)
+	m := NewQueueManager(metrics, nil, nil, nil, dir, newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, c, deadline, newPool(), newHighestTimestampMetric(), nil, false, false, false, protoMsg, remoteapi.WriteModeNone, record.NewBuffersPool(), false, false, -1, false)
 
 	return m
 }
@@ -344,6 +345,8 @@ func testDefaultQueueConfig() config.QueueConfig {
 
 func TestMetadataDelivery(t *testing.T) {
 	c, m := newTestClientAndQueueManager(t, defaultFlushDeadline, remoteapi.WriteV1MessageType)
+	// Fail the first send once so it's retried.
+	c.injectErrors([]error{RecoverableError{errors.New("pretend 500"), 1}, nil})
 	m.Start()
 	defer m.Stop()
 
@@ -361,6 +364,7 @@ func TestMetadataDelivery(t *testing.T) {
 	m.AppendWatcherMetadata(context.Background(), metadata)
 
 	require.Equal(t, float64(numMetadata), client_testutil.ToFloat64(m.metrics.metadataTotal))
+	require.Equal(t, float64(numMetadata), client_testutil.ToFloat64(m.metrics.retriedMetadataTotal))
 	require.Equal(t, 0.0, client_testutil.ToFloat64(m.metrics.failedMetadataTotal))
 	require.Positive(t, client_testutil.ToFloat64(m.metrics.metadataBytesTotal))
 	require.Len(t, c.receivedMetadata, numMetadata)
@@ -373,7 +377,7 @@ func TestMetadataDelivery(t *testing.T) {
 
 func TestWALMetadataDelivery(t *testing.T) {
 	dir := t.TempDir()
-	s := NewStorage(nil, nil, nil, dir, defaultFlushDeadline, nil, false, false, false)
+	s := NewStorage(nil, nil, nil, dir, defaultFlushDeadline, nil, false, false, false, false)
 	defer s.Close()
 
 	cfg := config.DefaultQueueConfig
@@ -877,7 +881,7 @@ func TestDisableReshardOnRetry(t *testing.T) {
 		}
 	)
 
-	m := NewQueueManager(metrics, nil, nil, nil, "", newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, client, 0, newPool(), newHighestTimestampMetric(), nil, false, false, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone, nil, false, false)
+	m := NewQueueManager(metrics, nil, nil, nil, "", newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, client, 0, newPool(), newHighestTimestampMetric(), nil, false, false, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone, nil, false, false, -1, false)
 	m.StoreSeries(recs.Series, 0)
 
 	// Attempt to samples while the manager is running. We immediately stop the
@@ -952,6 +956,8 @@ type TestWriteClient struct {
 	expectedFloatHistograms map[string][]writev2.Histogram
 	receivedMetadata        map[string][]prompb.MetricMetadata
 	expectedMetadata        map[string][]prompb.MetricMetadata
+	receivedV2Requests      []*writev2.Request
+	receivedEmptySeries     int
 	writesReceived          int
 	mtx                     sync.Mutex
 	protoMsg                remoteapi.WriteMessageType
@@ -960,6 +966,12 @@ type TestWriteClient struct {
 	retry                   bool
 
 	storeWait time.Duration
+	// confirmStats marks successful responses as confirmed, like a receiver that sends the written-count headers.
+	confirmStats bool
+	// receivedBytes is the total size of the requests stored without an error.
+	receivedBytes int
+	// failedSamples is the total number of samples in requests rejected with returnError.
+	failedSamples int
 	// TODO(npazosmendez): maybe replaceable with injectedErrs?
 	returnError error
 }
@@ -1157,6 +1169,34 @@ func (c *TestWriteClient) SetReturnError(err error) {
 	c.returnError = err
 }
 
+// countRequestSamples returns the number of samples in a compressed write request, or -1 if it can't be decoded.
+func countRequestSamples(protoMsg remoteapi.WriteMessageType, req []byte) int {
+	reqBuf, err := compression.Decode(compression.Snappy, req, nil)
+	if err != nil {
+		return -1
+	}
+	n := 0
+	switch protoMsg {
+	case remoteapi.WriteV1MessageType:
+		var r prompb.WriteRequest
+		if err := proto.Unmarshal(reqBuf, &r); err != nil {
+			return -1
+		}
+		for _, ts := range r.Timeseries {
+			n += len(ts.Samples)
+		}
+	case remoteapi.WriteV2MessageType:
+		var r writev2.Request
+		if err := proto.Unmarshal(reqBuf, &r); err != nil {
+			return -1
+		}
+		for _, ts := range r.Timeseries {
+			n += len(ts.Samples)
+		}
+	}
+	return n
+}
+
 func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResponseStats, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
@@ -1164,8 +1204,10 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 		time.Sleep(c.storeWait)
 	}
 	if c.returnError != nil {
+		c.failedSamples += countRequestSamples(c.protoMsg, req)
 		return WriteResponseStats{}, c.returnError
 	}
+	c.receivedBytes += len(req)
 
 	reqBuf, err := compression.Decode(compression.Snappy, req, nil)
 	if err != nil {
@@ -1194,6 +1236,7 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 		reqProtoV2 = &writev2.Request{}
 		err = proto.Unmarshal(reqBuf, reqProtoV2)
 		if err == nil {
+			c.receivedV2Requests = append(c.receivedV2Requests, reqProtoV2)
 			reqProto, err = v2RequestToWriteRequest(reqProtoV2)
 		}
 	}
@@ -1205,6 +1248,9 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 	b := labels.NewScratchBuilder(0)
 	for i, ts := range reqProto.Timeseries {
 		labels := ts.ToLabels(&b, nil)
+		if labels.IsEmpty() {
+			c.receivedEmptySeries++
+		}
 		tsID := labels.String()
 		for j, s := range ts.Samples {
 			st := int64(0)
@@ -1247,6 +1293,7 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 	}
 
 	c.writesReceived++
+	rs.Confirmed = c.confirmStats
 	return rs, nil
 }
 
@@ -1566,7 +1613,7 @@ func BenchmarkStoreSeries(b *testing.B) {
 				mcfg := config.DefaultMetadataConfig
 				metrics := newQueueManagerMetrics(nil, "", "")
 
-				m := NewQueueManager(metrics, nil, nil, nil, dir, newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(), nil, false, false, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone, record.NewBuffersPool(), false, false)
+				m := NewQueueManager(metrics, nil, nil, nil, dir, newEWMARate(ewmaWeight, shardUpdateDuration), cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(), nil, false, false, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone, record.NewBuffersPool(), false, false, -1, false)
 				m.externalLabels = tc.externalLabels
 				m.relabelConfigs = tc.relabelConfigs
 
@@ -1930,7 +1977,7 @@ func TestCalculateDesiredShardsDetail(t *testing.T) {
 							}
 						},
 					}
-					rws := NewWriteStorage(nil, nil, t.TempDir(), defaultFlushDeadline, nil, false, false, false)
+					rws := NewWriteStorage(nil, nil, t.TempDir(), defaultFlushDeadline, nil, false, false, false, false)
 					defer func() { require.NoError(t, rws.Close()) }()
 					m, stop := newTestNHCBQueueManager(t, client, nhcbQueueTestOptions{
 						protoMsg:             remoteapi.WriteV1MessageType,
@@ -2241,7 +2288,6 @@ func createDummyTimeSeries(instances int) []timeSeries {
 		| tee ${bench}.txt
 */
 func BenchmarkBuildWriteRequest(b *testing.B) {
-	noopLogger := promslog.NewNopLogger()
 	bench := func(b *testing.B, batch []timeSeries) {
 		cEnc := compression.NewSyncEncodeBuffer()
 		seriesBuff := make([]prompb.TimeSeries, len(batch))
@@ -2254,7 +2300,7 @@ func BenchmarkBuildWriteRequest(b *testing.B) {
 		totalSize := 0
 		for b.Loop() {
 			populateTimeSeries(batch, seriesBuff, true, true)
-			req, _, _, err := buildWriteRequest(noopLogger, seriesBuff, nil, pBuf, nil, cEnc, compression.Snappy)
+			req, _, _, err := buildWriteRequest(seriesBuff, nil, pBuf, cEnc, compression.Snappy)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -2288,7 +2334,6 @@ func BenchmarkBuildWriteRequest(b *testing.B) {
 		| tee ${bench}.txt
 */
 func BenchmarkBuildV2WriteRequest(b *testing.B) {
-	noopLogger := promslog.NewNopLogger()
 	bench := func(b *testing.B, batch []timeSeries) {
 		symbolTable := writev2.NewSymbolTable()
 		cEnc := compression.NewSyncEncodeBuffer()
@@ -2297,12 +2342,21 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 			seriesBuff[i].Samples = []writev2.Sample{{}}
 			seriesBuff[i].Exemplars = []writev2.Exemplar{{}}
 		}
+		seriesIdx := make(map[uint64]exemplarTarget, len(batch))
 		pBuf := []byte{}
 
+		// Warm reusable buffers (LabelsRefs, pBuf, cEnc) so iteration-0 growth does not skew allocs/op.
+		nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, true, true, false, remoteapi.WriteModeNone)
+		if _, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, "snappy"); err != nil {
+			b.Fatal(err)
+		}
+
+		b.ReportAllocs()
 		totalSize := 0
 		for b.Loop() {
-			populateV2TimeSeries(&symbolTable, batch, seriesBuff, true, true, false)
-			req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff, symbolTable.Symbols(), &pBuf, nil, cEnc, "snappy")
+			symbolTable.Reset()
+			nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, seriesIdx, true, true, false, remoteapi.WriteModeNone)
+			req, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, "snappy")
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -2314,6 +2368,29 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 	twoBatch := createDummyTimeSeries(2)
 	tenBatch := createDummyTimeSeries(10)
 	hundredBatch := createDummyTimeSeries(100)
+	hundredWithSparseExemplars := make([]timeSeries, 0, len(hundredBatch)+3)
+	hundredWithSparseExemplars = append(hundredWithSparseExemplars, hundredBatch...)
+	for i := range 3 {
+		idx := i * (len(hundredBatch) / 3)
+		hundredWithSparseExemplars = append(hundredWithSparseExemplars, timeSeries{
+			sType:          tExemplar,
+			seriesLabels:   hundredBatch[idx].seriesLabels,
+			exemplarLabels: labels.FromStrings("trace_id", fmt.Sprintf("%016x", idx)),
+			value:          hundredBatch[idx].value,
+			timestamp:      1000,
+		})
+	}
+	hundredWithExemplars := make([]timeSeries, 0, len(hundredBatch)+len(hundredBatch)/5)
+	hundredWithExemplars = append(hundredWithExemplars, hundredBatch...)
+	for i := 0; i < len(hundredBatch); i += 5 {
+		hundredWithExemplars = append(hundredWithExemplars, timeSeries{
+			sType:          tExemplar,
+			seriesLabels:   hundredBatch[i].seriesLabels,
+			exemplarLabels: labels.FromStrings("trace_id", fmt.Sprintf("%016x", i)),
+			value:          hundredBatch[i].value,
+			timestamp:      1000,
+		})
+	}
 
 	b.Run("2 instances", func(b *testing.B) {
 		bench(b, twoBatch)
@@ -2325,6 +2402,14 @@ func BenchmarkBuildV2WriteRequest(b *testing.B) {
 
 	b.Run("1k instances", func(b *testing.B) {
 		bench(b, hundredBatch)
+	})
+
+	b.Run("1k instances with sparse exemplars", func(b *testing.B) {
+		bench(b, hundredWithSparseExemplars)
+	})
+
+	b.Run("1k instances with exemplars", func(b *testing.B) {
+		bench(b, hundredWithExemplars)
 	})
 }
 
@@ -2413,6 +2498,8 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			m := newTestQueueManager(t, cfg, metadataCfg, time.Second, c, protoMsg)
 
 			m.Start()
+			stop := sync.OnceFunc(m.Stop)
+			t.Cleanup(stop)
 
 			batchID := 0
 			appendData := func(numberOfSeries int, timeAdd time.Duration, shouldBeDropped bool) {
@@ -2463,11 +2550,26 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			// Send current samples in various intervals.
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(sampleAgeLimit)
+			secondBatchTime := time.Now().Add(timeShift)
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(sampleAgeLimit / 10)
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(2 * sampleAgeLimit)
 			// Eventually all the above data must be ignored as 2x sampleAgeLimit passed.
+
+			// The first full batch is now entirely too old. Even with the endpoint still down,
+			// it must stop retrying and move the highest sent timestamp, or the WAL can't be truncated.
+			// The batch's metrics are updated after highest sent, pending last.
+			require.Eventually(t, func() bool {
+				return m.metrics.highestSentTimestamp.Get() >= float64(secondBatchTime.Unix()) &&
+					client_testutil.ToFloat64(m.metrics.pendingSamples) == float64(maxSamplesPerSend/2)
+			}, sampleAgeLimit, 10*time.Millisecond, "highest sent timestamp did not advance past the dropped batch")
+			// Those samples count as dropped for their age, not as failed or sent.
+			require.Positive(t, client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.sentBytesTotal))
+			// Nothing was sent, so resharding must not see a send.
+			require.Zero(t, m.lastSendTimestamp.Load())
 
 			// Now send, quickly re-enable RW target and send another batch.
 			// We should expect all the data from those two below batches.
@@ -2475,9 +2577,197 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			time.Sleep(sampleAgeLimit / 2)
 			c.SetReturnError(nil)
 			appendData(5, timeShift, false)
-			m.Stop()
+			stop()
 
 			require.Equal(t, c.expectedSamples, c.receivedSamples)
+		})
+	}
+}
+
+// Simulates the endpoint being down while two shards each hold a batch that ages out at a different time.
+// Each shard must trim its own batch, whatever the other shard is doing.
+func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			sampleAgeLimit := 5 * time.Second
+
+			cfg := config.DefaultQueueConfig
+			cfg.MinShards = 2
+			cfg.MaxShards = 2
+			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+			cfg.BatchSendDeadline = model.Duration(50 * time.Millisecond)
+			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
+			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
+			c := NewTestWriteClient(protoMsg)
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, time.Second, c, protoMsg)
+
+			// Series refs 0 and 1 land on shards 0 and 1.
+			recs := testwal.GenerateRecords(recCase{
+				NoST:             protoMsg == remoteapi.WriteV1MessageType,
+				Series:           2,
+				SamplesPerSeries: 1,
+			})
+			m.StoreSeries(recs.Series, 0)
+			// Shard 0's sample ages out half a second in, shard 1's not until the end of the limit.
+			now := time.Now()
+			old, fresh := recs.Samples[0], recs.Samples[1]
+			old.T = now.Add(-sampleAgeLimit + 500*time.Millisecond).UnixMilli()
+			fresh.T = now.UnixMilli()
+
+			m.Start()
+			defer m.Stop()
+
+			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			// Shard 1 builds its request after shard 0, so a trim timestamp shared across shards
+			// would hold shard 1's value when shard 0's batch ages out.
+			for i, s := range []record.RefSample{old, fresh} {
+				require.True(t, m.Append([]record.RefSample{s}))
+				require.Eventually(t, func() bool {
+					return client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal) >= float64(i+1)
+				}, 5*time.Second, 10*time.Millisecond, "shard %d did not try to send", i)
+			}
+			// Shard 0 trims its own batch while shard 1's is still fresh.
+			require.Eventually(t, func() bool {
+				return client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)) == 1 &&
+					client_testutil.ToFloat64(m.metrics.pendingSamples) == 1
+			}, sampleAgeLimit, 10*time.Millisecond, "shard 0 did not trim its batch")
+
+			// expectSamples resets what was received, so it runs before recovery to catch
+			// a stale batch sent right after.
+			c.expectSamples([]record.RefSample{fresh}, recs.Series)
+			c.SetReturnError(nil)
+			c.waitForExpectedData(t, 10*time.Second)
+
+			c.mtx.Lock()
+			defer c.mtx.Unlock()
+			require.Equal(t, c.expectedSamples, c.receivedSamples)
+		})
+	}
+}
+
+// Simulates the endpoint being down while one batch is trimmed by the age limit twice, partially each time.
+// The retried request must only carry the samples that are left, never empty series.
+func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			sampleAgeLimit := 5 * time.Second
+
+			cfg := config.DefaultQueueConfig
+			cfg.MaxShards = 1
+			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+			cfg.BatchSendDeadline = model.Duration(50 * time.Millisecond)
+			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
+			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
+			c := NewTestWriteClient(protoMsg)
+			// Without confirmed stats RW1 assumes the whole batch was written, which would hide trimmed data counted as failed.
+			c.confirmStats = true
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, time.Second, c, protoMsg)
+
+			// One batch whose samples age out at now+0.5s, now+1.5s and now+5s.
+			now := time.Now()
+			ages := []time.Duration{sampleAgeLimit - 500*time.Millisecond, sampleAgeLimit - 1500*time.Millisecond, 0}
+			recs := testwal.GenerateRecords(recCase{
+				NoST:             protoMsg == remoteapi.WriteV1MessageType,
+				Series:           3,
+				SamplesPerSeries: 1,
+				TsFn: func(ref, _ int) int64 {
+					return now.Add(-ages[ref]).UnixMilli()
+				},
+			})
+			m.StoreSeries(recs.Series, 0)
+			m.StoreMetadata(recs.Metadata)
+
+			m.Start()
+			defer m.Stop()
+
+			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			require.True(t, m.Append(recs.Samples))
+			// The first two samples are trimmed on separate retries, the last one is still fresh.
+			for i := 1; i <= 2; i++ {
+				require.Eventually(t, func() bool {
+					return client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)) == float64(i)
+				}, sampleAgeLimit, 10*time.Millisecond, "trim %d did not happen on its own retry", i)
+			}
+
+			c.expectSamples(recs.Samples[2:], recs.Series)
+			c.SetReturnError(nil)
+			c.waitForExpectedData(t, 10*time.Second)
+			// The batch's metrics are updated after the send returns, pending last.
+			require.Eventually(t, func() bool {
+				return client_testutil.ToFloat64(m.metrics.pendingSamples) == 0
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+
+			c.mtx.Lock()
+			defer c.mtx.Unlock()
+			require.Equal(t, c.expectedSamples, c.receivedSamples)
+			require.Zero(t, c.receivedEmptySeries)
+			// Only the request that's left after the trims counts as sent.
+			require.Equal(t, float64(c.receivedBytes), client_testutil.ToFloat64(m.metrics.sentBytesTotal))
+			// Every attempt counts only the samples it carried after the trim: the failed ones plus
+			// the last sample sent. Every attempt but the first full batch is a retry.
+			require.Positive(t, c.failedSamples)
+			attempted := float64(c.failedSamples + 1)
+			require.Equal(t, attempted, client_testutil.ToFloat64(m.metrics.samplesTotal))
+			require.Equal(t, attempted-float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.retriedSamplesTotal))
+			if protoMsg == remoteapi.WriteV2MessageType {
+				for _, field := range []string{metadataFieldType, metadataFieldUnit, metadataFieldHelp} {
+					require.Equal(t, attempted, client_testutil.ToFloat64(m.metrics.samplesMetadataTotal.WithLabelValues(field)), field)
+				}
+			}
+			// Trims stay out of dataDropped, so resharding sees them as pending, and only the last sample as sent.
+			require.Zero(t, m.dataDropped.newEvents.Load())
+			require.Equal(t, int64(1), m.dataOut.newEvents.Load())
+		})
+	}
+}
+
+// Simulates a hard shutdown while the endpoint is down and part of a batch was already trimmed by the age limit.
+// Only the data that wasn't trimmed counts as failed.
+func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
+	t.Parallel()
+	for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+		t.Run(fmt.Sprint(protoMsg), func(t *testing.T) {
+			sampleAgeLimit := 5 * time.Second
+
+			cfg := config.DefaultQueueConfig
+			cfg.MaxShards = 1
+			cfg.SampleAgeLimit = model.Duration(sampleAgeLimit)
+			cfg.BatchSendDeadline = model.Duration(50 * time.Millisecond)
+			cfg.MinBackoff = model.Duration(50 * time.Millisecond)
+			cfg.MaxBackoff = model.Duration(50 * time.Millisecond)
+			c := NewTestWriteClient(protoMsg)
+			m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, 100*time.Millisecond, c, protoMsg)
+
+			// One batch whose first sample ages out at now+0.5s and the second at now+5s.
+			now := time.Now()
+			recs := testwal.GenerateRecords(recCase{
+				NoST:             protoMsg == remoteapi.WriteV1MessageType,
+				Series:           2,
+				SamplesPerSeries: 1,
+				TsFn: func(ref, _ int) int64 {
+					if ref == 0 {
+						return now.Add(-sampleAgeLimit + 500*time.Millisecond).UnixMilli()
+					}
+					return now.UnixMilli()
+				},
+			})
+			m.StoreSeries(recs.Series, 0)
+
+			m.Start()
+			stop := sync.OnceFunc(m.Stop)
+			t.Cleanup(stop)
+			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			require.True(t, m.Append(recs.Samples))
+			require.Eventually(t, func() bool {
+				return client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)) == 1
+			}, sampleAgeLimit, 10*time.Millisecond)
+
+			// The endpoint is still down, so Stop hits the flush deadline and cancels the send.
+			stop()
+			require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
 		})
 	}
 }
@@ -2670,6 +2960,247 @@ func TestBuildTimeSeries(t *testing.T) {
 	}
 }
 
+func TestBuildV2TimeSeries_CoalescedExemplars(t *testing.T) {
+	baseTime := time.UnixMilli(10_000)
+	ageLimit := 5 * time.Second // Cutoff is 5000ms.
+
+	for _, tc := range []struct {
+		name                             string
+		input                            []writev2.TimeSeries
+		withAgeFilter                    bool
+		mode                             remoteapi.WriteMode
+		expectedKept                     []writev2.TimeSeries
+		expectedLowest                   int64
+		expectedHighest                  int64
+		expectedDroppedSamples           int
+		expectedDroppedExemplars         int
+		expectedDroppedHistograms        int
+		expectedTooOldExemplars          float64
+		expectedDetachedDroppedExemplars float64
+	}{
+		{
+			name: "no filter tracks timestamps across multiple coalesced exemplars",
+			input: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{{Timestamp: 8000, Value: 1}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 7000, Value: 1}, {Timestamp: 2000, Value: 2}},
+				},
+			},
+			withAgeFilter: false,
+			expectedKept: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{{Timestamp: 8000, Value: 1}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 7000, Value: 1}, {Timestamp: 2000, Value: 2}},
+				},
+			},
+			expectedLowest:  2000,
+			expectedHighest: 8000,
+		},
+		{
+			name: "old sample and old histogram keep fresh exemplars in WriteModeNone",
+			input: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{{Timestamp: 3000, Value: 1}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 3500, Value: 1}, {Timestamp: 7000, Value: 2}},
+				},
+				{
+					Histograms: []writev2.Histogram{{Timestamp: 4000}},
+					Exemplars:  []writev2.Exemplar{{Timestamp: 7500, Value: 3}},
+				},
+			},
+			withAgeFilter: true,
+			mode:          remoteapi.WriteModeNone,
+			expectedKept: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{},
+					Exemplars: []writev2.Exemplar{{Timestamp: 7000, Value: 2}},
+				},
+				{
+					Histograms: []writev2.Histogram{},
+					Exemplars:  []writev2.Exemplar{{Timestamp: 7500, Value: 3}},
+				},
+			},
+			expectedLowest:            7000,
+			expectedHighest:           7500,
+			expectedDroppedSamples:    1,
+			expectedDroppedExemplars:  1,
+			expectedDroppedHistograms: 1,
+			expectedTooOldExemplars:   1,
+		},
+		{
+			name: "old sample and old histogram drop fresh exemplars as detached in WriteModeStateless",
+			input: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{{Timestamp: 3000, Value: 1}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 3500, Value: 1}, {Timestamp: 7000, Value: 2}},
+				},
+				{
+					Histograms: []writev2.Histogram{{Timestamp: 4000}},
+					Exemplars:  []writev2.Exemplar{{Timestamp: 7500, Value: 3}},
+				},
+				{
+					Histograms: []writev2.Histogram{{Timestamp: 9000}},
+					Exemplars:  []writev2.Exemplar{{Timestamp: 8500, Value: 4}},
+				},
+			},
+			withAgeFilter: true,
+			mode:          remoteapi.WriteModeStateless,
+			expectedKept: []writev2.TimeSeries{
+				{
+					Histograms: []writev2.Histogram{{Timestamp: 9000}},
+					Exemplars:  []writev2.Exemplar{{Timestamp: 8500, Value: 4}},
+				},
+			},
+			expectedLowest:                   8500,
+			expectedHighest:                  9000,
+			expectedDroppedSamples:           1,
+			expectedDroppedExemplars:         3,
+			expectedDroppedHistograms:        1,
+			expectedTooOldExemplars:          1,
+			expectedDetachedDroppedExemplars: 2,
+		},
+		{
+			name: "all series filtered out in WriteModeStatelessST returns empty slice",
+			input: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{{Timestamp: 3000, Value: 1}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 7000, Value: 2}},
+				},
+				{
+					Samples:   []writev2.Sample{{Timestamp: 3500, Value: 2}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 2500, Value: 3}, {Timestamp: 4000, Value: 4}},
+				},
+			},
+			withAgeFilter:                    true,
+			mode:                             remoteapi.WriteModeStatelessST,
+			expectedKept:                     []writev2.TimeSeries{},
+			expectedLowest:                   math.MaxInt64,
+			expectedHighest:                  0,
+			expectedDroppedSamples:           2,
+			expectedDroppedExemplars:         3,
+			expectedTooOldExemplars:          2,
+			expectedDetachedDroppedExemplars: 1,
+		},
+		{
+			name: "old sample with all-old exemplars in WriteModeStateless does not count detached",
+			input: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{{Timestamp: 3000, Value: 1}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 2000, Value: 1}, {Timestamp: 4000, Value: 2}},
+				},
+				{
+					Samples: []writev2.Sample{{Timestamp: 8000, Value: 2}},
+				},
+			},
+			withAgeFilter: true,
+			mode:          remoteapi.WriteModeStateless,
+			expectedKept: []writev2.TimeSeries{
+				{
+					Samples: []writev2.Sample{{Timestamp: 8000, Value: 2}},
+				},
+			},
+			expectedLowest:           8000,
+			expectedHighest:          8000,
+			expectedDroppedSamples:   1,
+			expectedDroppedExemplars: 2,
+			expectedTooOldExemplars:  2,
+		},
+		{
+			name: "fresh series with mixed-age and all-old exemplars drops only old exemplars",
+			input: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{{Timestamp: 8000, Value: 1}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 2000, Value: 1}, {Timestamp: 7500, Value: 2}},
+				},
+				{
+					Samples:   []writev2.Sample{{Timestamp: 8500, Value: 2}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 2500, Value: 3}},
+				},
+				{
+					Exemplars: []writev2.Exemplar{{Timestamp: 2500, Value: 4}},
+				},
+			},
+			withAgeFilter: true,
+			mode:          remoteapi.WriteModeStateless,
+			expectedKept: []writev2.TimeSeries{
+				{
+					Samples:   []writev2.Sample{{Timestamp: 8000, Value: 1}},
+					Exemplars: []writev2.Exemplar{{Timestamp: 7500, Value: 2}},
+				},
+				{
+					Samples:   []writev2.Sample{{Timestamp: 8500, Value: 2}},
+					Exemplars: []writev2.Exemplar{},
+				},
+			},
+			expectedLowest:           7500,
+			expectedHighest:          8500,
+			expectedDroppedExemplars: 3,
+			expectedTooOldExemplars:  3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics := newQueueManagerMetrics(nil, "", "")
+			var filter func(*writev2.TimeSeries) bool
+			if tc.withAgeFilter {
+				filter = isV2TimeSeriesOldFilter(metrics, baseTime, ageLimit, tc.mode)
+			}
+
+			got, stats := buildV2TimeSeries(tc.input, filter)
+			require.Equal(t, tc.expectedKept, got)
+			require.Equal(t, tc.expectedLowest, stats.lowest)
+			require.Equal(t, tc.expectedHighest, stats.highest)
+			require.Equal(t, tc.expectedDroppedSamples, stats.droppedSamples)
+			require.Equal(t, tc.expectedDroppedExemplars, stats.droppedExemplars)
+			require.Equal(t, tc.expectedDroppedHistograms, stats.droppedHistograms)
+
+			if tc.withAgeFilter {
+				require.Equal(t, float64(tc.expectedDroppedSamples), client_testutil.ToFloat64(metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
+				require.Equal(t, tc.expectedTooOldExemplars, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonTooOld)))
+				require.Equal(t, tc.expectedDetachedDroppedExemplars, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
+				require.Equal(t, float64(tc.expectedDroppedHistograms), client_testutil.ToFloat64(metrics.droppedHistogramsTotal.WithLabelValues(reasonTooOld)))
+			}
+		})
+	}
+
+	t.Run("sequential retry filter passes do not double-count dropped metrics", func(t *testing.T) {
+		metrics := newQueueManagerMetrics(nil, "", "")
+		series := []writev2.TimeSeries{
+			{
+				Samples:   []writev2.Sample{{Timestamp: 6000, Value: 1}},
+				Exemplars: []writev2.Exemplar{{Timestamp: 4000, Value: 1}, {Timestamp: 8500, Value: 2}},
+			},
+			{
+				Samples:   []writev2.Sample{{Timestamp: 9000, Value: 2}},
+				Exemplars: []writev2.Exemplar{{Timestamp: 9500, Value: 3}},
+			},
+		}
+
+		// Pass 1 at t=10_000 (cutoff 5000): drops exemplar@4000 (too_old), keeps both series.
+		got, stats := buildV2TimeSeries(series, isV2TimeSeriesOldFilter(metrics, baseTime, ageLimit, remoteapi.WriteModeStatelessST))
+		require.Len(t, got, 2)
+		require.Equal(t, 0, stats.droppedSamples)
+		require.Equal(t, 1, stats.droppedExemplars)
+		require.Equal(t, int64(6000), stats.lowest)
+		require.Equal(t, 1.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonTooOld)))
+		require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
+
+		// Pass 2 at t=12_000 (cutoff 7000): drops sample@6000 (too_old) and fresh exemplar@8500 (detached); does not re-count exemplar@4000.
+		got, stats = buildV2TimeSeries(got, isV2TimeSeriesOldFilter(metrics, time.UnixMilli(12_000), ageLimit, remoteapi.WriteModeStatelessST))
+		require.Equal(t, []writev2.TimeSeries{
+			{
+				Samples:   []writev2.Sample{{Timestamp: 9000, Value: 2}},
+				Exemplars: []writev2.Exemplar{{Timestamp: 9500, Value: 3}},
+			},
+		}, got)
+		require.Equal(t, 1, stats.droppedSamples)
+		require.Equal(t, 1, stats.droppedExemplars)
+		require.Equal(t, int64(9000), stats.lowest)
+		require.Equal(t, 1.0, client_testutil.ToFloat64(metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
+		require.Equal(t, 1.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonTooOld)))
+		require.Equal(t, 1.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
+	})
+}
+
 func BenchmarkBuildTimeSeries(b *testing.B) {
 	// Send one sample per series, which is the typical remote_write case
 	const numSamples = 10000
@@ -2698,8 +3229,8 @@ func TestPopulateV2TimeSeries_UnexpectedMetadata(t *testing.T) {
 		{sType: tMetadata, seriesLabels: labels.FromStrings("__name__", "metric4")},
 	}
 
-	nSamples, nExemplars, nHistograms, nUnexpected := populateV2TimeSeries(
-		&symbolTable, batch, pendingData, false, false, false,
+	_, nSamples, nExemplars, nHistograms, nUnexpected, _ := populateV2TimeSeries(
+		&symbolTable, batch, pendingData, nil, false, false, false, remoteapi.WriteModeNone,
 	)
 
 	require.Equal(t, 2, nSamples, "Should count 2 samples")
@@ -2812,13 +3343,15 @@ func TestPopulateV2TimeSeries_TypeAndUnitLabels(t *testing.T) {
 			pendingData := make([]writev2.TimeSeries, 1)
 
 			symbolTable.Reset()
-			nSamples, nExemplars, nHistograms, _ := populateV2TimeSeries(
+			_, nSamples, nExemplars, nHistograms, _, _ := populateV2TimeSeries(
 				&symbolTable,
 				batch,
 				pendingData,
+				nil,
 				false, // sendExemplars
 				false, // sendNativeHistograms
 				true,  // enableTypeAndUnitLabels
+				remoteapi.WriteModeNone,
 			)
 
 			require.Equal(t, 1, nSamples, "Should have 1 sample")
@@ -2975,13 +3508,15 @@ func TestPopulateV2TimeSeries_MetadataAndTypeAndUnit(t *testing.T) {
 			pendingData := make([]writev2.TimeSeries, 1)
 
 			symbolTable.Reset()
-			nSamples, nExemplars, nHistograms, _ := populateV2TimeSeries(
+			_, nSamples, nExemplars, nHistograms, _, _ := populateV2TimeSeries(
 				&symbolTable,
 				batch,
 				pendingData,
+				nil,
 				false,
 				false,
 				tc.enableTypeAndUnit,
+				remoteapi.WriteModeNone,
 			)
 
 			require.Equal(t, 1, nSamples, "Should have 1 sample")
@@ -3005,6 +3540,302 @@ func TestPopulateV2TimeSeries_MetadataAndTypeAndUnit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPopulateV2TimeSeries_ExemplarCoalescing(t *testing.T) {
+	hist := &histogram.Histogram{
+		Schema:          0,
+		Count:           5,
+		Sum:             10,
+		PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+		PositiveBuckets: []int64{5},
+	}
+	floatHist := hist.ToFloat(nil)
+	stale := math.Float64frombits(value.StaleNaN)
+	staleHist := &histogram.Histogram{Sum: stale}
+	staleFloatHist := &histogram.FloatHistogram{Sum: stale}
+	sCounter := labels.FromStrings("__name__", "requests_total", "job", "api")
+	sHist := labels.FromStrings("__name__", "latency_seconds", "job", "api")
+	sFloatHist := labels.FromStrings("__name__", "float_latency_seconds", "job", "api")
+	sStaleOnly := labels.FromStrings("__name__", "stale_only_total", "job", "api")
+	sStaleHistOnly := labels.FromStrings("__name__", "stale_hist_only", "job", "api")
+	sStaleFloatHistOnly := labels.FromStrings("__name__", "stale_fhist_only", "job", "api")
+	sDetached := labels.FromStrings("__name__", "detached_total", "job", "worker")
+
+	t.Run("exemplar before sample, staleness skipping, latest sample, and histogram series", func(t *testing.T) {
+		symbolTable := writev2.NewSymbolTable()
+
+		batch := []timeSeries{
+			// Unexpected tMetadata before data entries must not shift dataIdx.
+			{sType: tMetadata, seriesLabels: labels.FromStrings("__name__", "unexpected_meta")},
+			// Exemplar arriving before its matching samples in the batch.
+			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: labels.FromStrings("trace_id", "ex1"), value: 1, timestamp: 100},
+			// Older live sample (0), newer live sample (1), and trailing stale sample (2); exemplars must attach to index 1.
+			{sType: tSample, seriesLabels: sCounter, value: 40, timestamp: 90, startTimestamp: 50},
+			{sType: tSample, seriesLabels: sCounter, value: 42, timestamp: 100, startTimestamp: 50},
+			{sType: tSample, seriesLabels: sCounter, value: stale, timestamp: 110},
+			// Second exemplar for the same sample series.
+			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: labels.FromStrings("trace_id", "ex2"), value: 2, timestamp: 101},
+			// Leading stale float (3), live native histogram (4), and trailing stale native histogram (5); exemplar must attach to index 4.
+			{sType: tSample, seriesLabels: sHist, value: stale, timestamp: 199},
+			{sType: tHistogram, seriesLabels: sHist, histogram: hist, timestamp: 200, startTimestamp: 50},
+			{sType: tHistogram, seriesLabels: sHist, histogram: staleHist, timestamp: 210},
+			// Live float histogram (6) followed by trailing stale float histogram (7); exemplar must attach to index 6.
+			{sType: tFloatHistogram, seriesLabels: sFloatHist, floatHistogram: floatHist, timestamp: 300},
+			{sType: tFloatHistogram, seriesLabels: sFloatHist, floatHistogram: staleFloatHist, timestamp: 310},
+			// Stale-only float (8), int histogram (9), and float histogram (10) series.
+			{sType: tSample, seriesLabels: sStaleOnly, value: stale, timestamp: 350},
+			{sType: tHistogram, seriesLabels: sStaleHistOnly, histogram: staleHist, timestamp: 360},
+			{sType: tFloatHistogram, seriesLabels: sStaleFloatHistOnly, floatHistogram: staleFloatHist, timestamp: 370},
+			{sType: tExemplar, seriesLabels: sHist, exemplarLabels: labels.FromStrings("trace_id", "ex_hist"), value: 3, timestamp: 200},
+			{sType: tExemplar, seriesLabels: sFloatHist, exemplarLabels: labels.FromStrings("trace_id", "ex_fhist"), value: 4, timestamp: 300},
+			// Exemplars whose series only have StaleNaN markers in the batch must be treated as detached and dropped in stateless mode.
+			{sType: tExemplar, seriesLabels: sStaleOnly, exemplarLabels: labels.FromStrings("trace_id", "stale_dropped"), value: 6, timestamp: 350},
+			{sType: tExemplar, seriesLabels: sStaleHistOnly, exemplarLabels: labels.FromStrings("trace_id", "stale_hist_dropped"), value: 7, timestamp: 360},
+			{sType: tExemplar, seriesLabels: sStaleFloatHistOnly, exemplarLabels: labels.FromStrings("trace_id", "stale_fhist_dropped"), value: 8, timestamp: 370},
+			// Detached exemplar with no matching sample or histogram.
+			{sType: tExemplar, seriesLabels: sDetached, exemplarLabels: labels.FromStrings("trace_id", "dropped_trace"), value: 5, timestamp: 400},
+		}
+
+		// Size pendingData to the exact number of output series (11) to verify attached and dropped exemplars do not index out of bounds.
+		pendingData := make([]writev2.TimeSeries, 11)
+		nSeries, nSamples, nExemplars, nHistograms, nUnexpected, nDropped := populateV2TimeSeries(
+			&symbolTable, batch, pendingData, nil, true, true, false, remoteapi.WriteModeStateless,
+		)
+
+		require.Equal(t, 11, nSeries)
+		require.Equal(t, 5, nSamples)
+		require.Equal(t, 4, nExemplars)
+		require.Equal(t, 6, nHistograms)
+		require.Equal(t, 1, nUnexpected)
+		require.Equal(t, 4, nDropped)
+
+		// Older sCounter sample (0) and trailing stale sample (2) have no exemplars; latest live sCounter sample (1) has both.
+		require.Empty(t, pendingData[0].Exemplars)
+		require.Len(t, pendingData[1].Samples, 1)
+		require.Len(t, pendingData[1].Exemplars, 2)
+		require.Empty(t, pendingData[2].Exemplars)
+		b := labels.NewScratchBuilder(0)
+		gotEx0, err := pendingData[1].Exemplars[0].ToExemplar(&b, symbolTable.Symbols())
+		require.NoError(t, err)
+		testutil.RequireEqual(t, exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "ex1"), Value: 1, Ts: 100, HasTs: true}, gotEx0)
+		gotEx1, err := pendingData[1].Exemplars[1].ToExemplar(&b, symbolTable.Symbols())
+		require.NoError(t, err)
+		testutil.RequireEqual(t, exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "ex2"), Value: 2, Ts: 101, HasTs: true}, gotEx1)
+
+		// Leading stale float (3) and trailing stale histogram (5) have no exemplars; live histogram (4) has the coalesced exemplar.
+		require.Empty(t, pendingData[3].Exemplars)
+		require.Len(t, pendingData[4].Histograms, 1)
+		require.Len(t, pendingData[4].Exemplars, 1)
+		gotHistEx, err := pendingData[4].Exemplars[0].ToExemplar(&b, symbolTable.Symbols())
+		require.NoError(t, err)
+		testutil.RequireEqual(t, exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "ex_hist"), Value: 3, Ts: 200, HasTs: true}, gotHistEx)
+		require.Empty(t, pendingData[5].Exemplars)
+
+		// Live float histogram (6) has the coalesced exemplar; trailing stale float histogram (7) has none.
+		require.Len(t, pendingData[6].Histograms, 1)
+		require.Len(t, pendingData[6].Exemplars, 1)
+		gotFloatHistEx, err := pendingData[6].Exemplars[0].ToExemplar(&b, symbolTable.Symbols())
+		require.NoError(t, err)
+		testutil.RequireEqual(t, exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "ex_fhist"), Value: 4, Ts: 300, HasTs: true}, gotFloatHistEx)
+		require.Empty(t, pendingData[7].Exemplars)
+
+		// Stale-only series at indices 8, 9, 10 must not carry exemplars.
+		require.Empty(t, pendingData[8].Exemplars)
+		require.Empty(t, pendingData[9].Exemplars)
+		require.Empty(t, pendingData[10].Exemplars)
+
+		// Dropped exemplar labels and series labels must not leak into the symbol table.
+		require.NotContains(t, symbolTable.Symbols(), "dropped_trace")
+		require.NotContains(t, symbolTable.Symbols(), "stale_dropped")
+		require.NotContains(t, symbolTable.Symbols(), "stale_hist_dropped")
+		require.NotContains(t, symbolTable.Symbols(), "stale_fhist_dropped")
+		require.NotContains(t, symbolTable.Symbols(), "detached_total")
+		require.NotContains(t, symbolTable.Symbols(), "worker")
+
+		// Reusing pendingData on a subsequent batch without exemplars must clear previous Exemplars slices.
+		symbolTable.Reset()
+		nextBatch := []timeSeries{
+			{sType: tSample, seriesLabels: sCounter, value: 43, timestamp: 500},
+			{sType: tSample, seriesLabels: sHist, value: 44, timestamp: 500},
+		}
+		nSeries, nSamples, nExemplars, nHistograms, _, nDropped = populateV2TimeSeries(
+			&symbolTable, nextBatch, pendingData, nil, true, true, false, remoteapi.WriteModeStateless,
+		)
+		require.Equal(t, 2, nSeries)
+		require.Equal(t, 2, nSamples)
+		require.Equal(t, 0, nExemplars)
+		require.Equal(t, 0, nHistograms)
+		require.Equal(t, 0, nDropped)
+		require.Empty(t, pendingData[0].Exemplars)
+		require.Empty(t, pendingData[1].Exemplars)
+	})
+
+	t.Run("WriteModeNone coalesces matching exemplars and keeps detached exemplars with reset slices", func(t *testing.T) {
+		symbolTable := writev2.NewSymbolTable()
+
+		expectedMeta := metadata.Metadata{Type: model.MetricTypeCounter, Unit: "requests", Help: "Total detached requests"}
+		meta := unique.Make(expectedMeta)
+		batch := []timeSeries{
+			{sType: tSample, seriesLabels: sCounter, value: 10, timestamp: 100},
+			{sType: tSample, seriesLabels: sStaleOnly, value: stale, timestamp: 150},
+			// Matching exemplar must coalesce onto live sCounter (index 0) even in WriteModeNone.
+			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: labels.FromStrings("trace_id", "coalesced_none"), value: 1, timestamp: 100},
+			// Detached exemplar with no matching series is emitted at index 2.
+			{sType: tExemplar, seriesLabels: sDetached, exemplarLabels: labels.FromStrings("trace_id", "kept_trace"), value: 5, timestamp: 200, metadata: meta},
+			// Exemplar on a stale-only series does not attach to stale index 1; emitted detached at index 3.
+			{sType: tExemplar, seriesLabels: sStaleOnly, exemplarLabels: labels.FromStrings("trace_id", "stale_detached"), value: 6, timestamp: 150},
+		}
+
+		// Pre-populate pendingData[2] with stale Samples, Histograms, Exemplars, LabelsRefs, and Metadata to verify full reset.
+		pendingData := []writev2.TimeSeries{
+			{},
+			{},
+			{
+				LabelsRefs: []uint32{999, 999},
+				Samples:    []writev2.Sample{{Value: 999, Timestamp: 1}},
+				Histograms: []writev2.Histogram{{Timestamp: 2}},
+				Exemplars:  []writev2.Exemplar{{Value: 888, Timestamp: 3}, {Value: 777, Timestamp: 4}},
+				Metadata:   writev2.Metadata{Type: writev2.Metadata_METRIC_TYPE_GAUGE, UnitRef: 999, HelpRef: 999},
+			},
+			{},
+		}
+		nSeries, nSamples, nExemplars, nHistograms, _, nDropped := populateV2TimeSeries(
+			&symbolTable, batch, pendingData, nil, true, true, false, remoteapi.WriteModeNone,
+		)
+
+		require.Equal(t, 4, nSeries)
+		require.Equal(t, 2, nSamples)
+		require.Equal(t, 3, nExemplars)
+		require.Equal(t, 0, nHistograms)
+		require.Equal(t, 0, nDropped)
+
+		b := labels.NewScratchBuilder(0)
+		// Index 0 has live sCounter sample with coalesced exemplar; index 1 has stale sStaleOnly with no exemplars.
+		require.Len(t, pendingData[0].Samples, 1)
+		require.Len(t, pendingData[0].Exemplars, 1)
+		gotCoalescedEx, err := pendingData[0].Exemplars[0].ToExemplar(&b, symbolTable.Symbols())
+		require.NoError(t, err)
+		testutil.RequireEqual(t, exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "coalesced_none"), Value: 1, Ts: 100, HasTs: true}, gotCoalescedEx)
+		require.Empty(t, pendingData[1].Exemplars)
+
+		// Index 2 is the detached sDetached exemplar with overwritten LabelsRefs, Metadata, and cleared Samples/Histograms.
+		require.Empty(t, pendingData[2].Samples)
+		require.Empty(t, pendingData[2].Histograms)
+		require.Len(t, pendingData[2].Exemplars, 1)
+		gotLbls, err := pendingData[2].ToLabels(&b, symbolTable.Symbols())
+		require.NoError(t, err)
+		testutil.RequireEqual(t, sDetached, gotLbls)
+		gotEx, err := pendingData[2].Exemplars[0].ToExemplar(&b, symbolTable.Symbols())
+		require.NoError(t, err)
+		testutil.RequireEqual(t, exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "kept_trace"), Value: 5, Ts: 200, HasTs: true}, gotEx)
+		gotMeta, err := pendingData[2].ToMetadata(symbolTable.Symbols())
+		require.NoError(t, err)
+		require.Equal(t, expectedMeta, gotMeta)
+
+		// Index 3 is the detached sStaleOnly exemplar with empty Metadata.
+		require.Empty(t, pendingData[3].Samples)
+		require.Empty(t, pendingData[3].Histograms)
+		require.Len(t, pendingData[3].Exemplars, 1)
+		gotStaleLbls, err := pendingData[3].ToLabels(&b, symbolTable.Symbols())
+		require.NoError(t, err)
+		testutil.RequireEqual(t, sStaleOnly, gotStaleLbls)
+		gotStaleMeta, err := pendingData[3].ToMetadata(symbolTable.Symbols())
+		require.NoError(t, err)
+		require.Equal(t, metadata.Metadata{Type: model.MetricTypeUnknown}, gotStaleMeta)
+	})
+
+	t.Run("hash collision fallback in findExemplarTargetIndex", func(t *testing.T) {
+		batch := []timeSeries{
+			{sType: tMetadata, seriesLabels: labels.FromStrings("__name__", "unexpected_meta")},
+			{sType: tSample, seriesLabels: sCounter, value: 10, timestamp: 100},            // dataIdx 0
+			{sType: tExemplar, seriesLabels: sCounter, value: 1, timestamp: 100},           // skipped
+			{sType: tSample, seriesLabels: sHist, value: 20, timestamp: 150},               // dataIdx 1
+			{sType: tSample, seriesLabels: sCounter, value: 30, timestamp: 200},            // dataIdx 2 (latest live sCounter)
+			{sType: tSample, seriesLabels: sCounter, value: stale, timestamp: 250},         // dataIdx 3 (trailing stale)
+			{sType: tSample, seriesLabels: sStaleOnly, value: stale, timestamp: 300},       // dataIdx 4 (stale only)
+			{sType: tHistogram, seriesLabels: sFloatHist, histogram: hist, timestamp: 350}, // dataIdx 5 (colliding series)
+		}
+		const nSeriesWithData = 6
+
+		// Force sCounter, sStaleOnly, and sDetached hashes to collide with sFloatHist in seriesIdx.
+		collidingTarget := exemplarTarget{batchIdx: 7, dataIdx: 5}
+		seriesIdx := map[uint64]exemplarTarget{
+			sCounter.Hash():   collidingTarget,
+			sStaleOnly.Hash(): collidingTarget,
+			sDetached.Hash():  collidingTarget,
+		}
+
+		require.Equal(t, 2, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sCounter))
+		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sStaleOnly))
+		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, sDetached))
+		require.Equal(t, -1, findExemplarTargetIndex(batch, nSeriesWithData, nil, sCounter))
+	})
+
+	t.Run("reusing seriesIdx across consecutive batches clears stale entries", func(t *testing.T) {
+		symbolTable := writev2.NewSymbolTable()
+		seriesIdx := make(map[uint64]exemplarTarget)
+		pendingData := make([]writev2.TimeSeries, 10)
+		exLabels := labels.FromStrings("trace_id", "reuse")
+
+		// Batch 1: > sparseExemplarLinearThreshold exemplars so seriesIdx is populated with sHist at batchIdx 2.
+		batch1 := []timeSeries{
+			{sType: tSample, seriesLabels: sCounter, value: 1, timestamp: 100},
+			{sType: tSample, seriesLabels: sFloatHist, value: 2, timestamp: 100},
+			{sType: tSample, seriesLabels: sHist, value: 3, timestamp: 100},
+			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: exLabels, value: 1, timestamp: 100},
+			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: exLabels, value: 2, timestamp: 101},
+			{sType: tExemplar, seriesLabels: sHist, exemplarLabels: exLabels, value: 3, timestamp: 100},
+			{sType: tExemplar, seriesLabels: sHist, exemplarLabels: exLabels, value: 4, timestamp: 101},
+			{sType: tExemplar, seriesLabels: sFloatHist, exemplarLabels: exLabels, value: 5, timestamp: 100},
+		}
+		nSeries, nSamples, nExemplars, _, _, nDropped := populateV2TimeSeries(
+			&symbolTable, batch1, pendingData, seriesIdx, true, true, false, remoteapi.WriteModeStateless,
+		)
+		require.Equal(t, 3, nSeries)
+		require.Equal(t, 3, nSamples)
+		require.Equal(t, 5, nExemplars)
+		require.Equal(t, 0, nDropped)
+		require.Len(t, seriesIdx, 3)
+
+		// Batch 2: exemplar-only batch (nSeries == 0) referencing previously-live series must drop all without panicking.
+		symbolTable.Reset()
+		batch2 := []timeSeries{
+			{sType: tExemplar, seriesLabels: sHist, exemplarLabels: exLabels, value: 1, timestamp: 200},
+			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: exLabels, value: 2, timestamp: 200},
+			{sType: tExemplar, seriesLabels: sFloatHist, exemplarLabels: exLabels, value: 3, timestamp: 200},
+			{sType: tExemplar, seriesLabels: sHist, exemplarLabels: exLabels, value: 4, timestamp: 201},
+			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: exLabels, value: 5, timestamp: 201},
+		}
+		nSeries, nSamples, nExemplars, _, _, nDropped = populateV2TimeSeries(
+			&symbolTable, batch2, pendingData, seriesIdx, true, true, false, remoteapi.WriteModeStateless,
+		)
+		require.Equal(t, 0, nSeries)
+		require.Equal(t, 0, nSamples)
+		require.Equal(t, 0, nExemplars)
+		require.Equal(t, 5, nDropped)
+
+		// Batch 3: shorter batch with 1 unrelated live sample and > threshold exemplars for sHist (which lived at higher batchIdx 2 in batch1).
+		symbolTable.Reset()
+		batch3 := []timeSeries{
+			{sType: tSample, seriesLabels: sDetached, value: 9, timestamp: 300},
+			{sType: tExemplar, seriesLabels: sHist, exemplarLabels: exLabels, value: 1, timestamp: 300},
+			{sType: tExemplar, seriesLabels: sHist, exemplarLabels: exLabels, value: 2, timestamp: 301},
+			{sType: tExemplar, seriesLabels: sCounter, exemplarLabels: exLabels, value: 3, timestamp: 300},
+			{sType: tExemplar, seriesLabels: sFloatHist, exemplarLabels: exLabels, value: 4, timestamp: 300},
+			{sType: tExemplar, seriesLabels: sDetached, exemplarLabels: exLabels, value: 5, timestamp: 300},
+		}
+		nSeries, nSamples, nExemplars, _, _, nDropped = populateV2TimeSeries(
+			&symbolTable, batch3, pendingData, seriesIdx, true, true, false, remoteapi.WriteModeStateless,
+		)
+		require.Equal(t, 1, nSeries)
+		require.Equal(t, 1, nSamples)
+		require.Equal(t, 1, nExemplars)
+		require.Equal(t, 4, nDropped)
+		require.Len(t, pendingData[0].Exemplars, 1)
+		require.Equal(t, float64(5), pendingData[0].Exemplars[0].Value)
+		require.Len(t, seriesIdx, 1)
+	})
 }
 
 func TestHighestTimestampOnAppend(t *testing.T) {
@@ -3287,7 +4118,7 @@ func newTestNHCBQueueManager(t testing.TB, c WriteClient, opts nhcbQueueTestOpti
 	}
 	m := NewQueueManager(newQueueManagerMetrics(nil, "", ""), nil, nil, nil, t.TempDir(), opts.samplesIn,
 		cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), opts.highestRecvTimestamp,
-		nil, opts.sendExemplars, opts.sendNativeHistograms, false, opts.protoMsg, remoteapi.WriteModeNone, record.NewBuffersPool(), false, true)
+		nil, opts.sendExemplars, opts.sendNativeHistograms, false, opts.protoMsg, remoteapi.WriteModeNone, record.NewBuffersPool(), false, true, -1, false)
 	// Start the production senders without the WAL watcher or automatic resharding loop.
 	m.numShards = opts.numShards
 	m.shards.start(opts.numShards)
@@ -3953,92 +4784,119 @@ func TestAppendToConvertNHCBToClassic(t *testing.T) {
 	})
 
 	t.Run("exemplars", func(t *testing.T) {
-		for _, kind := range []string{"integer histogram", "float histogram", "classic control", "native control"} {
-			t.Run(kind, func(t *testing.T) {
-				// Use a fresh receiver so an existing base series cannot hide incorrect exemplar routing.
-				opts := tsdb.DefaultHeadOptions()
-				opts.ChunkDirRoot = t.TempDir()
-				opts.EnableExemplarStorage = true
-				opts.MaxExemplars.Store(10)
-				head, err := tsdb.NewHead(nil, nil, nil, nil, opts, nil)
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, head.Close()) })
-				require.NoError(t, head.Init(math.MinInt64))
-				handler := NewWriteHandler(promslog.NewNopLogger(), nil, head, []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType}, false, false)
-				c := NewTestWriteClient(remoteapi.WriteV1MessageType)
-				var statuses []int
-				client := &MockWriteClient{
-					NameFunc:     c.Name,
-					EndpointFunc: c.Endpoint,
-					StoreFunc: func(ctx context.Context, payload []byte, attempt int) (WriteResponseStats, error) {
-						req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(payload))
-						req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV1MessageType])
-						req.Header.Set("Content-Encoding", compression.Snappy)
-						response := httptest.NewRecorder()
-						handler.ServeHTTP(response, req)
-						statuses = append(statuses, response.Code)
-						if response.Code != http.StatusNoContent {
-							return WriteResponseStats{}, fmt.Errorf("receiver returned HTTP %d: %s", response.Code, response.Body.String())
-						}
-						return c.Store(ctx, payload, attempt)
-					},
-				}
-				m, stop := newTestNHCBQueueManager(t, client, nhcbQueueTestOptions{
-					protoMsg:             remoteapi.WriteV1MessageType,
-					sendExemplars:        true,
-					sendNativeHistograms: kind == "native control",
-				})
-				if kind == "classic control" {
-					m.StoreSeries(classicSeries, 0)
-					for i, series := range classicSeries {
-						require.True(t, m.Append([]record.RefSample{{Ref: series.Ref, T: 1000, V: classicValues[i]}}))
-					}
-				} else {
-					m.StoreSeries([]record.RefSeries{baseSeries}, 0)
-					h := newHistogram()
-					if kind == "native control" {
-						// Use an exponential histogram to exercise native delivery without NHCB conversion.
-						h.Schema = 0
-						h.CustomValues = nil
-					}
-					appendHistogram(t, m, h, 1000, kind == "float histogram")
-				}
-				// Ref 1 identifies the le="1.0" bucket in the classic control and the original histogram otherwise.
-				exemplarLabels := labels.FromStrings("trace_id", "abc")
-				require.True(t, m.AppendExemplars([]record.RefExemplar{{Ref: 1, T: 1000, V: 0.5, Labels: exemplarLabels}}))
-				stop()
-				require.Equal(t, 1, deepLen(c.receivedExemplars), "sender must transmit exactly one exemplar")
-				// RW1 may return HTTP 204 after dropping an exemplar for an unknown series, so query storage below.
-				require.NotEmpty(t, statuses)
-				for _, status := range statuses {
-					require.Equal(t, http.StatusNoContent, status)
-				}
-				if kind == "native control" {
-					require.Equal(t, uint64(1), head.NumSeries())
-					require.Len(t, c.receivedHistograms[baseSeries.Labels.String()], 1)
-				} else {
-					require.Equal(t, uint64(len(classicSeries)), head.NumSeries())
-					requireInitialSamples(t, c)
-				}
-				q, err := head.ExemplarQuerier(t.Context())
-				require.NoError(t, err)
-				got, err := q.Select(0, 2000, []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "__name__", "latency.*")})
-				require.NoError(t, err)
-				require.Len(t, got, 1, "receiver must preserve the histogram exemplar")
-				require.Len(t, got[0].Exemplars, 1)
-				testutil.RequireEqual(t, exemplarLabels, got[0].Exemplars[0].Labels)
-				require.Equal(t, 0.5, got[0].Exemplars[0].Value)
-				require.Equal(t, int64(1000), got[0].Exemplars[0].Ts)
-				if kind == "native control" {
-					testutil.RequireEqual(t, baseSeries.Labels, got[0].SeriesLabels)
-				} else {
-					require.Equal(t, "latency_bucket", got[0].SeriesLabels.Get("__name__"))
-					bound, err := strconv.ParseFloat(got[0].SeriesLabels.Get("le"), 64)
+		for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+			for _, kind := range []string{"integer histogram", "float histogram", "classic control", "native control"} {
+				t.Run(fmt.Sprintf("%s/%s", protoMsg, kind), func(t *testing.T) {
+					// Use a fresh receiver so an existing base series cannot hide incorrect exemplar routing.
+					opts := tsdb.DefaultHeadOptions()
+					opts.ChunkDirRoot = t.TempDir()
+					opts.EnableExemplarStorage = true
+					opts.MaxExemplars.Store(10)
+					head, err := tsdb.NewHead(nil, nil, nil, nil, opts, nil)
 					require.NoError(t, err)
-					require.GreaterOrEqual(t, bound, 0.5)
-					require.NotEmpty(t, c.receivedSamples[got[0].SeriesLabels.String()])
-				}
-			})
+					t.Cleanup(func() { require.NoError(t, head.Close()) })
+					require.NoError(t, head.Init(math.MinInt64))
+					handler := NewWriteHandler(promslog.NewNopLogger(), nil, head, []remoteapi.WriteMessageType{protoMsg}, false, false)
+					c := NewTestWriteClient(protoMsg)
+					var statuses []int
+					client := &MockWriteClient{
+						NameFunc:     c.Name,
+						EndpointFunc: c.Endpoint,
+						StoreFunc: func(ctx context.Context, payload []byte, attempt int) (WriteResponseStats, error) {
+							req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(payload))
+							req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[protoMsg])
+							req.Header.Set("Content-Encoding", compression.Snappy)
+							response := httptest.NewRecorder()
+							handler.ServeHTTP(response, req)
+							statuses = append(statuses, response.Code)
+							if response.Code != http.StatusNoContent {
+								return WriteResponseStats{}, fmt.Errorf("receiver returned HTTP %d: %s", response.Code, response.Body.String())
+							}
+							return c.Store(ctx, payload, attempt)
+						},
+					}
+					m, stop := newTestNHCBQueueManager(t, client, nhcbQueueTestOptions{
+						protoMsg:             protoMsg,
+						sendExemplars:        true,
+						sendNativeHistograms: kind == "native control",
+					})
+					if kind == "classic control" {
+						m.StoreSeries(classicSeries, 0)
+						for i, series := range classicSeries {
+							require.True(t, m.Append([]record.RefSample{{Ref: series.Ref, T: 1000, V: classicValues[i]}}))
+						}
+					} else {
+						m.StoreSeries([]record.RefSeries{baseSeries}, 0)
+						h := newHistogram()
+						if kind == "native control" {
+							// Use an exponential histogram to exercise native delivery without NHCB conversion.
+							h.Schema = 0
+							h.CustomValues = nil
+						}
+						appendHistogram(t, m, h, 1000, kind == "float histogram")
+					}
+					// Ref 1 identifies the le="1.0" bucket in the classic control and the original histogram otherwise.
+					exemplarLabels := labels.FromStrings("trace_id", "abc")
+					require.True(t, m.AppendExemplars([]record.RefExemplar{{Ref: 1, T: 1000, V: 0.5, Labels: exemplarLabels}}))
+					stop()
+					require.Equal(t, 1, deepLen(c.receivedExemplars), "sender must transmit exactly one exemplar")
+					// RW1 may return HTTP 204 after dropping an exemplar for an unknown series, so query storage below.
+					require.NotEmpty(t, statuses)
+					for _, status := range statuses {
+						require.Equal(t, http.StatusNoContent, status)
+					}
+					if protoMsg == remoteapi.WriteV2MessageType {
+						require.NotEmpty(t, c.receivedV2Requests)
+						b := labels.NewScratchBuilder(0)
+						var coalescedCount int
+						for _, req := range c.receivedV2Requests {
+							for _, ts := range req.Timeseries {
+								require.NotZero(t, len(ts.Samples)+len(ts.Histograms), "exemplars must coalesce onto the matching series instead of being detached")
+								if len(ts.Exemplars) == 0 {
+									continue
+								}
+								coalescedCount += len(ts.Exemplars)
+								gotLbls, err := ts.ToLabels(&b, req.Symbols)
+								require.NoError(t, err)
+								if kind == "native control" {
+									testutil.RequireEqual(t, baseSeries.Labels, gotLbls)
+									require.Len(t, ts.Histograms, 1)
+								} else {
+									require.Equal(t, "latency_bucket", gotLbls.Get("__name__"))
+									require.Equal(t, "1.0", gotLbls.Get("le"))
+									require.Len(t, ts.Samples, 1)
+								}
+							}
+						}
+						require.Equal(t, 1, coalescedCount)
+					}
+					if kind == "native control" {
+						require.Equal(t, uint64(1), head.NumSeries())
+						require.Len(t, c.receivedHistograms[baseSeries.Labels.String()], 1)
+					} else {
+						require.Equal(t, uint64(len(classicSeries)), head.NumSeries())
+						requireInitialSamples(t, c)
+					}
+					q, err := head.ExemplarQuerier(t.Context())
+					require.NoError(t, err)
+					got, err := q.Select(0, 2000, []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "__name__", "latency.*")})
+					require.NoError(t, err)
+					require.Len(t, got, 1, "receiver must preserve the histogram exemplar")
+					require.Len(t, got[0].Exemplars, 1)
+					testutil.RequireEqual(t, exemplarLabels, got[0].Exemplars[0].Labels)
+					require.Equal(t, 0.5, got[0].Exemplars[0].Value)
+					require.Equal(t, int64(1000), got[0].Exemplars[0].Ts)
+					if kind == "native control" {
+						testutil.RequireEqual(t, baseSeries.Labels, got[0].SeriesLabels)
+					} else {
+						require.Equal(t, "latency_bucket", got[0].SeriesLabels.Get("__name__"))
+						bound, err := strconv.ParseFloat(got[0].SeriesLabels.Get("le"), 64)
+						require.NoError(t, err)
+						require.GreaterOrEqual(t, bound, 0.5)
+						require.NotEmpty(t, c.receivedSamples[got[0].SeriesLabels.String()])
+					}
+				})
+			}
 		}
 	})
 }
@@ -4123,7 +4981,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 				metrics, nil, nil, nil, t.TempDir(), newEWMARate(ewmaWeight, shardUpdateDuration),
 				cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
 				nil, true, true, enableTypeAndUnitLabels, remoteapi.WriteV2MessageType, remoteapi.WriteModeStateless,
-				record.NewBuffersPool(), false, false,
+				record.NewBuffersPool(), false, false, -1, false,
 			)
 			m.numShards = 1
 			m.shards.start(1)
@@ -4136,11 +4994,12 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			sUntypedHist, mUntypedHist := makeSeries(4, "untyped_hist", model.MetricTypeUnknown)
 			sCounterNoST, mCounterNoST := makeSeries(5, "requests_total", model.MetricTypeCounter)
 			sNativeHist, mNativeHist := makeSeries(6, "native_dur", model.MetricTypeHistogram)
+			sDetachedExemplarOnly, mDetachedExemplarOnly := makeSeries(7, "detached_exemplar_total", model.MetricTypeCounter)
 
-			allSeries := []record.RefSeries{sClassicBucket, sClassicGaugeHist, sUntyped, sUntypedHist, sCounterNoST, sNativeHist}
+			allSeries := []record.RefSeries{sClassicBucket, sClassicGaugeHist, sUntyped, sUntypedHist, sCounterNoST, sNativeHist, sDetachedExemplarOnly}
 			m.StoreSeries(allSeries, 0)
 			if !enableTypeAndUnitLabels {
-				m.StoreMetadata([]record.RefMetadata{mClassicBucket, mClassicGaugeHist, mUntyped, mUntypedHist, mCounterNoST, mNativeHist})
+				m.StoreMetadata([]record.RefMetadata{mClassicBucket, mClassicGaugeHist, mUntyped, mUntypedHist, mCounterNoST, mNativeHist, mDetachedExemplarOnly})
 			}
 
 			// Classic histogram float samples and untyped samples must be dropped; counter without ST and float staleness
@@ -4162,10 +5021,12 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			require.True(t, m.AppendFloatHistograms([]record.RefFloatHistogramSample{
 				{Ref: sUntypedHist.Ref, T: 2000, FH: nativeFloatHist},
 			}))
-			// Detached exemplars are dropped in stateless mode until exemplar coalescing is implemented.
+			// Exemplars with a matching live sample or histogram in the batch are coalesced; exemplars whose series was dropped or absent are dropped as detached.
 			require.True(t, m.AppendExemplars([]record.RefExemplar{
+				{Ref: sUntyped.Ref, T: 1000, V: 9, Labels: labels.FromStrings("trace_id", "untyped_ex")},
 				{Ref: sCounterNoST.Ref, T: 1000, V: 1, Labels: labels.FromStrings("trace_id", "abc")},
 				{Ref: sNativeHist.Ref, T: 1000, V: 2, Labels: labels.FromStrings("trace_id", "def")},
+				{Ref: sDetachedExemplarOnly.Ref, T: 1000, V: 3, Labels: labels.FromStrings("trace_id", "ghi")},
 			}))
 
 			stop()
@@ -4176,6 +5037,10 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			require.Equal(t, 3.0, client_testutil.ToFloat64(metrics.droppedHistogramsTotal.WithLabelValues(reasonMissingMetadataType)))
 			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.droppedHistogramsTotal.WithLabelValues(reasonMissingStartTimestamp)))
 			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
+			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.exemplarsTotal))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.failedExemplarsTotal))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.pendingExemplars))
+			require.Equal(t, int64(0), m.shards.enqueuedExemplars.Load())
 
 			require.Len(t, c.receivedSamples, 2)
 			require.Contains(t, c.receivedSamples, sCounterNoST.Labels.String())
@@ -4184,7 +5049,75 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			require.Len(t, c.receivedHistograms, 1)
 			require.Contains(t, c.receivedHistograms, sNativeHist.Labels.String())
 			require.Empty(t, c.receivedFloatHistograms)
-			require.Empty(t, c.receivedExemplars)
+			require.Equal(t, map[string][]prompb.Exemplar{
+				sCounterNoST.Labels.String(): {{Labels: []prompb.Label{{Name: "trace_id", Value: "abc"}}, Value: 1, Timestamp: 1000}},
+				sNativeHist.Labels.String():  {{Labels: []prompb.Label{{Name: "trace_id", Value: "def"}}, Value: 2, Timestamp: 1000}},
+			}, c.receivedExemplars)
+			b := labels.NewScratchBuilder(0)
+			var foundHistWithExemplar bool
+			for _, req := range c.receivedV2Requests {
+				require.NotContains(t, req.Symbols, "ghi")
+				require.NotContains(t, req.Symbols, "untyped_ex")
+				for _, ts := range req.Timeseries {
+					require.NotZero(t, len(ts.Samples)+len(ts.Histograms), "exemplars must not be sent as detached TimeSeries")
+					gotLbls, err := ts.ToLabels(&b, req.Symbols)
+					require.NoError(t, err)
+					if labels.Equal(gotLbls, sNativeHist.Labels) {
+						if len(ts.Samples) > 0 {
+							require.Empty(t, ts.Exemplars, "exemplars must not attach to float StaleNaN TimeSeries on histogram series")
+						}
+						if len(ts.Histograms) > 0 {
+							require.Len(t, ts.Exemplars, 1)
+							foundHistWithExemplar = true
+						}
+					}
+				}
+			}
+			require.True(t, foundHistWithExemplar)
+		})
+
+		t.Run("mode=stateless/only_detached_exemplars/source="+metaSource, func(t *testing.T) {
+			t.Parallel()
+
+			c := NewTestWriteClient(remoteapi.WriteV2MessageType)
+			cfg := config.DefaultQueueConfig
+			cfg.BatchSendDeadline = model.Duration(time.Minute)
+			cfg.MaxShards = 1
+			mcfg := config.DefaultMetadataConfig
+			mcfg.Send = false
+
+			metrics := newQueueManagerMetrics(nil, "", "")
+			m := NewQueueManager(
+				metrics, nil, nil, nil, t.TempDir(), newEWMARate(ewmaWeight, shardUpdateDuration),
+				cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
+				nil, true, true, enableTypeAndUnitLabels, remoteapi.WriteV2MessageType, remoteapi.WriteModeStateless,
+				record.NewBuffersPool(), false, false, -1, false,
+			)
+			m.numShards = 1
+			m.shards.start(1)
+			stop := sync.OnceFunc(m.shards.stop)
+			t.Cleanup(stop)
+
+			sDetached, mDetached := makeSeries(1, "detached_only_total", model.MetricTypeCounter)
+			m.StoreSeries([]record.RefSeries{sDetached}, 0)
+			if !enableTypeAndUnitLabels {
+				m.StoreMetadata([]record.RefMetadata{mDetached})
+			}
+
+			require.True(t, m.AppendExemplars([]record.RefExemplar{
+				{Ref: sDetached.Ref, T: 1000, V: 1, Labels: labels.FromStrings("trace_id", "detached_1")},
+				{Ref: sDetached.Ref, T: 2000, V: 2, Labels: labels.FromStrings("trace_id", "detached_2")},
+			}))
+
+			stop()
+
+			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.exemplarsTotal))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.failedExemplarsTotal))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.pendingExemplars))
+			require.Equal(t, int64(0), m.shards.enqueuedExemplars.Load())
+			require.Equal(t, int64(2), m.dataDropped.newEvents.Load())
+			require.Empty(t, c.receivedV2Requests)
 		})
 
 		t.Run("mode=stateless-st/source="+metaSource, func(t *testing.T) {
@@ -4202,7 +5135,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 				metrics, nil, nil, nil, t.TempDir(), newEWMARate(ewmaWeight, shardUpdateDuration),
 				cfg, mcfg, labels.EmptyLabels(), nil, c, defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
 				nil, true, true, enableTypeAndUnitLabels, remoteapi.WriteV2MessageType, remoteapi.WriteModeStatelessST,
-				record.NewBuffersPool(), false, false,
+				record.NewBuffersPool(), false, false, -1, false,
 			)
 			m.numShards = 1
 			m.shards.start(1)
@@ -4264,7 +5197,11 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 				{Ref: sGaugeHistNoST.Ref, ST: 0, T: 2000, FH: nativeFloatHist}, // Keep: gauge histogram without ST
 			}))
 			require.True(t, m.AppendExemplars([]record.RefExemplar{
-				{Ref: sCounterWithST.Ref, T: 1000, V: 1, Labels: labels.FromStrings("trace_id", "abc")}, // Drop: detached exemplar
+				{Ref: sCounterWithST.Ref, T: 1000, V: 1, Labels: labels.FromStrings("trace_id", "abc")},    // Keep: coalesced onto live sCounterWithST sample
+				{Ref: sHistWithST.Ref, T: 2500, V: 2.5, Labels: labels.FromStrings("trace_id", "hst")},     // Keep: coalesced onto live sHistWithST histogram, skipping trailing stale markers
+				{Ref: sGaugeHistNoST.Ref, T: 2000, V: 1.5, Labels: labels.FromStrings("trace_id", "gh")},   // Keep: coalesced onto sGaugeHistNoST histogram
+				{Ref: sCounterNoST.Ref, T: 1000, V: 2, Labels: labels.FromStrings("trace_id", "def")},      // Drop: sample for sCounterNoST was dropped, so exemplar is detached
+				{Ref: sUntyped.Ref, T: 1000, V: 3, Labels: labels.FromStrings("trace_id", "untyped_stex")}, // Drop: sample for sUntyped was dropped, so exemplar is detached
 			}))
 
 			stop()
@@ -4276,7 +5213,11 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.droppedHistogramsTotal.WithLabelValues(reasonMissingMetadataType)))
 			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.droppedHistogramsTotal.WithLabelValues(reasonMissingStartTimestamp)))
 
-			require.Equal(t, 1.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
+			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
+			require.Equal(t, 3.0, client_testutil.ToFloat64(metrics.exemplarsTotal))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.failedExemplarsTotal))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.pendingExemplars))
+			require.Equal(t, int64(0), m.shards.enqueuedExemplars.Load())
 
 			require.Len(t, c.receivedSamples, 6)
 			require.Equal(t, int64(500), c.receivedSamples[sSummarySum.Labels.String()][0].StartTimestamp)
@@ -4300,7 +5241,33 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			require.Equal(t, int64(500), c.receivedFloatHistograms[sHistWithST.Labels.String()][0].StartTimestamp)
 			require.True(t, value.IsStaleNaN(c.receivedFloatHistograms[sHistWithST.Labels.String()][1].Sum))
 
-			require.Empty(t, c.receivedExemplars)
+			require.Equal(t, map[string][]prompb.Exemplar{
+				sCounterWithST.Labels.String(): {{Labels: []prompb.Label{{Name: "trace_id", Value: "abc"}}, Value: 1, Timestamp: 1000}},
+				sHistWithST.Labels.String():    {{Labels: []prompb.Label{{Name: "trace_id", Value: "hst"}}, Value: 2.5, Timestamp: 2500}},
+				sGaugeHistNoST.Labels.String(): {{Labels: []prompb.Label{{Name: "trace_id", Value: "gh"}}, Value: 1.5, Timestamp: 2000}},
+			}, c.receivedExemplars)
+			var foundLiveHistWithExemplar bool
+			b := labels.NewScratchBuilder(0)
+			for _, req := range c.receivedV2Requests {
+				require.NotContains(t, req.Symbols, "def")
+				require.NotContains(t, req.Symbols, "untyped_stex")
+				for _, ts := range req.Timeseries {
+					require.NotZero(t, len(ts.Samples)+len(ts.Histograms), "exemplars must not be sent as detached TimeSeries")
+					if len(ts.Samples) > 0 && value.IsStaleNaN(ts.Samples[0].Value) {
+						require.Empty(t, ts.Exemplars, "exemplars must not attach to StaleNaN samples")
+					}
+					if len(ts.Histograms) > 0 && value.IsStaleNaN(ts.Histograms[0].Sum) {
+						require.Empty(t, ts.Exemplars, "exemplars must not attach to StaleNaN histograms")
+					}
+					gotLbls, err := ts.ToLabels(&b, req.Symbols)
+					require.NoError(t, err)
+					if labels.Equal(gotLbls, sHistWithST.Labels) && len(ts.Histograms) > 0 && !value.IsStaleNaN(ts.Histograms[0].Sum) && len(ts.Exemplars) > 0 {
+						require.Equal(t, int64(2500), ts.Histograms[0].Timestamp)
+						foundLiveHistWithExemplar = true
+					}
+				}
+			}
+			require.True(t, foundLiveHistWithExemplar)
 		})
 	}
 }
