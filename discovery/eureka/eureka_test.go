@@ -198,7 +198,7 @@ func TestEurekaSDSendGroup(t *testing.T) {
         <project>meta-service</project>
         <management.port>8090</management.port>
         <management.url>http://meta-service002.test.com:8090/manage?a=1&amp;b=2</management.url>
-        <config><![CDATA[{"retries":"3"}]]></config>
+        <owner><![CDATA[core & <ops>]]></owner>
       </metadata>
       <homePageUrl>http://meta-service002.test.com:8080/</homePageUrl>
       <statusPageUrl>http://meta-service002.test.com:8080/info</statusPageUrl>
@@ -270,7 +270,7 @@ func TestEurekaSDSendGroup(t *testing.T) {
 	// XML escapes in metadata values are decoded.
 	require.Equal(t, model.LabelValue("http://meta-service002.test.com:8090/manage?a=1&b=2"), tgt[appInstanceMetadataPrefix+"management_url"])
 	// CDATA sections in metadata values are unwrapped.
-	require.Equal(t, model.LabelValue(`{"retries":"3"}`), tgt[appInstanceMetadataPrefix+"config"])
+	require.Equal(t, model.LabelValue("core & <ops>"), tgt[appInstanceMetadataPrefix+"owner"])
 	// Data center info metadata is decoded the same way.
 	require.Equal(t, model.LabelValue("ec2-192-133-87-237.compute-1.amazonaws.com"), tgt[appInstanceDataCenterInfoMetadataPrefix+"public_hostname"])
 }
