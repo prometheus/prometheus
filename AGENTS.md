@@ -6,6 +6,24 @@ maintainers expect.
 
 ---
 
+## Motivation and Real-World Impact
+
+Before fixing an issue or opening a pull request, verify that the problem
+affects real Prometheus usage rather than a hypothetical edge case.
+
+- State the motivation and impact radius clearly in the PR description. Explain
+  who is affected, how the bug or gap shows up in practice, and why it is worth
+  fixing.
+- Not every open issue on the issue tracker deserves to be fixed. Confirm an
+  issue is still relevant and accepted by maintainers before writing code, and
+  avoid working on issues labeled `kind/more-info-needed`.
+- Do not open speculative fixes for theoretical problems found only by reading
+  code without a real-world failure mode.
+- We follow the same principle described in
+  [Go's guidance on bug reports and fixes in the LLM era](https://go.dev/blog/llm-era#:~:text=Bug%20reports%20and%20fixes%20must%20clearly%20state%20why%20they%20are%20important.%20What%E2%80%99s%20the%20impact%20radius%20of%20the%20bug%3F%20Is%20it%20affecting%20real%20people%20and%20projects%2C%20or%20is%20the%20impact%20hypothetical%3F%20Also%2C%20keep%20in%20mind%20that%20not%20every%20issue%20on%20the%20issue%20tracker%20deserves%20to%20be%20fixed).
+
+---
+
 ## PR Title Format
 
 Titles must follow `area: short description`, using a prefix that identifies the
