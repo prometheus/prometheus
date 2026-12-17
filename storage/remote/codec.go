@@ -238,9 +238,11 @@ func StreamChunkedReadResponses(
 	marshalPool *sync.Pool,
 ) (annotations.Annotations, error) {
 	var (
-		chks []prompb.Chunk
-		buf  []prompb.Label
-		iter chunks.Iterator
+		chks       []prompb.Chunk
+		iter       chunks.Iterator
+		seriesLbls []prompb.Label
+		lbls       []prompb.Label
+
 		// Series that a later series may sort before, each one sorting before
 		// the one below it.
 		held         []heldChunkSeries
@@ -310,13 +312,20 @@ func StreamChunkedReadResponses(
 
 	for ss.Next() {
 		series := ss.At()
-		buf = prompb.FromLabels(series.Labels(), buf)
-		lbls := MergeLabels(buf, sortedExternalLabels)
+		if len(sortedExternalLabels) == 0 {
+			lbls = prompb.FromLabels(series.Labels(), lbls)
+			if err := write(series, lbls); err != nil {
+				return ss.Warnings(), err
+			}
+			continue
+		}
+		seriesLbls = prompb.FromLabels(series.Labels(), seriesLbls)
+		lbls = mergedLabelsInto(lbls, seriesLbls, sortedExternalLabels)
 
 		// Write the held series that sort before this one.
 		for len(held) > 0 && compareLabels(held[len(held)-1].lbls, lbls) < 0 {
 			h := held[len(held)-1]
-			held[len(held)-1] = heldChunkSeries{}
+			held[len(held)-1].series = nil
 			held = held[:len(held)-1]
 			if err := write(h.series, h.lbls); err != nil {
 				return ss.Warnings(), err
@@ -329,11 +338,16 @@ func StreamChunkedReadResponses(
 		// its first additional label is named before the last external label.
 		// Holding a series does not read its chunks.
 		var lastName string
-		if len(buf) > 0 {
-			lastName = buf[len(buf)-1].Name
+		if len(seriesLbls) > 0 {
+			lastName = seriesLbls[len(seriesLbls)-1].Name
 		}
 		if lastName < lastExtLabel {
-			held = append(held, heldChunkSeries{series: series, lbls: lbls})
+			// Each held series needs its labels until all its frames are written.
+			// Reuse the previous buffer at this depth for the next merge.
+			held = slices.Grow(held, 1)[:len(held)+1]
+			h := &held[len(held)-1]
+			h.series = series
+			h.lbls, lbls = lbls, h.lbls[:0]
 			continue
 		}
 		if err := write(series, lbls); err != nil {
@@ -373,7 +387,13 @@ func compareLabels(a, b []prompb.Label) int {
 // MergeLabels merges two sets of sorted proto labels, preferring those in
 // primary to those in secondary when there is an overlap.
 func MergeLabels(primary, secondary []prompb.Label) []prompb.Label {
-	result := make([]prompb.Label, 0, len(primary)+len(secondary))
+	return mergedLabelsInto(make([]prompb.Label, 0, len(primary)+len(secondary)), primary, secondary)
+}
+
+// mergedLabelsInto is like MergeLabels but appends the result to dst[:0],
+// reusing its array. dst must not alias primary or secondary.
+func mergedLabelsInto(dst, primary, secondary []prompb.Label) []prompb.Label {
+	result := slices.Grow(dst[:0], len(primary)+len(secondary))
 	i, j := 0, 0
 	for i < len(primary) && j < len(secondary) {
 		switch {
@@ -493,12 +513,6 @@ func (c *concreteSeriesIterator) Seek(t int64) chunkenc.ValueType {
 	if c.err != nil {
 		return chunkenc.ValNone
 	}
-	if c.floatsCur == -1 {
-		c.floatsCur = 0
-	}
-	if c.histogramsCur == -1 {
-		c.histogramsCur = 0
-	}
 	if c.floatsCur >= len(c.series.floats) && c.histogramsCur >= len(c.series.histograms) {
 		return chunkenc.ValNone
 	}
@@ -512,6 +526,8 @@ func (c *concreteSeriesIterator) Seek(t int64) chunkenc.ValueType {
 	c.curValType = chunkenc.ValNone
 
 	// Binary search between current position and end for both float and histograms samples.
+	c.floatsCur = max(c.floatsCur, 0)
+	c.histogramsCur = max(c.histogramsCur, 0)
 	c.floatsCur += sort.Search(len(c.series.floats)-c.floatsCur, func(n int) bool {
 		return c.series.floats[n+c.floatsCur].Timestamp >= t
 	})
@@ -729,6 +745,9 @@ func (s *chunkedSeriesSet) Next() bool {
 	res := &prompb.ChunkedReadResponse{}
 
 	err := s.chunkedReader.NextProto(res)
+	if err == nil && len(res.ChunkedSeries) == 0 {
+		err = errors.New("remote read response contains no chunked series")
+	}
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			s.err = err

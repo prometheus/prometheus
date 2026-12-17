@@ -15,6 +15,7 @@ package rules
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -29,6 +30,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unique"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -54,6 +56,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/record"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/tsdb/wlog"
+	"github.com/prometheus/prometheus/util/features"
 	"github.com/prometheus/prometheus/util/stats"
 	"github.com/prometheus/prometheus/util/teststorage"
 	prom_testutil "github.com/prometheus/prometheus/util/testutil"
@@ -844,14 +847,14 @@ func TestCopyState(t *testing.T) {
 			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v3")),
 			NewAlertingRule("alert2", nil, 0, 0, labels.FromStrings("l2", "v1"), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil),
 		},
-		seriesInPreviousEval: []map[string]labels.Labels{
+		seriesInPreviousEval: []map[string]trackedSeries{
 			{},
 			{},
 			{},
-			{"r3a": labels.FromStrings("l1", "v1")},
-			{"r3b": labels.FromStrings("l1", "v2")},
-			{"r3c": labels.FromStrings("l1", "v3")},
-			{"a2": labels.FromStrings("l2", "v1")},
+			{"r3a": {labels: labels.FromStrings("l1", "v1")}},
+			{"r3b": {labels: labels.FromStrings("l1", "v2")}},
+			{"r3c": {labels: labels.FromStrings("l1", "v3")}},
+			{"a2": {labels: labels.FromStrings("l2", "v1")}},
 		},
 		evaluationTime: time.Second,
 	}
@@ -867,50 +870,58 @@ func TestCopyState(t *testing.T) {
 			NewAlertingRule("alert2", nil, 0, 0, labels.FromStrings("l2", "v1"), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil),
 			NewRecordingRule("rule4", nil, labels.EmptyLabels()),
 		},
-		seriesInPreviousEval: make([]map[string]labels.Labels, 8),
+		seriesInPreviousEval: make([]map[string]trackedSeries, 8),
 	}
 	newGroup.CopyState(oldGroup)
 
-	want := []map[string]labels.Labels{
+	want := []map[string]trackedSeries{
 		nil,
-		{"r3a": labels.FromStrings("l1", "v1")},
-		{"r3b": labels.FromStrings("l1", "v2")},
+		{"r3a": {labels: labels.FromStrings("l1", "v1")}},
+		{"r3b": {labels: labels.FromStrings("l1", "v2")}},
 		{},
 		{},
 		nil,
-		{"a2": labels.FromStrings("l2", "v1")},
+		{"a2": {labels: labels.FromStrings("l2", "v1")}},
 		nil,
 	}
 	require.Equal(t, want, newGroup.seriesInPreviousEval)
 	require.Equal(t, oldGroup.rules[0], newGroup.rules[3])
 	require.Equal(t, oldGroup.evaluationTime, newGroup.evaluationTime)
 	require.Equal(t, oldGroup.lastEvaluation, newGroup.lastEvaluation)
-	require.Equal(t, []labels.Labels{labels.FromStrings("l1", "v3")}, newGroup.staleSeries)
+	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v3")}}, newGroup.staleSeries)
 }
 
 func TestDeletedRuleMarkedStale(t *testing.T) {
 	st := teststorage.New(t)
+	app := teststorage.NewAppendable().Then(st)
+	staleMeta := metadata.Metadata{Type: model.MetricTypeGauge, Unit: "seconds"}
 
 	oldGroup := &Group{
 		rules: []Rule{
 			NewRecordingRule("rule1", nil, labels.FromStrings("l1", "v1")),
 		},
-		seriesInPreviousEval: []map[string]labels.Labels{
-			{"r1": labels.FromStrings("l1", "v1")},
+		seriesInPreviousEval: []map[string]trackedSeries{
+			{"r1": {labels: labels.FromStrings("l1", "v1"), metadata: unique.Make(staleMeta)}},
 		},
 	}
 	newGroup := &Group{
 		rules:                []Rule{},
-		seriesInPreviousEval: []map[string]labels.Labels{},
+		seriesInPreviousEval: []map[string]trackedSeries{},
 		opts: &ManagerOptions{
-			AppendableV2:              st,
+			AppendableV2:              app,
 			RuleConcurrencyController: sequentialRuleEvalController{},
 		},
 		metrics: NewGroupMetrics(nil),
 	}
 	newGroup.CopyState(oldGroup)
+	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v1"), metadata: unique.Make(staleMeta)}}, newGroup.staleSeries)
 
 	newGroup.Eval(context.Background(), time.Unix(0, 0))
+	teststorage.RequireEqual(t, []teststorage.Sample{{
+		L: labels.FromStrings("l1", "v1"),
+		M: staleMeta,
+		V: math.Float64frombits(value.StaleNaN),
+	}}, app.ResultSamples())
 
 	querier, err := st.Querier(0, 2000)
 	require.NoError(t, err)
@@ -932,8 +943,8 @@ func TestDeletedRuleMarkedStale(t *testing.T) {
 
 func TestUpdate(t *testing.T) {
 	files := []string{"fixtures/rules.yaml"}
-	expected := map[string]labels.Labels{
-		"test": labels.FromStrings("name", "value"),
+	expected := map[string]trackedSeries{
+		"test": {labels: labels.FromStrings("name", "value")},
 	}
 	st := teststorage.New(t)
 
@@ -959,7 +970,7 @@ func TestUpdate(t *testing.T) {
 	require.NotEmpty(t, ruleManager.groups, "expected non-empty rule groups")
 	ogs := map[string]*Group{}
 	for h, g := range ruleManager.groups {
-		g.seriesInPreviousEval = []map[string]labels.Labels{
+		g.seriesInPreviousEval = []map[string]trackedSeries{
 			expected,
 		}
 		ogs[h] = g
@@ -3039,7 +3050,7 @@ func readWALMetadataByMetricName(t *testing.T, walDir string) map[string]metadat
 	return got
 }
 
-func TestGroupEvalAppendsConfiguredMetadata(t *testing.T) {
+func TestGroupEvalAppendsMetadata(t *testing.T) {
 	ruleYAML := `
 groups:
 - name: metadata_rules
@@ -3052,6 +3063,12 @@ groups:
       unit: requests_per_second
   - record: job:http_requests:unannotated_rate5m
     expr: sum by (job) (rate(http_requests_total[5m]))
+  - record: cluster:http_requests_total
+    expr: label_replace(http_requests_total, "cluster", "prod", "job", ".*")
+  - record: job:latency_seconds:sum
+    expr: sum by (job) (latency_seconds)
+  - record: job:latency_seconds:rate5m
+    expr: rate(latency_seconds[5m])
   - alert: HighRequests
     expr: http_requests_total > 0
 `
@@ -3076,6 +3093,17 @@ groups:
 			storage.AOptions{},
 		)
 		require.NoError(t, err)
+		_, err = seedApp.Append(
+			0,
+			labels.FromStrings(model.MetricNameLabel, "latency_seconds", "job", "api"),
+			0,
+			tsMs,
+			0,
+			tsdbutil.GenerateTestHistogram(int64(step+1)),
+			nil,
+			storage.AOptions{},
+		)
+		require.NoError(t, err)
 	}
 	require.NoError(t, seedApp.Commit())
 
@@ -3090,23 +3118,45 @@ groups:
 			Unit: "requests_per_second",
 			Help: "Per-job HTTP request rate.",
 		},
+		"job:http_requests:unannotated_rate5m": {
+			Type: model.MetricTypeGauge,
+		},
+		"cluster:http_requests_total": {
+			Type: model.MetricTypeCounter,
+		},
+		"job:latency_seconds:sum": {
+			Type: model.MetricTypeHistogram,
+		},
+		"job:latency_seconds:rate5m": {
+			Type: model.MetricTypeGaugeHistogram,
+		},
+		alertMetricName: {
+			Type: model.MetricTypeGauge,
+		},
+		alertForStateMetricName: {
+			Type: model.MetricTypeGauge,
+		},
 	}
 
 	t.Run("storage=tsdb", func(t *testing.T) {
 		appendStore := teststorage.New(t, func(opt *tsdb.Options) {
 			opt.EnableMetadataWALRecords = true
 		})
+		featReg := features.NewRegistry()
 
 		mgr := NewManager(&ManagerOptions{
-			Context:        t.Context(),
-			AppendableV2:   appendStore,
-			Queryable:      queryStore,
-			QueryFunc:      EngineQueryFunc(engine, queryStore),
-			NotifyFunc:     func(context.Context, string, ...*Alert) {},
-			Logger:         promslog.NewNopLogger(),
-			AppendMetadata: true,
+			Context:               t.Context(),
+			AppendableV2:          appendStore,
+			Queryable:             queryStore,
+			QueryFunc:             EngineQueryFunc(engine, queryStore),
+			NotifyFunc:            func(context.Context, string, ...*Alert) {},
+			Logger:                promslog.NewNopLogger(),
+			FeatureRegistry:       featReg,
+			AppendMetadata:        true,
+			AutoRecordingMetadata: true,
 		})
-		mgr.restored = true
+		require.True(t, featReg.Get()[features.Rules]["auto_recording_metadata"])
+		mgr.restored = true // Skip initial restore delay so AlertingRule emits ALERTS immediately.
 
 		groups, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, ruleFile)
 		require.Empty(t, errs)
@@ -3114,6 +3164,9 @@ groups:
 
 		for _, g := range groups {
 			g.Eval(t.Context(), evalTime)
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
 		}
 
 		// Close TSDB to flush WAL buffers before reading segments.
@@ -3123,18 +3176,260 @@ groups:
 		require.Equal(t, wantMetadata, got)
 	})
 
+	t.Run("storage=tsdb_without_auto_recording_metadata", func(t *testing.T) {
+		appendStore := teststorage.New(t, func(opt *tsdb.Options) {
+			opt.EnableMetadataWALRecords = true
+		})
+		featReg := features.NewRegistry()
+
+		mgr := NewManager(&ManagerOptions{
+			Context:               t.Context(),
+			AppendableV2:          appendStore,
+			Queryable:             queryStore,
+			QueryFunc:             EngineQueryFunc(engine, queryStore),
+			NotifyFunc:            func(context.Context, string, ...*Alert) {},
+			Logger:                promslog.NewNopLogger(),
+			FeatureRegistry:       featReg,
+			AppendMetadata:        true,
+			AutoRecordingMetadata: false,
+		})
+		require.False(t, featReg.Get()[features.Rules]["auto_recording_metadata"])
+		mgr.restored = true
+
+		groups, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, ruleFile)
+		require.Empty(t, errs)
+		for _, g := range groups {
+			g.Eval(t.Context(), evalTime)
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
+		}
+
+		walDir := filepath.Join(appendStore.Dir(), "wal")
+		require.NoError(t, appendStore.DB.Close())
+		got := readWALMetadataByMetricName(t, walDir)
+		require.Equal(t, map[string]metadata.Metadata{
+			"job:http_requests:rate5m": {
+				Type: model.MetricTypeGauge,
+				Unit: "requests_per_second",
+				Help: "Per-job HTTP request rate.",
+			},
+			alertMetricName: {
+				Type: model.MetricTypeGauge,
+			},
+			alertForStateMetricName: {
+				Type: model.MetricTypeGauge,
+			},
+		}, got)
+	})
+
+	t.Run("storage=tsdb_with_type_and_unit_labels", func(t *testing.T) {
+		schemaQueryStore := teststorage.New(t)
+		app := schemaQueryStore.AppenderV2(t.Context())
+		for step := range 6 {
+			tsMs := timestamp.FromTime(baseTime.Add(time.Duration(step) * time.Minute))
+			_, err := app.Append(
+				0,
+				labels.FromStrings(
+					model.MetricNameLabel, "http_requests_total",
+					model.MetricTypeLabel, "counter",
+					model.MetricUnitLabel, "requests",
+					"job", "api",
+				),
+				0,
+				tsMs,
+				float64(step*10),
+				nil,
+				nil,
+				storage.AOptions{},
+			)
+			require.NoError(t, err)
+			_, err = app.Append(
+				0,
+				labels.FromStrings(
+					model.MetricNameLabel, "http_request_duration_seconds_bucket",
+					model.MetricTypeLabel, "histogram",
+					model.MetricUnitLabel, "seconds",
+					"job", "api",
+					"le", "+Inf",
+				),
+				0,
+				tsMs,
+				float64(step*5),
+				nil,
+				nil,
+				storage.AOptions{},
+			)
+			require.NoError(t, err)
+			_, err = app.Append(
+				0,
+				labels.FromStrings(
+					model.MetricNameLabel, "latency_seconds",
+					model.MetricTypeLabel, "histogram",
+					model.MetricUnitLabel, "seconds",
+					"job", "api",
+				),
+				0,
+				tsMs,
+				0,
+				tsdbutil.GenerateTestHistogram(int64(step+1)),
+				nil,
+				storage.AOptions{},
+			)
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+
+		schemaRuleYAML := ruleYAML + `  - record: prod:http_request_duration_seconds_bucket
+    expr: http_request_duration_seconds_bucket{job="api"}
+`
+		schemaRuleFile := filepath.Join(t.TempDir(), "schema_rules.yaml")
+		require.NoError(t, os.WriteFile(schemaRuleFile, []byte(schemaRuleYAML), 0o600))
+
+		schemaEngine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+			MaxSamples:              10000,
+			Timeout:                 100 * time.Second,
+			EnableTypeAndUnitLabels: true,
+		})
+		appendStore := teststorage.New(t, func(opt *tsdb.Options) {
+			opt.EnableMetadataWALRecords = true
+		})
+
+		var notified []*Alert
+		mgr := NewManager(&ManagerOptions{
+			Context:                 t.Context(),
+			AppendableV2:            appendStore,
+			Queryable:               schemaQueryStore,
+			QueryFunc:               EngineQueryFunc(schemaEngine, schemaQueryStore),
+			NotifyFunc:              func(_ context.Context, _ string, alerts ...*Alert) { notified = append(notified, alerts...) },
+			Logger:                  promslog.NewNopLogger(),
+			AppendMetadata:          true,
+			EnableTypeAndUnitLabels: true,
+			AutoRecordingMetadata:   true,
+		})
+		mgr.restored = true
+
+		groups, errs := mgr.LoadGroups(time.Minute, labels.EmptyLabels(), "", nil, false, schemaRuleFile)
+		require.Empty(t, errs)
+		for _, g := range groups {
+			g.Eval(t.Context(), evalTime)
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
+		}
+		require.Len(t, notified, 1)
+		require.Equal(t, StateFiring, notified[0].State)
+		prom_testutil.RequireEqual(t, labels.FromStrings(labels.AlertName, "HighRequests", "job", "api"), notified[0].Labels)
+
+		q, err := appendStore.Querier(0, timestamp.FromTime(evalTime))
+		require.NoError(t, err)
+		wantLabelsByMetric := map[string]labels.Labels{
+			"job:http_requests:rate5m": labels.FromStrings(
+				model.MetricNameLabel, "job:http_requests:rate5m",
+				model.MetricTypeLabel, "gauge",
+				model.MetricUnitLabel, "requests_per_second",
+				"job", "api",
+			),
+			"job:http_requests:unannotated_rate5m": labels.FromStrings(
+				model.MetricNameLabel, "job:http_requests:unannotated_rate5m",
+				model.MetricTypeLabel, "gauge",
+				"job", "api",
+			),
+			"cluster:http_requests_total": labels.FromStrings(
+				model.MetricNameLabel, "cluster:http_requests_total",
+				model.MetricTypeLabel, "counter",
+				model.MetricUnitLabel, "requests",
+				"cluster", "prod",
+				"job", "api",
+			),
+			"prod:http_request_duration_seconds_bucket": labels.FromStrings(
+				model.MetricNameLabel, "prod:http_request_duration_seconds_bucket",
+				model.MetricTypeLabel, "histogram",
+				model.MetricUnitLabel, "seconds",
+				"job", "api",
+				"le", "+Inf",
+			),
+			"job:latency_seconds:sum": labels.FromStrings(
+				model.MetricNameLabel, "job:latency_seconds:sum",
+				model.MetricTypeLabel, "histogram",
+				"job", "api",
+			),
+			"job:latency_seconds:rate5m": labels.FromStrings(
+				model.MetricNameLabel, "job:latency_seconds:rate5m",
+				model.MetricTypeLabel, "gaugehistogram",
+				"job", "api",
+			),
+			alertMetricName: labels.FromStrings(
+				model.MetricNameLabel, alertMetricName,
+				model.MetricTypeLabel, "gauge",
+				labels.AlertName, "HighRequests",
+				alertStateLabel, "firing",
+				"job", "api",
+			),
+			alertForStateMetricName: labels.FromStrings(
+				model.MetricNameLabel, alertForStateMetricName,
+				model.MetricTypeLabel, "gauge",
+				labels.AlertName, "HighRequests",
+				"job", "api",
+			),
+		}
+		for metricName, wantLbls := range wantLabelsByMetric {
+			ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName))
+			require.True(t, ss.Next(), "expected series for %s", metricName)
+			prom_testutil.RequireEqual(t, wantLbls, ss.At().Labels())
+			require.False(t, ss.Next())
+			require.NoError(t, ss.Err())
+		}
+		require.NoError(t, q.Close())
+
+		walDir := filepath.Join(appendStore.Dir(), "wal")
+		require.NoError(t, appendStore.DB.Close())
+		got := readWALMetadataByMetricName(t, walDir)
+		require.Equal(t, map[string]metadata.Metadata{
+			"job:http_requests:rate5m": {
+				Type: model.MetricTypeGauge,
+				Unit: "requests_per_second",
+				Help: "Per-job HTTP request rate.",
+			},
+			"job:http_requests:unannotated_rate5m": {
+				Type: model.MetricTypeGauge,
+			},
+			"cluster:http_requests_total": {
+				Type: model.MetricTypeCounter,
+				Unit: "requests",
+			},
+			"prod:http_request_duration_seconds_bucket": {
+				Type: model.MetricTypeHistogram,
+				Unit: "seconds",
+			},
+			"job:latency_seconds:sum": {
+				Type: model.MetricTypeHistogram,
+			},
+			"job:latency_seconds:rate5m": {
+				Type: model.MetricTypeGaugeHistogram,
+			},
+			alertMetricName: {
+				Type: model.MetricTypeGauge,
+			},
+			alertForStateMetricName: {
+				Type: model.MetricTypeGauge,
+			},
+		}, got)
+	})
+
 	t.Run("storage=agent_and_staleness", func(t *testing.T) {
 		agentDir := t.TempDir()
 		agentOpts := agent.DefaultOptions()
 		agentOpts.EnableMetadataWALRecords = true
 		agentDB, err := agent.Open(promslog.NewNopLogger(), nil, nil, agentDir, agentOpts)
 		require.NoError(t, err)
+		recApp := teststorage.NewAppendable().Then(agentDB)
 
 		var returnEmpty atomic.Bool
 		baseQF := EngineQueryFunc(engine, queryStore)
 		mgr := NewManager(&ManagerOptions{
 			Context:      t.Context(),
-			AppendableV2: agentDB,
+			AppendableV2: recApp,
 			Queryable:    queryStore,
 			QueryFunc: func(ctx context.Context, q string, ts time.Time) (promql.Vector, error) {
 				if returnEmpty.Load() {
@@ -3142,9 +3437,10 @@ groups:
 				}
 				return baseQF(ctx, q, ts)
 			},
-			NotifyFunc:     func(context.Context, string, ...*Alert) {},
-			Logger:         promslog.NewNopLogger(),
-			AppendMetadata: true,
+			NotifyFunc:            func(context.Context, string, ...*Alert) {},
+			Logger:                promslog.NewNopLogger(),
+			AppendMetadata:        true,
+			AutoRecordingMetadata: true,
 		})
 		mgr.restored = true
 
@@ -3152,10 +3448,28 @@ groups:
 		require.Empty(t, errs)
 		for _, g := range groups {
 			g.Eval(t.Context(), evalTime)
-			// Trigger staleness markers on the next evaluation and verify configured metadata is preserved.
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
+			// Trigger staleness markers on the next evaluation and verify every stale append preserves metadata.
+			recApp.ResultReset()
 			returnEmpty.Store(true)
 			g.Eval(t.Context(), evalTime.Add(time.Minute))
+			for _, r := range g.Rules() {
+				require.NoError(t, r.LastError())
+			}
 		}
+
+		staleSamples := recApp.ResultSamples()
+		require.NotEmpty(t, staleSamples)
+		gotStaleMeta := make(map[string]metadata.Metadata, len(staleSamples))
+		for _, s := range staleSamples {
+			require.True(t, s.IsStale())
+			if !s.M.IsEmpty() {
+				gotStaleMeta[s.L.Get(model.MetricNameLabel)] = s.M
+			}
+		}
+		require.Equal(t, wantMetadata, gotStaleMeta)
 
 		require.NoError(t, agentDB.Close())
 		got := readWALMetadataByMetricName(t, filepath.Join(agentDir, "wal"))
@@ -3171,10 +3485,13 @@ groups:
     expr: sum by (job) (rate(http_requests_total[5m]))
     metadata:
       help: Updated help text.
-      type: gauge
       unit: requests_per_second
-  - record: job:http_requests:unannotated_rate5m
-    expr: sum by (job) (rate(http_requests_total[5m]))
+  - record: cluster:http_requests_total
+    expr: label_replace(http_requests_total, "cluster", "prod", "job", ".*")
+  - record: job:latency_seconds:sum
+    expr: sum by (job) (latency_seconds)
+  - record: job:latency_seconds:rate5m
+    expr: rate(latency_seconds[5m])
   - alert: HighRequests
     expr: http_requests_total > 0
 `
@@ -3195,4 +3512,369 @@ groups:
 		key := GroupKey(updatedFile, "metadata_rules")
 		require.False(t, g1[key].Equals(g2[key]), "Group.Equals must detect YAML metadata updates")
 	})
+}
+
+func TestAlertingRuleSchemaLabelsAndRestoreForState(t *testing.T) {
+	baseTime := time.Unix(1_700_000_000, 0).UTC()
+	engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples:              1000,
+		Timeout:                 10 * time.Second,
+		EnableTypeAndUnitLabels: true,
+	})
+	expr, err := testParser.ParseExpr("http_requests_total > 0")
+	require.NoError(t, err)
+
+	seedInputCounter := func(t *testing.T, st *teststorage.TestStorage) {
+		t.Helper()
+		app := st.AppenderV2(t.Context())
+		for step := range 5 {
+			tsMs := timestamp.FromTime(baseTime.Add(time.Duration(step) * time.Minute))
+			_, err := app.Append(
+				0,
+				labels.FromStrings(
+					model.MetricNameLabel, "http_requests_total",
+					model.MetricTypeLabel, "counter",
+					model.MetricUnitLabel, "requests",
+					"job", "api",
+				),
+				0,
+				tsMs,
+				float64((step+1)*10),
+				nil,
+				nil,
+				storage.AOptions{},
+			)
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+
+	t.Run("strips_schema_labels_from_alerts_and_restores_across_schema_labels", func(t *testing.T) {
+		st := teststorage.New(t)
+		seedInputCounter(t, st)
+
+		// Seed a pre-fix ALERTS_FOR_STATE series carrying leaked __type__ and __unit__ labels at t=0.
+		preFixApp := st.AppenderV2(t.Context())
+		_, err := preFixApp.Append(
+			0,
+			labels.FromStrings(
+				model.MetricNameLabel, alertForStateMetricName,
+				model.MetricTypeLabel, "counter",
+				model.MetricUnitLabel, "requests",
+				labels.AlertName, "HighRequests",
+				"job", "api",
+				"severity", "critical",
+			),
+			0,
+			timestamp.FromTime(baseTime),
+			float64(baseTime.Unix()),
+			nil,
+			nil,
+			storage.AOptions{},
+		)
+		require.NoError(t, err)
+		require.NoError(t, preFixApp.Commit())
+
+		opts := &ManagerOptions{
+			Context:                 t.Context(),
+			AppendableV2:            st,
+			Queryable:               st,
+			QueryFunc:               EngineQueryFunc(engine, st),
+			NotifyFunc:              func(context.Context, string, ...*Alert) {},
+			Logger:                  promslog.NewNopLogger(),
+			EnableTypeAndUnitLabels: true,
+			OutageTolerance:         30 * time.Minute,
+			ForGracePeriod:          10 * time.Minute,
+		}
+		ruleLabels := labels.FromStrings(
+			"severity", "critical",
+			model.MetricTypeLabel, "counter",
+			model.MetricUnitLabel, "bytes",
+		)
+
+		restoredRule := NewAlertingRule(
+			"HighRequests",
+			expr,
+			15*time.Minute,
+			0,
+			ruleLabels,
+			labels.FromStrings("summary", "{{ $labels.__name__ }} {{ $labels.__type__ }} {{ $labels.__unit__ }}"),
+			labels.EmptyLabels(),
+			"",
+			false,
+			promslog.NewNopLogger(),
+		)
+		restoredGroup := NewGroup(GroupOptions{
+			Name:          "alert_schema",
+			Interval:      time.Minute,
+			Rules:         []Rule{restoredRule},
+			ShouldRestore: true,
+			Opts:          opts,
+		})
+
+		restoreTime := baseTime.Add(2 * time.Minute)
+		restoredGroup.Eval(t.Context(), restoreTime.Add(-time.Minute))
+		restoredGroup.Eval(t.Context(), restoreTime)
+		restoredGroup.RestoreForState(restoreTime)
+		require.True(t, restoredRule.Restored())
+
+		alerts := restoredRule.ActiveAlerts()
+		require.Len(t, alerts, 1)
+		prom_testutil.RequireEqual(
+			t,
+			labels.FromStrings(labels.AlertName, "HighRequests", "job", "api", "severity", "critical"),
+			alerts[0].Labels,
+		)
+		// Alert templates still see the input series's schema labels before stripping.
+		prom_testutil.RequireEqual(
+			t,
+			labels.FromStrings("summary", "http_requests_total counter requests"),
+			alerts[0].Annotations,
+		)
+		// Restored ActiveAt shifts by downDuration (restoreTime - baseTime = 2m) from baseTime.
+		require.Equal(t, baseTime.Add(2*time.Minute), alerts[0].ActiveAt)
+
+		// Subsequent evaluation writes ALERTS and ALERTS_FOR_STATE with gauge type and no leaked unit.
+		evalTime := restoreTime.Add(time.Minute)
+		restoredGroup.Eval(t.Context(), evalTime)
+
+		q, err := st.Querier(timestamp.FromTime(evalTime), timestamp.FromTime(evalTime))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, q.Close()) }()
+
+		for _, metricName := range []string{alertMetricName, alertForStateMetricName} {
+			ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName))
+			require.True(t, ss.Next())
+			require.Equal(t, string(model.MetricTypeGauge), ss.At().Labels().Get(model.MetricTypeLabel))
+			require.Empty(t, ss.At().Labels().Get(model.MetricUnitLabel))
+			require.False(t, ss.Next())
+			require.NoError(t, ss.Err())
+		}
+	})
+
+	t.Run("prefers_newest_for_state_sample_when_colliding_schema_series_exist", func(t *testing.T) {
+		type seededSeries struct {
+			lbls labels.Labels
+			ts   time.Time
+			val  float64
+		}
+		stale := math.Float64frombits(value.StaleNaN)
+		restoredActiveAt := baseTime.Add(-20 * time.Minute)
+		activeVal := float64(restoredActiveAt.Unix())
+		restoreTime := baseTime.Add(2 * time.Minute)
+
+		untypedLbls := labels.FromStrings(
+			model.MetricNameLabel, alertForStateMetricName,
+			labels.AlertName, "HighRequests",
+			"job", "api",
+		)
+		typedGaugeLbls := labels.FromStrings(
+			model.MetricNameLabel, alertForStateMetricName,
+			model.MetricTypeLabel, "gauge",
+			labels.AlertName, "HighRequests",
+			"job", "api",
+		)
+
+		// QueryForStateSeries uses sortSeries=false, so teststorage returns series in
+		// append order. Append the winning/older series in orders that would fail under
+		// a naive last-series-wins overwrite or missing same-timestamp tie-breaker.
+		for _, tc := range []struct {
+			name         string
+			series       []seededSeries
+			wantActiveAt time.Time
+		}{
+			{
+				name: "newer_stale_first_beats_older_active",
+				series: []seededSeries{
+					{lbls: typedGaugeLbls, ts: baseTime.Add(time.Minute), val: stale},
+					{lbls: untypedLbls, ts: baseTime, val: activeVal},
+				},
+				wantActiveAt: restoreTime,
+			},
+			{
+				name: "newer_active_first_beats_older_stale",
+				series: []seededSeries{
+					{lbls: typedGaugeLbls, ts: baseTime.Add(time.Minute), val: activeVal},
+					{lbls: untypedLbls, ts: baseTime, val: stale},
+				},
+				wantActiveAt: restoredActiveAt,
+			},
+			{
+				name: "same_timestamp_stale_first_loses_to_active",
+				series: []seededSeries{
+					{lbls: typedGaugeLbls, ts: baseTime.Add(time.Minute), val: stale},
+					{lbls: untypedLbls, ts: baseTime.Add(time.Minute), val: activeVal},
+				},
+				wantActiveAt: restoredActiveAt,
+			},
+			{
+				name: "same_timestamp_active_first_beats_stale",
+				series: []seededSeries{
+					{lbls: untypedLbls, ts: baseTime.Add(time.Minute), val: activeVal},
+					{lbls: typedGaugeLbls, ts: baseTime.Add(time.Minute), val: stale},
+				},
+				wantActiveAt: restoredActiveAt,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st := teststorage.New(t)
+				seedInputCounter(t, st)
+
+				seedApp := st.AppenderV2(t.Context())
+				for _, s := range tc.series {
+					_, err := seedApp.Append(0, s.lbls, 0, timestamp.FromTime(s.ts), s.val, nil, nil, storage.AOptions{})
+					require.NoError(t, err)
+				}
+				require.NoError(t, seedApp.Commit())
+
+				opts := &ManagerOptions{
+					Context:                 t.Context(),
+					AppendableV2:            st,
+					Queryable:               st,
+					QueryFunc:               EngineQueryFunc(engine, st),
+					NotifyFunc:              func(context.Context, string, ...*Alert) {},
+					Logger:                  promslog.NewNopLogger(),
+					EnableTypeAndUnitLabels: true,
+					OutageTolerance:         30 * time.Minute,
+					ForGracePeriod:          10 * time.Minute,
+				}
+
+				restoredRule := NewAlertingRule(
+					"HighRequests",
+					expr,
+					15*time.Minute,
+					0,
+					labels.EmptyLabels(),
+					labels.EmptyLabels(),
+					labels.EmptyLabels(),
+					"",
+					false,
+					promslog.NewNopLogger(),
+				)
+				restoredGroup := NewGroup(GroupOptions{
+					Name:          "alert_schema",
+					Interval:      time.Minute,
+					Rules:         []Rule{restoredRule},
+					ShouldRestore: true,
+					Opts:          opts,
+				})
+
+				restoredGroup.Eval(t.Context(), restoreTime)
+				restoredGroup.RestoreForState(restoreTime)
+				require.True(t, restoredRule.Restored())
+
+				alerts := restoredRule.ActiveAlerts()
+				require.Len(t, alerts, 1)
+				require.Equal(t, tc.wantActiveAt, alerts[0].ActiveAt)
+			})
+		}
+	})
+
+	t.Run("skips_restore_on_series_set_iteration_error", func(t *testing.T) {
+		st := teststorage.New(t)
+		seedInputCounter(t, st)
+
+		restoreTime := baseTime.Add(2 * time.Minute)
+		seedApp := st.AppenderV2(t.Context())
+		_, err := seedApp.Append(
+			0,
+			labels.FromStrings(
+				model.MetricNameLabel, alertForStateMetricName,
+				labels.AlertName, "HighRequests",
+				"job", "api",
+			),
+			0,
+			timestamp.FromTime(baseTime),
+			float64(baseTime.Add(-20*time.Minute).Unix()),
+			nil,
+			nil,
+			storage.AOptions{},
+		)
+		require.NoError(t, err)
+		require.NoError(t, seedApp.Commit())
+
+		// Wrap the Queryable so Select returns a SeriesSet with Err()==nil initially,
+		// yields the older active series, and then fails during iteration before a
+		// newer series could be read.
+		errQueryable := storage.QueryableFunc(func(mint, maxt int64) (storage.Querier, error) {
+			q, err := st.Querier(mint, maxt)
+			if err != nil {
+				return nil, err
+			}
+			t.Cleanup(func() { require.NoError(t, q.Close()) })
+			return &storage.MockQuerier{
+				SelectMockFunction: func(sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+					return &errAfterFirstSeriesSet{
+						SeriesSet: q.Select(t.Context(), sortSeries, hints, matchers...),
+						err:       errors.New("series set iteration failed"),
+					}
+				},
+			}, nil
+		})
+
+		restoredRule := NewAlertingRule(
+			"HighRequests",
+			expr,
+			15*time.Minute,
+			0,
+			labels.EmptyLabels(),
+			labels.EmptyLabels(),
+			labels.EmptyLabels(),
+			"",
+			false,
+			promslog.NewNopLogger(),
+		)
+		restoredGroup := NewGroup(GroupOptions{
+			Name:          "alert_schema",
+			Interval:      time.Minute,
+			Rules:         []Rule{restoredRule},
+			ShouldRestore: true,
+			Opts: &ManagerOptions{
+				Context:                 t.Context(),
+				AppendableV2:            st,
+				Queryable:               errQueryable,
+				QueryFunc:               EngineQueryFunc(engine, st),
+				NotifyFunc:              func(context.Context, string, ...*Alert) {},
+				Logger:                  promslog.NewNopLogger(),
+				EnableTypeAndUnitLabels: true,
+				OutageTolerance:         30 * time.Minute,
+				ForGracePeriod:          10 * time.Minute,
+			},
+		})
+
+		restoredGroup.Eval(t.Context(), restoreTime)
+		restoredGroup.RestoreForState(restoreTime)
+		require.True(t, restoredRule.Restored())
+
+		// Restore must be skipped on iteration error rather than applying partial state.
+		alerts := restoredRule.ActiveAlerts()
+		require.Len(t, alerts, 1)
+		require.Equal(t, restoreTime, alerts[0].ActiveAt)
+	})
+}
+
+type errAfterFirstSeriesSet struct {
+	storage.SeriesSet
+	yielded bool
+	failed  bool
+	err     error
+}
+
+func (s *errAfterFirstSeriesSet) Next() bool {
+	if s.yielded {
+		s.failed = true
+		return false
+	}
+	if s.SeriesSet.Next() {
+		s.yielded = true
+		return true
+	}
+	return false
+}
+
+func (s *errAfterFirstSeriesSet) Err() error {
+	if s.failed {
+		return s.err
+	}
+	return s.SeriesSet.Err()
 }

@@ -1566,6 +1566,9 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if c.URL == nil {
 		return errors.New("url for remote_write is empty")
 	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_write must be positive")
+	}
 	for _, rlcfg := range c.WriteRelabelConfigs {
 		if rlcfg == nil {
 			return errors.New("empty or null relabeling rule in remote write config")
@@ -1614,6 +1617,14 @@ func (c *RemoteWriteConfig) Validate(nameValidationScheme model.ValidationScheme
 	for _, rc := range c.WriteRelabelConfigs {
 		if err := rc.Validate(nameValidationScheme); err != nil {
 			return err
+		}
+	}
+	if nameValidationScheme == model.UnsetValidation {
+		nameValidationScheme = DefaultGlobalConfig.MetricNameValidationScheme
+	}
+	for _, ln := range c.QueueConfig.ShardByLabels {
+		if !nameValidationScheme.IsValidLabelName(string(ln)) {
+			return fmt.Errorf("invalid label name %q in remote write queue shard_by_labels", ln)
 		}
 	}
 
@@ -1697,6 +1708,16 @@ type QueueConfig struct {
 
 	// Samples older than the limit will be dropped.
 	SampleAgeLimit model.Duration `yaml:"sample_age_limit,omitempty"`
+
+	// EXPERIMENTAL: Optional list of label names used to assign series to shards
+	// instead of hashing by internal series reference ID. Series sharing the same
+	// values for these labels are grouped into buckets of up to
+	// max_samples_per_send series, improving batch locality and Remote Write 2.0
+	// symbol-table deduplication while striping large groups across shards. Series
+	// with only a subset of the specified labels are grouped by whichever
+	// specified labels are present; series with none of them fall back to sharding
+	// by series reference ID.
+	ShardByLabels model.LabelNames `yaml:"shard_by_labels,flow,omitempty"`
 }
 
 // Validate checks QueueConfig fields for invalid values.
@@ -1716,8 +1737,21 @@ func (c *QueueConfig) Validate() error {
 	if c.Capacity <= 0 {
 		return errors.New("remote write queue capacity must be positive")
 	}
+	if c.BatchSendDeadline <= 0 {
+		return errors.New("remote write queue batch_send_deadline must be positive")
+	}
 	if c.MaxBackoff < c.MinBackoff {
 		return errors.New("remote write queue max_backoff must not be less than min_backoff")
+	}
+	seenShardLabels := make(map[model.LabelName]struct{}, len(c.ShardByLabels))
+	for _, ln := range c.ShardByLabels {
+		if ln == "" {
+			return errors.New("remote write queue shard_by_labels must not contain empty label names")
+		}
+		if _, ok := seenShardLabels[ln]; ok {
+			return fmt.Errorf("duplicate label name %q in remote write queue shard_by_labels", ln)
+		}
+		seenShardLabels[ln] = struct{}{}
 	}
 	return nil
 }
@@ -1774,6 +1808,9 @@ func (c *RemoteReadConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	if c.URL == nil {
 		return errors.New("url for remote_read is empty")
+	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_read must be positive")
 	}
 	if err := validateHeaders(c.Headers); err != nil {
 		return err

@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/template"
 )
@@ -232,9 +233,10 @@ func (r *AlertingRule) Labels() labels.Labels {
 	return r.labels
 }
 
-// Metadata returns the metric metadata associated with the alerting rule.
+// Metadata returns the metric metadata associated with the alerting rule's
+// synthetic ALERTS and ALERTS_FOR_STATE series.
 func (*AlertingRule) Metadata() metadata.Metadata {
-	return metadata.Metadata{}
+	return metadata.Metadata{Type: model.MetricTypeGauge}
 }
 
 // Annotations returns the annotations of the alerting rule.
@@ -249,7 +251,8 @@ func (r *AlertingRule) sample(alert *Alert, ts time.Time) promql.Sample {
 		lb.Set(l.Name, l.Value)
 	})
 
-	lb.Set(labels.MetricName, alertMetricName)
+	// Set __name__ and strip reserved schema labels (__type__, __unit__) inherited from r.labels.
+	schema.Metadata{Name: alertMetricName}.SetToLabels(lb)
 	lb.Set(labels.AlertName, r.name)
 	lb.Set(alertStateLabel, alert.State.String())
 
@@ -272,7 +275,8 @@ func (r *AlertingRule) forStateSample(alert *Alert, ts time.Time, v float64) pro
 		})
 	}
 
-	lb.Set(labels.MetricName, alertForStateMetricName)
+	// Set __name__ and strip reserved schema labels (__type__, __unit__) inherited from r.labels.
+	schema.Metadata{Name: alertForStateMetricName}.SetToLabels(lb)
 	lb.Set(labels.AlertName, r.name)
 
 	s := promql.Sample{
@@ -401,8 +405,6 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 
 	// Create pending alerts for any new vector elements in the alert expression
 	// or update the expression value for existing elements.
-	resultFPs := map[uint64]struct{}{}
-
 	lb := labels.NewBuilder(labels.EmptyLabels())
 	sb := labels.NewScratchBuilder(0)
 	var vec promql.Vector
@@ -441,10 +443,13 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 		}
 
 		lb.Reset(smpl.Metric)
-		lb.Del(labels.MetricName)
 		r.labels.Range(func(l labels.Label) {
 			lb.Set(l.Name, expand(l.Value))
 		})
+		// Strip reserved metric schema labels (__name__, __type__, __unit__) so they do not
+		// leak into Alert.Labels (sent to Alertmanager and /api/v1/alerts) or mask duplicate
+		// alert label sets.
+		schema.Metadata{}.SetToLabels(lb)
 		lb.Set(labels.AlertName, r.Name())
 
 		sb.Reset()
@@ -455,7 +460,6 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 
 		lbs := lb.Labels()
 		h := lbs.Hash()
-		resultFPs[h] = struct{}{}
 
 		if _, ok := alerts[h]; ok {
 			return nil, ErrDuplicateAlertLabelSet
@@ -488,7 +492,7 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 	var numActivePending int
 	// Check if any pending alerts should be removed or fire now. Write out alert timeseries.
 	for fp, a := range r.active {
-		if _, ok := resultFPs[fp]; !ok {
+		if _, ok := alerts[fp]; !ok {
 			// There is no firing alerts for this fingerprint. The alert is no
 			// longer firing.
 

@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -40,6 +41,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/encoding"
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
@@ -1113,7 +1115,7 @@ func TestCompaction_populateBlock(t *testing.T) {
 				if err != nil {
 					return index.EmptyPostings()
 				}
-				return reader.SortedPostings(p)
+				return reader.SortedPostings(ctx, p)
 			},
 		},
 		{
@@ -1139,7 +1141,7 @@ func TestCompaction_populateBlock(t *testing.T) {
 				if err != nil {
 					return index.EmptyPostings()
 				}
-				return reader.SortedPostings(p)
+				return reader.SortedPostings(ctx, p)
 			},
 			expSeriesSamples: []seriesSamples{
 				{
@@ -1554,10 +1556,7 @@ func setupDBForSelectedSeriesBenchmark(tb testing.TB, totalSeries, samplesPerSer
 			require.NoError(tb, err)
 		}
 		refs = append(refs, ref)
-		if (i+1)%appendBatch == 0 {
-			require.NoError(tb, app.Commit())
-			app = db.AppenderV2(context.Background())
-		}
+		app = commitIfBatchIsFull(tb, db, app, int64(i)+1, int64(appendBatch))
 	}
 	require.NoError(tb, app.Commit())
 	return db, refs
@@ -2613,5 +2612,99 @@ func TestDelayedCompactionDoesNotBlockUnrelatedOps(t *testing.T) {
 			db.Compact(context.Background())
 			require.Len(t, db.Blocks(), 2)
 		})
+	}
+}
+
+func TestLeveledCompactor_CompactWithBlockPopulator_AbortsIndexWriter(t *testing.T) {
+	errBoom := errors.New("populate failed")
+	for _, tc := range []struct {
+		name        string
+		populateErr error
+		cancelCtx   bool
+		wantErr     error
+	}{
+		{name: "populate_error", populateErr: errBoom, wantErr: errBoom},
+		{name: "empty_block"},
+		{name: "canceled_context", cancelCtx: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpdir := t.TempDir()
+			blockDir := createBlock(t, tmpdir, genSeries(2, 2, 0, 100))
+
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+
+			encodedPostings := false
+			compactor, err := NewLeveledCompactorWithOptions(ctx, nil, promslog.NewNopLogger(), []int64{200}, nil, LeveledCompactorOptions{
+				PE: func(e *encoding.Encbuf, refs []uint32) error {
+					encodedPostings = true
+					return index.EncodePostingsRaw(e, refs)
+				},
+			})
+			require.NoError(t, err)
+
+			ids, err := compactor.CompactWithBlockPopulator(tmpdir, []string{blockDir}, nil, blockPopulatorFunc(
+				func(_ context.Context, _ *CompactorMetrics, _ *slog.Logger, _ chunkenc.Pool, _ storage.VerticalChunkSeriesMergeFunc, _ []BlockReader, _ *BlockMeta, indexw IndexWriter, _ ChunkWriter, _ IndexReaderPostingsFunc) error {
+					require.NoError(t, indexw.AddSymbol("a"))
+					require.NoError(t, indexw.AddSymbol("b"))
+					require.NoError(t, indexw.AddSeries(0, labels.FromStrings("a", "b")))
+					if tc.cancelCtx {
+						cancel()
+					}
+					return tc.populateErr
+				},
+			))
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Empty(t, ids)
+			}
+			require.False(t, encodedPostings)
+
+			if tc.cancelCtx {
+				meta, _, err := readMetaFile(blockDir)
+				require.NoError(t, err)
+				require.False(t, meta.Compaction.Failed)
+			}
+
+			entries, err := os.ReadDir(tmpdir)
+			require.NoError(t, err)
+			for _, e := range entries {
+				require.False(t, strings.HasSuffix(e.Name(), tmpForCreationBlockDirSuffix), "leftover tmp dir %q", e.Name())
+			}
+		})
+	}
+}
+
+func TestCompactorIndexV4(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	sources := []string{createBlock(t, dir, genSeries(20, 3, 0, 10)), createBlock(t, dir, genSeries(20, 3, 10, 20))}
+	for _, version := range []int{index.FormatV4, index.FormatV2} {
+		c, err := NewLeveledCompactorWithOptions(ctx, nil, nil, []int64{100}, nil, LeveledCompactorOptions{IndexFormatVersion: version})
+		require.NoError(t, err)
+		ids, err := c.Compact(dir, sources, nil)
+		require.NoError(t, err)
+		require.Len(t, ids, 1)
+		output := filepath.Join(dir, ids[0].String())
+		r, err := index.NewFileReader(filepath.Join(output, indexFilename), index.DecodePostingsRaw)
+		require.NoError(t, err)
+		require.Equal(t, version, r.Version())
+		name, value := index.AllPostingsKey()
+		p, err := r.Postings(ctx, name, value)
+		require.NoError(t, err)
+		refs, err := index.ExpandPostings(p)
+		require.NoError(t, err)
+		require.Len(t, refs, 20)
+		var builder labels.ScratchBuilder
+		var metas []chunks.Meta
+		for _, ref := range refs {
+			require.NoError(t, r.Series(ref, &builder, &metas))
+			require.NotEmpty(t, metas)
+		}
+		require.NoError(t, r.Close())
+		// The next iteration compacts V4 input back into V2 output.
+		sources = []string{output}
 	}
 }

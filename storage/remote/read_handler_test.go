@@ -283,103 +283,116 @@ func BenchmarkSampledReadEndpointWithoutExternalLabels(b *testing.B) {
 }
 
 func BenchmarkStreamReadEndpoint(b *testing.B) {
-	bench := func(b *testing.B, store storage.SampleAndChunkQueryable, externalLabels labels.Labels, metric string, maxBytesInFrame, expectedFrames int) {
-		api := NewReadHandler(nil, nil, store, func() config.Config {
-			return config.Config{GlobalConfig: config.GlobalConfig{ExternalLabels: externalLabels}}
-		},
-			0, 1, maxBytesInFrame,
-		)
+	const (
+		labelCount = 11
+		// Series 1 and 2 are longer than this to span 2 and 3 chunks.
+		samplesPerChunk = 120
+		maxSamples      = 2*samplesPerChunk + 1
+	)
 
-		matcher, err := labels.NewMatcher(labels.MatchEqual, "__name__", metric)
-		require.NoError(b, err)
-
-		query, err := ToQuery(0, 14400001, []*labels.Matcher{matcher}, &storage.SelectHints{
-			Step:  1,
-			Func:  "sum",
-			Start: 0,
-			End:   14400001,
-		})
-		require.NoError(b, err)
-
-		req := &prompb.ReadRequest{
-			Queries:               []*prompb.Query{query},
-			AcceptedResponseTypes: []prompb.ReadRequest_ResponseType{prompb.ReadRequest_STREAMED_XOR_CHUNKS},
-		}
-		data, err := proto.Marshal(req)
-		require.NoError(b, err)
-
-		b.ReportAllocs()
-
-		for b.Loop() {
-			compressed := snappy.Encode(nil, data)
-			request, err := http.NewRequest(http.MethodPost, "", bytes.NewBuffer(compressed))
-			require.NoError(b, err)
-
-			recorder := httptest.NewRecorder()
-			api.ServeHTTP(recorder, request)
-
-			require.Equal(b, 2, recorder.Code/100)
-
-			var results []*prompb.ChunkedReadResponse
-			stream := NewChunkedReader(recorder.Result().Body, config.DefaultChunkedReadLimit, nil)
-
-			for {
-				res := &prompb.ChunkedReadResponse{}
-				err := stream.NextProto(res)
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				require.NoError(b, err)
-				results = append(results, res)
-			}
-
-			require.Len(b, results, expectedFrames)
-		}
-	}
-
-	b.Run("test_data", func(b *testing.B) {
-		store := promqltest.LoadedStorage(b, `
-		load 1m
-			test_metric1{foo="bar1",baz="qux"} 0+100x119
-			test_metric1{foo="bar2",baz="qux"} 0+100x120
-			test_metric1{foo="bar3",baz="qux"} 0+100x240
-		`)
-		b.Cleanup(func() { store.Close() })
-
-		bench(b, store, labels.EmptyLabels(), "test_metric1", 0, 6)
-	})
-
-	for _, seriesCount := range []int{100, 1000} {
+	externalLabels := labels.FromStrings(
+		"bar", "foo",
+		"cluster", "prod-af-north-0",
+		"env", "prod",
+		"foo", "bar",
+		"monitor", "codelab",
+		"prometheus", "some-namespace/prometheus",
+		"region", "europe",
+		"replica", "1",
+		"zone", "ie",
+	)
+	for _, seriesCount := range []int{10, 1000} {
 		for _, tc := range []struct {
-			name           string
-			externalLabels labels.Labels
-			// Whether the series have a label that sorts after the external labels.
-			lastLabelAfter bool
+			name     string
+			external labels.Labels
 		}{
-			{name: "external_labels_none"},
-			{name: "external_labels_after_last_label", externalLabels: labels.FromStrings("cluster", "c1", "replica", "r1")},
-			{name: "external_labels_before_last_label", externalLabels: labels.FromStrings("cluster", "c1", "replica", "r1"), lastLabelAfter: true},
+			{name: "false", external: labels.EmptyLabels()},
+			{name: "true", external: externalLabels},
+			// Without zone, all external labels sort before the last series label (service).
+			{name: "before_last_label", external: labels.NewBuilder(externalLabels).Del("zone").Labels()},
 		} {
-			b.Run(fmt.Sprintf("series_%d/%s", seriesCount, tc.name), func(b *testing.B) {
+			b.Run(fmt.Sprintf("series_%d_external_labels_%s", seriesCount, tc.name), func(b *testing.B) {
 				store := teststorage.New(b)
 				app := store.AppenderV2(b.Context())
 				for i := range seriesCount {
-					labelStrings := []string{"__name__", "test_metric", "instance", strconv.Itoa(i), "job", "test"}
-					for j := range 8 {
-						labelStrings = append(labelStrings, fmt.Sprintf("label_%d", j), "value")
+					lset := labels.FromStrings(
+						"__name__", "test_metric",
+						"instance", fmt.Sprintf("10.0.%d.%d:8080", i/256, i%256),
+						"job", "test-namespace/test-service",
+						"app", "app-server",
+						"code", "200",
+						"container", "server",
+						"endpoint", "metrics",
+						"handler", "/api/v1/query",
+						"method", "GET",
+						"namespace", "test-namespace",
+						"service", "test-service",
+					)
+					sampleCount := samplesPerChunk
+					switch i {
+					case 1:
+						sampleCount = samplesPerChunk + 1
+					case 2:
+						sampleCount = maxSamples
 					}
-					if tc.lastLabelAfter {
-						labelStrings = append(labelStrings, "zone", "z1")
-					}
-					lset := labels.FromStrings(labelStrings...)
-					for ts := range 240 {
-						_, err := app.Append(0, lset, 0, int64(ts)*60000, float64(ts), nil, nil, storage.AOptions{})
+					for j := range sampleCount {
+						_, err := app.Append(0, lset, 0, int64(j)*60000, float64(j), nil, nil, storage.AOptions{})
 						require.NoError(b, err)
 					}
 				}
 				require.NoError(b, app.Commit())
 
-				bench(b, store, tc.externalLabels, "test_metric", 1<<20, seriesCount)
+				cfg := config.Config{}
+				cfg.GlobalConfig.ExternalLabels = tc.external
+				expectedLabels := labelCount + tc.external.Len()
+				api := NewReadHandler(nil, nil, store, func() config.Config { return cfg }, 0, 1, 1048576)
+
+				matcher, err := labels.NewMatcher(labels.MatchEqual, "__name__", "test_metric")
+				require.NoError(b, err)
+				query, err := ToQuery(0, maxSamples*60000, []*labels.Matcher{matcher}, nil)
+				require.NoError(b, err)
+				data, err := proto.Marshal(&prompb.ReadRequest{
+					Queries:               []*prompb.Query{query},
+					AcceptedResponseTypes: []prompb.ReadRequest_ResponseType{prompb.ReadRequest_STREAMED_XOR_CHUNKS},
+				})
+				require.NoError(b, err)
+				compressed := snappy.Encode(nil, data)
+				request := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(compressed))
+
+				serve := func() *httptest.ResponseRecorder {
+					request.Body = io.NopCloser(bytes.NewReader(compressed))
+					recorder := httptest.NewRecorder()
+					api.ServeHTTP(recorder, request)
+					return recorder
+				}
+
+				recorder := serve()
+				require.Equal(b, http.StatusOK, recorder.Code)
+				stream := NewChunkedReader(recorder.Body, config.DefaultChunkedReadLimit, nil)
+				frames, chunkCount := 0, 0
+				for {
+					res := &prompb.ChunkedReadResponse{}
+					err := stream.NextProto(res)
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					require.NoError(b, err)
+					require.Len(b, res.ChunkedSeries, 1)
+					require.Len(b, res.ChunkedSeries[0].Labels, expectedLabels)
+					frames++
+					chunkCount += len(res.ChunkedSeries[0].Chunks)
+				}
+				require.Equal(b, seriesCount, frames)
+				// One chunk per series, plus one extra for series 1 and two for series 2.
+				require.Equal(b, seriesCount+3, chunkCount)
+
+				b.ReportAllocs()
+				for b.Loop() {
+					recorder := serve()
+					if recorder.Code != http.StatusOK {
+						require.Equal(b, http.StatusOK, recorder.Code)
+					}
+				}
 			})
 		}
 	}
@@ -631,6 +644,7 @@ func TestStreamReadEndpoint(t *testing.T) {
 			prefix{job="a", path="/x"} 2
 			prefix{job="a", path="/y"} 3
 			prefix{job="b"} 4
+			prefix{job="b", path="/z"} 5
 			nested{job="a"} 1
 			nested{job="a", path="/x"} 2
 			nested{job="a", path="/x", method="GET"} 3
@@ -660,6 +674,7 @@ func TestStreamReadEndpoint(t *testing.T) {
 					{labels.FromStrings("__name__", "prefix", "job", "a", "path", "/x", "region", "foo"), 2},
 					{labels.FromStrings("__name__", "prefix", "job", "a", "path", "/y", "region", "foo"), 3},
 					{labels.FromStrings("__name__", "prefix", "job", "a", "region", "foo"), 1},
+					{labels.FromStrings("__name__", "prefix", "job", "b", "path", "/z", "region", "foo"), 5},
 					{labels.FromStrings("__name__", "prefix", "job", "b", "region", "foo"), 4},
 				},
 			},
@@ -693,6 +708,7 @@ func TestStreamReadEndpoint(t *testing.T) {
 					{labels.FromStrings("__name__", "prefix", "job", "a", "path", "/x"), 2},
 					{labels.FromStrings("__name__", "prefix", "job", "a", "path", "/y"), 3},
 					{labels.FromStrings("__name__", "prefix", "job", "b"), 4},
+					{labels.FromStrings("__name__", "prefix", "job", "b", "path", "/z"), 5},
 				},
 			},
 		} {

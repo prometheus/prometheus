@@ -44,8 +44,10 @@ import (
 // Vector, scalars a Vector with one series whose value is the scalar
 // value, and nil for strings.
 //
-// Scalar vectors passed to range-vector functions may be reused between series
-// and steps. Function implementations must not retain or modify them.
+// Scalar vectors, matrixVals sample slices (Floats, Histograms), and
+// enh.StartTimestamps slices passed to range-vector functions may be reused
+// between series and steps. Function implementations must copy any data they
+// need to keep and must not retain or modify those slices.
 //
 // args are the original arguments to the function, where you can access
 // matrixSelectors, vectorSelectors, and StringLiterals.
@@ -283,24 +285,193 @@ func interpolateHistograms(h1 *histogram.FloatHistogram, t1 int64, h2 *histogram
 	return result, nil
 }
 
+// zeroHistogramLike returns an all-zero histogram with the same schema and
+// custom values as h, for use as a synthetic pre-reset sample.
+func zeroHistogramLike(h *histogram.FloatHistogram) *histogram.FloatHistogram {
+	return &histogram.FloatHistogram{
+		Schema:       h.Schema,
+		CustomValues: h.CustomValues,
+	}
+}
+
 // pickOrInterpolateLeftHistogram returns the histogram at the left boundary of the range.
 // If interpolation is needed (when smoothed is true and the first sample is before the range start),
 // it returns the interpolated histogram at the left boundary; otherwise, it returns a copy of the first sample's histogram.
-func pickOrInterpolateLeftHistogram(hists []HPoint, first int, rangeStart int64, smoothed, isCounter bool, annos *annotations.Annotations, pos posrange.PositionRange) (*histogram.FloatHistogram, error) {
-	if smoothed && hists[first].T < rangeStart {
-		return interpolateHistograms(hists[first].H, hists[first].T, hists[first+1].H, hists[first+1].T, rangeStart, isCounter, annos, pos)
+// 'first' is expected to point to the most recent sample which is before or at 'rangeStart', or if no samples
+// satisfy this condition, the first sample in the slice.
+//
+// The boolean return parameter tells whether to ignore the histogram reset hint of the histogram
+// that is immediately after the range start. This is done for `smoothed` since interpolation already takes
+// the reset into account. It is also necessary if all the data points have T > rangeStart, because then
+// the returned histogram is a copy of the first sample in the slice. If the latter has its counter reset hint
+// set to yes, that would create an unwanted counter reset when compared to returned left boundary histogram.
+func pickOrInterpolateLeftHistogram(
+	hists []HPoint,
+	startTimestamps []int64,
+	first int,
+	rangeStart int64,
+	lookbackStart int64,
+	smoothed, isCounter bool,
+	annos *annotations.Annotations,
+	pos posrange.PositionRange,
+) (*histogram.FloatHistogram, int64, bool, error) {
+	var (
+		firstDP = hists[first]
+		firstST = stOrDefault(startTimestamps, first, 0)
+
+		returnedST = firstST
+	)
+
+	if returnedST > rangeStart {
+		returnedST = 0
 	}
-	return hists[first].H.Copy(), nil
+
+	if firstDP.T == rangeStart {
+		return firstDP.H.Copy(), firstST, false, nil
+	}
+
+	if firstDP.T > rangeStart {
+		// 'first' is meant to be the index of the most recent sample with T <= rangeStart.
+		// If that is not the case, then there are no other samples before it.
+
+		if !isCounter {
+			return firstDP.H.Copy(), firstST, false, nil
+		}
+
+		if !isStartTimestampResetAfter(lookbackStart, firstST, firstDP.T) {
+			// Check if there's an ST reset in the visible lookback.
+			return firstDP.H.Copy(), firstST, true, nil
+		}
+
+		if isStartTimestampResetAfter(rangeStart, firstST, firstDP.T) {
+			// Check if there's an ST reset since the range start.
+			return zeroHistogramLike(firstDP.H), returnedST, true, nil
+		}
+
+		if smoothed {
+			h, err := interpolateHistograms(zeroHistogramLike(firstDP.H), firstST, firstDP.H, firstDP.T, rangeStart, isCounter, annos, pos)
+			return h, returnedST, true, err
+		}
+
+		return zeroHistogramLike(firstDP.H), returnedST, true, nil
+	}
+
+	var (
+		nextDP = hists[first+1]
+		nextST = stOrDefault(startTimestamps, first+1, 0)
+	)
+
+	switch {
+	case !isCounter:
+		// No adjustments.
+	case isStartTimestampResetAfter(rangeStart, nextST, nextDP.T):
+		// If there is an ST reset with 'nextST' > 'rangeStart', we adjust nextDP.
+		nextDP = HPoint{
+			T: nextST,
+			H: zeroHistogramLike(nextDP.H),
+		}
+	case isStartTimestampReset(firstST, firstDP.T, nextST, nextDP.T):
+		// Otherwise if there is an ST reset in '(firstDP.T, rangeStart]', we adjust firstDP.
+		firstDP = HPoint{
+			T: nextST,
+			H: zeroHistogramLike(nextDP.H),
+		}
+		returnedST = nextST
+	}
+
+	if smoothed {
+		h, err := interpolateHistograms(firstDP.H, firstDP.T, nextDP.H, nextDP.T, rangeStart, isCounter, annos, pos)
+		return h, returnedST, true, err
+	}
+
+	return firstDP.H.Copy(), returnedST, false, nil
 }
 
 // pickOrInterpolateRightHistogram returns the histogram at the right boundary of the range.
 // If interpolation is needed (when smoothed is true and the last sample is after the range end),
 // it returns the interpolated histogram at the right boundary; otherwise, it returns a copy of the last sample's histogram.
-func pickOrInterpolateRightHistogram(hists []HPoint, last int, rangeEnd int64, smoothed, isCounter bool, annos *annotations.Annotations, pos posrange.PositionRange) (*histogram.FloatHistogram, error) {
-	if smoothed && last > 0 && hists[last].T > rangeEnd {
-		return interpolateHistograms(hists[last-1].H, hists[last-1].T, hists[last].H, hists[last].T, rangeEnd, isCounter, annos, pos)
+func pickOrInterpolateRightHistogram(
+	hists []HPoint,
+	startTimestamps []int64,
+	last int,
+	rangeEnd int64,
+	lookbackStart int64,
+	smoothed, isCounter bool,
+	annos *annotations.Annotations,
+	pos posrange.PositionRange,
+) (*histogram.FloatHistogram, int64, error) {
+	var (
+		lastDP = hists[last]
+		lastST = stOrDefault(startTimestamps, last, 0)
+
+		returnedST = lastST
+	)
+
+	if returnedST > rangeEnd {
+		returnedST = 0
 	}
-	return hists[last].H.Copy(), nil
+
+	if lastDP.T <= rangeEnd {
+		dp := lastDP.H.Copy()
+		if lastDP.T < rangeEnd && dp.CounterResetHint == histogram.CounterReset {
+			// Prevent the projected histogram from introducing a counter reset.
+			dp.CounterResetHint = histogram.NotCounterReset
+		}
+		return dp, returnedST, nil
+	}
+
+	if last == 0 {
+		if !isCounter {
+			return lastDP.H.Copy(), returnedST, nil
+		}
+
+		if !isStartTimestampResetAfter(lookbackStart, lastST, lastDP.T) {
+			// Check if there's an ST reset in the visible lookback.
+			return lastDP.H.Copy(), returnedST, nil
+		}
+
+		if isStartTimestampResetAfter(rangeEnd, lastST, lastDP.T) {
+			// Check if there's an ST reset since the range end.
+			return zeroHistogramLike(lastDP.H), returnedST, nil
+		}
+
+		if smoothed {
+			h, err := interpolateHistograms(zeroHistogramLike(lastDP.H), lastST, lastDP.H, lastDP.T, rangeEnd, isCounter, annos, pos)
+			return h, returnedST, err
+		}
+
+		return zeroHistogramLike(lastDP.H), returnedST, nil
+	}
+
+	var (
+		prevDP = hists[last-1]
+		prevST = stOrDefault(startTimestamps, last-1, 0)
+	)
+
+	switch {
+	case !isCounter:
+		// No adjustments.
+	case isStartTimestampResetAfter(rangeEnd, lastST, lastDP.T):
+		// If there is an ST reset with 'lastST' > 'rangeEnd', we adjust lastDP.
+		lastDP = HPoint{
+			T: lastST,
+			H: zeroHistogramLike(lastDP.H),
+		}
+		returnedST = prevST
+	case isStartTimestampReset(prevST, prevDP.T, lastST, lastDP.T):
+		// Otherwise if there is an ST reset in '(prevDP.T, rangeEnd]', we adjust prevDP.
+		prevDP = HPoint{
+			T: lastST,
+			H: zeroHistogramLike(lastDP.H),
+		}
+	}
+
+	if smoothed {
+		h, err := interpolateHistograms(prevDP.H, prevDP.T, lastDP.H, lastDP.T, rangeEnd, isCounter, annos, pos)
+		return h, returnedST, err
+	}
+
+	return prevDP.H.Copy(), returnedST, nil
 }
 
 // correctForCounterResets calculates the correction for counter resets.
@@ -410,33 +581,31 @@ func validateHistogramRange(h []HPoint, isCounter bool, annos *annotations.Annot
 // left and right as the boundary values. It mirrors correctForCounterResets
 // for float samples. It returns the accumulated correction (nil if none),
 // any annotations, and false if combining histograms failed.
-func correctForCounterResetsHistogram(h []HPoint, firstSampleIndex, lastSampleIndex int, left, right *histogram.FloatHistogram, rangeStart int64, smoothed bool, metricName string, pos posrange.PositionRange) (*histogram.FloatHistogram, annotations.Annotations, bool) {
-	// firstSampleIndex is represented by left, so the loop starts one beyond.
-	first := firstSampleIndex + 1
-	prev := left
-	if smoothed && h[firstSampleIndex].T < rangeStart && h[firstSampleIndex+1].H.DetectReset(h[firstSampleIndex].H) {
-		// The left interpolation spanned the reset between h[firstSampleIndex]
-		// and h[firstSampleIndex+1]. That reset is already accounted for, so
-		// skip h[firstSampleIndex+1] from the loop and use it as the comparison
-		// anchor for any reset that immediately follows.
-		prev = h[firstSampleIndex+1].H
+func correctForCounterResetsHistogram(
+	h []HPoint,
+	startTimestamps []int64,
+	firstSampleIndex, lastSampleIndex int,
+	left, right *histogram.FloatHistogram,
+	leftST, rightST int64,
+	rangeStart, rangeEnd int64,
+	ignoreHistogramResetFollowingLeft bool,
+	metricName string,
+	pos posrange.PositionRange,
+) (*histogram.FloatHistogram, annotations.Annotations, bool) {
+	var (
+		prev   = left
+		prevT  = rangeStart
+		prevST = leftST
+
+		first = firstSampleIndex
+		last  = lastSampleIndex
+	)
+
+	if h[first].T <= rangeStart {
 		first++
 	}
-	// lastSampleIndex is always excluded: right is either a direct copy of
-	// h[lastSampleIndex] or an interpolation that inherits its CounterResetHint.
-	// Including h[lastSampleIndex] in the loop would make right.DetectReset
-	// self-detect on the same hint. The final right.DetectReset(prev) below
-	// handles the right-boundary reset safely once h[lastSampleIndex] is not prev.
-	last := lastSampleIndex - 1
-
-	// first > last+1 when there is nothing between the two boundary samples to
-	// check. This happens when firstSampleIndex == lastSampleIndex (single-sample
-	// window), or when the smoothed left interpolation already spanned the only
-	// reset interval (lastSampleIndex == firstSampleIndex+1 and first was
-	// incremented above). Both boundaries were interpolated from the same reset
-	// segment, so there is nothing more to correct.
-	if first > last+1 {
-		return nil, nil, true
+	if h[last].T >= rangeEnd {
+		last--
 	}
 
 	var (
@@ -452,15 +621,21 @@ func correctForCounterResetsHistogram(h []HPoint, firstSampleIndex, lastSampleIn
 		return addHistogramWithAnnotations(correction, h, &annos, metricName, pos)
 	}
 
-	for _, p := range h[first : last+1] {
-		if p.H.DetectReset(prev) {
+	ignoreFollowingHistogramReset := ignoreHistogramResetFollowingLeft
+	for i, p := range h[first : last+1] {
+		st := stOrDefault(startTimestamps, first+i, 0)
+		// Check start timestamps first since it's potentially cheaper.
+		if isStartTimestampReset(prevST, prevT, st, p.T) || (!ignoreFollowingHistogramReset && p.H.DetectReset(prev)) {
 			if !addCorrection(prev) {
 				return nil, annos, false
 			}
 		}
 		prev = p.H
+		prevT = p.T
+		prevST = st
+		ignoreFollowingHistogramReset = false
 	}
-	if right.DetectReset(prev) {
+	if isStartTimestampReset(prevST, prevT, rightST, rangeEnd) || (!ignoreFollowingHistogramReset && right.DetectReset(prev)) {
 		if !addCorrection(prev) {
 			return nil, annos, false
 		}
@@ -559,11 +734,17 @@ func extendedHistogramRate(vals Matrix, args parser.Expressions, enh *EvalNodeHe
 		lastSampleIndex = len(h) - 1
 		rangeStart      = enh.Ts - durationMilliseconds(ms.Range+vs.Offset)
 		rangeEnd        = enh.Ts - durationMilliseconds(vs.Offset)
+		lookbackStart   = rangeStart - durationMilliseconds(enh.LookbackDelta)
 		annos           annotations.Annotations
 		metricName      = getMetricName(samples.Metric)
 		pos             = args[0].PositionRange()
 		smoothed        = vs.Smoothed
+		startTimestamps []int64
 	)
+
+	if sts := enh.StartTimestamps; sts != nil {
+		startTimestamps = sts.Histograms
+	}
 
 	firstSampleIndex := max(0, sort.Search(lastSampleIndex, func(i int) bool { return h[i].T > rangeStart })-1)
 	if smoothed {
@@ -573,20 +754,25 @@ func extendedHistogramRate(vals Matrix, args parser.Expressions, enh *EvalNodeHe
 	if h[lastSampleIndex].T <= rangeStart {
 		return enh.Out, annos
 	}
-	if smoothed && h[firstSampleIndex].T > rangeEnd {
-		return enh.Out, annos
+	if firstT := h[firstSampleIndex].T; smoothed && firstT > rangeEnd {
+		firstST := stOrDefault(startTimestamps, firstSampleIndex, 0)
+		if !isCounter || !isStartTimestampResetAfter(lookbackStart, firstST, firstT) || isStartTimestampResetAfter(rangeEnd, firstST, firstT) {
+			// We cannot calculate a rate if there's no ST reset inside the lookback range, or if the reset is after
+			// the range end.
+			return enh.Out, annos
+		}
 	}
 
 	if !validateHistogramRange(h[firstSampleIndex:lastSampleIndex+1], isCounter, &annos, metricName, pos) {
 		return enh.Out, annos
 	}
 
-	left, err := pickOrInterpolateLeftHistogram(h, firstSampleIndex, rangeStart, smoothed, isCounter, &annos, pos)
+	left, leftST, ignoreHistogramResetFollowingLeft, err := pickOrInterpolateLeftHistogram(h, startTimestamps, firstSampleIndex, rangeStart, lookbackStart, smoothed, isCounter, &annos, pos)
 	if err != nil {
 		annosFromInterpolationError(&annos, err, metricName, pos)
 		return enh.Out, annos
 	}
-	right, err := pickOrInterpolateRightHistogram(h, lastSampleIndex, rangeEnd, smoothed, isCounter, &annos, pos)
+	right, rightST, err := pickOrInterpolateRightHistogram(h, startTimestamps, lastSampleIndex, rangeEnd, lookbackStart, smoothed, isCounter, &annos, pos)
 	if err != nil {
 		annosFromInterpolationError(&annos, err, metricName, pos)
 		return enh.Out, annos
@@ -604,7 +790,8 @@ func extendedHistogramRate(vals Matrix, args parser.Expressions, enh *EvalNodeHe
 	}
 
 	if isCounter {
-		correction, newAnnos, ok := correctForCounterResetsHistogram(h, firstSampleIndex, lastSampleIndex, left, right, rangeStart, smoothed, metricName, pos)
+		correction, newAnnos, ok := correctForCounterResetsHistogram(h, startTimestamps, firstSampleIndex, lastSampleIndex,
+			left, right, leftST, rightST, rangeStart, rangeEnd, ignoreHistogramResetFollowingLeft, metricName, pos)
 		annos.Merge(newAnnos)
 		if !ok {
 			return enh.Out, annos
@@ -695,6 +882,29 @@ func extrapolatedRate(vals Matrix, args parser.Expressions, enh *EvalNodeHelper,
 		// Handle counter resets:
 		if enh.StartTimestamps != nil {
 			startTimestamps = enh.StartTimestamps.Floats
+		}
+		if s := enh.floatWinScan; s != nil {
+			if fromSeq, toSeq, ok := s.advance(samples.Floats); ok {
+				// Scan only newly appended adjacent pairs and evict reset indices that slid out of the window.
+				w := &s.win
+				for seq := fromSeq; seq < toSeq; seq++ {
+					i := seq - w.startSeq
+					prevPoint, currPoint := samples.Floats[i], samples.Floats[i+1]
+					if i+1 < len(startTimestamps) && checkStartTimeOverlap(startTimestamps[i], prevPoint.T, startTimestamps[i+1]) {
+						s.lastOverlapCurrSeq = seq + 1
+					}
+					if currPoint.F < prevPoint.F || (i+1 < len(startTimestamps) && isStartTimestampReset(startTimestamps[i], prevPoint.T, startTimestamps[i+1], currPoint.T)) {
+						s.appendEvent(seq)
+					}
+				}
+				if s.lastOverlapCurrSeq > w.startSeq && s.lastOverlapCurrSeq < w.endSeq {
+					annos.Add(annotations.NewStartTimeOverlapWarning(getMetricName(samples.Metric), args[0].PositionRange()))
+				}
+				for _, rSeq := range s.eventSeqs[s.eventOff:] {
+					resultFloat += samples.Floats[rSeq-w.startSeq].F
+				}
+				break
+			}
 		}
 		var overlapDetected bool
 		for i, currPoint := range samples.Floats[1:] {
@@ -1659,18 +1869,18 @@ func funcMadOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 		annos.Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(samples.Metric), args[0].PositionRange()))
 	}
 	return aggrOverTime(matrixVal, enh, func(s Series) float64 {
-		values := make(vectorByValueHeap, 0, len(s.Floats))
+		values := make([]float64, 0, len(s.Floats))
 		for _, f := range s.Floats {
 			// A NaN sample makes the median, and therefore the deviation,
 			// undefined, so propagate NaN rather than silently dropping it.
 			if math.IsNaN(f.F) {
 				return math.NaN()
 			}
-			values = append(values, Sample{F: f.F})
+			values = append(values, f.F)
 		}
 		median := quantile(0.5, values)
 		for i := range values {
-			values[i].F = math.Abs(values[i].F - median)
+			values[i] = math.Abs(values[i] - median)
 		}
 		return quantile(0.5, values)
 	}), annos
@@ -2027,9 +2237,13 @@ func funcQuantileOverTime(vectorVals []Vector, matrixVal Matrix, args parser.Exp
 	if len(el.Histograms) > 0 {
 		annos.Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(el.Metric), args[0].PositionRange()))
 	}
-	values := make(vectorByValueHeap, 0, len(el.Floats))
-	for _, f := range el.Floats {
-		values = append(values, Sample{F: f.F})
+	// Preserve the input sample order when quantile sorts its working slice.
+	if cap(enh.quantileValues) < len(el.Floats) {
+		enh.quantileValues = slices.Grow(enh.quantileValues[:0], len(el.Floats))
+	}
+	values := enh.quantileValues[:len(el.Floats)]
+	for i, f := range el.Floats {
+		values[i] = f.F
 	}
 	return append(enh.Out, Sample{F: quantile(q, values)}), annos
 }
@@ -2102,6 +2316,60 @@ func funcPresentOverTime(_ []Vector, matrixVals Matrix, _ parser.Expressions, en
 	}), nil
 }
 
+// inPlaceFloatUnaryFuncs maps single-argument instant-vector functions whose
+// output depends only on each float sample's value (f(float64) float64),
+// independent of timestamps, other series, or evaluation step time, and that
+// drop histograms, strip metadata labels, and emit no annotations. Range and
+// instant queries in ev.eval evaluate them in place on the child Matrix without
+// stepping through rangeEval.
+var inPlaceFloatUnaryFuncs = map[string]func(float64) float64{
+	"abs":   math.Abs,
+	"ceil":  math.Ceil,
+	"floor": math.Floor,
+	"exp":   math.Exp,
+	"sqrt":  math.Sqrt,
+	"ln":    math.Log,
+	"log2":  math.Log2,
+	"log10": math.Log10,
+	"sin":   math.Sin,
+	"cos":   math.Cos,
+	"tan":   math.Tan,
+	"asin":  math.Asin,
+	"acos":  math.Acos,
+	"atan":  math.Atan,
+	"sinh":  math.Sinh,
+	"cosh":  math.Cosh,
+	"tanh":  math.Tanh,
+	"asinh": math.Asinh,
+	"acosh": math.Acosh,
+	"atanh": math.Atanh,
+	"rad":   rad,
+	"deg":   deg,
+	"sgn":   sgn,
+}
+
+func rad(v float64) float64 {
+	return v * (math.Pi / 180)
+}
+
+func deg(v float64) float64 {
+	return v * (180 / math.Pi)
+}
+
+func sgn(v float64) float64 {
+	switch {
+	case v < 0:
+		return -1
+	case v > 0:
+		return 1
+	default:
+		return v
+	}
+}
+
+// simpleFloatFunc applies f to each float sample in vectorVals[0], dropping
+// histograms and stripping metadata labels. It implements funcRound and the
+// FunctionCalls entries populated from inPlaceFloatUnaryFuncs.
 func simpleFloatFunc(vectorVals []Vector, enh *EvalNodeHelper, f func(float64) float64) Vector {
 	for _, el := range vectorVals[0] {
 		if el.H == nil { // Process only float samples.
@@ -2116,31 +2384,6 @@ func simpleFloatFunc(vectorVals []Vector, enh *EvalNodeHelper, f func(float64) f
 		}
 	}
 	return enh.Out
-}
-
-// === abs(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcAbs(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Abs), nil
-}
-
-// === ceil(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcCeil(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Ceil), nil
-}
-
-// === floor(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcFloor(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Floor), nil
-}
-
-// === exp(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcExp(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Exp), nil
-}
-
-// === sqrt(Vector VectorNode) (Vector, Annotations) ===
-func funcSqrt(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Sqrt), nil
 }
 
 // === max_of(a, b parser.ValueTypeScalar) Scalar ===
@@ -2163,112 +2406,9 @@ func funcMinOf(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNod
 	return append(enh.Out, Sample{F: a}), nil
 }
 
-// === ln(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcLn(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Log), nil
-}
-
-// === log2(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcLog2(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Log2), nil
-}
-
-// === log10(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcLog10(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Log10), nil
-}
-
-// === sin(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcSin(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Sin), nil
-}
-
-// === cos(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcCos(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Cos), nil
-}
-
-// === tan(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcTan(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Tan), nil
-}
-
-// === asin(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcAsin(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Asin), nil
-}
-
-// === acos(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcAcos(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Acos), nil
-}
-
-// === atan(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcAtan(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Atan), nil
-}
-
-// === sinh(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcSinh(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Sinh), nil
-}
-
-// === cosh(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcCosh(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Cosh), nil
-}
-
-// === tanh(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcTanh(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Tanh), nil
-}
-
-// === asinh(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcAsinh(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Asinh), nil
-}
-
-// === acosh(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcAcosh(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Acosh), nil
-}
-
-// === atanh(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcAtanh(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, math.Atanh), nil
-}
-
-// === rad(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcRad(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, func(v float64) float64 {
-		return v * (math.Pi / 180)
-	}), nil
-}
-
-// === deg(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcDeg(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, func(v float64) float64 {
-		return v * (180 / math.Pi)
-	}), nil
-}
-
 // === pi() Scalar ===
 func funcPi([]Vector, Matrix, parser.Expressions, *EvalNodeHelper) (Vector, annotations.Annotations) {
 	return Vector{Sample{F: math.Pi}}, nil
-}
-
-// === sgn(Vector parser.ValueTypeVector) (Vector, Annotations) ===
-func funcSgn(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
-	return simpleFloatFunc(vectorVals, enh, func(v float64) float64 {
-		switch {
-		case v < 0:
-			return -1
-		case v > 0:
-			return 1
-		default:
-			return v
-		}
-	}), nil
 }
 
 // === timestamp(Vector parser.ValueTypeVector) (Vector, Annotations) ===
@@ -2747,6 +2887,19 @@ func funcResets(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eval
 		floatSTs = sts.Floats
 		histogramSTs = sts.Histograms
 	}
+	if s := enh.floatWinScan; s != nil && len(histograms) == 0 {
+		if fromSeq, toSeq, ok := s.advance(floats); ok {
+			startSeq := s.win.startSeq
+			for seq := fromSeq; seq < toSeq; seq++ {
+				i := seq - startSeq
+				prevPoint, curPoint := floats[i], floats[i+1]
+				if curPoint.F < prevPoint.F || (i+1 < len(floatSTs) && isStartTimestampReset(floatSTs[i], prevPoint.T, floatSTs[i+1], curPoint.T)) {
+					s.appendEvent(seq)
+				}
+			}
+			return append(enh.Out, Sample{F: float64(len(s.eventSeqs) - s.eventOff)}), nil
+		}
+	}
 	firstFloat, firstHistogram, found := pickFirstSampleIndices(floats, histograms, args, enh)
 	if !found {
 		return enh.Out, nil
@@ -2809,6 +2962,19 @@ func funcChanges(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eva
 	if len(floats) == 0 && len(histograms) == 0 {
 		return enh.Out, nil
 	}
+	if s := enh.floatWinScan; s != nil && len(histograms) == 0 {
+		if fromSeq, toSeq, ok := s.advance(floats); ok {
+			startSeq := s.win.startSeq
+			for seq := fromSeq; seq < toSeq; seq++ {
+				i := seq - startSeq
+				prevF, curF := floats[i].F, floats[i+1].F
+				if curF != prevF && !(math.IsNaN(curF) && math.IsNaN(prevF)) {
+					s.appendEvent(seq)
+				}
+			}
+			return append(enh.Out, Sample{F: float64(len(s.eventSeqs) - s.eventOff)}), nil
+		}
+	}
 
 	var prevSample, curSample Sample
 	firstFloat, firstHistogram, found := pickFirstSampleIndices(floats, histograms, args, enh)
@@ -2850,7 +3016,7 @@ func funcChanges(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eva
 	return append(enh.Out, Sample{F: float64(changes)}), nil
 }
 
-// label_replace function operates only on series; does not look at timestamps or values.
+// evalLabelReplace implements label_replace, which operates only on series labels, not timestamps or values.
 func (ev *evaluator) evalLabelReplace(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
 	var (
 		dst      = stringFromArg(args[1])
@@ -2899,7 +3065,7 @@ func funcVector(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNo
 		}), nil
 }
 
-// label_join function operates only on series; does not look at timestamps or values.
+// evalLabelJoin implements label_join, which operates only on series labels, not timestamps or values.
 func (ev *evaluator) evalLabelJoin(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
 	var (
 		dst       = stringFromArg(args[1])
@@ -3026,36 +3192,28 @@ func funcYear(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNode
 }
 
 // FunctionCalls is a list of all functions supported by PromQL, including their types.
+// Note that Engine evaluates single-argument float math functions (abs, ceil, floor,
+// exp, sqrt, ln, log2, log10, trigonometric/hyperbolic functions, rad, deg, sgn) and
+// direct vector-selector calls to timestamp and start_timestamp via matrix fast paths
+// instead of invoking these entries; those entries remain populated for callers
+// dispatching through FunctionCalls directly.
 var FunctionCalls = map[string]FunctionCall{
-	"abs":                          funcAbs,
 	"absent":                       funcAbsent,
 	"absent_over_time":             funcAbsentOverTime,
-	"acos":                         funcAcos,
-	"acosh":                        funcAcosh,
-	"asin":                         funcAsin,
-	"asinh":                        funcAsinh,
-	"atan":                         funcAtan,
-	"atanh":                        funcAtanh,
 	"avg_over_time":                funcAvgOverTime,
-	"ceil":                         funcCeil,
 	"changes":                      funcChanges,
 	"clamp":                        funcClamp,
 	"clamp_max":                    funcClampMax,
 	"clamp_min":                    funcClampMin,
-	"cos":                          funcCos,
-	"cosh":                         funcCosh,
 	"count_over_time":              funcCountOverTime,
 	"days_in_month":                funcDaysInMonth,
 	"day_of_month":                 funcDayOfMonth,
 	"day_of_week":                  funcDayOfWeek,
 	"day_of_year":                  funcDayOfYear,
-	"deg":                          funcDeg,
 	"end":                          nil, // Folded into NumberLiteral by foldQueryContextFunctions.
 	"delta":                        funcDelta,
 	"deriv":                        funcDeriv,
-	"exp":                          funcExp,
 	"first_over_time":              funcFirstOverTime,
-	"floor":                        funcFloor,
 	"histogram_avg":                funcHistogramAvg,
 	"histogram_count":              funcHistogramCount,
 	"histogram_fraction":           funcHistogramFraction,
@@ -3075,9 +3233,6 @@ var FunctionCalls = map[string]FunctionCall{
 	"label_replace":                nil, // evalLabelReplace not called via this map.
 	"label_join":                   nil, // evalLabelJoin not called via this map.
 	"min_of":                       funcMinOf,
-	"ln":                           funcLn,
-	"log10":                        funcLog10,
-	"log2":                         funcLog2,
 	"last_over_time":               funcLastOverTime,
 	"mad_over_time":                funcMadOverTime,
 	"max_over_time":                funcMaxOverTime,
@@ -3092,15 +3247,11 @@ var FunctionCalls = map[string]FunctionCall{
 	"predict_linear":               funcPredictLinear,
 	"present_over_time":            funcPresentOverTime,
 	"quantile_over_time":           funcQuantileOverTime,
-	"rad":                          funcRad,
 	"range":                        nil, // Folded into NumberLiteral by foldQueryContextFunctions.
 	"rate":                         funcRate,
 	"resets":                       funcResets,
 	"round":                        funcRound,
 	"scalar":                       funcScalar,
-	"sgn":                          funcSgn,
-	"sin":                          funcSin,
-	"sinh":                         funcSinh,
 	"sort":                         funcSort,
 	"sort_desc":                    funcSortDesc,
 	"sort_by_label":                funcSortByLabel,
@@ -3108,16 +3259,21 @@ var FunctionCalls = map[string]FunctionCall{
 	"start":                        nil, // Folded into NumberLiteral by foldQueryContextFunctions.
 	"start_timestamp":              funcStartTimestamp,
 	"step":                         nil, // Folded into NumberLiteral by foldQueryContextFunctions.
-	"sqrt":                         funcSqrt,
 	"stddev_over_time":             funcStddevOverTime,
 	"stdvar_over_time":             funcStdvarOverTime,
 	"sum_over_time":                funcSumOverTime,
-	"tan":                          funcTan,
-	"tanh":                         funcTanh,
 	"time":                         funcTime,
 	"timestamp":                    funcTimestamp,
 	"vector":                       funcVector,
 	"year":                         funcYear,
+}
+
+func init() {
+	for name, fn := range inPlaceFloatUnaryFuncs {
+		FunctionCalls[name] = func(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			return simpleFloatFunc(vectorVals, enh, fn), nil
+		}
+	}
 }
 
 // AtModifierUnsafeFunctions are the functions whose result
