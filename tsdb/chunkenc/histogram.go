@@ -186,9 +186,12 @@ type HistogramAppender struct {
 	b *bstream
 
 	// Layout:
-	schema         int32
-	zThreshold     float64
-	pSpans, nSpans []histogram.Span
+	schema int32
+	// The Gorilla xor encoding state of sum, placed here to fill the padding
+	// after schema.
+	leading, trailing uint8
+	zThreshold        float64
+	pSpans, nSpans    []histogram.Span
 	// customValues is read only after the first sample is appended.
 	customValues []float64
 
@@ -202,10 +205,8 @@ type HistogramAppender struct {
 	pBuckets, nBuckets           []int64
 	pBucketsDelta, nBucketsDelta []int64
 
-	// The sum is Gorilla xor encoded.
-	sum      float64
-	leading  uint8
-	trailing uint8
+	// The sum is Gorilla xor encoded, see leading and trailing.
+	sum float64
 
 	// lastValue is the most recently appended histogram, retained for
 	// duplicate detection and stale-marker tracking.
