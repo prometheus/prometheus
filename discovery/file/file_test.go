@@ -390,23 +390,22 @@ func TestTimestampNotDeletedOnTargetGroupShrink(t *testing.T) {
 	require.NoError(t, err)
 	defer d.watcher.Close()
 
-	fm := m.(*fileMetrics)
 	ch := make(chan []*targetgroup.Group, 10)
 
 	d.refresh(t.Context(), ch)
-	require.Equal(t, 1, testutil.CollectAndCount(fm.fileSDTimeStamp), "2 groups")
+	require.Equal(t, 1, testutil.CollectAndCount(d.metrics.fileSDTimeStamp), "2 groups")
 
 	runner.writeString(f, `[{"targets":["a:1"]}]`)
 	d.refresh(t.Context(), ch)
-	require.Equal(t, 1, testutil.CollectAndCount(fm.fileSDTimeStamp), "shrunk to 1 group")
+	require.Equal(t, 1, testutil.CollectAndCount(d.metrics.fileSDTimeStamp), "shrunk to 1 group")
 
 	runner.writeString(f, `[]`)
 	d.refresh(t.Context(), ch)
-	require.Equal(t, 1, testutil.CollectAndCount(fm.fileSDTimeStamp), "shrunk to 0 groups")
+	require.Equal(t, 1, testutil.CollectAndCount(d.metrics.fileSDTimeStamp), "shrunk to 0 groups")
 
 	require.NoError(t, os.Remove(f))
 	d.refresh(t.Context(), ch)
-	require.Equal(t, 0, testutil.CollectAndCount(fm.fileSDTimeStamp), "file deleted")
+	require.Equal(t, 0, testutil.CollectAndCount(d.metrics.fileSDTimeStamp), "file deleted")
 }
 
 func TestTimestampValue(t *testing.T) {
@@ -434,7 +433,7 @@ func TestTimestampValue(t *testing.T) {
 
 			d.refresh(t.Context(), make(chan []*targetgroup.Group, 1))
 
-			require.Equal(t, float64(mtime.Unix()), testutil.ToFloat64(m.(*fileMetrics).fileSDTimeStamp))
+			require.Equal(t, float64(mtime.Unix()), testutil.ToFloat64(d.metrics.fileSDTimeStamp))
 		})
 	}
 }
