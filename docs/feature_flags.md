@@ -154,6 +154,22 @@ metadata changes as WAL records on a per-series basis. Rule evaluation also appe
 
 This must be used if you would like to send metadata using the new remote write 2.0.
 
+## Remote Write Savepoint
+
+`--enable-feature=remote-write-savepoint`
+
+When enabled, Prometheus periodically writes the WAL segment position of each remote write queue to disk. On restart, remote write resumes reading from the last written segment rather than starting from `time.Now()`, reducing loss of samples that were written to the WAL but not yet sent to the remote destination. When a config reload recreates a queue without changing its remote write config, for example because external labels changed, the new queue resumes from the old queue's current segment.
+
+Since replay starts at a segment boundary, some already-delivered samples may be re-sent. The remote write destination must handle duplicate or out-of-order samples gracefully.
+
+Current limitations:
+
+- Positions are keyed by the full remote write config. Changing any of its fields, including `queue_config`, drops that queue's saved position. The old queue still flushes what it had queued, but the new queue starts from `time.Now()` and skips the rest of its backlog.
+- Positions aren't keyed by external labels. When external labels change, on reload or across a restart, the queue still resumes from its position and sends those segments with the new labels, so samples written before the change can show up under the new series.
+- Savepoints don't hold back WAL truncation. Samples in segments truncated before they were read are not sent.
+- Savepoints record the WAL segment read by the watcher rather than confirmed remote delivery. Samples already buffered in memory can still be lost on an ungraceful crash or if shutdown exceeds `--storage.remote.flush-deadline`.
+- After a long outage, replay can send samples older than the remote destination accepts. Setting `queue_config.sample_age_limit` is recommended to skip them.
+
 ## Automatic recording rule metadata
 
 `--enable-feature=auto-recording-metadata`
@@ -255,6 +271,16 @@ These may not work well if the `<range>` is not a multiple of the collection int
 * It is difficult to figure out whether a metric has delta or cumulative temporality, since there's no indication of temporality in metric names or labels. For now, if you are ingesting a mix of delta and cumulative metrics we advise you to explicitly add your own labels to distinguish them. In the future, we plan to introduce type labels to consistently distinguish metric types and potentially make PromQL functions type-aware (e.g. providing warnings when cumulative-only functions are used with delta metrics).
 
 * If there are multiple samples being ingested at the same timestamp, only one of the points is kept - the samples are **not** summed together (this is how Prometheus works in general - duplicate timestamp samples are rejected). Any aggregation will have to be done before sending samples to Prometheus.
+
+## OTLP OpenMetrics float label formatting
+
+`--enable-feature=otlp-openmetrics-float-labels`
+
+Formats classic histogram `le` and summary `quantile` labels ingested via the OTLP receiver using OpenMetrics canonical float formatting (for example, `le="1.0"`, `le="1e-05"`, `quantile="0.0"`, `quantile="1.0"`) instead of Go's decimal `strconv.FormatFloat` formatting (`le="1"`, `le="0.00001"`, `quantile="0"`, `quantile="1"`).
+
+This matches [Prometheus 3.0's scrape normalization](migration.md#le-and-quantile-label-values) and NHCB-to-classic conversion, keeping series identity consistent between scraped and OTLP-ingested metrics. Because enabling this flag changes `le` and `quantile` label values for existing OTLP-ingested classic histograms and summaries, it is opt-in in Prometheus 3.x and planned to be enabled by default in Prometheus 4.0.
+
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features), where it is reported as `openmetrics_float_labels` in the `otlp_receiver` category.
 
 ## Metadata Relabeling
 
@@ -527,3 +553,20 @@ last hour and do not return a warning.
 
 Clients can detect the feature through [`/api/v1/features`](querying/api.md#features),
 where it is reported as `metadata_default_time_range` in the `api` category.
+
+## V4 index writing
+
+`--enable-feature=index-v4`
+
+Write newly compacted blocks with experimental index format V4. V4 uses paged
+postings-offset tables and 64-bit symbol-table lengths, allowing either table
+to exceed 4 GiB, and removes the 64 GiB total-index file-size limit. Each
+series entry must still start at or before 64 GiB − 16 bytes (due to 32-bit
+aligned series references), and symbol-ID limits remain unchanged. Readers
+support V4 regardless of this writing flag. Without the flag, new blocks
+continue to use V2.
+
+Every reader of the resulting blocks must support V4 before enabling this flag.
+Older Prometheus releases reject V4 blocks. Disabling the flag does not convert
+existing blocks; oversized tables or indexes exceeding 64 GiB cannot be
+rewritten as V2 without splitting the data. See the [V4 format description](https://github.com/prometheus/prometheus/blob/main/tsdb/docs/format/index.md#version-4).

@@ -343,7 +343,7 @@ func NewAPI(
 	statsRenderer StatsRenderer,
 	rwEnabled bool,
 	acceptRemoteWriteProtoMsgs remoteapi.MessageTypes,
-	otlpEnabled, otlpDeltaToCumulative, otlpNativeDeltaIngestion bool,
+	otlpEnabled, otlpDeltaToCumulative, otlpNativeDeltaIngestion, otlpOpenMetricsFloatLabels bool,
 	lookbackDelta time.Duration,
 	enableTypeAndUnitLabels bool,
 	appendMetadata bool,
@@ -418,10 +418,11 @@ func NewAPI(
 	}
 	if otlpEnabled {
 		a.otlpWriteHandler = remote.NewOTLPWriteHandler(logger, registerer, apV2, configFunc, remote.OTLPOptions{
-			ConvertDelta:            otlpDeltaToCumulative,
-			NativeDelta:             otlpNativeDeltaIngestion,
-			LookbackDelta:           lookbackDelta,
-			EnableTypeAndUnitLabels: enableTypeAndUnitLabels,
+			ConvertDelta:                 otlpDeltaToCumulative,
+			NativeDelta:                  otlpNativeDeltaIngestion,
+			LookbackDelta:                lookbackDelta,
+			EnableTypeAndUnitLabels:      enableTypeAndUnitLabels,
+			EnableOpenMetricsFloatLabels: otlpOpenMetricsFloatLabels,
 		})
 	}
 
@@ -2982,7 +2983,9 @@ func parseDuration(s string) (time.Duration, error) {
 		if math.IsNaN(ts) || ts >= float64(math.MaxInt64) || ts < float64(math.MinInt64) {
 			return 0, fmt.Errorf("cannot parse %q to a valid duration. It overflows int64", s)
 		}
-		return time.Duration(ts), nil
+		// Round rather than truncate: 1.001*1e9 is 1000999999.9999999 in float64,
+		// which would otherwise become 1.000999999s and then 1000ms.
+		return time.Duration(math.Round(ts)), nil
 	}
 	if d, err := model.ParseDuration(s); err == nil {
 		return time.Duration(d), nil

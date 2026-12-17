@@ -2597,6 +2597,10 @@ var expectedErrors = []struct {
 		errMsg:   `url for remote_read is empty`,
 	},
 	{
+		filename: "remote_read_timeout_zero.bad.yml",
+		errMsg:   `remote_timeout for remote_read must be positive`,
+	},
+	{
 		filename: "remote_write_header.bad.yml",
 		errMsg:   `x-prometheus-remote-write-version is a reserved header. It must not be changed`,
 	},
@@ -2617,6 +2621,10 @@ var expectedErrors = []struct {
 		errMsg:   `url for remote_write is empty`,
 	},
 	{
+		filename: "remote_write_timeout_zero.bad.yml",
+		errMsg:   `remote_timeout for remote_write must be positive`,
+	},
+	{
 		filename: "remote_write_dup.bad.yml",
 		errMsg:   `found multiple remote write configs with job name "queue1"`,
 	},
@@ -2635,6 +2643,10 @@ var expectedErrors = []struct {
 	{
 		filename: "remote_write_queue_capacity_zero.bad.yml",
 		errMsg:   `remote write queue capacity must be positive`,
+	},
+	{
+		filename: "remote_write_queue_batch_send_deadline_zero.bad.yml",
+		errMsg:   `remote write queue batch_send_deadline must be positive`,
 	},
 	{
 		filename: "remote_write_queue_min_shards_greater_than_max.bad.yml",

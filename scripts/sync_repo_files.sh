@@ -64,12 +64,20 @@ for org in ${orgs}; do
 done
 
 # List of files that should be synced.
-SYNC_FILES="CODE_OF_CONDUCT.md LICENSE Makefile.common SECURITY.md .dockerignore .yamllint scripts/dependabot.yml scripts/golangci-lint.yml .github/workflows/approve-workflows.yml .github/workflows/govulncheck.yml .github/workflows/scorecards.yml .github/workflows/container_description.yml .github/workflows/stale.yml .github/workflows/zizmor.yml"
+SYNC_FILES="CODE_OF_CONDUCT.md LICENSE Makefile.common SECURITY.md .dockerignore .yamllint scripts/dependabot.yml scripts/golangci-lint.yml .github/workflows/approve-workflows.yml .github/workflows/govulncheck.yml .github/workflows/scorecards.yml .github/workflows/container_description.yml .github/workflows/stale.yml"
+
+# List of files to remove.
+REMOVE_FILES=".github/workflows/zizmor.yml"
+
+source_dir="$(git rev-parse --show-toplevel)"
+
+if [[ ! -f "${source_dir}/LICENSE" ]] ; then
+  echo_red "Failed to find source top level dir (${source_dir})"
+  exit 1
+fi
 
 # Go to the root of the repo
-cd "$(git rev-parse --show-cdup)" || exit 1
-
-source_dir="$(pwd)"
+cd "${source_dir}" || exit 1
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
@@ -205,6 +213,7 @@ process_repo() {
   repo_log "Default branch: ${default_branch}"
 
   local needs_update=()
+  local needs_remove=()
   for source_file in ${SYNC_FILES}; do
     source_checksum="$(sha256sum "${source_dir}/${source_file}" | cut -d' ' -f1)"
     if ! check_go "${org_repo}" "${default_branch}" ; then
@@ -238,7 +247,7 @@ process_repo() {
     if [[ -z "${target_file}" ]]; then
       repo_log "${target_filename} doesn't exist in ${org_repo}"
       case "${source_file}" in
-        CODE_OF_CONDUCT.md | SECURITY.md | .dockerignore | .github/workflows/approve-workflows.yml | .github/workflows/container_description.yml | .github/workflows/govulncheck.yml | .github/workflows/zizmor.yml)
+        CODE_OF_CONDUCT.md | SECURITY.md | .dockerignore | .github/workflows/approve-workflows.yml | .github/workflows/container_description.yml | .github/workflows/govulncheck.yml)
           repo_log_yellow "${source_file} missing in ${org_repo}, force updating."
           needs_update+=("${source_file}")
           ;;
@@ -262,7 +271,14 @@ process_repo() {
     needs_update+=("${source_file}")
   done
 
-  if [[ "${#needs_update[@]}" -eq 0 ]] ; then
+  for remove_file in ${REMOVE_FILES}; do
+    if [[ -f "${remove_file}" ]] ; then
+      repo_log_yellow "${remove_file} needs removing."
+      needs_remove+=("${remove_file}")
+    fi
+  done
+
+  if [[ "${#needs_update[@]}" -eq 0 ]] && [[ "${#needs_remove[@]}" -eq 0 ]] ; then
     repo_log_green "No files need sync."
     return
   fi
@@ -292,6 +308,12 @@ process_repo() {
   done
 
   repo_log "File sync complete"
+
+  for remove_file in in "${needs_remove[@]}"; do
+    git rm "${remove_file}"
+  done
+
+  repo_log "File remove complete"
 
   if [[ -n "$(git status --porcelain)" ]]; then
     git config user.email "${git_mail}"

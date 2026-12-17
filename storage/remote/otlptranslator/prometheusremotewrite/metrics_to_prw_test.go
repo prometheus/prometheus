@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/prometheus/prometheus/util/teststorage"
@@ -97,6 +99,7 @@ func TestPrometheusConverter_Reset(t *testing.T) {
 		converter := NewPrometheusConverter(&noOpAppender{})
 		converter.everyN = everyNTimes{n: 128, i: 1, err: context.Canceled}
 		converter.scratchBuilder.Add("request_label", "request_value")
+		converter.exemplarBuilder.Add("request_label", "request_value")
 		converter.builder.Set("request_label", "request_value")
 		converter.seenTargetInfo = map[targetInfoKey]struct{}{{}: {}}
 		converter.resourceLabels = &cachedResourceLabels{jobLabel: "request_job"}
@@ -411,6 +414,203 @@ func TestFromMetrics(t *testing.T) {
 		}, ws)
 	})
 
+	t.Run("histogram without sum", func(t *testing.T) {
+		ts := pcommon.NewTimestampFromTime(time.Unix(100, 0))
+		tsMs := ts.AsTime().UnixMilli()
+
+		for _, tc := range []struct {
+			name               string
+			settings           Settings
+			buildMetrics       func(pmetric.MetricSlice)
+			wantSamples        []sample
+			wantWarnings       []string
+			wantWarningCatCnts map[WarningCategory]int
+		}{
+			{
+				name: "exponential histogram drops missing sum and keeps valid and stale points",
+				buildMetrics: func(ms pmetric.MetricSlice) {
+					m := ms.AppendEmpty()
+					m.SetName("exp_hist")
+					eh := m.SetEmptyExponentialHistogram()
+					eh.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+					missing := eh.DataPoints().AppendEmpty()
+					missing.SetTimestamp(ts)
+					missing.SetCount(2)
+					missing.SetScale(1)
+					missing.Positive().BucketCounts().FromRaw([]uint64{2})
+					missing.Attributes().PutStr("kind", "missing")
+
+					valid := eh.DataPoints().AppendEmpty()
+					valid.SetTimestamp(ts)
+					valid.SetCount(2)
+					valid.SetSum(0)
+					valid.SetScale(1)
+					valid.Positive().BucketCounts().FromRaw([]uint64{1})
+					valid.Negative().BucketCounts().FromRaw([]uint64{1})
+					valid.Attributes().PutStr("kind", "zero_sum")
+
+					stale := eh.DataPoints().AppendEmpty()
+					stale.SetTimestamp(ts)
+					stale.SetScale(1)
+					stale.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+					stale.Attributes().PutStr("kind", "stale")
+				},
+				wantSamples: []sample{
+					{
+						MF: "exp_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "exp_hist", "kind", "zero_sum"),
+						T: tsMs,
+						H: &histogram.Histogram{
+							Count:           2,
+							Sum:             0,
+							Schema:          1,
+							PositiveSpans:   []histogram.Span{{Offset: 1, Length: 1}},
+							PositiveBuckets: []int64{1},
+							NegativeSpans:   []histogram.Span{{Offset: 1, Length: 1}},
+							NegativeBuckets: []int64{1},
+						},
+					},
+					{
+						MF: "exp_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "exp_hist", "kind", "stale"),
+						T: tsMs,
+						H: &histogram.Histogram{
+							Count:  value.StaleNaN,
+							Sum:    math.Float64frombits(value.StaleNaN),
+							Schema: 1,
+						},
+					},
+				},
+				wantWarnings: []string{
+					`exponential histogram data point for metric "exp_hist" has no sum set and is dropped`,
+				},
+				wantWarningCatCnts: map[WarningCategory]int{
+					WarningCategoryHistogramMissingSum: 1,
+				},
+			},
+			{
+				name:     "NHCB histogram drops missing sum and keeps valid and stale points",
+				settings: Settings{ConvertHistogramsToNHCB: true},
+				buildMetrics: func(ms pmetric.MetricSlice) {
+					m := ms.AppendEmpty()
+					m.SetName("nhcb_hist")
+					h := m.SetEmptyHistogram()
+					h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+					missing := h.DataPoints().AppendEmpty()
+					missing.SetTimestamp(ts)
+					missing.SetCount(3)
+					missing.BucketCounts().FromRaw([]uint64{1, 2})
+					missing.ExplicitBounds().FromRaw([]float64{1})
+					missing.Attributes().PutStr("kind", "missing")
+
+					valid := h.DataPoints().AppendEmpty()
+					valid.SetTimestamp(ts)
+					valid.SetCount(3)
+					valid.SetSum(0)
+					valid.BucketCounts().FromRaw([]uint64{1, 2})
+					valid.ExplicitBounds().FromRaw([]float64{1})
+					valid.Attributes().PutStr("kind", "zero_sum")
+
+					stale := h.DataPoints().AppendEmpty()
+					stale.SetTimestamp(ts)
+					stale.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+					stale.ExplicitBounds().FromRaw([]float64{1})
+					stale.Attributes().PutStr("kind", "stale")
+				},
+				wantSamples: []sample{
+					{
+						MF: "nhcb_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "nhcb_hist", "kind", "zero_sum"),
+						T: tsMs,
+						H: &histogram.Histogram{
+							Count:           3,
+							Sum:             0,
+							Schema:          -53,
+							PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+							PositiveBuckets: []int64{1, 1},
+							CustomValues:    []float64{1},
+						},
+					},
+					{
+						MF: "nhcb_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "nhcb_hist", "kind", "stale"),
+						T: tsMs,
+						H: &histogram.Histogram{
+							Count:        value.StaleNaN,
+							Sum:          math.Float64frombits(value.StaleNaN),
+							Schema:       -53,
+							CustomValues: []float64{1},
+						},
+					},
+				},
+				wantWarnings: []string{
+					`histogram data point for metric "nhcb_hist" has no sum set and is dropped`,
+				},
+				wantWarningCatCnts: map[WarningCategory]int{
+					WarningCategoryHistogramMissingSum: 1,
+				},
+			},
+			{
+				name:     "classic histogram omits _sum without dropping point",
+				settings: Settings{ConvertHistogramsToNHCB: false},
+				buildMetrics: func(ms pmetric.MetricSlice) {
+					m := ms.AppendEmpty()
+					m.SetName("classic_hist")
+					h := m.SetEmptyHistogram()
+					h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+					dp := h.DataPoints().AppendEmpty()
+					dp.SetTimestamp(ts)
+					dp.SetCount(3)
+					dp.BucketCounts().FromRaw([]uint64{1, 2})
+					dp.ExplicitBounds().FromRaw([]float64{1})
+				},
+				wantSamples: []sample{
+					{
+						MF: "classic_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "classic_hist_count"),
+						T: tsMs, V: 3,
+					},
+					{
+						MF: "classic_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "classic_hist_bucket", "le", "1"),
+						T: tsMs, V: 1,
+					},
+					{
+						MF: "classic_hist", M: metadata.Metadata{Type: model.MetricTypeHistogram},
+						L: labels.FromStrings("__name__", "classic_hist_bucket", "le", "+Inf"),
+						T: tsMs, V: 3,
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				request := pmetricotlp.NewExportRequest()
+				ms := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+				tc.buildMetrics(ms)
+
+				appTest := teststorage.NewAppendable()
+				app := appTest.AppenderV2(t.Context())
+				converter := NewPrometheusConverter(app)
+				annots, err := converter.FromMetrics(t.Context(), request.Metrics(), tc.settings)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantWarningCatCnts, CountWarningsByCategory(annots))
+				ws, infos := annots.AsStrings("", 0, 0)
+				require.Empty(t, infos)
+				require.ElementsMatch(t, tc.wantWarnings, ws)
+				require.NoError(t, app.Commit())
+				for _, es := range tc.wantSamples {
+					if es.H != nil {
+						require.NoError(t, es.H.Validate(), "expected histogram for %s does not validate", es.L)
+					}
+				}
+				teststorage.RequireEqual(t, tc.wantSamples, appTest.ResultSamples())
+			})
+		}
+	})
+
 	t.Run("empty data points are surfaced as warnings", func(t *testing.T) {
 		for _, tc := range []struct {
 			name       string
@@ -550,6 +750,134 @@ func TestFromMetrics(t *testing.T) {
 		require.Empty(t, collisionWarnings(annots))
 		ws, _ := annots.AsStrings("", 0, 0)
 		require.Empty(t, ws)
+	})
+
+	t.Run("openmetrics float formatting for le and quantile labels", func(t *testing.T) {
+		ts := pcommon.NewTimestampFromTime(time.Unix(1000, 0))
+		tsMs := convertTimeStamp(ts)
+		staleVal := math.Float64frombits(value.StaleNaN)
+
+		for _, tc := range []struct {
+			name          string
+			enableOMFloat bool
+			wantHistLE    []string
+			wantNegZeroLE string
+			wantQuantiles []string
+		}{
+			{
+				name:          "disabled",
+				enableOMFloat: false,
+				wantHistLE:    []string{"-1", "0", "0.00001", "0.5", "1", "10", "1000000", "+Inf"},
+				wantNegZeroLE: "-0",
+				wantQuantiles: []string{"0", "0.00001", "0.5", "0.99", "1"},
+			},
+			{
+				name:          "enabled",
+				enableOMFloat: true,
+				wantHistLE:    []string{"-1.0", "0.0", "1e-05", "0.5", "1.0", "10.0", "1e+06", "+Inf"},
+				wantNegZeroLE: "0.0",
+				wantQuantiles: []string{"0.0", "1e-05", "0.5", "0.99", "1.0"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				request := pmetricotlp.NewExportRequest()
+				ms := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+
+				// Classic histogram with integer, scientific-notation, and negative-zero bounds.
+				hm := ms.AppendEmpty()
+				hm.SetName("test_hist")
+				h := hm.SetEmptyHistogram()
+				h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+				hdp := h.DataPoints().AppendEmpty()
+				hdp.SetTimestamp(ts)
+				hdp.SetCount(8)
+				hdp.SetSum(12.5)
+				hdp.ExplicitBounds().FromRaw([]float64{-1, 0, 0.00001, 0.5, 1, 10, 1e6})
+				hdp.BucketCounts().FromRaw([]uint64{1, 1, 1, 1, 1, 1, 1, 1})
+
+				// Stale classic histogram data point with negative-zero bound.
+				staleHDP := h.DataPoints().AppendEmpty()
+				staleHDP.SetTimestamp(ts)
+				staleHDP.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				staleHDP.Attributes().PutStr("kind", "stale")
+				staleHDP.ExplicitBounds().FromRaw([]float64{math.Copysign(0, -1)})
+				staleHDP.BucketCounts().FromRaw([]uint64{0, 0})
+
+				// Summary with boundary and scientific-notation quantiles, plus a stale data point.
+				sm := ms.AppendEmpty()
+				sm.SetName("test_summary")
+				s := sm.SetEmptySummary()
+
+				sdp := s.DataPoints().AppendEmpty()
+				sdp.SetTimestamp(ts)
+				sdp.SetCount(5)
+				sdp.SetSum(10)
+				for i, q := range []float64{0, 0.00001, 0.5, 0.99, 1} {
+					qv := sdp.QuantileValues().AppendEmpty()
+					qv.SetQuantile(q)
+					qv.SetValue(float64(i + 1))
+				}
+
+				staleSDP := s.DataPoints().AppendEmpty()
+				staleSDP.SetTimestamp(ts)
+				staleSDP.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				staleSDP.Attributes().PutStr("kind", "stale")
+				staleQV := staleSDP.QuantileValues().AppendEmpty()
+				staleQV.SetQuantile(1)
+				staleQV.SetValue(0)
+
+				appTest := teststorage.NewAppendable()
+				app := appTest.AppenderV2(t.Context())
+				converter := NewPrometheusConverter(app)
+				annots, err := converter.FromMetrics(t.Context(), request.Metrics(), Settings{
+					EnableOpenMetricsFloatLabels: tc.enableOMFloat,
+				})
+				require.NoError(t, err)
+				require.Empty(t, annots)
+				require.NoError(t, app.Commit())
+
+				histMeta := metadata.Metadata{Type: model.MetricTypeHistogram}
+				summaryMeta := metadata.Metadata{Type: model.MetricTypeSummary}
+
+				want := []sample{
+					{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_sum"), T: tsMs, V: 12.5},
+					{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_count"), T: tsMs, V: 8},
+				}
+				for i, le := range tc.wantHistLE {
+					want = append(want, sample{
+						MF: "test_hist",
+						M:  histMeta,
+						L:  labels.FromStrings(model.MetricNameLabel, "test_hist_bucket", model.BucketLabel, le),
+						T:  tsMs,
+						V:  float64(i + 1),
+					})
+				}
+				want = append(want,
+					sample{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_count", "kind", "stale"), T: tsMs, V: staleVal},
+					sample{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_bucket", "kind", "stale", model.BucketLabel, tc.wantNegZeroLE), T: tsMs, V: staleVal},
+					sample{MF: "test_hist", M: histMeta, L: labels.FromStrings(model.MetricNameLabel, "test_hist_bucket", "kind", "stale", model.BucketLabel, "+Inf"), T: tsMs, V: staleVal},
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_sum"), T: tsMs, V: 10},
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_count"), T: tsMs, V: 5},
+				)
+				for i, q := range tc.wantQuantiles {
+					want = append(want, sample{
+						MF: "test_summary",
+						M:  summaryMeta,
+						L:  labels.FromStrings(model.MetricNameLabel, "test_summary", model.QuantileLabel, q),
+						T:  tsMs,
+						V:  float64(i + 1),
+					})
+				}
+				want = append(want,
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_sum", "kind", "stale"), T: tsMs, V: staleVal},
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_count", "kind", "stale"), T: tsMs, V: staleVal},
+					sample{MF: "test_summary", M: summaryMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary", "kind", "stale", model.QuantileLabel, tc.wantQuantiles[len(tc.wantQuantiles)-1]), T: tsMs, V: staleVal},
+				)
+
+				teststorage.RequireEqual(t, want, appTest.ResultSamples())
+			})
+		}
 	})
 
 	t.Run("target_info's samples starts at the earliest metric sample timestamp and ends at the latest sample timestamp of the corresponding resource, with one sample every lookback delta/2 timestamps between", func(t *testing.T) {
@@ -1645,47 +1973,54 @@ func createOTelEmptyMetricForTranslator(name string) pmetric.Metric {
 func BenchmarkPrometheusConverter_FromMetrics(b *testing.B) {
 	for _, resourceAttributeCount := range []int{0, 5, 50} {
 		b.Run(fmt.Sprintf("resource attribute count: %v", resourceAttributeCount), func(b *testing.B) {
-			for _, metricCount := range []struct {
-				histogramCount    int
-				nonHistogramCount int
-			}{
-				{histogramCount: 0, nonHistogramCount: 1000},
-				{histogramCount: 1000, nonHistogramCount: 0},
-				{histogramCount: 1000, nonHistogramCount: 1000},
-			} {
-				b.Run(fmt.Sprintf("histogram count: %v/non-histogram count: %v", metricCount.histogramCount, metricCount.nonHistogramCount), func(b *testing.B) {
-					for _, labelsPerMetric := range []int{2, 20} {
-						b.Run(fmt.Sprintf("labels per metric: %v", labelsPerMetric), func(b *testing.B) {
-							for _, exemplarsPerSeries := range []int{0, 5, 10} {
-								b.Run(fmt.Sprintf("exemplars per series: %v", exemplarsPerSeries), func(b *testing.B) {
-									settings := Settings{}
-									payload, _ := createExportRequest(
-										resourceAttributeCount,
-										metricCount.histogramCount,
-										metricCount.nonHistogramCount,
-										labelsPerMetric,
-										exemplarsPerSeries,
-										settings,
-										pmetric.AggregationTemporalityCumulative,
-									)
+			for _, promoteResourceAttributes := range []bool{false, true} {
+				b.Run(fmt.Sprintf("promote resource attributes: %v", promoteResourceAttributes), func(b *testing.B) {
+					for _, metricCount := range []struct {
+						histogramCount    int
+						nonHistogramCount int
+					}{
+						{histogramCount: 0, nonHistogramCount: 1000},
+						{histogramCount: 1000, nonHistogramCount: 0},
+						{histogramCount: 1000, nonHistogramCount: 1000},
+					} {
+						b.Run(fmt.Sprintf("histogram count: %v/non-histogram count: %v", metricCount.histogramCount, metricCount.nonHistogramCount), func(b *testing.B) {
+							for _, labelsPerMetric := range []int{2, 20} {
+								b.Run(fmt.Sprintf("labels per metric: %v", labelsPerMetric), func(b *testing.B) {
+									for _, exemplarsPerSeries := range []int{0, 5, 10} {
+										b.Run(fmt.Sprintf("exemplars per series: %v", exemplarsPerSeries), func(b *testing.B) {
+											settings := Settings{}
+											if promoteResourceAttributes {
+												settings.PromoteResourceAttributes = NewPromoteResourceAttributes(config.OTLPConfig{PromoteAllResourceAttributes: true})
+											}
+											payload, _ := createExportRequest(
+												resourceAttributeCount,
+												metricCount.histogramCount,
+												metricCount.nonHistogramCount,
+												labelsPerMetric,
+												exemplarsPerSeries,
+												settings,
+												pmetric.AggregationTemporalityCumulative,
+											)
 
-									b.ResetTimer()
-									for b.Loop() {
-										app := &noOpAppender{}
-										converter := NewPrometheusConverter(app)
-										annots, err := converter.FromMetrics(context.Background(), payload.Metrics(), settings)
-										require.NoError(b, err)
-										require.Empty(b, annots)
+											b.ResetTimer()
+											for b.Loop() {
+												app := &noOpAppender{}
+												converter := NewPrometheusConverter(app)
+												annots, err := converter.FromMetrics(context.Background(), payload.Metrics(), settings)
+												require.NoError(b, err)
+												require.Empty(b, annots)
 
-										// TODO(bwplotka): This should be tested somewhere else, otherwise we benchmark
-										// mock too.
-										if metricCount.histogramCount+metricCount.nonHistogramCount > 0 {
-											require.Positive(b, app.samples+app.histograms)
-											require.Positive(b, app.metadata)
-										} else {
-											require.Zero(b, app.samples+app.histograms)
-											require.Zero(b, app.metadata)
-										}
+												// TODO(bwplotka): This should be tested somewhere else, otherwise we benchmark
+												// mock too.
+												if metricCount.histogramCount+metricCount.nonHistogramCount > 0 {
+													require.Positive(b, app.samples+app.histograms)
+													require.Positive(b, app.metadata)
+												} else {
+													require.Zero(b, app.samples+app.histograms)
+													require.Zero(b, app.metadata)
+												}
+											}
+										})
 									}
 								})
 							}

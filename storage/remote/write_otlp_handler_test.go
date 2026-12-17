@@ -131,10 +131,11 @@ func TestOTLPWriteHandler(t *testing.T) {
 
 	exportRequest := generateOTLPWriteRequest(ts, st)
 	for _, testCase := range []struct {
-		name                 string
-		otlpCfg              config.OTLPConfig
-		typeAndUnitLabels    bool
-		expectedLabelsAndMFs []sample
+		name                   string
+		otlpCfg                config.OTLPConfig
+		typeAndUnitLabels      bool
+		openMetricsFloatLabels bool
+		expectedLabelsAndMFs   []sample
 	}{
 		{
 			name: "NoTranslation/NoTypeAndUnitLabels",
@@ -244,10 +245,33 @@ func TestOTLPWriteHandler(t *testing.T) {
 				{MF: "target_info", L: labels.FromStrings(model.MetricNameLabel, "target_info", "host.name", "test-host", "instance", "test-instance", "job", "test-service")},
 			},
 		},
+		{
+			name: "NoTranslation/WithOpenMetricsFloatLabels",
+			otlpCfg: config.OTLPConfig{
+				TranslationStrategy: otlptranslator.NoTranslation,
+			},
+			openMetricsFloatLabels: true,
+			expectedLabelsAndMFs: []sample{
+				{MF: "test.counter", L: labels.FromStrings(model.MetricNameLabel, "test.counter", "foo.bar", "baz", "instance", "test-instance", "job", "test-service")},
+				{MF: "test.gauge", L: labels.FromStrings(model.MetricNameLabel, "test.gauge", "foo.bar", "baz", "instance", "test-instance", "job", "test-service")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_sum", "foo.bar", "baz", "instance", "test-instance", "job", "test-service")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_count", "foo.bar", "baz", "instance", "test-instance", "job", "test-service")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "test-instance", "job", "test-service", "le", "0.0")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "test-instance", "job", "test-service", "le", "1.0")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "test-instance", "job", "test-service", "le", "2.0")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "test-instance", "job", "test-service", "le", "3.0")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "test-instance", "job", "test-service", "le", "4.0")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "test-instance", "job", "test-service", "le", "5.0")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "test-instance", "job", "test-service", "le", "+Inf")},
+				{MF: "test.exponential.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.exponential.histogram", "foo.bar", "baz", "instance", "test-instance", "job", "test-service")},
+				{MF: "target_info", L: labels.FromStrings(model.MetricNameLabel, "target_info", "host.name", "test-host", "instance", "test-instance", "job", "test-service")},
+			},
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			otlpOpts := OTLPOptions{
-				EnableTypeAndUnitLabels: testCase.typeAndUnitLabels,
+				EnableTypeAndUnitLabels:      testCase.typeAndUnitLabels,
+				EnableOpenMetricsFloatLabels: testCase.openMetricsFloatLabels,
 			}
 			appendable := handleOTLP(t, exportRequest, testCase.otlpCfg, otlpOpts)
 
@@ -261,13 +285,61 @@ func TestOTLPWriteHandler(t *testing.T) {
 		})
 	}
 
+	t.Run("summary openmetrics float labels", func(t *testing.T) {
+		request := pmetricotlp.NewExportRequest()
+		m := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("test_summary")
+		dp := m.SetEmptySummary().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		dp.SetCount(3)
+		dp.SetSum(6)
+		for i, q := range []float64{0, 0.5, 1} {
+			qv := dp.QuantileValues().AppendEmpty()
+			qv.SetQuantile(q)
+			qv.SetValue(float64(i + 1))
+		}
+
+		for _, tc := range []struct {
+			name          string
+			enableOMFloat bool
+			wantQuantiles []string
+		}{
+			{name: "disabled", enableOMFloat: false, wantQuantiles: []string{"0", "0.5", "1"}},
+			{name: "enabled", enableOMFloat: true, wantQuantiles: []string{"0.0", "0.5", "1.0"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				appendable := handleOTLP(t, request, config.DefaultOTLPConfig, OTLPOptions{
+					EnableOpenMetricsFloatLabels: tc.enableOMFloat,
+				})
+				wantMeta := metadata.Metadata{Type: model.MetricTypeSummary}
+				want := []sample{
+					{MF: "test_summary", M: wantMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_sum"), T: timestamp.FromTime(ts), V: 6},
+					{MF: "test_summary", M: wantMeta, L: labels.FromStrings(model.MetricNameLabel, "test_summary_count"), T: timestamp.FromTime(ts), V: 3},
+				}
+				for i, q := range tc.wantQuantiles {
+					want = append(want, sample{
+						MF: "test_summary",
+						M:  wantMeta,
+						L:  labels.FromStrings(model.MetricNameLabel, "test_summary", model.QuantileLabel, q),
+						T:  timestamp.FromTime(ts),
+						V:  float64(i + 1),
+					})
+				}
+				teststorage.RequireEqual(t, want, appendable.ResultSamples())
+			})
+		}
+	})
+
 	t.Run("translation warnings metric", func(t *testing.T) {
-		newExporter := func() *rwExporter {
+		newExporterWithCfg := func(otlpCfg config.OTLPConfig) *rwExporter {
 			log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 			handler := NewOTLPWriteHandler(log, prometheus.NewRegistry(), teststorage.NewAppendable(), func() config.Config {
-				return config.Config{OTLPConfig: config.OTLPConfig{TranslationStrategy: otlptranslator.UnderscoreEscapingWithSuffixes}}
+				return config.Config{OTLPConfig: otlpCfg}
 			}, OTLPOptions{})
 			return handler.(*otlpWriteHandler).defaultConsumer.(*rwExporter)
+		}
+		newExporter := func() *rwExporter {
+			return newExporterWithCfg(config.OTLPConfig{TranslationStrategy: otlptranslator.UnderscoreEscapingWithSuffixes})
 		}
 
 		t.Run("label name collision", func(t *testing.T) {
@@ -334,11 +406,48 @@ func TestOTLPWriteHandler(t *testing.T) {
 			require.NoError(t, ex.ConsumeMetrics(t.Context(), request.Metrics()))
 			require.Equal(t, 1.0, testutil.ToFloat64(ex.translationWarnings.WithLabelValues("invalid_temporality")))
 		})
+
+		t.Run("exponential histogram missing sum", func(t *testing.T) {
+			request := pmetricotlp.NewExportRequest()
+			m := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("test_exponential_histogram")
+			m.SetEmptyExponentialHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+			dp := m.ExponentialHistogram().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+			dp.SetCount(1)
+			dp.Positive().BucketCounts().FromRaw([]uint64{1})
+
+			ex := newExporter()
+			require.Equal(t, 0.0, testutil.ToFloat64(ex.translationWarnings.WithLabelValues("histogram_missing_sum")))
+			require.NoError(t, ex.ConsumeMetrics(t.Context(), request.Metrics()))
+			require.Equal(t, 1.0, testutil.ToFloat64(ex.translationWarnings.WithLabelValues("histogram_missing_sum")))
+		})
+
+		t.Run("NHCB histogram missing sum", func(t *testing.T) {
+			request := pmetricotlp.NewExportRequest()
+			m := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("test_nhcb_histogram")
+			m.SetEmptyHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+			dp := m.Histogram().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+			dp.SetCount(1)
+			dp.BucketCounts().FromRaw([]uint64{1, 0})
+			dp.ExplicitBounds().FromRaw([]float64{1})
+
+			ex := newExporterWithCfg(config.OTLPConfig{
+				TranslationStrategy:     otlptranslator.UnderscoreEscapingWithSuffixes,
+				ConvertHistogramsToNHCB: true,
+			})
+			require.Equal(t, 0.0, testutil.ToFloat64(ex.translationWarnings.WithLabelValues("histogram_missing_sum")))
+			require.NoError(t, ex.ConsumeMetrics(t.Context(), request.Metrics()))
+			require.Equal(t, 1.0, testutil.ToFloat64(ex.translationWarnings.WithLabelValues("histogram_missing_sum")))
+		})
 	})
 
 	t.Run("dropped metric does not reject healthy metrics", func(t *testing.T) {
 		for _, tc := range []struct {
 			name         string
+			otlpCfg      config.OTLPConfig
 			buildDropped func(pmetric.Metric)
 		}{
 			{
@@ -360,6 +469,30 @@ func TestOTLPWriteHandler(t *testing.T) {
 					dp.SetIntValue(1)
 				},
 			},
+			{
+				name: "exponential histogram missing sum",
+				buildDropped: func(m pmetric.Metric) {
+					eh := m.SetEmptyExponentialHistogram()
+					eh.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+					dp := eh.DataPoints().AppendEmpty()
+					dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+					dp.SetCount(1)
+					dp.Positive().BucketCounts().FromRaw([]uint64{1})
+				},
+			},
+			{
+				name:    "NHCB histogram missing sum",
+				otlpCfg: config.OTLPConfig{ConvertHistogramsToNHCB: true},
+				buildDropped: func(m pmetric.Metric) {
+					h := m.SetEmptyHistogram()
+					h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+					dp := h.DataPoints().AppendEmpty()
+					dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+					dp.SetCount(1)
+					dp.BucketCounts().FromRaw([]uint64{1, 0})
+					dp.ExplicitBounds().FromRaw([]float64{1})
+				},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				request := pmetricotlp.NewExportRequest()
@@ -375,7 +508,7 @@ func TestOTLPWriteHandler(t *testing.T) {
 				dropped.SetName("dropped_metric")
 				tc.buildDropped(dropped)
 
-				appendable := handleOTLP(t, request, config.OTLPConfig{}, OTLPOptions{})
+				appendable := handleOTLP(t, request, tc.otlpCfg, OTLPOptions{})
 				samples := appendable.ResultSamples()
 				require.Len(t, samples, 1)
 				require.Equal(t, "healthy_metric", samples[0].L.Get(labels.MetricName))

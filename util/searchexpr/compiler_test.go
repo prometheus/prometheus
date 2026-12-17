@@ -150,6 +150,37 @@ func TestCompileScoresMeanOfPositiveTerms(t *testing.T) {
 	}
 }
 
+func TestCompileSingleTermReturnsTermFilter(t *testing.T) {
+	for _, test := range []struct {
+		expression string
+		wantTerm   string
+	}{
+		{expression: "foo", wantTerm: "foo"},
+		{expression: `"foo bar"`, wantTerm: "foo bar"},
+	} {
+		t.Run(test.expression, func(t *testing.T) {
+			expr, err := Parse(test.expression)
+			require.NoError(t, err)
+			var calls int
+			filter, err := Compile(expr, func(term string, negated bool) (storage.Filter, error) {
+				calls++
+				require.False(t, negated)
+				return containsFilter{term: term, score: 0.8}, nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+			require.Equal(t, containsFilter{term: test.wantTerm, score: 0.8}, filter)
+		})
+	}
+
+	// A term below NOT NOT is positive, but it is not a bare Term.
+	filter := compileContains(t, "NOT NOT foo", map[string]float64{"foo": 0.8})
+	require.IsType(t, &compiledFilter{}, filter)
+	accepted, score := filter.Accept("foo_bar")
+	require.True(t, accepted)
+	require.InDelta(t, 0.8, score, 1e-9)
+}
+
 func TestCompileScoresAtTermLimit(t *testing.T) {
 	// Ten independent OR choices have 1024 accepting paths but only eleven
 	// possible counts. The evaluator must retain those counts within the limit.
@@ -499,6 +530,7 @@ func BenchmarkCompiledFilterAccept(b *testing.B) {
 		values     []string
 		scores     map[string]float64
 	}{
+		{name: "single_term", expression: "foo", values: []string{"foo_bar", "bar_foo", "baz_only", "no_match"}},
 		{name: "simple", expression: "foo AND bar OR baz", values: []string{"foo_bar", "foo_bar_baz", "baz_only", "no_match"}},
 		{name: "nested_or", expression: "(foo OR (bar AND baz)) AND end", values: []string{"foo_bar_end", "foo_bar_baz_end", "baz_only", "no_match"}},
 		{name: "term_limit", expression: strings.Repeat("(foo OR (bar AND baz)) AND ", 10) + "end AND last", values: []string{"foo_bar_end_last", "foo_bar_baz_end_last", "baz_only", "no_match"}},
