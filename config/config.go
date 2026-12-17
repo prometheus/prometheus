@@ -1104,6 +1104,12 @@ func (c *ScrapeConfig) ScrapeTimeoutForInterval(interval model.Duration) model.D
 	return c.ScrapeTimeout
 }
 
+// ClearScrapeTimeout unsets the timeout, including one inherited from the global config.
+func (c *ScrapeConfig) ClearScrapeTimeout() {
+	c.ScrapeTimeout = 0
+	c.globalScrapeTimeout = 0
+}
+
 // MarshalYAML implements the yaml.Marshaler interface.
 func (c *ScrapeConfig) MarshalYAML() (any, error) {
 	return discovery.MarshalYAMLWithInlineConfigs(c)
