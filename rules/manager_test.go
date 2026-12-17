@@ -2556,9 +2556,15 @@ func TestNewRuleGroupRestoration(t *testing.T) {
 
 	var evalCount atomic.Int32
 	ch := make(chan int32)
-	noopEvalIterFunc := func(context.Context, *Group, time.Time) {
+	noopEvalIterFunc := func(_ context.Context, g *Group, _ time.Time) {
 		evalCount.Inc()
-		ch <- evalCount.Load()
+		// The test stops receiving after the first evaluations, so a later
+		// evaluation must not block on the unbuffered channel. Otherwise the
+		// group can never see that it was stopped and Stop waits forever.
+		select {
+		case ch <- evalCount.Load():
+		case <-g.done:
+		}
 	}
 
 	ruleManager := NewManager(option)
@@ -2621,9 +2627,15 @@ func TestNewRuleGroupRestorationWithRestoreNewGroupOption(t *testing.T) {
 
 	var evalCount atomic.Int32
 	ch := make(chan int32)
-	noopEvalIterFunc := func(context.Context, *Group, time.Time) {
+	noopEvalIterFunc := func(_ context.Context, g *Group, _ time.Time) {
 		evalCount.Inc()
-		ch <- evalCount.Load()
+		// The test stops receiving after the first evaluations, so a later
+		// evaluation must not block on the unbuffered channel. Otherwise the
+		// group can never see that it was stopped and Stop waits forever.
+		select {
+		case ch <- evalCount.Load():
+		case <-g.done:
+		}
 	}
 
 	ruleManager := NewManager(option)
