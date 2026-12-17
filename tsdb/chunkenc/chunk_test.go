@@ -333,15 +333,18 @@ func TestAppenderLastValue(t *testing.T) {
 	// markers, including repeating the last non-stale value after a stale
 	// marker, which XOR2 encodes as unchanged relative to its baseline.
 	floats := []float64{1, 1, staleNaN, staleNaN, 1, 2, staleNaN, 2, 3}
-	// The histogram sequence covers a stale marker with buckets, a layout
-	// change that recodes the chunk and a counter reset that cuts a new chunk.
+	// The histogram sequence covers a layout change that recodes the chunk, a
+	// stale marker with buckets and a non-stale sample after it, which cuts a
+	// new chunk.
 	histograms := []*histogram.Histogram{
 		{Count: 2, Sum: 1, PositiveSpans: []histogram.Span{{Offset: 0, Length: 1}}, PositiveBuckets: []int64{2}},
 		{Count: 2, Sum: 1, PositiveSpans: []histogram.Span{{Offset: 0, Length: 1}}, PositiveBuckets: []int64{2}},
-		{Count: 2, Sum: staleNaN, PositiveSpans: []histogram.Span{{Offset: 0, Length: 1}}, PositiveBuckets: []int64{2}},
 		{Count: 5, Sum: 3, PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{3, -1}},
-		{Count: 1, Sum: 1, PositiveSpans: []histogram.Span{{Offset: 0, Length: 1}}, PositiveBuckets: []int64{1}},
+		{Count: 5, Sum: staleNaN, PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{3, -1}},
+		{Count: 6, Sum: 4, PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{3, 0}},
 	}
+	// Index of the sample in histograms that recodes the chunk.
+	const recodeIdx = 2
 	stFuncs := map[string]func(ts int64) int64{
 		"no ST":       func(int64) int64 { return 0 },
 		"constant ST": func(int64) int64 { return 1 },
@@ -384,9 +387,13 @@ func TestAppenderLastValue(t *testing.T) {
 					for i, orig := range histograms {
 						ts += steps[i]
 						in := orig.Copy()
-						var newChunk Chunk
-						newChunk, _, app, err = app.AppendHistogram(nil, stFunc(ts), ts, in, false)
+						var (
+							newChunk Chunk
+							recoded  bool
+						)
+						newChunk, recoded, app, err = app.AppendHistogram(nil, stFunc(ts), ts, in, false)
 						require.NoError(t, err)
+						require.Equal(t, i == recodeIdx, recoded, "sample %d", i)
 						if newChunk != nil {
 							c = newChunk
 						}
@@ -407,9 +414,13 @@ func TestAppenderLastValue(t *testing.T) {
 					for i, orig := range histograms {
 						ts += steps[i]
 						in := orig.ToFloat(nil)
-						var newChunk Chunk
-						newChunk, _, app, err = app.AppendFloatHistogram(nil, stFunc(ts), ts, in, false)
+						var (
+							newChunk Chunk
+							recoded  bool
+						)
+						newChunk, recoded, app, err = app.AppendFloatHistogram(nil, stFunc(ts), ts, in, false)
 						require.NoError(t, err)
+						require.Equal(t, i == recodeIdx, recoded, "sample %d", i)
 						if newChunk != nil {
 							c = newChunk
 						}
