@@ -310,7 +310,8 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*Discovery,
 func newConfigurationProvider(conf *SDConfig, httpClient *http.Client) (common.ConfigurationProvider, error) {
 	switch conf.Auth {
 	case authInstancePrincipal:
-		return auth.InstancePrincipalConfigurationProviderWithCustomClient(
+		return auth.InstancePrincipalConfigurationForRegionWithCustomClient(
+			common.StringToRegion(conf.Region),
 			func(common.HTTPRequestDispatcher) (common.HTTPRequestDispatcher, error) {
 				return httpClient, nil
 			},

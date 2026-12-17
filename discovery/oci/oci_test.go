@@ -14,10 +14,20 @@
 package oci
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"io"
 	"log/slog"
+	"math/big"
+	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -1115,4 +1125,45 @@ func TestSDConfig_SetDirectory_KeyPassphraseFileJoined(t *testing.T) {
 	cfg := SDConfig{KeyPassphraseFile: filepath.FromSlash("keys/oci.pass")}
 	cfg.SetDirectory(dir)
 	require.Equal(t, filepath.Join(dir, "keys", "oci.pass"), cfg.KeyPassphraseFile)
+}
+
+// fakeIMDS serves the instance metadata files that the OCI SDK reads to build
+// an instance principal configuration provider, keyed by file name.
+type fakeIMDS map[string][]byte
+
+func (f fakeIMDS) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, ok := f[path.Base(req.URL.Path)]
+	if !ok {
+		return nil, errors.New("unexpected request to " + req.URL.String())
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
+}
+
+func TestNewConfigurationProvider_InstancePrincipalUsesConfiguredRegion(t *testing.T) {
+	t.Parallel()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{OrganizationalUnit: []string{"opc-tenant:ocid1.tenancy.oc1..t001"}},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	imds := fakeIMDS{
+		"region":           []byte("us-phoenix-1"),
+		"key.pem":          pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}),
+		"cert.pem":         cert,
+		"intermediate.pem": cert,
+	}
+
+	// Prometheus runs in us-phoenix-1 but is configured to discover us-ashburn-1.
+	cfg := SDConfig{Auth: authInstancePrincipal, Region: "us-ashburn-1"}
+	provider, err := newConfigurationProvider(&cfg, &http.Client{Transport: imds})
+	require.NoError(t, err)
+	region, err := provider.Region()
+	require.NoError(t, err)
+	require.Equal(t, "us-ashburn-1", region)
 }
