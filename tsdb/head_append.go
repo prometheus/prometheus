@@ -2490,13 +2490,13 @@ func (s *memSeries) mmapCurrentOOOHeadChunk(o chunkOpts, logger *slog.Logger) []
 		// OOO is not enabled or there is no head chunk, so nothing to m-map here.
 		return nil
 	}
-	chks, err := s.ooo.oooHeadChunk.chunk.ToEncodedChunks(math.MinInt64, math.MaxInt64, o.useXOR2, o.useHistogramST)
-	if err != nil {
-		handleChunkWriteError(err)
-		return nil
-	}
-	chunkRefs := make([]chunks.ChunkDiskMapperRef, 0, len(chks))
-	for _, memchunk := range chks {
+	// The most common case is a single chunk.
+	chunkRefs := make([]chunks.ChunkDiskMapperRef, 0, 1)
+	for memchunk, err := range s.ooo.oooHeadChunk.chunk.ToEncodedChunks(math.MinInt64, math.MaxInt64, o.useXOR2, o.useHistogramST) {
+		if err != nil {
+			handleChunkWriteError(err)
+			return nil
+		}
 		if len(s.ooo.oooMmappedChunks) >= (oooChunkIDMask - 1) {
 			logger.Error("Too many OOO chunks, dropping data", "series", s.lset.String())
 			break
