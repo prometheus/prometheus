@@ -625,7 +625,7 @@ func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*m
 		h.series.decMmapReady(mSeries.ref)
 	}
 	mSeries.setHeadChunks(nil, 0)
-	mSeries.app = nil
+	h.addNativeHistogramBuckets(-mSeries.clearAppender())
 	return overlapped
 }
 
@@ -756,7 +756,7 @@ func valueTypeForChunkEncoding(enc chunkenc.Encoding) chunkenc.ValueType {
 // series' last-value pointers do not reflect samples already covered by m-mapped
 // chunks (those samples are skipped), so the chunk encoding is authoritative: it
 // recovers the histogram type when the preceding samples live only in an m-mapped
-// chunk. It falls back to the last-value fields when no chunk is present, and
+// chunk. It falls back to the last sample state when no chunk is present, and
 // defaults to ValFloat for a series with no in-order sample yet.
 func (s *memSeries) latestInOrderValueType() chunkenc.ValueType {
 	switch {
@@ -764,10 +764,8 @@ func (s *memSeries) latestInOrderValueType() chunkenc.ValueType {
 		return valueTypeForChunkEncoding(s.headChunks.chunk.Encoding())
 	case len(s.mmappedChunks) > 0:
 		return valueTypeForChunkEncoding(s.mmappedChunks[len(s.mmappedChunks)-1].encoding)
-	case s.lastHistogramValue != nil:
-		return chunkenc.ValHistogram
-	case s.lastFloatHistogramValue != nil:
-		return chunkenc.ValFloatHistogram
+	case s.lastSample.isHistogram():
+		return s.lastSample.valueType()
 	default:
 		return chunkenc.ValFloat
 	}
@@ -1395,6 +1393,7 @@ func (s *memSeries) encodeToSnapshotRecord(b []byte) []byte {
 		buf.PutByte(byte(enc))
 		buf.PutUvarintBytes(s.headChunks.chunk.Bytes())
 
+		lastV, lastH, lastFH := s.app.LastValue()
 		switch enc {
 		case chunkenc.EncXOR, chunkenc.EncXOR2:
 			// Backwards compatibility for old sampleBuf which had last 4 samples.
@@ -1403,11 +1402,11 @@ func (s *memSeries) encodeToSnapshotRecord(b []byte) []byte {
 				buf.PutBEFloat64(0)
 			}
 			buf.PutBE64int64(0)
-			buf.PutBEFloat64(s.lastValue)
+			buf.PutBEFloat64(lastV)
 		case chunkenc.EncHistogram, chunkenc.EncHistogramST:
-			record.EncodeHistogram(&buf, s.lastHistogramValue)
+			record.EncodeHistogram(&buf, lastH)
 		case chunkenc.EncFloatHistogram, chunkenc.EncFloatHistogramST:
-			record.EncodeFloatHistogram(&buf, s.lastFloatHistogramValue)
+			record.EncodeFloatHistogram(&buf, lastFH)
 		default:
 			panic(fmt.Sprintf("unknown chunk encoding: %v", enc))
 		}
@@ -1849,9 +1848,27 @@ func (h *Head) loadChunkSnapshot() (int, int, map[chunks.HeadSeriesRef]*memSerie
 				if chunkCount >= 2 {
 					h.series.incMmapReady(series.ref)
 				}
-				series.lastValue = csr.lastValue
-				series.lastHistogramValue = csr.lastHistogramValue
-				series.lastFloatHistogramValue = csr.lastFloatHistogramValue
+				app, err := series.headChunks.chunk.Appender()
+				if err != nil {
+					errChan <- err
+					return
+				}
+				series.app = app
+
+				// The appender restores the last float value from the chunk, but
+				// the last histogram has to be restored from the snapshot record.
+				switch a := app.(type) {
+				case interface{ SetLastHistogram(*histogram.Histogram) }:
+					a.SetLastHistogram(csr.lastHistogramValue)
+					series.lastSample = newLastSampleState(chunkenc.ValHistogram, value.IsStaleNaN(csr.lastHistogramValue.Sum))
+				case interface {
+					SetLastFloatHistogram(*histogram.FloatHistogram)
+				}:
+					a.SetLastFloatHistogram(csr.lastFloatHistogramValue)
+					series.lastSample = newLastSampleState(chunkenc.ValFloatHistogram, value.IsStaleNaN(csr.lastFloatHistogramValue.Sum))
+				default:
+					series.lastSample = newLastSampleState(chunkenc.ValFloat, value.IsStaleNaN(csr.lastValue))
+				}
 
 				stale, isHist, buckets := series.sampleState()
 				if stale {
@@ -1861,13 +1878,6 @@ func (h *Head) loadChunkSnapshot() (int, int, map[chunks.HeadSeriesRef]*memSerie
 					h.numNativeHistogramSeries.Inc()
 					h.addNativeHistogramBuckets(buckets)
 				}
-
-				app, err := series.headChunks.chunk.Appender()
-				if err != nil {
-					errChan <- err
-					return
-				}
-				series.app = app
 
 				h.updateMinMaxTime(csr.mc.minTime, csr.mc.maxTime)
 			}

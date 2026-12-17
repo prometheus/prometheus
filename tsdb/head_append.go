@@ -718,7 +718,8 @@ func (a *headAppenderBase) getCurrentBatch(st sampleType, s chunks.HeadSeriesRef
 // possible. The caller must have ruled out series without any samples.
 func (s *memSeries) lastInOrderSample(head *Head) (v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, ok bool) {
 	if s.headChunks != nil {
-		return s.lastValue, s.lastHistogramValue, s.lastFloatHistogramValue, true
+		v, h, fh = s.app.LastValue()
+		return v, h, fh, true
 	}
 	mmc := s.mmappedChunks[len(s.mmappedChunks)-1]
 	chunk, err := head.chunkDiskMapper.Chunk(mmc.ref)
@@ -1635,8 +1636,8 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 			// sample for this same series in this same batch
 			// (because any such sample would have triggered a new
 			// batch).
-			switch {
-			case series.lastHistogramValue != nil:
+			switch series.lastSample.valueType() {
+			case chunkenc.ValHistogram:
 				b.histograms = append(b.histograms, record.RefHistogramSample{
 					Ref: series.ref,
 					ST:  s.ST,
@@ -1649,7 +1650,7 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 				acc.histogramsAppended++
 				series.Unlock()
 				continue
-			case series.lastFloatHistogramValue != nil:
+			case chunkenc.ValFloatHistogram:
 				b.floatHistograms = append(b.floatHistograms, record.RefFloatHistogramSample{
 					Ref: series.ref,
 					ST:  s.ST,
@@ -2155,9 +2156,7 @@ func (s *memSeries) append(st, t int64, v float64, appendID uint64, o chunkOpts)
 
 	c.maxTime = t
 
-	s.lastValue = v
-	s.lastHistogramValue = nil
-	s.lastFloatHistogramValue = nil
+	s.lastSample = newLastSampleState(chunkenc.ValFloat, value.IsStaleNaN(v))
 
 	if appendID > 0 {
 		s.txs.add(appendID)
@@ -2194,8 +2193,7 @@ func (s *memSeries) appendHistogram(st, t int64, h *histogram.Histogram, appendI
 
 	newChunk, recoded, s.app, _ = s.app.AppendHistogram(prevApp, st, t, h, false) // false=request a new chunk if needed
 
-	s.lastHistogramValue = h
-	s.lastFloatHistogramValue = nil
+	s.lastSample = newLastSampleState(chunkenc.ValHistogram, value.IsStaleNaN(h.Sum))
 
 	if appendID > 0 {
 		s.txs.add(appendID)
@@ -2249,8 +2247,7 @@ func (s *memSeries) appendFloatHistogram(st, t int64, fh *histogram.FloatHistogr
 
 	newChunk, recoded, s.app, _ = s.app.AppendFloatHistogram(prevApp, st, t, fh, false) // False means request a new chunk if needed.
 
-	s.lastHistogramValue = nil
-	s.lastFloatHistogramValue = fh
+	s.lastSample = newLastSampleState(chunkenc.ValFloatHistogram, value.IsStaleNaN(fh.Sum))
 
 	if appendID > 0 {
 		s.txs.add(appendID)
