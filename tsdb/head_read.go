@@ -54,14 +54,16 @@ func (h *Head) indexRange(mint, maxt int64) *headIndexReader {
 // headIndexReader provides index reading for the head block.
 // Not safe for concurrent use from multiple goroutines.
 type headIndexReader struct {
-	head       *Head
-	mint, maxt int64
+	head                     *Head
+	mint, maxt               int64
+	shardPostingsReaderLease shardPostingsReaderLease
 	// Reusable buffer for collectHeadChunks inside appendSeriesChunks,
 	// avoiding a per-series allocation during iteration.
 	headChunksBuf []*memChunk
 }
 
-func (*headIndexReader) Close() error {
+func (h *headIndexReader) Close() error {
+	h.shardPostingsReaderLease.close()
 	return nil
 }
 
@@ -179,6 +181,7 @@ func (h *headIndexReader) ShardedPostings(ctx context.Context, p index.Postings,
 	if h.head.shardBuckets == nil || !isPowerOfTwo(shardCount) {
 		return h.shardedPostingsViaSeriesLookup(ctx, p, shardIndex, shardCount)
 	}
+	h.ensureShardPostingsReaderLease()
 
 	// Candidate bucket postings are intersected with the input postings; when
 	// the shard count exceeds the bucket count, the bucket candidates need a
@@ -236,6 +239,12 @@ func (c *contextCheckedPostings) Err() error {
 		return err
 	}
 	return c.ctx.Err()
+}
+
+func (h *headIndexReader) ensureShardPostingsReaderLease() {
+	if h.shardPostingsReaderLease.lifecycle == nil {
+		h.head.shardPostingsBufferLifecycle.acquireReader(&h.shardPostingsReaderLease)
+	}
 }
 
 // shardedPostingsViaSeriesLookup serves arbitrary shard counts or disabled

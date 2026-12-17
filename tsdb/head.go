@@ -89,6 +89,10 @@ type Head struct {
 	// This should be typecasted to chunks.ChunkDiskMapperRef after loading.
 	minOOOMmapRef atomic.Uint64
 
+	// Keep the embedded 64-bit atomics next to the other atomics above for
+	// alignment on 32-bit platforms.
+	shardBucketRepairStats shardBucketRepairStats
+
 	metrics         *headMetrics
 	opts            *HeadOptions
 	wal, wbl        *wlog.WL
@@ -142,7 +146,8 @@ type Head struct {
 
 	// Sorted series refs per shard hash bucket, used by ShardedPostings.
 	// Nil when sharding is disabled.
-	shardBuckets *shardBucketPostings
+	shardBuckets                 *shardBucketPostings
+	shardPostingsBufferLifecycle *shardPostingsBufferLifecycle
 
 	tombstones *tombstones.MemTombstones
 
@@ -350,6 +355,10 @@ type HeadOptions struct {
 	// Only used when EnableSharding is true.
 	ShardedPostingsBuckets int
 
+	// ShardedPostingsBufferRecycler optionally reuses dirty-repair buffers. A
+	// recycler may be shared across Heads.
+	ShardedPostingsBufferRecycler *ShardedPostingsBufferRecycler
+
 	// EnableSTAsZeroSample represents 'created-timestamp-zero-ingestion' feature flag.
 	// If true, ST, if non-empty and earlier than sample timestamp, will be stored
 	// as a zero sample before the actual sample.
@@ -466,6 +475,10 @@ func NewHead(r prometheus.Registerer, l *slog.Logger, wal, wbl *wlog.WL, opts *H
 	if !opts.EnableExemplarStorage {
 		opts.MaxExemplars.Store(0)
 	}
+	var shardPostingsBufferLifecycle *shardPostingsBufferLifecycle
+	if opts.EnableSharding && opts.ShardedPostingsBuckets >= 0 {
+		shardPostingsBufferLifecycle = newShardPostingsBufferLifecycle(opts.ShardedPostingsBufferRecycler)
+	}
 
 	h := &Head{
 		wal:    wal,
@@ -477,9 +490,10 @@ func NewHead(r prometheus.Registerer, l *slog.Logger, wal, wbl *wlog.WL, opts *H
 				return &memChunk{}
 			},
 		},
-		stats:           stats,
-		reg:             r,
-		seriesStateQuit: make(chan struct{}),
+		stats:                        stats,
+		reg:                          r,
+		seriesStateQuit:              make(chan struct{}),
+		shardPostingsBufferLifecycle: shardPostingsBufferLifecycle,
 	}
 	if err := h.resetInMemoryState(); err != nil {
 		return nil, err
@@ -551,6 +565,8 @@ func (h *Head) resetInMemoryState() error {
 			buckets = DefaultShardedPostingsBuckets
 		}
 		h.shardBuckets = newShardBucketPostings(buckets)
+		h.shardBuckets.lifecycle = h.shardPostingsBufferLifecycle
+		h.shardBuckets.repairStats = &h.shardBucketRepairStats
 	}
 	h.tombstones = tombstones.NewMemTombstones()
 	h.walExpiries = map[chunks.HeadSeriesRef]int64{}
@@ -590,6 +606,9 @@ type headMetrics struct {
 	pendingCommitUnderflow     prometheus.Counter
 	shardedPostingsSubfiltered prometheus.Counter
 	shardedPostingsFallback    prometheus.Counter
+	shardBucketRepairs         prometheus.CounterFunc
+	shardBucketAllocations     prometheus.CounterFunc
+	shardBucketAllocatedBytes  prometheus.CounterFunc
 	chunks                     prometheus.Gauge
 	chunksCreated              prometheus.Counter
 	chunksRemoved              prometheus.Counter
@@ -683,6 +702,24 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 		shardedPostingsFallback: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_head_sharded_postings_fallback_total",
 			Help: "Total number of ShardedPostings calls served by per-series filtering because the shard count is not a power of two or the shard bucket index is disabled.",
+		}),
+		shardBucketRepairs: prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "prometheus_tsdb_head_shard_bucket_repairs_total",
+			Help: "Total number of dirty shard buckets repaired.",
+		}, func() float64 {
+			return float64(h.shardBucketRepairStats.repairs.Load())
+		}),
+		shardBucketAllocations: prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "prometheus_tsdb_head_shard_bucket_repair_buffer_allocations_total",
+			Help: "Total number of shard bucket repair buffers allocated.",
+		}, func() float64 {
+			return float64(h.shardBucketRepairStats.allocations.Load())
+		}),
+		shardBucketAllocatedBytes: prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "prometheus_tsdb_head_shard_bucket_repair_buffer_allocated_bytes_total",
+			Help: "Total capacity in bytes of shard bucket repair buffers allocated.",
+		}, func() float64 {
+			return float64(h.shardBucketRepairStats.allocatedBytes.Load())
 		}),
 		chunks: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_head_chunks",
@@ -816,6 +853,9 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 			m.pendingCommitUnderflow,
 			m.shardedPostingsSubfiltered,
 			m.shardedPostingsFallback,
+			m.shardBucketRepairs,
+			m.shardBucketAllocations,
+			m.shardBucketAllocatedBytes,
 			m.gcDuration,
 			m.walTruncateDuration,
 			m.walCorruptionsTotal,
