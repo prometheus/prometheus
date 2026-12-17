@@ -188,7 +188,7 @@ func BenchmarkHeadStripeSeriesCreate(b *testing.B) {
 		return h
 	}
 
-	// With sharding enabled, series creation additionally caches shard hashes.
+	// With sharding enabled, series creation additionally maintains shard buckets.
 	for _, sharding := range []bool{false, true} {
 		b.Run(fmt.Sprintf("sharding=%t", sharding), func(b *testing.B) {
 			b.Run("serial", func(b *testing.B) {
