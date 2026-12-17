@@ -606,6 +606,7 @@ type headMetrics struct {
 	pendingCommitUnderflow     prometheus.Counter
 	shardedPostingsSubfiltered prometheus.Counter
 	shardedPostingsFallback    prometheus.Counter
+	shardedAllPostingsFallback prometheus.Counter
 	shardBucketRepairs         prometheus.CounterFunc
 	shardBucketAllocations     prometheus.CounterFunc
 	shardBucketAllocatedBytes  prometheus.CounterFunc
@@ -702,6 +703,10 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 		shardedPostingsFallback: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_head_sharded_postings_fallback_total",
 			Help: "Total number of ShardedPostings calls served by per-series filtering because the shard count is not a power of two or the shard bucket index is disabled.",
+		}),
+		shardedAllPostingsFallback: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "prometheus_tsdb_head_sharded_all_postings_fallback_total",
+			Help: "Total number of ShardedAllPostings calls served by a full series scan because the shard count is not a power of two or the shard bucket index is disabled.",
 		}),
 		shardBucketRepairs: prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_head_shard_bucket_repairs_total",
@@ -853,6 +858,7 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 			m.pendingCommitUnderflow,
 			m.shardedPostingsSubfiltered,
 			m.shardedPostingsFallback,
+			m.shardedAllPostingsFallback,
 			m.shardBucketRepairs,
 			m.shardBucketAllocations,
 			m.shardBucketAllocatedBytes,
@@ -3746,4 +3752,53 @@ func (h *Head) updateWALReplayStatusRead(current int) {
 	defer h.stats.WALReplayStatus.Unlock()
 
 	h.stats.WALReplayStatus.Current = current
+}
+
+// The context check interval keeps fallback scan cancellation responsive while
+// avoiding measurable overhead from checking around every stripe lock.
+const shardedAllPostingsContextCheckInterval = 256
+
+func (h *Head) shardedAllPostingsViaSeriesScan(ctx context.Context, shardIndex, shardCount uint64) index.Postings {
+	h.metrics.shardedAllPostingsFallback.Inc()
+
+	// Clamp before converting to int so 32-bit builds cannot overflow the
+	// slice preallocation size.
+	capacity := min(h.NumSeries()/shardCount, uint64(math.MaxInt))
+	out := make([]storage.SeriesRef, 0, int(capacity))
+	for i := range h.series.size {
+		checkContext := i%shardedAllPostingsContextCheckInterval == 0
+		if checkContext {
+			if err := ctx.Err(); err != nil {
+				return index.ErrPostings(err)
+			}
+		}
+		h.series.locks[i].RLock()
+		if checkContext {
+			if err := ctx.Err(); err != nil {
+				h.series.locks[i].RUnlock()
+				return index.ErrPostings(err)
+			}
+		}
+		for _, s := range h.series.hashes[i].unique {
+			if s.shardHash%shardCount == shardIndex {
+				out = append(out, storage.SeriesRef(s.ref))
+			}
+		}
+		for _, all := range h.series.hashes[i].conflicts {
+			for _, s := range all {
+				if s.shardHash%shardCount == shardIndex {
+					out = append(out, storage.SeriesRef(s.ref))
+				}
+			}
+		}
+		h.series.locks[i].RUnlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return index.ErrPostings(err)
+	}
+	slices.Sort(out)
+	if err := ctx.Err(); err != nil {
+		return index.ErrPostings(err)
+	}
+	return index.NewListPostings(out)
 }

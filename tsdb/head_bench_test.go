@@ -14,11 +14,13 @@
 package tsdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
 	"math/rand"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -516,6 +518,128 @@ func BenchmarkHeadShardedPostings(b *testing.B) {
 			benchmarkHeadShardedPostingsTreeInput(b, h, refs, shardCount)
 		})
 	}
+}
+
+// shardedAllPostingsViaStripeScanForBenchmark scans every series stripe and
+// keeps the refs whose shard hash maps to the requested shard. It is a
+// metric-free benchmark-only implementation used for active-series full-scan and
+// non-power-of-two fallback comparisons.
+func shardedAllPostingsViaStripeScanForBenchmark(h *Head, shardIndex, shardCount uint64) index.Postings {
+	capacity := h.NumSeries() / shardCount
+	capacity = min(capacity, uint64(math.MaxInt))
+	out := make([]storage.SeriesRef, 0, int(capacity))
+	for i := range h.series.size {
+		h.series.locks[i].RLock()
+		for _, s := range h.series.hashes[i].unique {
+			if s.shardHash%shardCount == shardIndex {
+				out = append(out, storage.SeriesRef(s.ref))
+			}
+		}
+		for _, all := range h.series.hashes[i].conflicts {
+			for _, s := range all {
+				if s.shardHash%shardCount == shardIndex {
+					out = append(out, storage.SeriesRef(s.ref))
+				}
+			}
+		}
+		h.series.locks[i].RUnlock()
+	}
+	slices.Sort(out)
+	return index.NewListPostings(out)
+}
+
+// BenchmarkHeadShardedAllPostings covers the active-series path, which has no
+// input postings. Power-of-two shard counts compare the shard-bucket path
+// against a full series scan. The non-power-of-two fallback compares the current
+// stripe scan against ShardedPostings' series-lookup fallback over all head postings.
+func BenchmarkHeadShardedAllPostings(b *testing.B) {
+	const numSeries = 1_000_000
+	h, _ := setupHeadWithSeriesForSharding(b, numSeries)
+	ir := h.indexRange(math.MinInt64, math.MaxInt64)
+	b.Cleanup(func() { require.NoError(b, ir.Close()) })
+
+	b.Run("shardCount=001", func(b *testing.B) {
+		strategies := []struct {
+			name string
+			fn   func(context.Context) index.Postings
+		}{
+			{"api", func(ctx context.Context) index.Postings { return ir.ShardedAllPostings(ctx, 0, 1) }},
+			{"all-postings", func(context.Context) index.Postings { return h.postings.All() }},
+			{"fullscan", func(context.Context) index.Postings { return shardedAllPostingsViaStripeScanForBenchmark(h, 0, 1) }},
+		}
+		for _, s := range strategies {
+			b.Run(s.name, func(b *testing.B) {
+				ctx := b.Context()
+				b.ReportAllocs()
+				for b.Loop() {
+					p := s.fn(ctx)
+					for p.Next() {
+					}
+					require.NoError(b, p.Err())
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(numSeries), "ns/series")
+			})
+		}
+	})
+
+	for _, shardCount := range []uint64{16, 128, 256} {
+		candidateBuckets := uint64(DefaultShardedPostingsBuckets) / shardCount
+		if shardCount > uint64(DefaultShardedPostingsBuckets) {
+			candidateBuckets = 1
+		}
+		strategies := []struct {
+			name string
+			fn   func(context.Context, uint64, uint64) index.Postings
+		}{
+			{"bucket-index", ir.ShardedAllPostings},
+			{"fullscan", func(_ context.Context, i, n uint64) index.Postings {
+				return shardedAllPostingsViaStripeScanForBenchmark(h, i, n)
+			}},
+		}
+		for _, s := range strategies {
+			b.Run(fmt.Sprintf("shardCount=%03d/buckets=%03d/%s", shardCount, candidateBuckets, s.name), func(b *testing.B) {
+				ctx := b.Context()
+				b.ReportAllocs()
+				shard := uint64(0)
+				for b.Loop() {
+					p := s.fn(ctx, shard%shardCount, shardCount)
+					for p.Next() {
+					}
+					require.NoError(b, p.Err())
+					shard++
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(numSeries), "ns/series")
+			})
+		}
+	}
+
+	b.Run("fallback", func(b *testing.B) {
+		const shardCount = 127
+		strategies := []struct {
+			name string
+			fn   func(context.Context, uint64, uint64) index.Postings
+		}{
+			{"stripe-scan", ir.ShardedAllPostings},
+			{"all-postings-lookup", func(ctx context.Context, i, n uint64) index.Postings {
+				return ir.shardedPostingsViaSeriesLookup(ctx, h.postings.All(), i, n)
+			}},
+		}
+		for _, s := range strategies {
+			b.Run(s.name, func(b *testing.B) {
+				ctx := b.Context()
+				b.ReportAllocs()
+				shard := uint64(0)
+				for b.Loop() {
+					p := s.fn(ctx, shard%shardCount, shardCount)
+					for p.Next() {
+					}
+					require.NoError(b, p.Err())
+					shard++
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(numSeries), "ns/series")
+			})
+		}
+	})
 }
 
 func BenchmarkStripeSeriesShardHashLookup(b *testing.B) {

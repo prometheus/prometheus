@@ -114,6 +114,17 @@ type IndexReader interface {
 	Close() error
 }
 
+// ShardedAllPostingsReader provides direct sharded access to all postings.
+type ShardedAllPostingsReader interface {
+	IndexReader
+
+	// ShardedAllPostings returns all postings selected by ShardedPostings' shard
+	// mapping. Disabled sharding or an out-of-range shard returns empty postings.
+	// The context controls construction, not iteration; construction failures
+	// are reported by Err. Returned postings are valid only until Close.
+	ShardedAllPostings(ctx context.Context, shardIndex, shardCount uint64) index.Postings
+}
+
 // ChunkWriter serializes a time block of chunked series data.
 type ChunkWriter interface {
 	// WriteChunks writes several chunks. The Chunk field of the ChunkMetas

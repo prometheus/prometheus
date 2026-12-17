@@ -3249,6 +3249,10 @@ func TestHeadShardedPostings(t *testing.T) {
 		require.Equal(t, expected[1], p.At())
 		require.False(t, p.Seek(expected[len(expected)-1]+1))
 		require.NoError(t, p.Err())
+
+		got, err = index.ExpandPostings(ir.ShardedAllPostings(t.Context(), shardIndex, shardCount))
+		require.NoError(t, err)
+		require.Equal(t, expected, got)
 	})
 
 	t.Run("fallback for non-power-of-two shard count", func(t *testing.T) {
@@ -3554,6 +3558,186 @@ func TestHeadShardedPostings(t *testing.T) {
 			require.ErrorIs(t, p.Err(), context.Canceled)
 			require.Less(t, canceled.calls, full.calls)
 		})
+	})
+}
+
+func TestHeadShardedAllPostings(t *testing.T) {
+	t.Run("selected-series reader stays restricted", func(t *testing.T) {
+		headOpts := newTestHeadDefaultOptions(1000, false)
+		headOpts.EnableSharding = true
+		head, _ := newTestHeadWithOptions(t, compression.None, headOpts)
+
+		app := head.AppenderV2(t.Context())
+		selected := seriesRefs{}
+		expected := map[storage.SeriesRef]labels.Labels{}
+		for i := range 20 {
+			lset := labels.FromStrings("unique", strconv.Itoa(i))
+			ref, err := app.Append(0, lset, 0, 100, 0, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			if i%3 == 0 {
+				selected.sortedByRef = append(selected.sortedByRef, ref)
+				expected[ref] = lset
+			}
+		}
+		require.NoError(t, app.Commit())
+
+		ir, err := head.selectedSeriesIndex(math.MinInt64, math.MaxInt64, selected)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, ir.Close()) })
+
+		const shardCount = uint64(4)
+		seen := map[storage.SeriesRef]struct{}{}
+		for shardIndex := range shardCount {
+			refs, err := index.ExpandPostings(ir.ShardedAllPostings(t.Context(), shardIndex, shardCount))
+			require.NoError(t, err)
+			for _, ref := range refs {
+				lset, ok := expected[ref]
+				require.True(t, ok, "unselected ref %d returned", ref)
+				require.Equal(t, shardIndex, labels.StableHash(lset)%shardCount)
+				seen[ref] = struct{}{}
+			}
+		}
+		require.Len(t, seen, len(expected))
+	})
+
+	t.Run("partitions series for fallback exact and sub-filtered shard counts", func(t *testing.T) {
+		t.Parallel()
+		headOpts := newTestHeadDefaultOptions(1000, false)
+		headOpts.EnableSharding = true
+		head, _ := newTestHeadWithOptions(t, compression.None, headOpts)
+
+		ctx := t.Context()
+		app := head.AppenderV2(ctx)
+		const numSeries = 500
+		for i := range numSeries {
+			_, err := app.Append(0, labels.FromStrings("unique", fmt.Sprintf("value%d", i)), 0, 100, 0, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+
+		ir := head.indexRange(math.MinInt64, math.MaxInt64)
+		fallbackBefore := prom_testutil.ToFloat64(head.metrics.shardedAllPostingsFallback)
+		expectedAll, err := index.ExpandPostings(head.postings.All())
+		require.NoError(t, err)
+		require.True(t, slices.IsSorted(expectedAll))
+		refs, err := index.ExpandPostings(ir.ShardedAllPostings(ctx, 0, 1))
+		require.NoError(t, err)
+		require.Equal(t, expectedAll, refs)
+		require.Equal(t, fallbackBefore, prom_testutil.ToFloat64(head.metrics.shardedAllPostingsFallback))
+
+		fallbackBefore = prom_testutil.ToFloat64(head.metrics.shardedAllPostingsFallback)
+		// 4 and 128 use exact whole-bucket routing; 256 exceeds the 128 buckets and
+		// sub-filters the single candidate bucket. 3 falls back to a full series scan.
+		for _, shardCount := range []uint64{3, 4, 128, 256} {
+			seen := map[storage.SeriesRef]struct{}{}
+			var total int
+			for shardIndex := range shardCount {
+				refs, err := index.ExpandPostings(ir.ShardedAllPostings(ctx, shardIndex, shardCount))
+				require.NoError(t, err)
+				require.True(t, slices.IsSorted(refs), "shardCount %d shard %d", shardCount, shardIndex)
+				for _, ref := range refs {
+					var lbls labels.ScratchBuilder
+					require.NoError(t, ir.Series(ref, &lbls, nil))
+					require.Equal(t, shardIndex, labels.StableHash(lbls.Labels())%shardCount, "shardCount %d", shardCount)
+					_, dup := seen[ref]
+					require.False(t, dup, "ref %d returned by multiple shards", ref)
+					seen[ref] = struct{}{}
+				}
+				total += len(refs)
+			}
+			require.Equal(t, numSeries, total, "shardCount %d must cover all series", shardCount)
+		}
+		require.Equal(t, fallbackBefore+3, prom_testutil.ToFloat64(head.metrics.shardedAllPostingsFallback))
+
+		// An out-of-range shard index selects nothing.
+		refs, err = index.ExpandPostings(ir.ShardedAllPostings(ctx, 4, 4))
+		require.NoError(t, err)
+		require.Empty(t, refs)
+	})
+
+	t.Run("fallback when bucket index disabled", func(t *testing.T) {
+		t.Parallel()
+		headOpts := newTestHeadDefaultOptions(1000, false)
+		headOpts.EnableSharding = true
+		headOpts.ShardedPostingsBuckets = -1
+		head, _ := newTestHeadWithOptions(t, compression.None, headOpts)
+		require.Nil(t, head.shardBuckets)
+
+		app := head.AppenderV2(t.Context())
+		const numSeries = 60
+		expected := map[storage.SeriesRef]labels.Labels{}
+		for i := range numSeries {
+			lset := labels.FromStrings("unique", fmt.Sprintf("value%d", i))
+			ref, err := app.Append(0, lset, 0, 100, 0, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			expected[ref] = lset
+		}
+		require.NoError(t, app.Commit())
+
+		ir := head.indexRange(math.MinInt64, math.MaxInt64)
+		expectedAll, err := index.ExpandPostings(head.postings.All())
+		require.NoError(t, err)
+		fallbackBefore := prom_testutil.ToFloat64(head.metrics.shardedAllPostingsFallback)
+		refs, err := index.ExpandPostings(ir.ShardedAllPostings(t.Context(), 0, 1))
+		require.NoError(t, err)
+		require.Equal(t, expectedAll, refs)
+		require.Equal(t, fallbackBefore, prom_testutil.ToFloat64(head.metrics.shardedAllPostingsFallback))
+
+		const shardCount = uint64(4)
+		fallbackBefore = prom_testutil.ToFloat64(head.metrics.shardedAllPostingsFallback)
+		seen := map[storage.SeriesRef]struct{}{}
+		for shardIndex := range shardCount {
+			refs, err := index.ExpandPostings(ir.ShardedAllPostings(t.Context(), shardIndex, shardCount))
+			require.NoError(t, err)
+			require.True(t, slices.IsSorted(refs))
+			for _, ref := range refs {
+				lset, ok := expected[ref]
+				require.True(t, ok, "unexpected ref %d", ref)
+				require.Equal(t, shardIndex, labels.StableHash(lset)%shardCount)
+				_, dup := seen[ref]
+				require.False(t, dup, "ref %d returned by multiple shards", ref)
+				seen[ref] = struct{}{}
+			}
+		}
+		require.Len(t, seen, len(expected))
+		require.Equal(t, fallbackBefore+float64(shardCount), prom_testutil.ToFloat64(head.metrics.shardedAllPostingsFallback))
+	})
+
+	t.Run("honors context cancellation during construction", func(t *testing.T) {
+		t.Parallel()
+		headOpts := newTestHeadDefaultOptions(1000, false)
+		headOpts.EnableSharding = true
+		head, _ := newTestHeadWithOptions(t, compression.None, headOpts)
+		ir := head.indexRange(math.MinInt64, math.MaxInt64)
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		p := ir.ShardedAllPostings(canceledCtx, 4, 4)
+		require.False(t, p.Next())
+		require.NoError(t, p.Err())
+
+		p = ir.ShardedAllPostings(canceledCtx, 0, 4)
+		require.False(t, p.Next())
+		require.ErrorIs(t, p.Err(), context.Canceled)
+
+		for _, tc := range []struct {
+			name       string
+			shardCount uint64
+			failAfter  uint64
+		}{
+			{name: "all postings", shardCount: 1, failAfter: 2},
+			{name: "bucket snapshot", shardCount: 4, failAfter: 2},
+			{name: "bucket merge", shardCount: 4, failAfter: 3},
+			{name: "fallback scan", shardCount: 3, failAfter: 4},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := &testutil.MockContextErrAfter{FailAfter: tc.failAfter}
+				p := ir.ShardedAllPostings(ctx, 0, tc.shardCount)
+				require.False(t, p.Next())
+				require.ErrorIs(t, p.Err(), context.Canceled)
+				require.Equal(t, tc.failAfter, ctx.Count())
+			})
+		}
 	})
 }
 

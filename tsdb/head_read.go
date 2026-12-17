@@ -241,6 +241,41 @@ func (c *contextCheckedPostings) Err() error {
 	return c.ctx.Err()
 }
 
+// ShardedAllPostings implements ShardedAllPostingsReader.
+func (h *headIndexReader) ShardedAllPostings(ctx context.Context, shardIndex, shardCount uint64) index.Postings {
+	head := h.head
+	if !head.opts.EnableSharding || shardIndex >= shardCount {
+		return index.EmptyPostings()
+	}
+	if err := ctx.Err(); err != nil {
+		return index.ErrPostings(err)
+	}
+	if shardCount == 1 {
+		p := head.postings.All()
+		if err := ctx.Err(); err != nil {
+			return index.ErrPostings(err)
+		}
+		return p
+	}
+	if head.shardBuckets == nil || !isPowerOfTwo(shardCount) {
+		return head.shardedAllPostingsViaSeriesScan(ctx, shardIndex, shardCount)
+	}
+	h.ensureShardPostingsReaderLease()
+	lists, needsShardHashFilter := head.shardBuckets.postingsFor(shardIndex, shardCount)
+	if err := ctx.Err(); err != nil {
+		return index.ErrPostings(err)
+	}
+	// Iteration is caller-controlled, so do not bind the lazy merge to ctx.
+	p := index.Merge(context.Background(), lists...)
+	if err := ctx.Err(); err != nil {
+		return index.ErrPostings(err)
+	}
+	if needsShardHashFilter {
+		return newShardHashLookupFilterPostings(p, head.series, shardIndex, shardCount)
+	}
+	return p
+}
+
 func (h *headIndexReader) ensureShardPostingsReaderLease() {
 	if h.shardPostingsReaderLease.lifecycle == nil {
 		h.head.shardPostingsBufferLifecycle.acquireReader(&h.shardPostingsReaderLease)
@@ -380,6 +415,11 @@ func (h *Head) selectedSeriesIndex(mint, maxt int64, selectedSeriesRefs seriesRe
 type headSelectedSeriesIndexReader struct {
 	*headIndexReader
 	selectedSeriesRefs seriesRefs
+}
+
+func (h *headSelectedSeriesIndexReader) ShardedAllPostings(ctx context.Context, shardIndex, shardCount uint64) index.Postings {
+	selected := index.NewListPostings(h.selectedSeriesRefs.sortedByRef)
+	return index.Intersect(selected, h.headIndexReader.ShardedAllPostings(ctx, shardIndex, shardCount))
 }
 
 type allSelectedSeriesPostings struct{ index.Postings }
