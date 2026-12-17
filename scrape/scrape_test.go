@@ -7766,6 +7766,23 @@ func TestReusableConfig(t *testing.T) {
 	}
 }
 
+func TestReusableConfigInheritedTimeout(t *testing.T) {
+	load := func(globalTimeout string) *config.ScrapeConfig {
+		cfg, err := config.Load(fmt.Sprintf(`
+global:
+  scrape_interval: 1m
+  scrape_timeout: %s
+scrape_configs:
+  - job_name: test
+`, globalTimeout), promslog.NewNopLogger())
+		require.NoError(t, err)
+		scfgs, err := cfg.GetScrapeConfigs()
+		require.NoError(t, err)
+		return scfgs[0]
+	}
+	require.True(t, reusableCache(load("20s"), load("30s")))
+}
+
 func TestReuseScrapeCache(t *testing.T) {
 	foreachAppendable(t, func(t *testing.T, appV2 bool) {
 		testReuseScrapeCache(t, appV2)

@@ -3165,7 +3165,7 @@ func zeroConfig(c *config.ScrapeConfig) *config.ScrapeConfig {
 	z := *c
 	// We zero out the fields that for sure don't affect scrape.
 	z.ScrapeInterval = 0
-	z.ScrapeTimeout = 0
+	z.ClearScrapeTimeout()
 	z.SampleLimit = 0
 	z.HTTPClientConfig = config_util.HTTPClientConfig{}
 	return &z
