@@ -314,6 +314,13 @@ func (c *Client) Store(ctx context.Context, req []byte, attempt int) (WriteRespo
 	rs, _ := ParseWriteResponseStats(httpResp)
 
 	if httpResp.StatusCode/100 == 2 {
+		// A Receiver may answer 202 Accepted without the Written headers when it
+		// queues the batch for asynchronous processing. The counts are unknown
+		// then, not zero.
+		// https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#required-written-response-headers
+		if httpResp.StatusCode == http.StatusAccepted && !rs.Confirmed {
+			rs.AsyncAccepted = true
+		}
 		return rs, nil
 	}
 
