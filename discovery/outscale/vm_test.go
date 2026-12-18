@@ -24,7 +24,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +34,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/version"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 )
 
 func strptr(s string) *string { return &s }
@@ -169,7 +169,7 @@ func TestRefreshHTTP(t *testing.T) {
 
 	var sawPath, sawAuth, sawUA atomic.Bool
 	var pages atomic.Int32
-	var authHeader atomic.Value
+	var authHeader atomic.String
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/ReadVms" {
@@ -214,13 +214,12 @@ func TestRefreshHTTP(t *testing.T) {
 	require.True(t, sawPath.Load(), "expected request path /api/v1/ReadVms")
 	require.True(t, sawAuth.Load(), "expected SigV4 Authorization header containing the access key")
 	require.True(t, sawUA.Load(), "expected Prometheus User-Agent")
-	auth, ok := authHeader.Load().(string)
-	require.True(t, ok)
+	auth := authHeader.Load()
 	require.True(t, strings.HasPrefix(auth, "AWS4-HMAC-SHA256"))
 	cred := sigv4Credential(auth)
 	require.True(t, strings.HasPrefix(cred, accessKey+"/"), "expected configured access key in Credential, got %q", cred)
 	require.True(t, strings.HasSuffix(cred, "/eu-west-2/api/aws4_request"), "expected v3 SDK scope with service api, got %q", cred)
-	require.False(t, strings.Contains(auth, envAccessKey), "OSC_ACCESS_KEY must not be used for signing")
+	require.NotContains(t, auth, envAccessKey, "OSC_ACCESS_KEY must not be used for signing")
 	require.Equal(t, int32(2), pages.Load())
 	require.Len(t, tgs, 1)
 	require.Len(t, tgs[0].Targets, 2)
@@ -309,28 +308,26 @@ func captureHTTPRequest(t *testing.T, r *http.Request) capturedHTTPRequest {
 }
 
 func sigv4Credential(auth string) string {
-	const prefix = "Credential="
-	i := strings.Index(auth, prefix)
-	if i < 0 {
+	_, rest, ok := strings.Cut(auth, "Credential=")
+	if !ok {
 		return ""
 	}
-	rest := auth[i+len(prefix):]
 	rest, _, _ = strings.Cut(rest, ",")
 	return strings.TrimSpace(rest)
 }
 
-func signCapturedSigV4(t *testing.T, cap capturedHTTPRequest, accessKey, secretKey, region string) string {
+func signCapturedSigV4(t *testing.T, captured capturedHTTPRequest, accessKey, secretKey, region string) string {
 	t.Helper()
-	date := cap.Header.Get("X-Amz-Date")
+	date := captured.Header.Get("X-Amz-Date")
 	tm, err := time.Parse("20060102T150405Z", date)
 	require.NoError(t, err)
 
-	req, err := http.NewRequest(cap.Method, "http://"+cap.Host+cap.URI, bytes.NewReader(cap.Body))
+	req, err := http.NewRequest(captured.Method, "http://"+captured.Host+captured.URI, bytes.NewReader(captured.Body))
 	require.NoError(t, err)
-	req.Header = cap.Header.Clone()
+	req.Header = captured.Header.Clone()
 	req.Header.Del("Authorization")
 
-	sum := sha256.Sum256(cap.Body)
+	sum := sha256.Sum256(captured.Body)
 	err = sigv4.New().SignRequest(&sigv4.SignRequestInput{
 		Request:     req,
 		PayloadHash: sum[:],
