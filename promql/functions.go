@@ -557,15 +557,14 @@ func subHistogramWithAnnotations(base, other *histogram.FloatHistogram, annos *a
 	return true
 }
 
-// validateHistogramRange checks all histogram samples in h for schema
-// consistency and counter-type hints. It returns false (and adds an annotation
-// to annos) when exponential and custom buckets are mixed. It adds a
-// NativeHistogramNotCounterWarning for any sample carrying a gauge hint while
-// isCounter is true.
+// validateHistogramRange checks for incompatible bucket layouts and warns
+// about gauge histograms used as counters. The first counter sample may
+// cancel out on a reset. If it contributes to the result, interpolation
+// or arithmetic on the boundaries checks its layout.
 func validateHistogramRange(h []HPoint, isCounter bool, annos *annotations.Annotations, metricName string, pos posrange.PositionRange) bool {
-	usingCustomBuckets := h[0].H.UsesCustomBuckets()
-	for _, p := range h {
-		if p.H.UsesCustomBuckets() != usingCustomBuckets {
+	usingCustomBuckets := h[len(h)-1].H.UsesCustomBuckets()
+	for i, p := range h {
+		if (i > 0 || !isCounter) && p.H.UsesCustomBuckets() != usingCustomBuckets {
 			annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(metricName, pos))
 			return false
 		}
@@ -576,71 +575,72 @@ func validateHistogramRange(h []HPoint, isCounter bool, annos *annotations.Annot
 	return true
 }
 
-// correctForCounterResetsHistogram calculates the histogram correction for
-// counter resets between firstSampleIndex and lastSampleIndex in h, using
-// left and right as the boundary values. It mirrors correctForCounterResets
-// for float samples. It returns the accumulated correction (nil if none),
-// any annotations, and false if combining histograms failed.
-func correctForCounterResetsHistogram(
+// extendedHistogramIncrease computes the increase in place on the right boundary.
+// Detect resets before subtracting the left boundary so neither input to
+// DetectReset has been modified.
+func extendedHistogramIncrease(
 	h []HPoint,
 	startTimestamps []int64,
 	firstSampleIndex, lastSampleIndex int,
-	left, right *histogram.FloatHistogram,
+	left, right HPoint,
 	leftST, rightST int64,
-	rangeStart, rangeEnd int64,
 	ignoreHistogramResetFollowingLeft bool,
 	metricName string,
 	pos posrange.PositionRange,
-) (*histogram.FloatHistogram, annotations.Annotations, bool) {
+	annos *annotations.Annotations,
+) bool {
 	var (
 		prev   = left
-		prevT  = rangeStart
 		prevST = leftST
 
 		first = firstSampleIndex
 		last  = lastSampleIndex
 	)
 
-	if h[first].T <= rangeStart {
+	if h[first].T <= left.T {
 		first++
 	}
-	if h[last].T >= rangeEnd {
+	if h[last].T >= right.T {
 		last--
 	}
 
-	var (
-		correction *histogram.FloatHistogram
-		annos      annotations.Annotations
-	)
-
-	addCorrection := func(h *histogram.FloatHistogram) bool {
-		if correction == nil {
-			correction = h.Copy()
+	var correction *histogram.FloatHistogram
+	addCorrection := func() bool {
+		if prev.T == left.T {
+			// Subtracting and adding back the pre-reset histogram would
+			// unnecessarily reconcile the result with its bucket layout.
+			left.H = nil
 			return true
 		}
-		return addHistogramWithAnnotations(correction, h, &annos, metricName, pos)
+		if correction == nil {
+			correction = prev.H.Copy()
+			return true
+		}
+		return addHistogramWithAnnotations(correction, prev.H, annos, metricName, pos)
 	}
 
 	ignoreFollowingHistogramReset := ignoreHistogramResetFollowingLeft
 	for i, p := range h[first : last+1] {
 		st := stOrDefault(startTimestamps, first+i, 0)
 		// Check start timestamps first since it's potentially cheaper.
-		if isStartTimestampReset(prevST, prevT, st, p.T) || (!ignoreFollowingHistogramReset && p.H.DetectReset(prev)) {
-			if !addCorrection(prev) {
-				return nil, annos, false
+		if isStartTimestampReset(prevST, prev.T, st, p.T) || (!ignoreFollowingHistogramReset && p.H.DetectReset(prev.H)) {
+			if !addCorrection() {
+				return false
 			}
 		}
-		prev = p.H
-		prevT = p.T
+		prev = p
 		prevST = st
 		ignoreFollowingHistogramReset = false
 	}
-	if isStartTimestampReset(prevST, prevT, rightST, rangeEnd) || (!ignoreFollowingHistogramReset && right.DetectReset(prev)) {
-		if !addCorrection(prev) {
-			return nil, annos, false
+	if isStartTimestampReset(prevST, prev.T, rightST, right.T) || (!ignoreFollowingHistogramReset && right.H.DetectReset(prev.H)) {
+		if !addCorrection() {
+			return false
 		}
 	}
-	return correction, annos, true
+	if left.H != nil && !subHistogramWithAnnotations(right.H, left.H, annos, metricName, pos) {
+		return false
+	}
+	return correction == nil || addHistogramWithAnnotations(right.H, correction, annos, metricName, pos)
 }
 
 // extendedRate is a utility function for anchored/smoothed rate/increase/delta.
@@ -754,12 +754,18 @@ func extendedHistogramRate(vals Matrix, args parser.Expressions, enh *EvalNodeHe
 	if h[lastSampleIndex].T <= rangeStart {
 		return enh.Out, annos
 	}
-	if firstT := h[firstSampleIndex].T; smoothed && firstT > rangeEnd {
+	if firstT := h[firstSampleIndex].T; firstT > rangeStart {
 		firstST := stOrDefault(startTimestamps, firstSampleIndex, 0)
-		if !isCounter || !isStartTimestampResetAfter(lookbackStart, firstST, firstT) || isStartTimestampResetAfter(rangeEnd, firstST, firstT) {
+		hasStart := isCounter && isStartTimestampResetAfter(lookbackStart, firstST, firstT)
+		if smoothed && firstT > rangeEnd && (!hasStart || isStartTimestampResetAfter(rangeEnd, firstST, firstT)) {
 			// We cannot calculate a rate if there's no ST reset inside the lookback range, or if the reset is after
 			// the range end.
 			return enh.Out, annos
+		}
+		if isCounter && !hasStart && firstSampleIndex < lastSampleIndex {
+			// Without an earlier anchor or a start timestamp, the first sample
+			// is the left boundary. Don't count it again as an interior sample.
+			rangeStart = firstT
 		}
 	}
 
@@ -782,30 +788,21 @@ func extendedHistogramRate(vals Matrix, args parser.Expressions, enh *EvalNodeHe
 		annos.Add(annotations.NewNativeHistogramNotGaugeWarning(metricName, pos))
 	}
 
-	// Copy right so that correctForCounterResetsHistogram can still call
-	// right.DetectReset without observing mutations from subHistogramWithAnnotations.
-	resultHistogram := right.Copy()
-	if !subHistogramWithAnnotations(resultHistogram, left, &annos, metricName, pos) {
+	if isCounter {
+		if !extendedHistogramIncrease(h, startTimestamps, firstSampleIndex, lastSampleIndex,
+			HPoint{T: rangeStart, H: left}, HPoint{T: rangeEnd, H: right}, leftST, rightST,
+			ignoreHistogramResetFollowingLeft, metricName, pos, &annos) {
+			return enh.Out, annos
+		}
+	} else if !subHistogramWithAnnotations(right, left, &annos, metricName, pos) {
 		return enh.Out, annos
 	}
-
-	if isCounter {
-		correction, newAnnos, ok := correctForCounterResetsHistogram(h, startTimestamps, firstSampleIndex, lastSampleIndex,
-			left, right, leftST, rightST, rangeStart, rangeEnd, ignoreHistogramResetFollowingLeft, metricName, pos)
-		annos.Merge(newAnnos)
-		if !ok {
-			return enh.Out, annos
-		}
-		if correction != nil && !addHistogramWithAnnotations(resultHistogram, correction, &annos, metricName, pos) {
-			return enh.Out, annos
-		}
-	}
 	if isRate {
-		resultHistogram.Div(ms.Range.Seconds())
+		right.Div(ms.Range.Seconds())
 	}
 
-	resultHistogram.CounterResetHint = histogram.GaugeType
-	return append(enh.Out, Sample{H: resultHistogram.Compact(0)}), annos
+	right.CounterResetHint = histogram.GaugeType
+	return append(enh.Out, Sample{H: right.Compact(0)}), annos
 }
 
 // extrapolatedRate is a utility function for rate/increase/delta.
