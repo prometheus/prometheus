@@ -1450,23 +1450,24 @@ type appenderCommitContext struct {
 	// Whether to aggregate same-timestamp drops per series for CommitStats.
 	collectCommitStats bool
 	// Same-timestamp drops aggregated per series, allocated lazily on the first drop.
-	droppedConflict     []storage.DiscardedSeriesSamples
-	droppedExactDup     []storage.DiscardedSeriesSamples
-	droppedConflictIdx  map[chunks.HeadSeriesRef]int
-	droppedExactDupIdx  map[chunks.HeadSeriesRef]int
-	inOrderMint         int64
-	inOrderMaxt         int64
-	appendChunkOpts     chunkOpts
-	oooMinT             int64
-	oooMaxT             int64
-	wblSamples          []record.RefSample
-	wblHistograms       []record.RefHistogramSample
-	wblFloatHistograms  []record.RefFloatHistogramSample
-	oooMmapMarkers      map[chunks.HeadSeriesRef][]chunks.ChunkDiskMapperRef
-	oooMmapMarkersCount int
-	oooRecords          [][]byte
-	oooCapMax           int64
-	oooEnc              record.Encoder
+	droppedConflict    []storage.DiscardedSeriesSamples
+	droppedExactDup    []storage.DiscardedSeriesSamples
+	droppedConflictIdx map[chunks.HeadSeriesRef]int
+	droppedExactDupIdx map[chunks.HeadSeriesRef]int
+	inOrderMint        int64
+	inOrderMaxt        int64
+	appendChunkOpts    chunkOpts
+	oooMinT            int64
+	oooMaxT            int64
+	wblSamples         []record.RefSample
+	wblHistograms      []record.RefHistogramSample
+	wblFloatHistograms []record.RefFloatHistogramSample
+	// oooMmapMarkers holds m-map markers collected since the last collectOOORecords call.
+	// The backing array is reused across flushes.
+	oooMmapMarkers []record.RefMmapMarker
+	oooRecords     [][]byte
+	oooCapMax      int64
+	oooEnc         record.Encoder
 }
 
 // commitExemplars adds all exemplars from the provided batch to the head's exemplar storage.
@@ -1486,12 +1487,7 @@ func (a *headAppenderBase) commitExemplars(b *appendBatch) {
 
 func (acc *appenderCommitContext) collectOOORecords(a *headAppenderBase) {
 	if a.head.wbl == nil {
-		// WBL is not enabled. So no need to collect.
-		acc.wblSamples = nil
-		acc.wblHistograms = nil
-		acc.wblFloatHistograms = nil
-		acc.oooMmapMarkers = nil
-		acc.oooMmapMarkersCount = 0
+		// WBL is not enabled, so nothing is collected.
 		return
 	}
 
@@ -1500,17 +1496,8 @@ func (acc *appenderCommitContext) collectOOORecords(a *headAppenderBase) {
 	// WBL Graphically:
 	//	WBL Before this Commit(): [old samples before this commit for chunk 1]
 	//	WBL After this Commit():  [old samples before this commit for chunk 1][new samples in this commit for chunk 1]mmapmarker1[samples for chunk 2]mmapmarker2[samples for chunk 3]
-	if len(acc.oooMmapMarkers) != 0 {
-		markers := make([]record.RefMmapMarker, 0, acc.oooMmapMarkersCount)
-		for ref, mmapRefs := range acc.oooMmapMarkers {
-			for _, mmapRef := range mmapRefs {
-				markers = append(markers, record.RefMmapMarker{
-					Ref:     ref,
-					MmapRef: mmapRef,
-				})
-			}
-		}
-		r := acc.oooEnc.MmapMarkers(markers, a.head.getBytesBuffer())
+	if len(acc.oooMmapMarkers) > 0 {
+		r := acc.oooEnc.MmapMarkers(acc.oooMmapMarkers, a.head.getBytesBuffer())
 		acc.oooRecords = append(acc.oooRecords, r)
 	}
 
@@ -1542,8 +1529,25 @@ func (acc *appenderCommitContext) collectOOORecords(a *headAppenderBase) {
 	acc.wblSamples = acc.wblSamples[:0]
 	acc.wblHistograms = acc.wblHistograms[:0]
 	acc.wblFloatHistograms = acc.wblFloatHistograms[:0]
-	clear(acc.oooMmapMarkers)
-	acc.oooMmapMarkersCount = 0
+	acc.oooMmapMarkers = acc.oooMmapMarkers[:0]
+}
+
+// addOOOMmapMarkers records that a chunk was created for the series, m-mapping the given chunks.
+// The samples and markers collected so far are first flushed to the WBL records, so that
+// the marker lands after the samples that belong to the m-mapped chunk.
+func (acc *appenderCommitContext) addOOOMmapMarkers(a *headAppenderBase, ref chunks.HeadSeriesRef, mmapRefs []chunks.ChunkDiskMapperRef) {
+	if a.head.wbl == nil {
+		return
+	}
+	acc.collectOOORecords(a)
+	if len(mmapRefs) == 0 {
+		// No chunk was written to disk, so we need to set an initial marker for this series.
+		acc.oooMmapMarkers = append(acc.oooMmapMarkers, record.RefMmapMarker{Ref: ref})
+		return
+	}
+	for _, mmapRef := range mmapRefs {
+		acc.oooMmapMarkers = append(acc.oooMmapMarkers, record.RefMmapMarker{Ref: ref, MmapRef: mmapRef})
+	}
 }
 
 // errConflictingSample is storage.ErrDuplicateSampleForTimestamp boxed once into an error
@@ -1683,31 +1687,12 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 			var mmapRefs []chunks.ChunkDiskMapperRef
 			ok, chunkCreated, mmapRefs = series.insert(s.ST, s.T, s.V, nil, nil, acc.appendChunkOpts, acc.oooCapMax, a.head.logger)
 			if chunkCreated {
-				r, ok := acc.oooMmapMarkers[series.ref]
-				if !ok || r != nil {
-					// !ok means there are no markers collected for these samples yet. So we first flush the samples
-					// before setting this m-map marker.
-
-					// r != nil means we have already m-mapped a chunk for this series in the same Commit().
-					// Hence, before we m-map again, we should add the samples and m-map markers
-					// seen till now to the WBL records.
-					acc.collectOOORecords(a)
-				}
-
-				if acc.oooMmapMarkers == nil {
-					acc.oooMmapMarkers = make(map[chunks.HeadSeriesRef][]chunks.ChunkDiskMapperRef)
-				}
-				if len(mmapRefs) > 0 {
-					acc.oooMmapMarkers[series.ref] = mmapRefs
-					acc.oooMmapMarkersCount += len(mmapRefs)
-				} else {
-					// No chunk was written to disk, so we need to set an initial marker for this series.
-					acc.oooMmapMarkers[series.ref] = []chunks.ChunkDiskMapperRef{0}
-					acc.oooMmapMarkersCount++
-				}
+				acc.addOOOMmapMarkers(a, series.ref, mmapRefs)
 			}
 			if ok {
-				acc.wblSamples = append(acc.wblSamples, s)
+				if a.head.wbl != nil {
+					acc.wblSamples = append(acc.wblSamples, s)
+				}
 				if s.T < acc.oooMinT {
 					acc.oooMinT = s.T
 				}
@@ -1789,31 +1774,12 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 			var mmapRefs []chunks.ChunkDiskMapperRef
 			ok, chunkCreated, mmapRefs = series.insert(s.ST, s.T, 0, s.H, nil, acc.appendChunkOpts, acc.oooCapMax, a.head.logger)
 			if chunkCreated {
-				r, ok := acc.oooMmapMarkers[series.ref]
-				if !ok || r != nil {
-					// !ok means there are no markers collected for these samples yet. So we first flush the samples
-					// before setting this m-map marker.
-
-					// r != 0 means we have already m-mapped a chunk for this series in the same Commit().
-					// Hence, before we m-map again, we should add the samples and m-map markers
-					// seen till now to the WBL records.
-					acc.collectOOORecords(a)
-				}
-
-				if acc.oooMmapMarkers == nil {
-					acc.oooMmapMarkers = make(map[chunks.HeadSeriesRef][]chunks.ChunkDiskMapperRef)
-				}
-				if len(mmapRefs) > 0 {
-					acc.oooMmapMarkers[series.ref] = mmapRefs
-					acc.oooMmapMarkersCount += len(mmapRefs)
-				} else {
-					// No chunk was written to disk, so we need to set an initial marker for this series.
-					acc.oooMmapMarkers[series.ref] = []chunks.ChunkDiskMapperRef{0}
-					acc.oooMmapMarkersCount++
-				}
+				acc.addOOOMmapMarkers(a, series.ref, mmapRefs)
 			}
 			if ok {
-				acc.wblHistograms = append(acc.wblHistograms, s)
+				if a.head.wbl != nil {
+					acc.wblHistograms = append(acc.wblHistograms, s)
+				}
 				if s.T < acc.oooMinT {
 					acc.oooMinT = s.T
 				}
@@ -1894,31 +1860,12 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 			var mmapRefs []chunks.ChunkDiskMapperRef
 			ok, chunkCreated, mmapRefs = series.insert(s.ST, s.T, 0, nil, s.FH, acc.appendChunkOpts, acc.oooCapMax, a.head.logger)
 			if chunkCreated {
-				r, ok := acc.oooMmapMarkers[series.ref]
-				if !ok || r != nil {
-					// !ok means there are no markers collected for these samples yet. So we first flush the samples
-					// before setting this m-map marker.
-
-					// r != 0 means we have already m-mapped a chunk for this series in the same Commit().
-					// Hence, before we m-map again, we should add the samples and m-map markers
-					// seen till now to the WBL records.
-					acc.collectOOORecords(a)
-				}
-
-				if acc.oooMmapMarkers == nil {
-					acc.oooMmapMarkers = make(map[chunks.HeadSeriesRef][]chunks.ChunkDiskMapperRef)
-				}
-				if len(mmapRefs) > 0 {
-					acc.oooMmapMarkers[series.ref] = mmapRefs
-					acc.oooMmapMarkersCount += len(mmapRefs)
-				} else {
-					// No chunk was written to disk, so we need to set an initial marker for this series.
-					acc.oooMmapMarkers[series.ref] = []chunks.ChunkDiskMapperRef{0}
-					acc.oooMmapMarkersCount++
-				}
+				acc.addOOOMmapMarkers(a, series.ref, mmapRefs)
 			}
 			if ok {
-				acc.wblFloatHistograms = append(acc.wblFloatHistograms, s)
+				if a.head.wbl != nil {
+					acc.wblFloatHistograms = append(acc.wblFloatHistograms, s)
+				}
 				if s.T < acc.oooMinT {
 					acc.oooMinT = s.T
 				}
