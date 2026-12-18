@@ -835,6 +835,196 @@ var testExpr = []struct {
 			PosRange: posrange.PositionRange{Start: 0, End: 20},
 		},
 	},
+	// Range vector binary operations with scalars.
+	{
+		input: "foo[5m] != 0",
+		expected: &BinaryExpr{
+			Op: NEQ,
+			LHS: &MatrixSelector{
+				VectorSelector: &VectorSelector{
+					Name: "foo",
+					LabelMatchers: []*labels.Matcher{
+						MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+					},
+					PosRange: posrange.PositionRange{Start: 0, End: 3},
+				},
+				Range:  5 * time.Minute,
+				EndPos: 7,
+			},
+			RHS: &NumberLiteral{
+				Val:      0,
+				PosRange: posrange.PositionRange{Start: 11, End: 12},
+			},
+		},
+	},
+	{
+		input: "0 < foo[5m]",
+		expected: &BinaryExpr{
+			Op: LSS,
+			LHS: &NumberLiteral{
+				Val:      0,
+				PosRange: posrange.PositionRange{Start: 0, End: 1},
+			},
+			RHS: &MatrixSelector{
+				VectorSelector: &VectorSelector{
+					Name: "foo",
+					LabelMatchers: []*labels.Matcher{
+						MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+					},
+					PosRange: posrange.PositionRange{Start: 4, End: 7},
+				},
+				Range:  5 * time.Minute,
+				EndPos: 11,
+			},
+		},
+	},
+	{
+		input: "foo[5m] > 0 < 10",
+		expected: &BinaryExpr{
+			Op: LSS,
+			LHS: &BinaryExpr{
+				Op: GTR,
+				LHS: &MatrixSelector{
+					VectorSelector: &VectorSelector{
+						Name: "foo",
+						LabelMatchers: []*labels.Matcher{
+							MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+						},
+						PosRange: posrange.PositionRange{Start: 0, End: 3},
+					},
+					Range:  5 * time.Minute,
+					EndPos: 7,
+				},
+				RHS: &NumberLiteral{
+					Val:      0,
+					PosRange: posrange.PositionRange{Start: 10, End: 11},
+				},
+			},
+			RHS: &NumberLiteral{
+				Val:      10,
+				PosRange: posrange.PositionRange{Start: 14, End: 16},
+			},
+		},
+	},
+	{
+		input: "foo[5m] + 1",
+		expected: &BinaryExpr{
+			Op: ADD,
+			LHS: &MatrixSelector{
+				VectorSelector: &VectorSelector{
+					Name: "foo",
+					LabelMatchers: []*labels.Matcher{
+						MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+					},
+					PosRange: posrange.PositionRange{Start: 0, End: 3},
+				},
+				Range:  5 * time.Minute,
+				EndPos: 7,
+			},
+			RHS: &NumberLiteral{
+				Val:      1,
+				PosRange: posrange.PositionRange{Start: 10, End: 11},
+			},
+		},
+	},
+	{
+		input: "foo[5m] != bool 0",
+		expected: &BinaryExpr{
+			Op: NEQ,
+			LHS: &MatrixSelector{
+				VectorSelector: &VectorSelector{
+					Name: "foo",
+					LabelMatchers: []*labels.Matcher{
+						MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+					},
+					PosRange: posrange.PositionRange{Start: 0, End: 3},
+				},
+				Range:  5 * time.Minute,
+				EndPos: 7,
+			},
+			RHS: &NumberLiteral{
+				Val:      0,
+				PosRange: posrange.PositionRange{Start: 16, End: 17},
+			},
+			ReturnBool: true,
+		},
+	},
+	{
+		input: "avg_over_time(foo[5m] != 0)",
+		expected: &Call{
+			Func: MustGetFunction("avg_over_time"),
+			Args: Expressions{
+				&BinaryExpr{
+					Op: NEQ,
+					LHS: &MatrixSelector{
+						VectorSelector: &VectorSelector{
+							Name: "foo",
+							LabelMatchers: []*labels.Matcher{
+								MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+							},
+							PosRange: posrange.PositionRange{Start: 14, End: 17},
+						},
+						Range:  5 * time.Minute,
+						EndPos: 21,
+					},
+					RHS: &NumberLiteral{
+						Val:      0,
+						PosRange: posrange.PositionRange{Start: 25, End: 26},
+					},
+				},
+			},
+			PosRange: posrange.PositionRange{Start: 0, End: 27},
+		},
+	},
+	{
+		input: "foo[5m] + bar",
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 0, End: 7},
+				Err:           errors.New("binary expression must contain only scalar and instant vector types"),
+				Query:         "foo[5m] + bar",
+			},
+		},
+	},
+	{
+		input: "foo[5m] + bar[5m]",
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 0, End: 7},
+				Err:           errors.New("binary expression must contain only scalar and instant vector types"),
+				Query:         "foo[5m] + bar[5m]",
+			},
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 10, End: 17},
+				Err:           errors.New("binary expression must contain only scalar and instant vector types"),
+				Query:         "foo[5m] + bar[5m]",
+			},
+		},
+	},
+	{
+		input: "foo[5m] and bar",
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 0, End: 7},
+				Err:           errors.New("binary expression must contain only scalar and instant vector types"),
+				Query:         "foo[5m] and bar",
+			},
+		},
+	},
+	{
+		input: "foo[5m] != on(x) 0",
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 0, End: 18},
+				Err:           errors.New("vector matching only allowed between instant vectors"),
+				Query:         "foo[5m] != on(x) 0",
+			},
+		},
+	},
 	// Vector binary operations.
 	{
 		input: "foo * bar",
