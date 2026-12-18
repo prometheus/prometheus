@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"math/big"
+	mathrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -46,6 +48,12 @@ type reader interface {
 type rec struct {
 	t recType
 	b []byte
+}
+
+const lenientReaderName = "lenientReader"
+
+var lenientReaderConstructor = func(r io.Reader) reader {
+	return NewReader(r, Lenient(true))
 }
 
 var readerConstructors = map[string]func(io.Reader) reader{
@@ -315,7 +323,9 @@ func allSegments(dir string) (io.ReadCloser, error) {
 
 func TestReaderFuzz(t *testing.T) {
 	t.Parallel()
-	for name, fn := range readerConstructors {
+	constructors := maps.Clone(readerConstructors)
+	constructors[lenientReaderName] = lenientReaderConstructor
+	for name, fn := range constructors {
 		for _, compress := range compression.Types() {
 			t.Run(fmt.Sprintf("%s,compress=%s", name, compress), func(t *testing.T) {
 				dir := t.TempDir()
@@ -531,7 +541,9 @@ func TestReaderData(t *testing.T) {
 		return
 	}
 
-	for name, fn := range readerConstructors {
+	constructors := maps.Clone(readerConstructors)
+	constructors[lenientReaderName] = lenientReaderConstructor
+	for name, fn := range constructors {
 		t.Run(name, func(t *testing.T) {
 			w, err := New(nil, nil, dir, compression.Snappy)
 			require.NoError(t, err)
@@ -544,7 +556,7 @@ func TestReaderData(t *testing.T) {
 			}
 			require.NoError(t, reader.Err())
 
-			err = w.Repair(reader.Err())
+			err = w.Repair(reader.Err(), LenientReader(name == lenientReaderName))
 			require.NoError(t, err)
 		})
 	}
@@ -557,4 +569,462 @@ func closeAll(cs []io.Closer) error {
 		errs = append(errs, c.Close())
 	}
 	return errors.Join(errs...)
+}
+
+// TestLenientReaderFuzz writes a valid WAL, verifies the lenient reader
+// recovers everything, then corrupts the WAL and verifies the reader never fabricates data.
+// Guard invariant: every returned record must byte-match an originally
+// written record, in the same relative order and lenient should recover at least as many
+// records as strict.
+func TestLenientReaderFuzz(t *testing.T) {
+	t.Parallel()
+	for _, compress := range compression.Types() {
+		t.Run(fmt.Sprintf("compress=%s", compress), func(t *testing.T) {
+			dir := t.TempDir()
+
+			w, err := NewSize(nil, nil, dir, 128*pageSize, compress)
+			require.NoError(t, err)
+
+			input := make(chan []byte, fuzzLen)
+			err = generateRandomEntries(w, input)
+			require.NoError(t, err)
+			close(input)
+			require.NoError(t, w.Close())
+
+			var written [][]byte
+			for rec := range input {
+				written = append(written, rec)
+			}
+
+			// Every record must round-trip, zero corruptions.
+			sr, err := allSegments(dir)
+			require.NoError(t, err)
+			reader := NewReader(sr, Lenient(true))
+			for i := 0; reader.Next(); i++ {
+				require.Less(t, i, len(written))
+				if len(written[i]) == 0 {
+					require.Empty(t, reader.Record())
+				} else {
+					require.Equal(t, written[i], reader.Record())
+				}
+			}
+			sr.Close()
+			require.NoError(t, reader.Err())
+			require.Equal(t, int64(0), reader.CorruptionsSkipped())
+
+			// Corrupt the WAL with real-world patterns.
+			rng := mathrand.New(mathrand.NewPCG(1, 2))
+			segs, err := listSegments(dir)
+			require.NoError(t, err)
+			for i, seg := range segs {
+				path := filepath.Join(dir, seg.name)
+				raw, err := os.ReadFile(path)
+				require.NoError(t, err)
+
+				// Bit rot.
+				for range len(raw) / 5000 {
+					pos := rng.IntN(len(raw))
+					raw[pos] ^= byte(1 + rng.IntN(255))
+				}
+
+				// ENOSPC: zero-fill a random span up to one page.
+				if len(raw) > pageSize {
+					start := rng.IntN(len(raw) - pageSize)
+					clear(raw[start : start+rng.IntN(pageSize)])
+				}
+
+				// Crash: truncate last segment at non-page boundary.
+				if i == len(segs)-1 && len(raw) > pageSize {
+					raw = raw[:len(raw)-rng.IntN(pageSize)]
+				}
+
+				require.NoError(t, os.WriteFile(path, raw, 0o644))
+			}
+
+			// Every returned record must match a written record in the same relative order.
+			sr, err = allSegments(dir)
+			require.NoError(t, err)
+			defer sr.Close()
+
+			reader = NewReader(sr, Lenient(true))
+			var j, recovered int
+			for reader.Next() {
+				rec := reader.Record()
+				for j < len(written) && !bytes.Equal(rec, written[j]) {
+					j++
+				}
+				require.Lessf(t, j, len(written),
+					"recovered record %d not found or out of order", recovered)
+				j++
+				recovered++
+			}
+
+			require.GreaterOrEqual(t, reader.CorruptionsSkipped(), int64(1))
+			t.Logf("recovered %d/%d records, skipped %d corruptions",
+				recovered, len(written), reader.CorruptionsSkipped())
+
+			// Lenient must recover at least as many records as strict.
+			sr, err = allSegments(w.Dir())
+			require.NoError(t, err)
+			readerStrict := NewReader(sr, Lenient(false))
+			recoveredStrict := 0
+			for readerStrict.Next() {
+				recoveredStrict++
+			}
+			sr.Close()
+
+			require.GreaterOrEqual(t, recovered, recoveredStrict)
+		})
+	}
+}
+
+var testLenientReaderCases = []struct {
+	t                     []rec
+	exp                   [][]byte
+	expCorruptionsSkipped int64
+}{
+	// No corruption.
+	{
+		t:   []rec{{recFull, data[:100]}, {recFirst, data[100:200]}, {recMiddle, data[200:300]}, {recLast, data[300:400]}},
+		exp: [][]byte{data[:100], data[100:400]},
+	},
+	{
+		t:   []rec{{recFull, data[:200]}, {recPageTerm, make([]byte, pageSize-200-recordHeaderSize-1)}, {recFull, data[200:400]}},
+		exp: [][]byte{data[:200], data[200:400]},
+	},
+	{
+		t:   []rec{{recFull, data[:pageSize-recordHeaderSize-1]}, {recPageTerm, nil}, {recFull, data[:200]}},
+		exp: [][]byte{data[:pageSize-recordHeaderSize-1], data[:200]},
+	},
+	{
+		t: []rec{},
+	},
+	// Orphan MiddleRec/LastRec.
+	{t: []rec{{recMiddle, data[:200]}}, expCorruptionsSkipped: 1},
+	{t: []rec{{recLast, data[:200]}}, expCorruptionsSkipped: 1},
+	{
+		t:                     []rec{{recMiddle, data[:100]}, {recFull, data[100:200]}},
+		exp:                   [][]byte{data[100:200]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recLast, data[:100]}, {recFull, data[100:200]}},
+		exp:                   [][]byte{data[100:200]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recMiddle, data[:100]}, {recFirst, data[100:200]}, {recLast, data[200:400]}},
+		exp:                   [][]byte{data[100:400]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recMiddle, data[:100]}, {recLast, data[100:200]}},
+		expCorruptionsSkipped: 2,
+	},
+	{
+		t:                     []rec{{recMiddle, data[:100]}, {recLast, data[100:200]}, {recFull, data[200:400]}},
+		exp:                   [][]byte{data[200:400]},
+		expCorruptionsSkipped: 2,
+	},
+	{
+		t:                     []rec{{recMiddle, data[:100]}, {recMiddle, data[100:200]}, {recFull, data[200:400]}},
+		exp:                   [][]byte{data[200:400]},
+		expCorruptionsSkipped: 2,
+	},
+
+	// Unexpected FirstRec/FullRec.
+	{
+		t:                     []rec{{recFirst, data[:100]}, {recFull, data[100:200]}},
+		exp:                   [][]byte{data[100:200]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recFirst, data[:100]}, {recFirst, data[100:200]}, {recLast, data[200:300]}},
+		exp:                   [][]byte{data[100:300]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recFirst, data[:100]}, {recMiddle, data[100:200]}, {recFull, data[200:400]}},
+		exp:                   [][]byte{data[200:400]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recFirst, data[:100]}, {recMiddle, data[100:200]}, {recFirst, data[200:300]}, {recLast, data[300:400]}},
+		exp:                   [][]byte{data[200:400]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recFirst, data[:100]}, {recMiddle, data[100:200]}, {recFirst, data[200:300]}, {recMiddle, data[300:400]}, {recLast, data[400:500]}},
+		exp:                   [][]byte{data[200:500]},
+		expCorruptionsSkipped: 1,
+	},
+	// Valid record, broken sequence, valid record.
+	{
+		t:                     []rec{{recFull, data[:100]}, {recMiddle, data[100:200]}, {recFull, data[200:300]}},
+		exp:                   [][]byte{data[:100], data[200:300]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recFull, data[:100]}, {recLast, data[100:200]}, {recFull, data[200:300]}},
+		exp:                   [][]byte{data[:100], data[200:300]},
+		expCorruptionsSkipped: 1,
+	},
+	{
+		t:                     []rec{{recFirst, data[:100]}, {recLast, data[100:200]}, {recMiddle, data[200:300]}, {recFull, data[300:400]}},
+		exp:                   [][]byte{data[:200], data[300:400]},
+		expCorruptionsSkipped: 1,
+	},
+	// Mixed invalid records.
+	{
+		t:                     []rec{{recMiddle, data[:100]}, {recFirst, data[100:200]}, {recFull, data[200:400]}},
+		exp:                   [][]byte{data[200:400]},
+		expCorruptionsSkipped: 2,
+	},
+	{
+		t:                     []rec{{recFirst, data[:100]}, {recFirst, data[100:200]}, {recFull, data[200:400]}},
+		exp:                   [][]byte{data[200:400]},
+		expCorruptionsSkipped: 2,
+	},
+	// Page-level corruption.
+	{
+		t:                     []rec{{recFull, data[:100]}, {recPageTerm, append(make([]byte, pageSize-recordHeaderSize-102), 1)}},
+		exp:                   [][]byte{data[:100]},
+		expCorruptionsSkipped: 1,
+	},
+	// Trailing torn record.
+	{
+		t:                     []rec{{recFirst, data[:100]}, {recFull, data[100:200]}, {recFirst, data[200:300]}},
+		exp:                   [][]byte{data[100:200]},
+		expCorruptionsSkipped: 1,
+	},
+}
+
+func TestLenientReader(t *testing.T) {
+	t.Parallel()
+	for i, c := range testLenientReaderCases {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			var buf []byte
+			for _, r := range c.t {
+				buf = append(buf, encodedRecord(r.t, r.b)...)
+			}
+			r := NewReader(bytes.NewReader(buf), Lenient(true))
+
+			for j := 0; r.Next(); j++ {
+				t.Logf("record %d", j)
+				require.Less(t, j, len(c.exp), "received more records than expected")
+				require.Equal(t, c.exp[j], r.Record(), "Bytes within record did not match expected Bytes")
+			}
+			require.NoError(t, r.Err())
+			require.Equal(t, c.expCorruptionsSkipped, r.CorruptionsSkipped())
+		})
+	}
+}
+
+// failAfterReader serves data normally from an inner bytes.Reader,
+// then returns err on any read after failAt bytes have been consumed.
+type failAfterReader struct {
+	inner  *bytes.Reader
+	read   int
+	failAt int
+	err    error
+}
+
+func (r *failAfterReader) Read(p []byte) (int, error) {
+	if r.read >= r.failAt {
+		return 0, r.err
+	}
+	n, err := r.inner.Read(p)
+	r.read += n
+	if r.read >= r.failAt {
+		return n, r.err
+	}
+	return n, err
+}
+
+// TestLenientReaderCorruption tests corruption that requires manually
+// constructed byte streams: CRC mismatch, invalid size, unknown record
+// type, truncated stream, and I/O errors during corruption recovery.
+func TestLenientReaderCorruption(t *testing.T) {
+	t.Parallel()
+	var corrErr *WLCorruptionErr
+	t.Run("crc_mismatch_then_valid", func(t *testing.T) {
+		corrupted := encodedRecord(recFull, data[:pageSize-recordHeaderSize])
+		corrupted[recordHeaderSize] ^= 0xff
+		buf := append(corrupted, encodedRecord(recFull, data[:200])...)
+
+		r := NewReader(bytes.NewReader(buf), Lenient(true))
+		require.True(t, r.Next())
+		require.Equal(t, data[:200], r.Record())
+
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+		require.Equal(t, int64(1), r.CorruptionsSkipped())
+	})
+
+	t.Run("crc_mismatch_then_eof", func(t *testing.T) {
+		corrupted := encodedRecord(recFull, data[:100])
+		corrupted[recordHeaderSize] ^= 0xff
+
+		r := NewReader(bytes.NewReader(corrupted), Lenient(true))
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+		require.Equal(t, int64(1), r.CorruptionsSkipped())
+	})
+
+	t.Run("two_crc_corruptions_then_valid", func(t *testing.T) {
+		page1 := encodedRecord(recFull, data[:pageSize-recordHeaderSize])
+		page1[recordHeaderSize] ^= 0xff
+		page2 := encodedRecord(recFull, data[:pageSize-recordHeaderSize])
+		page2[recordHeaderSize] ^= 0xff
+		buf := append(append(page1, page2...), encodedRecord(recFull, data[:200])...)
+
+		r := NewReader(bytes.NewReader(buf), Lenient(true))
+		require.True(t, r.Next())
+		require.Equal(t, data[:200], r.Record())
+		require.NoError(t, r.Err())
+		require.Equal(t, int64(2), r.CorruptionsSkipped())
+
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+		require.Equal(t, int64(2), r.CorruptionsSkipped())
+	})
+
+	t.Run("invalid_record_size", func(t *testing.T) {
+		page := make([]byte, pageSize)
+		page[0] = byte(recFull)
+		binary.BigEndian.PutUint16(page[1:], pageSize)
+		buf := append(page, encodedRecord(recFull, data[:200])...)
+
+		r := NewReader(bytes.NewReader(buf), Lenient(true))
+		require.True(t, r.Next())
+		require.Equal(t, data[:200], r.Record())
+		require.Equal(t, int64(1), r.CorruptionsSkipped())
+
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+		require.Equal(t, int64(1), r.CorruptionsSkipped())
+	})
+
+	t.Run("unknown_record_type", func(t *testing.T) {
+		rec := encodedRecord(recFull, data[:pageSize-recordHeaderSize])
+		rec[0] = 77
+		buf := append(rec, encodedRecord(recFull, data[:200])...)
+
+		r := NewReader(bytes.NewReader(buf), Lenient(true))
+		require.True(t, r.Next())
+		require.Equal(t, data[:200], r.Record())
+		require.Equal(t, int64(1), r.CorruptionsSkipped())
+
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+		require.Equal(t, int64(1), r.CorruptionsSkipped())
+	})
+
+	t.Run("truncated_header", func(t *testing.T) {
+		buf := make([]byte, 3)
+		buf[0] = byte(recFull)
+
+		r := NewReader(bytes.NewReader(buf), Lenient(true))
+		require.False(t, r.Next())
+		require.ErrorAs(t, r.Err(), &corrErr)
+		require.Equal(t, int64(0), r.CorruptionsSkipped())
+	})
+
+	t.Run("truncated_data", func(t *testing.T) {
+		rec := encodedRecord(recFull, data[:100])
+		truncated := rec[:recordHeaderSize+50]
+
+		r := NewReader(bytes.NewReader(truncated), Lenient(true))
+		require.False(t, r.Next())
+		require.ErrorAs(t, r.Err(), &corrErr)
+		require.Equal(t, int64(0), r.CorruptionsSkipped())
+	})
+
+	t.Run("truncated_pageterm_padding", func(t *testing.T) {
+		buf := encodedRecord(recFull, data[:100])
+		buf = append(buf, 0)
+		// Not all the rest of the page.
+		buf = append(buf, make([]byte, 10)...)
+
+		r := NewReader(bytes.NewReader(buf), Lenient(true))
+		require.True(t, r.Next())
+		require.Equal(t, data[:100], r.Record())
+
+		require.False(t, r.Next())
+		require.ErrorAs(t, r.Err(), &corrErr)
+		require.Equal(t, int64(0), r.CorruptionsSkipped())
+	})
+
+	t.Run("corruption_recovery_io_error", func(t *testing.T) {
+		corrupted := encodedRecord(recFull, data[:100])
+		corrupted[recordHeaderSize] ^= 0xff
+		allData := append(corrupted, make([]byte, 500)...)
+		errIO := errors.New("disk read error")
+		rdr := &failAfterReader{
+			inner:  bytes.NewReader(allData),
+			failAt: 300, // Past the record.
+			err:    errIO,
+		}
+
+		r := NewReader(rdr, Lenient(true))
+		require.False(t, r.Next())
+		require.ErrorAs(t, r.Err(), &corrErr)
+		require.Equal(t, int64(0), r.CorruptionsSkipped())
+	})
+
+	t.Run("torn_record", func(t *testing.T) {
+		buf := encodedRecord(recFirst, data[:100])
+		r := NewReader(bytes.NewReader(buf), Lenient(true))
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+		require.Equal(t, int64(0), r.CorruptionsSkipped())
+	})
+}
+
+func TestValidateRecord(t *testing.T) {
+	cases := []struct {
+		name   string
+		typ    recType
+		i      int
+		action recAction
+		hasErr bool
+	}{
+		// recFull: valid only at i==0.
+		{"Full/i=0", recFull, 0, acceptRec, false},
+		{"Full/i=1", recFull, 1, resetRec, true},
+		{"Full/i=100", recFull, 100, resetRec, true},
+
+		// recFirst: valid only at i==0.
+		{"First/i=0", recFirst, 0, acceptRec, false},
+		{"First/i=1", recFirst, 1, resetRec, true},
+		{"First/i=100", recFirst, 100, resetRec, true},
+
+		// recMiddle: valid only at i>0.
+		{"Middle/i=0", recMiddle, 0, skipRec, true},
+		{"Middle/i=1", recMiddle, 1, acceptRec, false},
+		{"Middle/i=100", recMiddle, 100, acceptRec, false},
+
+		// recLast: valid only at i>0.
+		{"Last/i=0", recLast, 0, skipRec, true},
+		{"Last/i=1", recLast, 1, acceptRec, false},
+		{"Last/i=100", recLast, 100, acceptRec, false},
+
+		// Unknown types — always rejectRec regardless of i.
+		{"PageTerm/i=0", recPageTerm, 0, rejectRec, true},
+		{"Type5/i=0", recType(5), 0, rejectRec, true},
+		{"Type5/i=1", recType(5), 1, rejectRec, true},
+		{"Type255/i=0", recType(255), 0, rejectRec, true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			action, err := validateRecord(c.typ, c.i)
+			require.Equal(t, c.action, action)
+			if c.hasErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
