@@ -277,7 +277,7 @@ func (p *openMetrics2Parser) Histogram() ([]byte, *int64, *histogram.Histogram, 
 // Help returns the metric name and help text of the current entry.
 // Must only be called after Next returned EntryHelp.
 func (p *openMetrics2Parser) Help() ([]byte, []byte) {
-	m := p.l.b[p.offsets[0]:p.offsets[1]]
+	m := unreplaceBytes(p.l.b[p.offsets[0]:p.offsets[1]])
 	if bytes.IndexByte(p.text, byte('\\')) >= 0 {
 		return m, []byte(lvalReplacer.Replace(string(p.text)))
 	}
@@ -287,13 +287,13 @@ func (p *openMetrics2Parser) Help() ([]byte, []byte) {
 // Type returns the metric name and type of the current entry.
 // Must only be called after Next returned EntryType.
 func (p *openMetrics2Parser) Type() ([]byte, model.MetricType) {
-	return p.l.b[p.offsets[0]:p.offsets[1]], p.mtype
+	return unreplaceBytes(p.l.b[p.offsets[0]:p.offsets[1]]), p.mtype
 }
 
 // Unit returns the metric name and unit of the current entry.
 // Must only be called after Next returned EntryUnit.
 func (p *openMetrics2Parser) Unit() ([]byte, []byte) {
-	return p.l.b[p.offsets[0]:p.offsets[1]], []byte(p.unit)
+	return unreplaceBytes(p.l.b[p.offsets[0]:p.offsets[1]]), []byte(p.unit)
 }
 
 // Comment returns the text of the current comment.
