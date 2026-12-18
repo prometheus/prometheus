@@ -922,9 +922,12 @@ func (client *azureClient) getVMScaleSetVMNetworkInterfaceByID(ctx context.Conte
 
 // addToCache will add the network interface information for the specified nicID.
 func (d *Discovery) addToCache(nicID string, netInt *armnetwork.Interface) {
-	random := rand.Int63n(int64(time.Duration(d.cfg.RefreshInterval * 3).Seconds()))
-	rs := time.Duration(random) * time.Second
-	exptime := time.Duration(d.cfg.RefreshInterval*10) + rs
+	exptime := time.Duration(d.cfg.RefreshInterval * 10)
+	// Spread expirations over up to three refresh intervals. The range is in
+	// nanoseconds, so a refresh interval under a second still gets a positive range.
+	if jitter := time.Duration(d.cfg.RefreshInterval * 3); jitter > 0 {
+		exptime += time.Duration(rand.Int63n(int64(jitter)))
+	}
 	d.cache.Set(nicID, netInt, cache.WithExpiration(exptime))
 	d.logger.Debug("Adding nic", "nic", nicID, "time", exptime.Seconds())
 }
