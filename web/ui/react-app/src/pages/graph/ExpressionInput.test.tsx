@@ -1,5 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
+import { ThemeContext } from '../../contexts/ThemeContext';
 import ExpressionInput from './ExpressionInput';
 
 const defaultProps = {
@@ -53,5 +54,16 @@ describe('ExpressionInput', () => {
 
     expect(container.querySelector('[data-icon="spinner"]')).toBeTruthy();
     expect(container.querySelector('[data-icon="magnifying-glass"]')).toBeNull();
+  });
+
+  it.each(['dark', 'light'] as const)('uses %s browser colors for the query editor', (theme) => {
+    render(
+      <ThemeContext.Provider value={{ theme, userPreference: theme, setTheme: jest.fn() }}>
+        <ExpressionInput {...defaultProps} />
+      </ThemeContext.Provider>
+    );
+
+    const editor = screen.getByRole('textbox');
+    expect(getComputedStyle(editor).getPropertyValue('color-scheme')).toBe(theme);
   });
 });
