@@ -145,7 +145,7 @@ func (e *MatrixSelector) Pretty(level int) string {
 
 func (e *SubqueryExpr) Pretty(level int) string {
 	if !needsSplit(e) {
-		return e.String()
+		return getCommonPrefixIndent(level, e)
 	}
 	return fmt.Sprintf("%s%s", e.Expr.Pretty(level), e.getSubqueryTimeSuffix())
 }

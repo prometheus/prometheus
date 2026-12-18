@@ -240,6 +240,22 @@ func TestCallExprPretty(t *testing.T) {
 )`,
 		},
 		{
+			// The subquery itself is short enough to stay on one line.
+			in: `max_over_time(foo[5m:])`,
+			out: `max_over_time(
+  foo[5m:]
+)`,
+		},
+		{
+			in: `quantile_over_time(0.9, foo[5m:]) > 1`,
+			out: `  quantile_over_time(
+    0.9,
+    foo[5m:]
+  )
+>
+  1`,
+		},
+		{
 			in: `label_replace(up{job="api-server",service="a:c"}, "foo", "$1", "service", "(.*):.*")`,
 			out: `label_replace(
   up{job="api-server",service="a:c"},
