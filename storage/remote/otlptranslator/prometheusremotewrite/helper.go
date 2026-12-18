@@ -17,6 +17,7 @@
 package prometheusremotewrite
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -372,6 +373,11 @@ func (c *PrometheusConverter) addHistogramDataPoints(
 		if err != nil {
 			return err
 		}
+		// OTLP exemplars can arrive in any order. Sort by value so we can
+		// assign them in one pass over the ascending bucket bounds.
+		slices.SortStableFunc(exemplars, func(a, b exemplar.Exemplar) int {
+			return cmp.Compare(a.Value, b.Value)
+		})
 		nextExemplarIdx := 0
 
 		// Cumulative count for conversion to cumulative histogram.
@@ -394,8 +400,7 @@ func (c *PrometheusConverter) addHistogramDataPoints(
 				continue
 			}
 
-			// Find exemplars that belong to this bucket. Both exemplars and
-			// buckets are sorted in ascending order.
+			// Collect the remaining exemplars at or below this bound.
 			appOpts.Exemplars = appOpts.Exemplars[:0]
 			for ; nextExemplarIdx < len(exemplars); nextExemplarIdx++ {
 				ex := exemplars[nextExemplarIdx]

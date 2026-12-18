@@ -1411,6 +1411,86 @@ func TestPrometheusConverter_AddHistogramDataPoints(t *testing.T) {
 			},
 		},
 		{
+			name: "histogram with exemplars out of value order",
+			metric: func() pmetric.Metric {
+				metric := pmetric.NewMetric()
+				metric.SetName("test_hist")
+				metric.SetEmptyHistogram().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+
+				pt := metric.Histogram().DataPoints().AppendEmpty()
+				pt.SetTimestamp(pcommon.Timestamp(5 * time.Second))
+				pt.SetCount(4)
+				pt.ExplicitBounds().FromRaw([]float64{5, 10})
+				pt.BucketCounts().FromRaw([]uint64{1, 2, 1})
+
+				// In the le=10 bucket, 9 must precede 8 despite its higher value.
+				for _, e := range []struct {
+					value float64
+					ts    time.Duration
+				}{
+					{8, 4 * time.Second},
+					{2, 2 * time.Second},
+					{20, 3 * time.Second},
+					{9, time.Second},
+				} {
+					ex := pt.Exemplars().AppendEmpty()
+					ex.SetDoubleValue(e.value)
+					ex.SetTimestamp(pcommon.Timestamp(e.ts))
+				}
+
+				return metric
+			},
+			want: func() []sample {
+				return []sample{
+					{
+						MF: "test_hist",
+						L: labels.FromStrings(
+							model.MetricNameLabel, "test_hist"+countStr,
+						),
+						T: 5000,
+						V: 4,
+					},
+					{
+						MF: "test_hist",
+						L: labels.FromStrings(
+							model.MetricNameLabel, "test_hist_bucket",
+							model.BucketLabel, "5",
+						),
+						T: 5000,
+						V: 1,
+						ES: []exemplar.Exemplar{
+							{Value: 2, Ts: 2000, HasTs: true},
+						},
+					},
+					{
+						MF: "test_hist",
+						L: labels.FromStrings(
+							model.MetricNameLabel, "test_hist_bucket",
+							model.BucketLabel, "10",
+						),
+						T: 5000,
+						V: 3,
+						ES: []exemplar.Exemplar{
+							{Value: 9, Ts: 1000, HasTs: true},
+							{Value: 8, Ts: 4000, HasTs: true},
+						},
+					},
+					{
+						MF: "test_hist",
+						L: labels.FromStrings(
+							model.MetricNameLabel, "test_hist_bucket",
+							model.BucketLabel, "+Inf",
+						),
+						T: 5000,
+						V: 4,
+						ES: []exemplar.Exemplar{
+							{Value: 20, Ts: 3000, HasTs: true},
+						},
+					},
+				}
+			},
+		},
+		{
 			// An explicit +Inf bound leaves the implicit last bucket spanning
 			// (+Inf, +infinity), so its count can only be 0. This is the shape a
 			// producer emits, and the duplicate le="+Inf" appears in it.
