@@ -1722,7 +1722,7 @@ The following meta labels are available on targets during [relabeling](#relabel_
 * `__meta_digitalocean_db_num_nodes`: the number of nodes in the database cluster
 * `__meta_digitalocean_db_host`: the public host of the database cluster
 * `__meta_digitalocean_db_private_host`: the private host of the database cluster
-* `__meta_digitalocean_db_tag_<tagname>`: each tag of the database cluster, with its value set to `true`
+* `__meta_digitalocean_db_tag_<tagname>`: each tag of the database cluster, with unsupported characters in the tag name replaced by underscores and the value set to `true`
 
 ```yaml
 # The DigitalOcean role to use for service discovery.
