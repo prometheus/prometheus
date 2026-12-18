@@ -18,11 +18,7 @@ import (
 	"net/url"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/grafana/regexp"
 )
-
-var invalidLabelCharRE = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 
 // TableLinkForExpression creates an escaped relative link to the table view of
 // the provided expression.
@@ -44,10 +40,10 @@ func GraphLinkForExpression(expr string) string {
 // not starting with a digit 0-9), and hence should only be used if the label
 // name is prefixed with a known valid string.
 func SanitizeLabelName(name string) string {
-	return invalidLabelCharRE.ReplaceAllString(name, "_")
+	return sanitizeLabelName(name, false)
 }
 
-// Helper for SanitizeFullLabelName: validLabelChar[b] is true for bytes that are valid anywhere in a label name.
+// Helper for sanitizeLabelName: validLabelChar[b] is true for bytes that are valid anywhere in a label name.
 var validLabelChar = func() (t [256]bool) {
 	for c := 'a'; c <= 'z'; c++ {
 		t[c] = true
@@ -63,12 +59,19 @@ var validLabelChar = func() (t [256]bool) {
 // SanitizeFullLabelName replaces any invalid character with an underscore, and
 // if given an empty string, returns a string containing a single underscore.
 func SanitizeFullLabelName(name string) string {
+	return sanitizeLabelName(name, true)
+}
+
+func sanitizeLabelName(name string, full bool) string {
 	if name == "" {
+		if !full {
+			return ""
+		}
 		return "_"
 	}
 	// Fast path: find the first byte that needs replacing, without allocating.
 	i := 0
-	if validLabelChar[name[0]] && name[0] > '9' {
+	if validLabelChar[name[0]] && (!full || name[0] > '9') {
 		for i = 1; i < len(name) && validLabelChar[name[i]]; i++ {
 		}
 		if i == len(name) {
