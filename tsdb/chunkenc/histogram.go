@@ -186,9 +186,12 @@ type HistogramAppender struct {
 	b *bstream
 
 	// Layout:
-	schema         int32
-	zThreshold     float64
-	pSpans, nSpans []histogram.Span
+	schema int32
+	// The Gorilla xor encoding state of sum, placed here to fill the padding
+	// after schema.
+	leading, trailing uint8
+	zThreshold        float64
+	pSpans, nSpans    []histogram.Span
 	// customValues is read only after the first sample is appended.
 	customValues []float64
 
@@ -202,14 +205,27 @@ type HistogramAppender struct {
 	pBuckets, nBuckets           []int64
 	pBucketsDelta, nBucketsDelta []int64
 
-	// The sum is Gorilla xor encoded.
-	sum      float64
-	leading  uint8
-	trailing uint8
+	// The sum is Gorilla xor encoded, see leading and trailing.
+	sum float64
+
+	// lastValue is the most recently appended histogram, retained for
+	// duplicate detection and stale-marker tracking.
+	lastValue *histogram.Histogram
 }
 
 func (a *HistogramAppender) GetCounterResetHeader() CounterResetHeader {
 	return CounterResetHeader(a.b.bytes()[histogramFlagPos] & CounterResetHeaderMask)
+}
+
+// SetLastHistogram sets the value returned by LastValue. Used to restore the
+// state of an appender obtained from Chunk.Appender, e.g. after loading a
+// snapshot.
+func (a *HistogramAppender) SetLastHistogram(h *histogram.Histogram) {
+	a.lastValue = h
+}
+
+func (a *HistogramAppender) LastValue() (float64, *histogram.Histogram, *histogram.FloatHistogram) {
+	return 0, a.lastValue, nil
 }
 
 func (a *HistogramAppender) setCounterResetHeader(cr CounterResetHeader) {
@@ -560,6 +576,9 @@ func (a *HistogramAppender) appendableGauge(h *histogram.Histogram) (
 // sample count (num+1), which the caller must persist via setNumSamples.
 func (a *HistogramAppender) appendHistogram(num int, t int64, h *histogram.Histogram) int {
 	var tDelta, cntDelta, zCntDelta int64
+
+	// Retain the original histogram, as h is replaced for stale markers below.
+	a.lastValue = h
 
 	if value.IsStaleNaN(h.Sum) {
 		// Emptying out other fields to write no buckets, and an empty

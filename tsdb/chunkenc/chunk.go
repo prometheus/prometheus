@@ -141,6 +141,16 @@ type Appender interface {
 	// The Appender app that can be used for the next append is always returned.
 	AppendHistogram(prev Appender, st, t int64, h *histogram.Histogram, appendOnly bool) (c Chunk, isRecoded bool, app Appender, err error)
 	AppendFloatHistogram(prev Appender, st, t int64, h *histogram.FloatHistogram, appendOnly bool) (c Chunk, isRecoded bool, app Appender, err error)
+
+	// LastValue returns the most recently appended sample value.
+	// For float samples, v is set and h, fh are nil.
+	// For integer histogram samples, h is set and v, fh are zero/nil.
+	// For float histogram samples, fh is set and v, h are zero/nil.
+	// The returned histogram is the one passed to the last append, not a copy,
+	// so it is only meaningful if the caller has not modified it since.
+	// For histogram appenders obtained from Chunk.Appender, h and fh are nil
+	// until the next append.
+	LastValue() (v float64, h *histogram.Histogram, fh *histogram.FloatHistogram)
 }
 
 // Iterator is a simple iterator that can only get the next value.

@@ -141,6 +141,7 @@ func (c *XOR2Chunk) Appender() (Appender, error) {
 		numTotal:        binary.BigEndian.Uint16(c.b.bytes()),
 		firstSTKnown:    it.firstSTKnown,
 		firstSTChangeOn: uint16(it.firstSTChangeOn),
+		lastStale:       value.IsStaleNaN(it.val),
 	}
 	return a, nil
 }
@@ -178,6 +179,9 @@ type xor2Appender struct {
 	numTotal        uint16
 	firstSTChangeOn uint16
 	firstSTKnown    bool
+	// lastStale reports whether the last appended value is a stale marker,
+	// since v only holds the last non-stale value.
+	lastStale bool
 }
 
 func (a *xor2Appender) Append(st, t int64, v float64) {
@@ -238,6 +242,7 @@ func (a *xor2Appender) Append(st, t int64, v float64) {
 				// This is the most common case for stable metrics.
 				// a.v stays correct (v == a.v), so no update needed.
 				a.b.writeBit(zero)
+				a.lastStale = false
 			case dod >= -(1<<12) && dod <= (1<<12)-1 && vbits == math.Float64bits(a.v):
 				// 13-bit dod, value unchanged: the most common case for metrics with
 				// small timestamp jitter. Inline both bytes and the zero value bit to
@@ -245,9 +250,11 @@ func (a *xor2Appender) Append(st, t int64, v float64) {
 				a.b.writeByte(0b110_00000 | byte(uint64(dod)>>8)&0x1F)
 				a.b.writeByte(byte(uint64(dod)))
 				a.b.writeBit(zero)
+				a.lastStale = false
 			default:
 				a.encodeJoint(dod, v)
-				if !value.IsStaleNaN(v) {
+				a.lastStale = value.IsStaleNaN(v)
+				if !a.lastStale {
 					a.v = v
 				}
 			}
@@ -272,6 +279,7 @@ func (a *xor2Appender) Append(st, t int64, v float64) {
 				// call, saving a non-inlined writeBit call. For deltaStDiff=0 we use
 				// two writeBit calls because writeBit has a smaller body than
 				// writeBitsFast, making it faster for writing just 1 bit.
+				a.lastStale = false
 				switch {
 				case deltaStDiff == 0:
 					a.b.writeBit(zero)
@@ -295,6 +303,7 @@ func (a *xor2Appender) Append(st, t int64, v float64) {
 				// T/V ends with a 0 bit (value unchanged indicator). Fuse it with
 				// non-zero ST deltas to save a writeBit call; for deltaStDiff=0 keep
 				// two cheap writeBit calls (faster than one writeBitsFast for 2 bits).
+				a.lastStale = false
 				switch {
 				case deltaStDiff == 0:
 					a.b.writeBit(zero)
@@ -311,7 +320,8 @@ func (a *xor2Appender) Append(st, t int64, v float64) {
 				}
 			default:
 				a.encodeJoint(dod, v)
-				if !value.IsStaleNaN(v) {
+				a.lastStale = value.IsStaleNaN(v)
+				if !a.lastStale {
 					a.v = v
 				}
 				// Inline the three most common ST delta ranges to avoid the
@@ -352,7 +362,8 @@ func (a *xor2Appender) Append(st, t int64, v float64) {
 
 	a.st = st
 	a.t = t
-	if !value.IsStaleNaN(v) {
+	a.lastStale = value.IsStaleNaN(v)
+	if !a.lastStale {
 		a.v = v
 	}
 	a.tDelta = tDelta
@@ -503,6 +514,13 @@ func (*xor2Appender) AppendHistogram(Appender, int64, int64, *histogram.Histogra
 
 func (*xor2Appender) AppendFloatHistogram(Appender, int64, int64, *histogram.FloatHistogram, bool) (Chunk, bool, Appender, error) {
 	panic("appended a float histogram sample to a float chunk")
+}
+
+func (a *xor2Appender) LastValue() (float64, *histogram.Histogram, *histogram.FloatHistogram) {
+	if a.lastStale {
+		return math.Float64frombits(value.StaleNaN), nil, nil
+	}
+	return a.v, nil, nil
 }
 
 // xor2Iterator decodes XOR2 chunks.
