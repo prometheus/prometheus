@@ -241,6 +241,9 @@ func (c *ElasticacheSDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err != nil {
 		return err
 	}
+	if c.RefreshInterval <= 0 {
+		return fmt.Errorf("refresh_interval must be positive, got %s", c.RefreshInterval)
+	}
 
 	if c.RequestConcurrency <= 0 {
 		return fmt.Errorf("elasticache_sd: request_concurrency must be positive, got %d", c.RequestConcurrency)

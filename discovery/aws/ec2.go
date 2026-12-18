@@ -125,6 +125,9 @@ func (c *EC2SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err != nil {
 		return err
 	}
+	if c.RefreshInterval <= 0 {
+		return fmt.Errorf("refresh_interval must be positive, got %s", c.RefreshInterval)
+	}
 
 	for _, f := range c.Filters {
 		if len(f.Values) == 0 {

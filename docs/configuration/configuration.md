@@ -350,6 +350,9 @@ job. In advanced configurations, this may change.
 Targets may be statically configured via the `static_configs` parameter or
 dynamically discovered using one of the supported service-discovery mechanisms.
 
+Service-discovery `refresh_interval` values must be greater than zero. Omitting
+`refresh_interval` uses the default for the selected service-discovery mechanism.
+
 Additionally, `relabel_configs` allow advanced modifications to any
 target and its labels before scraping.
 
