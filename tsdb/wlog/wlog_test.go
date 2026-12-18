@@ -342,6 +342,28 @@ func TestClose(t *testing.T) {
 	require.NoError(t, w.Close())
 	require.Error(t, w.Close())
 }
+func TestCloseReturnsSegmentErrors(t *testing.T) {
+	dir := t.TempDir()
+	reg := prometheus.NewRegistry()
+	w, err := NewSize(nil, reg, dir, pageSize, compression.None)
+	require.NoError(t, err)
+
+	// Close the underlying segment file before WL.Close() so both fsync and Close fail.
+	require.NoError(t, w.segment.Close())
+
+	err = w.Close()
+	require.ErrorIs(t, err, os.ErrClosed)
+	require.ErrorContains(t, err, "sync")
+	require.ErrorContains(t, err, "close")
+
+	// Ensure cleanup still ran despite the sync/close errors:
+	// 1. WAL is marked closed and a second Close does not block.
+	require.ErrorContains(t, w.Close(), "wlog already closed")
+	// 2. Metrics were unregistered from the registry.
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, mfs)
+}
 
 func TestSegmentMetric(t *testing.T) {
 	var (
