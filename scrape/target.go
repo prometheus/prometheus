@@ -547,37 +547,44 @@ type bucketLimitAppenderV2 struct {
 }
 
 func (app *bucketLimitAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (_ storage.SeriesRef, err error) {
+	if err := limitHistogramBuckets(h, fh, app.limit); err != nil {
+		return 0, err
+	}
+	return app.AppenderV2.Append(ref, ls, st, t, v, h, fh, opts)
+}
+
+func limitHistogramBuckets(h *histogram.Histogram, fh *histogram.FloatHistogram, limit int) error {
 	if h != nil {
 		// Return with an early error if the histogram has too many buckets and the
 		// schema is not exponential, in which case we can't reduce the resolution.
-		if len(h.PositiveBuckets)+len(h.NegativeBuckets) > app.limit && !histogram.IsExponentialSchema(h.Schema) {
-			return 0, errBucketLimit
+		if len(h.PositiveBuckets)+len(h.NegativeBuckets) > limit && !histogram.IsExponentialSchema(h.Schema) {
+			return errBucketLimit
 		}
-		for len(h.PositiveBuckets)+len(h.NegativeBuckets) > app.limit {
+		for len(h.PositiveBuckets)+len(h.NegativeBuckets) > limit {
 			if h.Schema <= histogram.ExponentialSchemaMin {
-				return 0, errBucketLimit
+				return errBucketLimit
 			}
-			if err = h.ReduceResolution(h.Schema - 1); err != nil {
-				return 0, err
+			if err := h.ReduceResolution(h.Schema - 1); err != nil {
+				return err
 			}
 		}
 	}
 	if fh != nil {
 		// Return with an early error if the histogram has too many buckets and the
 		// schema is not exponential, in which case we can't reduce the resolution.
-		if len(fh.PositiveBuckets)+len(fh.NegativeBuckets) > app.limit && !histogram.IsExponentialSchema(fh.Schema) {
-			return 0, errBucketLimit
+		if len(fh.PositiveBuckets)+len(fh.NegativeBuckets) > limit && !histogram.IsExponentialSchema(fh.Schema) {
+			return errBucketLimit
 		}
-		for len(fh.PositiveBuckets)+len(fh.NegativeBuckets) > app.limit {
+		for len(fh.PositiveBuckets)+len(fh.NegativeBuckets) > limit {
 			if fh.Schema <= histogram.ExponentialSchemaMin {
-				return 0, errBucketLimit
+				return errBucketLimit
 			}
-			if err = fh.ReduceResolution(fh.Schema - 1); err != nil {
-				return 0, err
+			if err := fh.ReduceResolution(fh.Schema - 1); err != nil {
+				return err
 			}
 		}
 	}
-	return app.AppenderV2.Append(ref, ls, st, t, v, h, fh, opts)
+	return nil
 }
 
 type maxSchemaAppenderV2 struct {
@@ -587,21 +594,28 @@ type maxSchemaAppenderV2 struct {
 }
 
 func (app *maxSchemaAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (_ storage.SeriesRef, err error) {
+	if err := reduceHistogramResolution(h, fh, app.maxSchema); err != nil {
+		return 0, err
+	}
+	return app.AppenderV2.Append(ref, ls, st, t, v, h, fh, opts)
+}
+
+func reduceHistogramResolution(h *histogram.Histogram, fh *histogram.FloatHistogram, maxSchema int32) error {
 	if h != nil {
-		if histogram.IsExponentialSchemaReserved(h.Schema) && h.Schema > app.maxSchema {
-			if err = h.ReduceResolution(app.maxSchema); err != nil {
-				return 0, err
+		if histogram.IsExponentialSchemaReserved(h.Schema) && h.Schema > maxSchema {
+			if err := h.ReduceResolution(maxSchema); err != nil {
+				return err
 			}
 		}
 	}
 	if fh != nil {
-		if histogram.IsExponentialSchemaReserved(fh.Schema) && fh.Schema > app.maxSchema {
-			if err = fh.ReduceResolution(app.maxSchema); err != nil {
-				return 0, err
+		if histogram.IsExponentialSchemaReserved(fh.Schema) && fh.Schema > maxSchema {
+			if err := fh.ReduceResolution(maxSchema); err != nil {
+				return err
 			}
 		}
 	}
-	return app.AppenderV2.Append(ref, ls, st, t, v, h, fh, opts)
+	return nil
 }
 
 // PopulateDiscoveredLabels sets base labels on lb from target and group labels and scrape configuration, before relabeling.

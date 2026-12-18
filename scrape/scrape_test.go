@@ -3208,6 +3208,749 @@ test_metric 55
 	requireSample(t, got[11], "test_metric", 5, timestamp.FromTime(tsI), timestamp.FromTime(tsH), false)
 }
 
+func TestScrapeLoopAppend_StartTimeSynthesis_TypeChanges(t *testing.T) {
+	const contentType = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+
+	// All formats expose metric_x with the same labels. Float histogram
+	// anchors have fractional bucket counts that cannot be reused for integers.
+	formats := map[string]string{
+		"counter":         `type: COUNTER metric: <counter: <value: %[1]d>>`,
+		"gauge":           `type: GAUGE metric: <gauge: <value: %[1]d>>`,
+		"untyped":         `type: UNTYPED metric: <untyped: <value: %[1]d>>`,
+		"histogram":       `type: HISTOGRAM metric: <histogram: <schema: 0 zero_threshold: 0.001 sample_count: %[1]d positive_span: <offset: 0 length: 2> positive_delta: %[2]d positive_delta: %[3]d>>`,
+		"float_histogram": `type: HISTOGRAM metric: <histogram: <schema: 0 zero_threshold: 0.001 sample_count_float: %[4]g positive_span: <offset: 0 length: 2> positive_count: %[5]g positive_count: %[5]g>>`,
+		"gauge_histogram": `type: GAUGE_HISTOGRAM metric: <histogram: <schema: 0 zero_threshold: 0.001 sample_count: %[1]d positive_span: <offset: 0 length: 2> positive_delta: %[2]d positive_delta: %[3]d>>`,
+	}
+	for _, tc := range []struct {
+		from, to                   string
+		cumulative                 bool
+		compatible, compatibleBack bool
+	}{
+		{from: "scalar_histogram", to: "histogram", cumulative: true},
+		{from: "scalar_histogram", to: "float_histogram", cumulative: true},
+		{from: "counter", to: "histogram", cumulative: true},
+		{from: "counter", to: "float_histogram", cumulative: true},
+		{from: "histogram", to: "counter", cumulative: true},
+		{from: "float_histogram", to: "counter", cumulative: true},
+		{from: "counter", to: "gauge"},
+		{from: "counter", to: "untyped"},
+		{from: "histogram", to: "gauge_histogram"},
+		{from: "histogram", to: "float_histogram", cumulative: true, compatible: true},
+		{from: "custom_histogram", to: "custom_float_histogram", cumulative: true, compatible: true},
+		{from: "histogram", to: "custom_histogram", cumulative: true},
+		{from: "float_histogram", to: "custom_float_histogram", cumulative: true},
+		{from: "custom_float_histogram", to: "custom_histogram", cumulative: true, compatibleBack: true},
+		{from: "float_histogram", to: "histogram", cumulative: true, compatibleBack: true},
+		{from: "histogram", to: "custom_float_histogram", cumulative: true},
+		{from: "custom_histogram", to: "float_histogram", cumulative: true},
+	} {
+		// Also put an incompatible reset at t=1, where its estimated ST is 0.
+		for _, offset := range []int64{0, -2999} {
+			t.Run(fmt.Sprintf("%s_to_%s/offset=%d", tc.from, tc.to, offset), func(t *testing.T) {
+				appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+				sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+					sl.synthesizeST = true
+					sl.enableNativeHistogramScraping = true
+					sl.alwaysScrapeClassicHist = false
+					sl.convertClassicHistToNHCB = true
+				})
+				for i, kind := range []string{tc.from, tc.from, tc.to, tc.to, tc.from, tc.from} {
+					tm := int64(i+1)*1000 + offset
+					buf := &bytes.Buffer{}
+					ct := contentType
+					switch {
+					case strings.HasPrefix(kind, "custom_"):
+						count := float64(10 + 5*i)
+						if kind == "custom_float_histogram" {
+							count += 0.5
+						}
+						bucket := math.Floor(count / 2)
+						if kind == "custom_float_histogram" {
+							bucket = count / 2
+						}
+						fmt.Fprintf(buf, "# TYPE metric_x histogram\nmetric_x_bucket{le=\"0.5\"} %g\nmetric_x_bucket{le=\"+Inf\"} %g\nmetric_x_sum 0\nmetric_x_count %g\n", bucket, count, count)
+						ct = "text/plain"
+					case kind == "scalar_histogram":
+						// The text parser can yield a scalar with histogram metadata.
+						fmt.Fprintf(buf, "# TYPE metric_x histogram\nmetric_x %d\n", 10+5*i)
+						ct = "text/plain"
+					default:
+						require.NoError(t, textToProto(`name: "metric_x" `+fmt.Sprintf(formats[kind], 10+5*i, (10+5*i)/2, (10+5*i)%2, float64(10+5*i)+0.5, float64(10+5*i)/2+0.25), buf))
+					}
+					before := len(appTest.ResultSamples())
+					app := sl.appender()
+					var err error
+					require.NotPanics(t, func() {
+						_, _, _, err = app.append(buf.Bytes(), ct, timestamp.Time(tm))
+					})
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+
+					// Cold synthesis still drops its first sample. Incompatible
+					// cumulative kinds reset, while noncumulative kinds clear state.
+					if i == 0 || (i == 4 && !tc.cumulative) {
+						require.Len(t, appTest.ResultSamples(), before)
+						continue
+					}
+					require.Len(t, appTest.ResultSamples(), before+1)
+					got := appTest.ResultSamples()[before]
+					wantValue, wantST := 5.0, int64(1000)
+					switch {
+					case tc.compatible && i < 4:
+						wantValue = float64(5 * i)
+						if strings.Contains(kind, "float") {
+							wantValue += 0.5
+						}
+					case i >= 2:
+						wantValue = float64(10 + 5*i)
+						if strings.Contains(kind, "float") {
+							wantValue += 0.5
+						}
+						wantST = 2999
+						if !tc.cumulative {
+							wantST = 0
+							if i >= 4 {
+								wantValue, wantST = 5, 5000
+							}
+						} else if i >= 4 && !tc.compatibleBack {
+							wantST = 4999
+						}
+					}
+					if wantST != 0 {
+						wantST += offset
+					}
+					want := teststorage.Sample{L: labels.FromStrings(model.MetricNameLabel, "metric_x"), T: tm, ST: wantST}
+					switch kind {
+					case "histogram", "custom_histogram", "gauge_histogram":
+						want.H = &histogram.Histogram{Schema: 0, ZeroThreshold: 0.001, Count: uint64(wantValue), PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{int64(wantValue) / 2, int64(wantValue) % 2}}
+						if kind == "custom_histogram" {
+							want.H.Schema, want.H.ZeroThreshold, want.H.CustomValues = histogram.CustomBucketsSchema, 0, []float64{0.5}
+						}
+						if kind == "gauge_histogram" {
+							want.H.CounterResetHint = histogram.GaugeType
+						}
+					case "float_histogram", "custom_float_histogram":
+						want.FH = &histogram.FloatHistogram{Schema: 0, ZeroThreshold: 0.001, Count: wantValue, PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []float64{wantValue / 2, wantValue / 2}}
+						if kind == "custom_float_histogram" {
+							want.FH.Schema, want.FH.ZeroThreshold, want.FH.CustomValues = histogram.CustomBucketsSchema, 0, []float64{0.5}
+						}
+					default:
+						want.V = wantValue
+					}
+					require.True(t, labels.Equal(want.L, got.L))
+					require.Equal(t, want.T, got.T)
+					require.Equal(t, want.ST, got.ST)
+					require.Equal(t, want.V, got.V)
+					require.Equal(t, want.H == nil, got.H == nil)
+					if want.H != nil {
+						require.True(t, want.H.Equals(got.H), "unexpected integer histogram: %v", got.H)
+						require.Equal(t, want.H.CounterResetHint, got.H.CounterResetHint)
+					}
+					require.Equal(t, want.FH == nil, got.FH == nil)
+					if want.FH != nil {
+						require.True(t, want.FH.Equals(got.FH), "unexpected float histogram: %v", got.FH)
+						require.Equal(t, want.FH.CounterResetHint, got.FH.CounterResetHint)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_NormalizedTransitions(t *testing.T) {
+	const ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+	for _, seq := range [][]string{
+		{"counter", "counter", "int", "int", "int"},
+		{"counter", "counter", "float", "float", "float"},
+		{"float", "float", "int", "int", "int"},
+		{"int", "int", "float", "int", "int"},
+	} {
+		for _, cfg := range []struct {
+			schema  int32
+			factor  float64
+			buckets int
+		}{{9, 2, 0}, {9, 1.005, 0}, {52, 2, 0}, {52, 1.005, 0}, {1, 0, 1}} {
+			schema, factor := cfg.schema, cfg.factor
+			t.Run(fmt.Sprintf("%s/schema=%d/factor=%g", strings.Join(seq, "_"), schema, factor), func(t *testing.T) {
+				appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+				sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+					sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
+					sl.maxSchema = pickSchema(factor)
+					sl.bucketLimit = cfg.buckets
+				})
+				for i, kind := range seq {
+					count := float64(10 + 5*i)
+					wireSchema := int32(0)
+					if i == 2 {
+						wireSchema = schema
+					}
+					body := fmt.Sprintf("type: COUNTER metric: <counter: <value: %g>>", count)
+					switch kind {
+					case "int":
+						body = fmt.Sprintf("type: HISTOGRAM metric: <histogram: <schema: %d sample_count: %g positive_span: <offset: 1 length: 1> positive_delta: %g>>", wireSchema, count, count)
+					case "float":
+						count += 0.5
+						body = fmt.Sprintf("type: HISTOGRAM metric: <histogram: <schema: %d sample_count_float: %g positive_span: <offset: 1 length: 1> positive_count: %g>>", wireSchema, count, count)
+					}
+					if cfg.buckets > 0 && i == 2 {
+						// Limiting merges the negative and positive bucket
+						// counts into one valid bucket before storage accepts it.
+						if kind == "int" {
+							body = fmt.Sprintf("type: HISTOGRAM metric: <histogram: <schema: 1 sample_count: %g positive_span: <offset: 1 length: 2> positive_delta: -1 positive_delta: %g>>", count, count+2)
+						} else {
+							body = fmt.Sprintf("type: HISTOGRAM metric: <histogram: <schema: 1 sample_count_float: %g positive_span: <offset: 1 length: 2> positive_count: -1 positive_count: %g>>", count, count+1)
+						}
+					}
+					var buf bytes.Buffer
+					require.NoError(t, textToProto(`name: "metric_x" `+body, &buf))
+					app := sl.appender()
+					var err error
+					require.NotPanics(t, func() {
+						_, _, _, err = app.append(buf.Bytes(), ct, timestamp.Time(int64(i+1)*1000))
+					})
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+					if i == 0 {
+						require.Empty(t, appTest.ResultSamples())
+						continue
+					}
+					require.Len(t, appTest.ResultSamples(), i)
+					got := appTest.ResultSamples()[i-1]
+					want, st := count, int64(2999)
+					switch {
+					case i == 1:
+						want, st = 5, 1000
+					case seq[0] == "int" && i == 2 && (sl.maxSchema == 0 || cfg.buckets > 0):
+						want, st = count-10, 1000
+					case seq[0] == "int" && i >= 3:
+						st = 3999
+					}
+					require.Equal(t, st, got.ST)
+					switch kind {
+					case "int":
+						require.NotNil(t, got.H)
+						require.Equal(t, uint64(want), got.H.Count)
+					case "float":
+						require.NotNil(t, got.FH)
+						require.Equal(t, want, got.FH.Count)
+					default:
+						require.Equal(t, want, got.V)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_ResolutionReset(t *testing.T) {
+	const ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+	for _, buckets := range []int{0, 1} {
+		t.Run(fmt.Sprintf("bucketLimit=%d", buckets), func(t *testing.T) {
+			appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+				sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
+				sl.maxSchema, sl.bucketLimit = 0, buckets
+			})
+			for i, counts := range [][2]int{{10, 0}, {15, 0}, {0, 20}, {0, 25}} {
+				var buf bytes.Buffer
+				body := fmt.Sprintf(`name: "metric_x" type: HISTOGRAM metric: <histogram: <schema: 1 sample_count: %d positive_span: <offset: 1 length: 2> positive_delta: %d positive_delta: %d>>`, counts[0]+counts[1], counts[0], counts[1]-counts[0])
+				require.NoError(t, textToProto(body, &buf))
+				app := sl.appender()
+				_, _, _, err := app.append(buf.Bytes(), ct, timestamp.Time(int64(i+1)*1000))
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+			}
+			got := appTest.ResultSamples()
+			require.Len(t, got, 3)
+			require.Equal(t, int64(1000), got[0].ST)
+			require.Equal(t, uint64(5), got[0].H.Count)
+			require.Equal(t, int64(2999), got[1].ST)
+			require.Equal(t, uint64(20), got[1].H.Count)
+			require.Equal(t, int64(2999), got[2].ST)
+			require.Equal(t, uint64(25), got[2].H.Count)
+		})
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_NormalizationBucketLimit(t *testing.T) {
+	const ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+	appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+	sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+		sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
+		sl.bucketLimit = 1
+	})
+	for i, sample := range []string{
+		`name: "metric_x" type: COUNTER metric: <counter: <value: 10>>`,
+		`name: "metric_x" type: COUNTER metric: <counter: <value: 15>>`,
+		`name: "metric_x" type: HISTOGRAM metric: <histogram: <schema: 0 sample_count: 20 positive_span: <offset: 1 length: 1> positive_span: <offset: 1048576 length: 1> positive_delta: -1 positive_delta: 22>>`,
+	} {
+		var buf bytes.Buffer
+		require.NoError(t, textToProto(sample, &buf))
+		if i == 2 {
+			require.NoError(t, textToProto(`name: "metric_y" type: GAUGE metric: <gauge: <value: 1>>`, &buf))
+		}
+		app := sl.appender()
+		total, added, _, err := app.append(buf.Bytes(), ct, timestamp.Time(int64(i+1)*1000))
+		if i == 2 {
+			require.ErrorIs(t, err, errBucketLimit)
+			require.Equal(t, 2, total)
+			require.Equal(t, 2, added)
+			require.NoError(t, app.Rollback())
+			continue
+		}
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_MinTimestamp(t *testing.T) {
+	appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+	sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+		sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
+	})
+	const ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+	for _, body := range []string{
+		`type: COUNTER metric: <counter: <value: 10>>`,
+		`type: HISTOGRAM metric: <histogram: <schema: 0 sample_count: 20 zero_count: 20>>`,
+	} {
+		var buf bytes.Buffer
+		require.NoError(t, textToProto(`name: "metric_x" `+body, &buf))
+		app := sl.appender()
+		_, _, _, err := app.append(buf.Bytes(), ct, timestamp.Time(math.MinInt64))
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+	}
+	samples := appTest.ResultSamples()
+	require.Len(t, samples, 1)
+	require.Equal(t, int64(math.MinInt64), samples[0].ST)
+	require.NotNil(t, samples[0].H)
+	require.Equal(t, uint64(20), samples[0].H.Count)
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_RejectedTransition(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		for _, bad := range []int64{1500, 2000, 4102444800000} {
+			t.Run(fmt.Sprintf("native=%v/t=%d", native, bad), func(t *testing.T) {
+				s := teststorage.New(t, func(opt *tsdb.Options) {
+					opt.EnableSTStorage, opt.EnableHistogramSTEncoding = true, true
+					opt.FloatChunkEncoding = chunkenc.EncXOR2
+				})
+				sl, scraper := newTestScrapeLoop(t, withAppendable(s, true), func(sl *scrapeLoop) {
+					sl.synthesizeST, sl.honorTimestamps, sl.enableNativeHistogramScraping = true, true, true
+					sl.fallbackScrapeProtocol = "application/vnd.google.protobuf"
+				})
+				name := "metric_x_sum"
+				if native {
+					name = "metric_x"
+				}
+				for i, tm := range []int64{1000, 2000, bad, 3000, 4000} {
+					var buf bytes.Buffer
+					count := 10 + i*5
+					switch {
+					case native:
+						counts := fmt.Sprintf("sample_count: %d zero_count: %d", count, count)
+						if i < 2 {
+							counts = fmt.Sprintf("sample_count_float: %d zero_count_float: %d", count, count)
+						}
+						require.NoError(t, textToProto(fmt.Sprintf(`name: "metric_x" type: HISTOGRAM metric: <timestamp_ms: %d histogram: <schema: 0 zero_threshold: 0.001 %s>>`, tm, counts), &buf))
+					case i < 2:
+						require.NoError(t, textToProto(fmt.Sprintf(`name: "metric_x_sum" type: COUNTER metric: <timestamp_ms: %d counter: <value: %d>>`, tm, count), &buf))
+					default:
+						require.NoError(t, textToProto(fmt.Sprintf(`name: "metric_x" type: SUMMARY metric: <timestamp_ms: %d summary: <sample_sum: %d sample_count: 0>>`, tm, count), &buf))
+					}
+					scraper.scrapeFunc = func(_ context.Context, w io.Writer) error { _, err := w.Write(buf.Bytes()); return err }
+					sl.scrapeAndReport(time.Time{}, timestamp.Time(int64(i+1)*1000), nil)
+					require.NoError(t, scraper.lastError)
+					if i == 2 {
+						for _, ce := range sl.cache.series {
+							if ce.lset.Get("__name__") == name {
+								require.Nil(t, ce.st, "a rejected transition must not seed synthesis")
+							}
+						}
+					}
+				}
+				q, err := s.Querier(4000, 4000)
+				require.NoError(t, err)
+				defer q.Close()
+				ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, "__name__", name))
+				require.True(t, ss.Next())
+				it := ss.At().Iterator(nil)
+				typ := it.Next()
+				require.Equal(t, int64(3000), it.AtST())
+				if native {
+					require.Equal(t, chunkenc.ValHistogram, typ)
+					_, h := it.AtHistogram(nil)
+					require.Equal(t, uint64(5), h.Count)
+				} else {
+					require.Equal(t, chunkenc.ValFloat, typ)
+					_, v := it.At()
+					require.Equal(t, 5.0, v)
+				}
+				require.Equal(t, chunkenc.ValNone, it.Next())
+				require.NoError(t, it.Err())
+				require.False(t, ss.Next())
+				require.NoError(t, ss.Err())
+			})
+		}
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_FailedScrape(t *testing.T) {
+	for _, malformed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("malformed=%v", malformed), func(t *testing.T) {
+			s := teststorage.New(t)
+			sl, scraper := newTestScrapeLoop(t, withAppendable(s, true), func(sl *scrapeLoop) {
+				sl.synthesizeST, sl.parseST, sl.honorTimestamps = true, true, true
+				sl.trackTimestampsStaleness = false
+				sl.fallbackScrapeProtocol = "application/vnd.google.protobuf"
+			})
+			for i := range 3 {
+				var buf bytes.Buffer
+				created := ""
+				if i == 2 {
+					created = "created_timestamp: <seconds: 1>"
+				}
+				require.NoError(t, textToProto(fmt.Sprintf(`name: "metric_x" type: COUNTER metric: <timestamp_ms: %d counter: <value: %d %s>>`, (i+1)*1000, 10+i*5, created), &buf))
+				if i == 2 && malformed {
+					buf.Write([]byte{20, 1}) // A truncated next protobuf frame.
+				}
+				scraper.scrapeFunc = func(_ context.Context, w io.Writer) error {
+					_, err := w.Write(buf.Bytes())
+					return err
+				}
+				sl.scrapeAndReport(time.Time{}, timestamp.Time(int64(i+1)*1000), nil)
+				if i == 2 && malformed {
+					require.Error(t, scraper.lastError)
+				} else {
+					require.NoError(t, scraper.lastError)
+				}
+			}
+			q, err := s.Querier(0, 4000)
+			require.NoError(t, err)
+			defer q.Close()
+			ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "metric_x"))
+			require.True(t, ss.Next())
+			it := ss.At().Iterator(nil)
+			var times []int64
+			var values []float64
+			for it.Next() != chunkenc.ValNone {
+				tm, v := it.At()
+				times = append(times, tm)
+				values = append(values, v)
+			}
+			require.NoError(t, it.Err())
+			require.False(t, ss.Next())
+			require.NoError(t, ss.Err())
+			require.Equal(t, []int64{2000, 3000}, times)
+			require.Equal(t, 5.0, values[0])
+			if malformed {
+				require.True(t, value.IsStaleNaN(values[1]))
+			} else {
+				require.Equal(t, 20.0, values[1])
+			}
+		})
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_RelabeledNativeHistograms(t *testing.T) {
+	for _, typ := range []string{"counter", "summary"} {
+		for _, floating := range []bool{false, true} {
+			t.Run(fmt.Sprintf("type=%s/float=%v", typ, floating), func(t *testing.T) {
+				appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+				sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+					sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
+					rc := relabel.DefaultRelabelConfig
+					rc.TargetLabel, rc.Replacement = "__type__", typ
+					sl.mrc = []*relabel.Config{&rc}
+					sl.sampleMutatorWithMetadata = func(l labels.Labels, m metadata.Metadata) (labels.Labels, metadata.Metadata) {
+						return mutateSampleLabelsAndMetadata(l, m, &Target{}, false, false, sl.mrc)
+					}
+				})
+				for i := range 6 {
+					var buf bytes.Buffer
+					count := 10 + 5*i
+					ct := "text/plain"
+					if i == 2 || i == 3 {
+						ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+						counts := fmt.Sprintf("sample_count: %d zero_count: %d", count, count)
+						if floating {
+							counts = fmt.Sprintf("sample_count_float: %d zero_count_float: %d", count, count)
+						}
+						require.NoError(t, textToProto(`name: "metric_x_count" type: HISTOGRAM metric: <histogram: <schema: 0 zero_threshold: 0.001 `+counts+`>>`, &buf))
+					} else {
+						family := "metric_x_count"
+						if typ == "summary" {
+							family = "metric_x"
+						}
+						fmt.Fprintf(&buf, "# TYPE %s %s\nmetric_x_count %d\n", family, typ, count)
+					}
+					before := len(appTest.ResultSamples())
+					app := sl.appender()
+					var err error
+					require.NotPanics(t, func() { _, _, _, err = app.append(buf.Bytes(), ct, timestamp.Time(int64(i+1)*1000)) })
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+					if i == 0 || i == 4 {
+						require.Len(t, appTest.ResultSamples(), before)
+						continue
+					}
+					require.Len(t, appTest.ResultSamples(), before+1)
+					got := appTest.ResultSamples()[before]
+					if i == 2 || i == 3 {
+						require.Zero(t, got.ST)
+						if floating {
+							require.NotNil(t, got.FH)
+							require.Equal(t, float64(count), got.FH.Count)
+						} else {
+							require.NotNil(t, got.H)
+							require.Equal(t, uint64(count), got.H.Count)
+						}
+					} else {
+						require.Equal(t, 5.0, got.V)
+						require.Equal(t, int64(i)*1000, got.ST)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_InvalidPromotion(t *testing.T) {
+	for _, tc := range []struct {
+		name, sample string
+		err          error
+	}{
+		{"cold_integer", `schema: 9 sample_count: 2 zero_count: 1`, histogram.ErrHistogramCountMismatch},
+		{"normalization_error", `schema: 2 sample_count: 2 positive_span: <offset: 1 length: 1> positive_span: <offset: -1 length: 1> positive_delta: 1 positive_delta: 0`, histogram.ErrHistogramSpanNegativeOffset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+				sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
+				sl.maxSchema = 0
+			})
+			const ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+			for i, sample := range []string{
+				tc.sample, // Still invalid after schema reduction.
+				`schema: 0 sample_count: 10 zero_count: 10`,
+				`schema: 0 sample_count: 15 zero_count: 15`,
+			} {
+				var buf bytes.Buffer
+				require.NoError(t, textToProto(`name: "metric_x" type: HISTOGRAM metric: <histogram: <`+sample+`>>`, &buf))
+				app := sl.appender()
+				_, _, _, err := app.append(buf.Bytes(), ct, timestamp.Time(int64(i+1)*1000))
+				if i == 0 {
+					require.ErrorIs(t, err, tc.err)
+					require.NoError(t, app.Rollback())
+					continue
+				}
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+				if i == 1 {
+					require.Empty(t, appTest.ResultSamples())
+				}
+			}
+			samples := appTest.ResultSamples()
+			require.Len(t, samples, 1)
+			require.NotNil(t, samples[0].H)
+			require.Equal(t, uint64(5), samples[0].H.Count)
+			require.Equal(t, int64(2000), samples[0].ST)
+		})
+	}
+
+	for _, cfg := range []struct {
+		schema int32
+		factor float64
+	}{{0, 0}, {9, 2}, {52, 1.005}} {
+		t.Run(fmt.Sprintf("schema=%d", cfg.schema), func(t *testing.T) {
+			appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+				sl.synthesizeST, sl.enableNativeHistogramScraping = true, true
+				sl.maxSchema = pickSchema(cfg.factor)
+			})
+			const ct = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+			for i, sample := range []string{
+				`sample_count: 10 zero_count: 10`,
+				`sample_count: 15 zero_count: 15`,
+				`sample_count_float: 20 zero_count_float: -1`,
+				`sample_count: 20 zero_count: 20`,
+				`sample_count: 25 positive_span: <offset: 0 length: 2> positive_delta: 25`,
+				`sample_count: 5 zero_count: 5`,
+			} {
+				var buf bytes.Buffer
+				schema := int32(0)
+				if i == 2 || i == 4 {
+					schema = cfg.schema
+				}
+				require.NoError(t, textToProto(fmt.Sprintf(`name: "metric_x" type: HISTOGRAM metric: <histogram: <schema: %d zero_threshold: 0.001 `+sample+`>>`, schema), &buf))
+				before := len(appTest.ResultSamples())
+				app := sl.appender()
+				_, _, _, err := app.append(buf.Bytes(), ct, timestamp.Time(int64(i+1)*1000))
+				if i == 2 || i == 4 {
+					require.Error(t, err)
+					require.NoError(t, app.Rollback())
+					app = sl.appender()
+					_, _, _, err = app.append(nil, "", timestamp.Time(int64(i+1)*1000))
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+					continue
+				}
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+				if i == 0 {
+					require.Len(t, appTest.ResultSamples(), before)
+					continue
+				}
+				require.Len(t, appTest.ResultSamples(), before+1)
+				got := appTest.ResultSamples()[before]
+				require.NotNil(t, got.H)
+				wantCount, wantST := uint64(5), int64(1000)
+				switch i {
+				case 3:
+					wantCount = 10
+				case 5:
+					wantST = 5999
+				}
+				require.Equal(t, wantCount, got.H.Count)
+				require.Equal(t, wantST, got.ST)
+			}
+		})
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_SameScrapeTypeChange(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resume=%v", resume), func(t *testing.T) {
+			appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+				sl.synthesizeST, sl.honorTimestamps = true, true
+			})
+			for i, text := range []string{
+				"# TYPE metric_x counter\nmetric_x 10 1000\n",
+				"# TYPE metric_x counter\nmetric_x 15 2000\n",
+				"# TYPE metric_x counter\nmetric_x 20 3000\n# TYPE metric_x gauge\nmetric_x 25 4000\n",
+				"",
+			} {
+				if resume && i == 2 {
+					text += "# TYPE metric_x counter\nmetric_x 30 5000\nmetric_x 35 6000\n"
+				}
+				if i < 3 {
+					text += "# TYPE other gauge\nother 1\n"
+				}
+				app := sl.appender()
+				_, _, _, err := app.append([]byte(text), "text/plain", timestamp.Time(int64(i+1)*2000))
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+			}
+			var got, other []teststorage.Sample
+			for _, s := range appTest.ResultSamples() {
+				if s.L.Get(model.MetricNameLabel) == "metric_x" {
+					got = append(got, s)
+				} else {
+					other = append(other, s)
+				}
+			}
+			require.Len(t, other, 4)
+			require.Equal(t, int64(8000), other[3].T)
+			require.True(t, value.IsStaleNaN(other[3].V))
+			wantLen := 3
+			if resume {
+				wantLen = 5
+			}
+			require.Len(t, got, wantLen)
+			for i, s := range got[:3] {
+				require.Equal(t, int64(i+2)*1000, s.T)
+				require.Equal(t, []float64{5, 10, 25}[i], s.V)
+				require.Equal(t, []int64{1000, 1000, 0}[i], s.ST)
+			}
+			if resume {
+				require.Equal(t, int64(6000), got[3].T)
+				require.Equal(t, int64(5000), got[3].ST)
+				require.Equal(t, 5.0, got[3].V)
+				require.Equal(t, int64(8000), got[4].T)
+				require.True(t, value.IsStaleNaN(got[4].V))
+			}
+		})
+	}
+}
+
+func TestScrapeLoopAppend_StartTimeSynthesis_MetadataChanges(t *testing.T) {
+	for _, withMRC := range []bool{false, true} {
+		for _, explicitTimestamp := range []bool{false, true} {
+			for _, tc := range []struct {
+				name, middle                     string
+				quantile, cumulative, compatible bool
+			}{
+				{name: "summary", middle: "# TYPE metric_x summary\n", cumulative: true},
+				{name: "classic_histogram", middle: "# TYPE metric_x histogram\n", cumulative: true},
+				{name: "unrelated_family", middle: "# TYPE other counter\n"},
+				{name: "summary_quantile", middle: "# TYPE metric_x summary\n", quantile: true},
+				{name: "gauge", middle: "# TYPE metric_x_sum gauge\n"},
+				{name: "counter_family_alias", middle: "# TYPE metric_x counter\n", compatible: true},
+			} {
+				t.Run(fmt.Sprintf("%s/mrc=%v/timestamp=%v", tc.name, withMRC, explicitTimestamp), func(t *testing.T) {
+					appTest := teststorage.NewAppendable().Then(teststorage.New(t))
+					sl, _ := newTestScrapeLoop(t, withAppendable(appTest, true), func(sl *scrapeLoop) {
+						sl.synthesizeST = true
+						sl.honorTimestamps = true
+						if withMRC {
+							sl.mrc = []*relabel.Config{{Action: relabel.LabelDrop, Regex: relabel.MustNewRegexp("unused")}}
+							sl.sampleMutator = func(l labels.Labels) labels.Labels {
+								return mutateSampleLabels(l, &Target{}, true, sl.mrc)
+							}
+						}
+					})
+					name, sample := "metric_x_sum", "metric_x_sum"
+					if tc.quantile {
+						name, sample = "metric_x", `metric_x{quantile="0.5"}`
+					} else if tc.compatible {
+						name, sample = "metric_x_total", "metric_x_total"
+					}
+					counter := "# TYPE " + name + " counter\n"
+					for i, header := range []string{counter, counter, tc.middle, tc.middle, counter, counter} {
+						before := len(appTest.ResultSamples())
+						tm := int64(i+1) * 1000
+						text := fmt.Sprintf("%s%s %d", header, sample, 10+5*i)
+						if explicitTimestamp {
+							text += fmt.Sprintf(" %d", tm)
+						}
+						app := sl.appender()
+						_, _, _, err := app.append([]byte(text+"\n"), "text/plain", timestamp.Time(tm))
+						require.NoError(t, err)
+						require.NoError(t, app.Commit())
+						if i == 0 || (!tc.compatible && !tc.cumulative && i == 4) {
+							require.Len(t, appTest.ResultSamples(), before)
+							continue
+						}
+						require.Len(t, appTest.ResultSamples(), before+1)
+						got := appTest.ResultSamples()[before]
+						wantValue, wantST := 5.0, int64(1000)
+						switch {
+						case tc.compatible:
+							wantValue = float64(5 * i)
+						case i >= 2:
+							wantValue, wantST = float64(10+5*i), 2999
+							switch {
+							case tc.cumulative:
+								if i >= 4 {
+									wantST = 4999
+								}
+							case i == 5:
+								wantValue, wantST = 5, 5000
+							default:
+								wantST = 0
+							}
+						}
+						require.Equal(t, tm, got.T)
+						require.Equal(t, wantValue, got.V)
+						require.Equal(t, wantST, got.ST)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestScrapeLoopAppend_StartTimeSynthesis_WithSTStorage(t *testing.T) {
 	ts := time.Now()
 
