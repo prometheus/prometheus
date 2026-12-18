@@ -3,7 +3,7 @@ import { formatSeries } from "../../lib/formatSeries";
 import { formatTimestamp } from "../../lib/formatTime";
 import { getSeriesColor } from "./colorPool";
 import { computePosition, shift, flip, offset } from "@floating-ui/dom";
-import uPlot, { AlignedData, Series } from "uplot";
+import uPlot from "uplot";
 
 const formatYAxisTickValue = (y: number | null, precision = 2): string => {
   if (y === null) {
@@ -110,11 +110,12 @@ const formatLabels = (labels: { [key: string]: string }): string => `
                 .join("")}
             </div>`;
 
-const tooltipPlugin = (useLocalTime: boolean, data: AlignedData) => {
+const tooltipPlugin = (useLocalTime: boolean, data: uPlot.AlignedData) => {
   const instances = new WeakMap<
     uPlot,
     {
       overlay: HTMLDivElement;
+      over: HTMLDivElement;
       selectedSeriesIdx: number | null;
       enter: () => void;
       leave: () => void;
@@ -125,6 +126,13 @@ const tooltipPlugin = (useLocalTime: boolean, data: AlignedData) => {
     hooks: {
       // Set up event handlers and append overlay.
       init: (u: uPlot) => {
+        // The tooltip requires the chart's "over" element to exist, which
+        // is only absent when a chart is created with non-default DOM
+        // options that our code never uses.
+        const over = u.over;
+        if (over === null) {
+          return;
+        }
         const overlay = document.createElement("div");
         overlay.className = "u-tooltip";
         overlay.style.display = "none";
@@ -134,33 +142,45 @@ const tooltipPlugin = (useLocalTime: boolean, data: AlignedData) => {
         const leave = () => {
           overlay.style.display = "none";
         };
-        instances.set(u, { overlay, selectedSeriesIdx: null, enter, leave });
-        u.over.addEventListener("mouseenter", enter);
-        u.over.addEventListener("mouseleave", leave);
+        instances.set(u, {
+          overlay,
+          over,
+          selectedSeriesIdx: null,
+          enter,
+          leave,
+        });
+        over.addEventListener("mouseenter", enter);
+        over.addEventListener("mouseleave", leave);
         document.body.appendChild(overlay);
       },
       // Remove this chart's tooltip and event handlers on destruction.
       destroy: (u: uPlot) => {
         const state = instances.get(u);
-        if (state === undefined) return;
-        u.over.removeEventListener("mouseenter", state.enter);
-        u.over.removeEventListener("mouseleave", state.leave);
+        if (state === undefined) {
+          return;
+        }
+        state.over.removeEventListener("mouseenter", state.enter);
+        state.over.removeEventListener("mouseleave", state.leave);
         state.overlay.remove();
         instances.delete(u);
       },
       // When a series is selected by hovering close to it, store the
       // index of the selected series, so we can update the hover tooltip
       // in setCursor.
-      setSeries: (u: uPlot, seriesIdx: number | null, _opts: Series) => {
+      setSeries: (u: uPlot, seriesIdx: number | null, _opts: uPlot.Series) => {
         const state = instances.get(u);
-        if (state !== undefined) state.selectedSeriesIdx = seriesIdx;
+        if (state !== undefined) {
+          state.selectedSeriesIdx = seriesIdx;
+        }
       },
       // When the cursor is moved, update the tooltip with the current
       // series value and position it near the cursor.
       setCursor: (u: uPlot) => {
         const state = instances.get(u);
-        if (state === undefined) return;
-        const { overlay, selectedSeriesIdx } = state;
+        if (state === undefined) {
+          return;
+        }
+        const { overlay, over, selectedSeriesIdx } = state;
         const { left, top, idx } = u.cursor;
 
         if (
@@ -188,7 +208,7 @@ const tooltipPlugin = (useLocalTime: boolean, data: AlignedData) => {
         // Get the bounding rect fresh on every cursor move to account for
         // page scrolling, which would otherwise cause a growing Y offset
         // for charts further down the page.
-        const bbox = u.over.getBoundingClientRect();
+        const bbox = over.getBoundingClientRect();
         const x = left + bbox.left;
         const y = top + bbox.top;
 
@@ -220,7 +240,9 @@ const tooltipPlugin = (useLocalTime: boolean, data: AlignedData) => {
           placement: "right-start",
           middleware: [offset(5), flip(), shift()],
         }).then(({ x, y }) => {
-          if (instances.get(u) !== state) return;
+          if (instances.get(u) !== state) {
+            return;
+          }
           Object.assign(overlay.style, {
             top: `${y}px`,
             left: `${x}px`,
@@ -229,38 +251,6 @@ const tooltipPlugin = (useLocalTime: boolean, data: AlignedData) => {
       },
     },
   };
-};
-
-// A helper function to automatically create enough space for the Y axis
-// ticket labels depending on their length.
-const autoPadLeft = (
-  u: uPlot,
-  values: string[],
-  axisIdx: number,
-  cycleNum: number,
-) => {
-  const axis = u.axes[axisIdx];
-
-  // bail out, force convergence
-  if (cycleNum > 1) {
-    // @ts-expect-error - got this from a uPlot demo example, not sure if it's correct.
-    return axis._size;
-  }
-
-  let axisSize = axis.ticks!.size! + axis.gap!;
-
-  // Find longest tick text.
-  const longestVal = (values ?? []).reduce(
-    (acc, val) => (val.length > acc.length ? val : acc),
-    "",
-  );
-
-  if (longestVal != "") {
-    u.ctx.font = axis.font![0];
-    axisSize += u.ctx.measureText(longestVal).width / devicePixelRatio;
-  }
-
-  return Math.ceil(axisSize);
 };
 
 // This filter functions ensures that only points that are disconnected
@@ -325,7 +315,7 @@ const onlyDrawPointsForDisconnectedSamplesFilter = (
 };
 
 export const getUPlotOptions = (
-  data: AlignedData,
+  data: uPlot.AlignedData,
   width: number,
   result: RangeSamples[],
   useLocalTime: boolean,
@@ -369,14 +359,25 @@ export const getUPlotOptions = (
   // see https://github.com/leeoniya/uPlot/issues/973.
   drawOrder: ["series", "axes"],
   focus: {
+    // Keep the opacity of non-focused series unchanged.
     alpha: 1,
+    // Draw the focused series last so that it is not obscured by other
+    // series. This also causes uPlot to redraw the chart on every focus
+    // change, so the setSeries hook below does not need to trigger a
+    // redraw manually when changing series line widths.
+    promote: true,
   },
   scales:
     yAxisMin !== null
       ? {
           y: {
             range: (_u, _min, max) => {
-              const minMax = uPlot.rangeNum(yAxisMin, max, 0.1, true);
+              const minMax = uPlot.rangeNum(
+                yAxisMin,
+                max ?? yAxisMin,
+                0.1,
+                true,
+              );
               return [yAxisMin, minMax[1]];
             },
           },
@@ -440,7 +441,6 @@ export const getUPlotOptions = (
       labelGap: 8,
       labelSize: 8 + 12 + 8,
       stroke: light ? "#333" : "#eee",
-      size: autoPadLeft,
     },
   ],
   series: [
@@ -458,28 +458,20 @@ export const getUPlotOptions = (
   ],
   hooks: {
     setSeries: [
+      // Emphasize the focused series by increasing its line width. When the
+      // focus clears, seriesIdx is null and all series return to their
+      // normal width. The width mutation is picked up by the redraw that
+      // uPlot performs itself on focus changes (see focus.promote above).
       (u, seriesIdx, opts: Parameters<uPlot["setSeries"]>[1]) => {
         if (opts.focus === undefined) {
           return;
         }
-        let changed = false;
         u.series.forEach((series, idx) => {
-          if (idx === 0) {
-            return;
-          }
-          const width =
-            opts.focus && idx === seriesIdx
-              ? focusedSeriesLineWidth
-              : seriesLineWidth;
-          if (series.width !== width) {
-            series.width = width;
-            changed = true;
+          if (idx !== 0) {
+            series.width =
+              idx === seriesIdx ? focusedSeriesLineWidth : seriesLineWidth;
           }
         });
-        // Reuse the existing paths and axes when only line widths change.
-        if (changed) {
-          u.redraw(false, false);
-        }
       },
     ],
     setSelect: [
