@@ -2454,55 +2454,66 @@ func funcStartTimestamp(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh
 	return enh.Out, nil
 }
 
-// linearRegression returns the slope per second and the fitted value at interceptTime.
-func linearRegression(samples []FPoint, interceptTime int64) (slope, intercept float64) {
-	slope, intercept = scaledLinearRegression(samples, interceptTime, 1)
-	if math.IsNaN(slope) || math.IsInf(slope, 0) {
-		// Even finite samples can overflow the sum, a deviation or the
-		// covariance. Retry with a power of two to leave room for both
-		// the timestamp difference and the sample count (at most 63 bits each).
-		const scale = 0x1p-128
-		slope, intercept = scaledLinearRegression(samples, interceptTime, scale)
-		return slope / scale, intercept / scale
+// linearRegression returns the slope per second and the fitted value at the
+// requested time, measured in seconds relative to the last sample.
+func linearRegression(samples []FPoint, secondsFromLast float64) (slope, prediction float64) {
+	// Fit the change over the sample span. A per-second slope can overflow
+	// for sub-second spans even when the prediction is finite.
+	timeScale := float64(samples[len(samples)-1].T - samples[0].T)
+	x := secondsFromLast / (timeScale / 1e3)
+	if timeScale < 1e3 && math.IsInf(x, 0) {
+		// A long prediction horizon can overflow in units of the sample span.
+		timeScale, x = 1e3, secondsFromLast
 	}
-	return slope, intercept
+
+	valueScale := 1.0
+	change, meanX, meanY := scaledLinearRegression(samples, timeScale, valueScale)
+	if math.IsNaN(change) || math.IsInf(change, 0) {
+		// A sum or a deviation can overflow even for finite samples.
+		// With |dx| <= 1, 64 bits leave room for the sample count and
+		// a deviation of up to twice the largest sample.
+		valueScale = 0x1p-64
+		change, meanX, meanY = scaledLinearRegression(samples, timeScale, valueScale)
+	}
+	prediction = math.FMA(change, x-meanX, meanY)
+	return change / (timeScale / 1e3) / valueScale, prediction / valueScale
 }
 
-func scaledLinearRegression(samples []FPoint, interceptTime int64, scale float64) (slope, intercept float64) {
-	// Measure time relative to the first sample. With @ or offset, the
+// scaledLinearRegression fits the line in units of timeScale milliseconds
+// with sample values multiplied by valueScale.
+func scaledLinearRegression(samples []FPoint, timeScale, valueScale float64) (change, meanX, meanY float64) {
+	// Measure time relative to the last sample. With @ or offset, the
 	// evaluation time can be far outside the range of the samples.
-	first := samples[0]
+	last := samples[len(samples)-1]
 	constY := true
 	var sumX, cX, sumY, cY float64
 	for _, sample := range samples {
-		constY = constY && sample.F == first.F
-		sumX, cX = kahansum.Inc(float64(sample.T-first.T), sumX, cX)
-		sumY, cY = kahansum.Inc(sample.F*scale, sumY, cY)
+		constY = constY && sample.F == last.F
+		sumX, cX = kahansum.Inc(float64(sample.T-last.T), sumX, cX)
+		sumY, cY = kahansum.Inc(sample.F*valueScale, sumY, cY)
 	}
 	if constY {
-		if math.IsInf(first.F, 0) {
-			return math.NaN(), math.NaN()
+		if math.IsInf(last.F, 0) {
+			return math.NaN(), 0, math.NaN()
 		}
-		return 0, first.F * scale
+		return 0, 0, last.F * valueScale
 	}
 
 	// Center both variables before multiplying. Subtracting large, nearly
 	// equal sums can otherwise hide small changes in the sample values.
 	n := float64(len(samples))
-	meanX := (sumX + cX) / n
-	meanY := (sumY + cY) / n
+	meanX = (sumX + cX) / n
+	meanY = (sumY + cY) / n
 	var covXY, cXY, varX, cX2 float64
 	for _, sample := range samples {
-		dx := (float64(sample.T-first.T) - meanX) / 1e3
-		dy := sample.F*scale - meanY
+		dx := (float64(sample.T-last.T) - meanX) / timeScale
+		dy := sample.F*valueScale - meanY
 		covXY, cXY = kahansum.Inc(dx*dy, covXY, cXY)
 		varX, cX2 = kahansum.Inc(dx*dx, varX, cX2)
 	}
 
-	dt := (float64(interceptTime-first.T) - meanX) / 1e3
-	slope = (covXY + cXY) / (varX + cX2)
-	intercept = meanY + slope*dt
-	return slope, intercept
+	change = (covXY + cXY) / (varX + cX2)
+	return change, meanX / timeScale, meanY
 }
 
 // === deriv(node parser.ValueTypeMatrix) (Vector, Annotations) ===
@@ -2522,7 +2533,7 @@ func funcDeriv(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *EvalN
 		return enh.Out, nil
 	}
 
-	slope, _ := linearRegression(samples.Floats, samples.Floats[0].T)
+	slope, _ := linearRegression(samples.Floats, 0)
 	if len(samples.Histograms) > 0 {
 		return append(enh.Out, Sample{F: slope}), annotations.New().Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(samples.Metric), args[0].PositionRange()))
 	}
@@ -2547,11 +2558,12 @@ func funcPredictLinear(vectorVals []Vector, matrixVal Matrix, args parser.Expres
 		return enh.Out, nil
 	}
 
-	slope, intercept := linearRegression(samples.Floats, enh.Ts)
+	last := samples.Floats[len(samples.Floats)-1]
+	_, prediction := linearRegression(samples.Floats, float64(enh.Ts-last.T)/1e3+duration)
 	if len(samples.Histograms) > 0 {
-		return append(enh.Out, Sample{F: slope*duration + intercept}), annotations.New().Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(samples.Metric), args[0].PositionRange()))
+		return append(enh.Out, Sample{F: prediction}), annotations.New().Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(samples.Metric), args[0].PositionRange()))
 	}
-	return append(enh.Out, Sample{F: slope*duration + intercept}), nil
+	return append(enh.Out, Sample{F: prediction}), nil
 }
 
 func simpleHistogramFunc(vectorVals []Vector, enh *EvalNodeHelper, f func(h *histogram.FloatHistogram) float64) Vector {

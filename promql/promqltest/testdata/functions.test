@@ -498,6 +498,8 @@ clear
 load 500ms
 	symmetric 1e308 -1.7e308 1e308
 	rising 1e308 1.1e308 1.2e308
+	steep 0 1e308
+	gentle 0 0.5
 
 eval instant at 1s deriv(symmetric[2s])
 	{} 0
@@ -512,14 +514,29 @@ eval instant at 1s deriv(rising[2s])
 eval instant at 1s predict_linear(rising[2s], 1)
 	{} 1.4e308
 
+# The slope overflows, but the prediction 100ms ahead is finite.
+eval instant at 500ms deriv(steep[1s])
+	{} +Inf
+
+eval instant at 500ms predict_linear(steep[1s], 0.1)
+	{} 1.2e308
+
+# The prediction time fits in seconds, but not in half-second intervals.
+eval instant at 500ms predict_linear(gentle[1s], 1e308)
+	{} 1e308
+
 clear
 
-# The products of the centered values and timestamps can also overflow.
+# Multiplying the centered values by the time differences in seconds overflows.
 load 4s
 	gauge -1e308 1e308
 
 eval instant at 4s deriv(gauge[5s])
 	{} 5e307
+
+# Predict back at the last sample without extrapolating a week ahead first.
+eval instant at 1w4s predict_linear(gauge[5s] offset 1w, -1w)
+	{} 1e308
 
 clear
 
