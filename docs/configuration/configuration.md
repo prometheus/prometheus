@@ -277,14 +277,41 @@ remote_write:
 # See https://prometheus.io/docs/guides/opentelemetry/ for best practices.
 otlp:
   # Promote specific list of resource attributes to labels.
-  # It cannot be configured simultaneously with 'promote_all_resource_attributes: true'.
+  # It cannot be configured simultaneously with 'promote_all_resource_attributes: true' or 'resource_constant_labels'.
   [ promote_resource_attributes: [<string>, ...] | default = [ ] ]
   # Promoting all resource attributes to labels, except for the ones configured with 'ignore_resource_attributes'.
   # Be aware that changes in attributes received by the OTLP endpoint may result in time series churn and lead to high memory usage by the Prometheus server.
-  # It cannot be set to 'true' simultaneously with 'promote_resource_attributes'.
+  # It cannot be set to 'true' simultaneously with 'promote_resource_attributes' or 'resource_constant_labels'.
   [ promote_all_resource_attributes: <boolean> | default = false ]
   # Which resource attributes to ignore, can only be set when 'promote_all_resource_attributes' is true.
+  # It cannot be configured simultaneously with 'resource_constant_labels'.
   [ ignore_resource_attributes: [<string>, ...] | default = [] ]
+  # (EXPERIMENTAL) Requires --enable-feature=otlp-resource-constant-labels.
+  # Select which OTLP resource attributes to promote to Prometheus metric labels using
+  # OpenTelemetry included/excluded wildcard patterns. Intended to replace
+  # 'promote_resource_attributes', 'promote_all_resource_attributes', and
+  # 'ignore_resource_attributes' in Prometheus 4.0.
+  # Cannot be configured simultaneously with those legacy fields.
+  # Promoting resource attributes does not remove them from the 'target_info' metric.
+  #
+  # WARNING: Overly broad patterns (such as 'included: ["*"]', broad prefixes like
+  # 'k8s.*' or 'process.*', or configuring 'excluded' without 'included') can
+  # unintentionally promote volatile or high-cardinality resource attributes
+  # (for example, 'k8s.pod.uid', 'container.id', or 'process.pid'). Changes in
+  # promoted resource attributes create new time series, causing series churn and
+  # increased memory usage. Prefer explicit allowlists in 'included', or explicitly
+  # exclude volatile attributes.
+  [ resource_constant_labels:
+    # Case-sensitive patterns matched against original OTLP resource attribute keys
+    # (before label name sanitization). '*' matches zero or more characters and '?'
+    # matches any single character (with no escape syntax for literal '*' or '?').
+    # If omitted or empty while 'excluded' is non-empty, all non-excluded resource
+    # attributes are promoted. If both 'included' and 'excluded' are omitted or empty,
+    # no resource attributes are promoted.
+    [ included: [<string>, ...] | default = [] ]
+    # Case-sensitive patterns for resource attributes to exclude from promotion.
+    # Evaluated after 'included' ('excluded' takes precedence over 'included').
+    [ excluded: [<string>, ...] | default = [] ] ]
   # Configures translation of OTLP metrics when received through the OTLP metrics
   # endpoint. Available values:
   # - "UnderscoreEscapingWithSuffixes" refers to commonly agreed normalization used

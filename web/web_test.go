@@ -1099,3 +1099,29 @@ func TestOTLPOpenMetricsFloatLabels(t *testing.T) {
 		})
 	}
 }
+
+func TestFeatureRegistry_OTLPResourceConstantLabels(t *testing.T) {
+	extURL, err := url.Parse("http://localhost:9090")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "disabled", enabled: false},
+		{name: "enabled", enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := features.NewRegistry()
+			New(nil, &Options{
+				Context:                          t.Context(),
+				ListenAddresses:                  []string{":9090"},
+				ExternalURL:                      extURL,
+				RoutePrefix:                      "/",
+				EnableOTLPResourceConstantLabels: tc.enabled,
+				FeatureRegistry:                  reg,
+			})
+			require.Equal(t, tc.enabled, reg.Get()[features.OTLPReceiver]["resource_constant_labels"])
+		})
+	}
+}
