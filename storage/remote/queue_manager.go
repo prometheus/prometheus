@@ -2827,7 +2827,11 @@ func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt 
 		// reshardDisableTimestamp holds the unix timestamp until which resharding
 		// is disabled. We'll update that timestamp if the period we were just told
 		// to sleep for is newer than the existing disabled timestamp.
-		reshardWaitPeriod := time.Now().Add(time.Duration(sleepDuration) * 2)
+		doubledWait := model.Duration(math.MaxInt64)
+		if sleepDuration <= math.MaxInt64/2 {
+			doubledWait = sleepDuration * 2
+		}
+		reshardWaitPeriod := time.Now().Add(time.Duration(doubledWait))
 		if oldTS, updated := setAtomicToNewer(&t.reshardDisableEndTimestamp, reshardWaitPeriod.Unix()); updated {
 			// If the old timestamp was in the past, then resharding was previously
 			// enabled. We want to track the time where it initially got disabled for
@@ -2847,7 +2851,7 @@ func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt 
 		onRetry()
 		t.logger.Warn("Failed to send batch, retrying", "err", err)
 
-		backoff = min(sleepDuration*2, t.cfg.MaxBackoff)
+		backoff = min(doubledWait, t.cfg.MaxBackoff)
 
 		try++
 	}
