@@ -1344,12 +1344,14 @@ func (*OpenAPIBuilder) headStatsSchema() *base.SchemaProxy {
 	props.Set("chunkCount", integerSchema())
 	props.Set("minTime", integerSchema())
 	props.Set("maxTime", integerSchema())
+	props.Set("numExemplars", integerSchema())
+	props.Set("numSeriesWithExemplars", integerSchema())
 
 	return base.CreateSchemaProxy(&base.Schema{
 		Type:                 []string{"object"},
 		Description:          "TSDB head statistics.",
 		AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{N: 1, B: false},
-		Required:             []string{"numSeries", "numLabelPairs", "chunkCount", "minTime", "maxTime"},
+		Required:             []string{"numSeries", "numLabelPairs", "chunkCount", "minTime", "maxTime", "numExemplars", "numSeriesWithExemplars"},
 		Properties:           props,
 	})
 }
@@ -1387,12 +1389,20 @@ func (*OpenAPIBuilder) tsdbStatusSchema() *base.SchemaProxy {
 		Type:  []string{"array"},
 		Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: schemaRef("#/components/schemas/TSDBStat")},
 	}))
+	props.Set("exemplarCountByMetricName", base.CreateSchemaProxy(&base.Schema{
+		Type:  []string{"array"},
+		Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: schemaRef("#/components/schemas/TSDBStat")},
+	}))
+	props.Set("seriesWithExemplarsCountByMetricName", base.CreateSchemaProxy(&base.Schema{
+		Type:  []string{"array"},
+		Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: schemaRef("#/components/schemas/TSDBStat")},
+	}))
 
 	return base.CreateSchemaProxy(&base.Schema{
 		Type:                 []string{"object"},
 		Description:          "TSDB status information.",
 		AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{N: 1, B: false},
-		Required:             []string{"headStats", "seriesCountByMetricName", "labelValueCountByLabelName", "memoryInBytesByLabelName", "seriesCountByLabelValuePair"},
+		Required:             []string{"headStats", "seriesCountByMetricName", "labelValueCountByLabelName", "memoryInBytesByLabelName", "seriesCountByLabelValuePair", "exemplarCountByMetricName", "seriesWithExemplarsCountByMetricName"},
 		Properties:           props,
 	})
 }
