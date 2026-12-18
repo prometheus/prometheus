@@ -1010,21 +1010,21 @@ func genSeriesFromSampleGenerator(totalSeries, labelCount int, mint, maxt, step 
 }
 
 // populateSeries generates series from given labels, mint and maxt.
-func populateSeries(lbls []map[string]string, mint, maxt int64) []storage.Series {
+func populateSeries(lbls []labels.Labels, mint, maxt int64) []storage.Series {
 	if len(lbls) == 0 {
 		return nil
 	}
 
 	series := make([]storage.Series, 0, len(lbls))
 	for _, lbl := range lbls {
-		if len(lbl) == 0 {
+		if lbl.IsEmpty() {
 			continue
 		}
 		samples := make([]chunks.Sample, 0, maxt-mint+1)
 		for t := mint; t <= maxt; t++ {
 			samples = append(samples, sample{t: t, f: rand.Float64()})
 		}
-		series = append(series, storage.NewListSeries(labels.FromMap(lbl), samples))
+		series = append(series, storage.NewListSeries(lbl, samples))
 	}
 	return series
 }
