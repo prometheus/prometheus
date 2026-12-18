@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -93,17 +94,21 @@ type Watcher struct {
 	// 64-bit aligned on 32-bit platforms.
 	segment atomic.Int64
 
-	name           string
-	writer         WriteTo
-	recordBuf      *record.BuffersPool
-	logger         *slog.Logger
-	walDir         string
-	lastCheckpoint string
-	sendExemplars  bool
-	sendHistograms bool
-	sendMetadata   bool
-	metrics        *WatcherMetrics
-	readerMetrics  *LiveReaderMetrics
+	name      string
+	writer    WriteTo
+	recordBuf *record.BuffersPool
+	logger    *slog.Logger
+	walDir    string
+
+	// lastCheckpointMtx guards lastCheckpoint: Run sets it on the reader goroutine
+	// while garbageCollectSeries, started from watch, reads and sets it on its own.
+	lastCheckpointMtx sync.Mutex
+	lastCheckpoint    string
+	sendExemplars     bool
+	sendHistograms    bool
+	sendMetadata      bool
+	metrics           *WatcherMetrics
+	readerMetrics     *LiveReaderMetrics
 
 	startTime      time.Time
 	startTimestamp int64 // the start time as a Prometheus timestamp
@@ -353,11 +358,11 @@ func (w *Watcher) Run() error {
 		// newer checkpoint that garbageCollectSeries never processed. Since
 		// w.lastCheckpoint is updated below, garbageCollectSeries would then skip
 		// this checkpoint, so reset series older than checkpointIndex here.
-		if lastCheckpoint != w.lastCheckpoint {
+		if lastCheckpoint != w.getLastCheckpoint() {
 			w.writer.SeriesReset(checkpointIndex)
 		}
 	}
-	w.lastCheckpoint = lastCheckpoint
+	w.setLastCheckpoint(lastCheckpoint)
 
 	currentSegment, err := w.findSegmentForIndex(checkpointIndex)
 	if err != nil {
@@ -523,13 +528,29 @@ func (w *Watcher) watch(segmentNum int, onlySeries bool) error {
 	}
 }
 
+// getLastCheckpoint returns the last checkpoint the watcher processed.
+func (w *Watcher) getLastCheckpoint() string {
+	w.lastCheckpointMtx.Lock()
+	defer w.lastCheckpointMtx.Unlock()
+
+	return w.lastCheckpoint
+}
+
+// setLastCheckpoint records the last checkpoint the watcher processed.
+func (w *Watcher) setLastCheckpoint(dir string) {
+	w.lastCheckpointMtx.Lock()
+	defer w.lastCheckpointMtx.Unlock()
+
+	w.lastCheckpoint = dir
+}
+
 func (w *Watcher) garbageCollectSeries(segmentNum int) error {
 	dir, _, err := LastCheckpoint(w.walDir)
 	if err != nil && !errors.Is(err, record.ErrNotFound) {
 		return fmt.Errorf("tsdb.LastCheckpoint: %w", err)
 	}
 
-	if dir == "" || dir == w.lastCheckpoint {
+	if dir == "" || dir == w.getLastCheckpoint() {
 		return nil
 	}
 
@@ -548,7 +569,7 @@ func (w *Watcher) garbageCollectSeries(segmentNum int) error {
 	if err = w.readCheckpoint(dir, (*Watcher).readSegmentForGC); err != nil {
 		return fmt.Errorf("readCheckpoint: %w", err)
 	}
-	w.lastCheckpoint = dir
+	w.setLastCheckpoint(dir)
 
 	// Clear series with a checkpoint or segment index # lower than the checkpoint we just read.
 	w.writer.SeriesReset(index)
