@@ -1,0 +1,29 @@
+relabel_configs:
+  - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_pod_name]
+    separator: /
+    target_label: instance
+  - source_labels: [__meta_kubernetes_pod_phase]
+    regex: Succeeded|Failed
+    action: drop
+
+tests:
+  - name: running pod
+    input_labels:
+      __meta_kubernetes_namespace: default
+      __meta_kubernetes_pod_name: prometheus-0
+      __meta_kubernetes_pod_phase: Running
+      job: kubernetes-pods
+    expected_labels:
+      __meta_kubernetes_namespace: default
+      __meta_kubernetes_pod_name: prometheus-0
+      __meta_kubernetes_pod_phase: Running
+      instance: default/prometheus-0
+      job: kubernetes-pods
+
+  - name: completed pod
+    input_labels:
+      __meta_kubernetes_namespace: default
+      __meta_kubernetes_pod_name: batch-0
+      __meta_kubernetes_pod_phase: Succeeded
+      job: kubernetes-pods
+    dropped: true
