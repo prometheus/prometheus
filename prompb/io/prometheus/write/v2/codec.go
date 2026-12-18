@@ -22,6 +22,7 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
+	"github.com/prometheus/prometheus/schema"
 )
 
 // NOTE(bwplotka): This file's code is tested in /prompb/rwcommon.
@@ -29,6 +30,29 @@ import (
 // ToLabels return model labels.Labels from timeseries' remote labels.
 func (m TimeSeries) ToLabels(b *labels.ScratchBuilder, symbols []string) (labels.Labels, error) {
 	return desymbolizeLabels(b, m.GetLabelsRefs(), symbols)
+}
+
+// ToLabelsWithTypeAndUnit returns model labels.Labels from timeseries' remote labels,
+// with __type__ and __unit__ labels set from the given metadata type and unit
+// (typically obtained with ToMetadata). Other metadata fields are ignored.
+//
+// If the metadata has neither a known type nor a unit, it behaves exactly like ToLabels.
+// Otherwise, any __type__ and __unit__ labels present in the remote labels are dropped
+// and replaced by the non-empty metadata type and unit. This is done while building
+// the labels, so it avoids building them twice.
+func (m TimeSeries) ToLabelsWithTypeAndUnit(b *labels.ScratchBuilder, symbols []string, meta metadata.Metadata) (labels.Labels, error) {
+	sm := schema.Metadata{Type: meta.Type, Unit: meta.Unit}
+	if sm.IsTypeEmpty() && sm.Unit == "" {
+		return m.ToLabels(b, symbols)
+	}
+
+	b.Reset()
+	if err := addDesymbolizedLabels(b, m.GetLabelsRefs(), symbols, true); err != nil {
+		return labels.EmptyLabels(), err
+	}
+	sm.AddToLabels(b)
+	b.Sort()
+	return b.Labels(), nil
 }
 
 // ToMetadata returns model metadata from timeseries' remote metadata.
