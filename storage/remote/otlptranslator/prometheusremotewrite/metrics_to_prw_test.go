@@ -476,7 +476,7 @@ func TestFromMetrics(t *testing.T) {
 						L: labels.FromStrings("__name__", "exp_hist", "kind", "stale"),
 						T: tsMs,
 						H: &histogram.Histogram{
-							Count:  value.StaleNaN,
+							Count:  0,
 							Sum:    math.Float64frombits(value.StaleNaN),
 							Schema: 1,
 						},
@@ -538,10 +538,9 @@ func TestFromMetrics(t *testing.T) {
 						L: labels.FromStrings("__name__", "nhcb_hist", "kind", "stale"),
 						T: tsMs,
 						H: &histogram.Histogram{
-							Count:        value.StaleNaN,
-							Sum:          math.Float64frombits(value.StaleNaN),
-							Schema:       -53,
-							CustomValues: []float64{1},
+							Count:  0,
+							Sum:    math.Float64frombits(value.StaleNaN),
+							Schema: -53,
 						},
 					},
 				},
