@@ -2927,6 +2927,22 @@ var expectedErrors = []struct {
 		errMsg:   "'storage.tsdb.retention.percentage' must be in the range [0, 100]",
 	},
 	{
+		filename: "tsdb_stale_series_compaction_threshold.bad.yml",
+		errMsg:   "'storage.tsdb.stale_series_compaction_threshold' must be in the range [0, 1]",
+	},
+	{
+		filename: "tsdb_stale_series_compaction_threshold_negative.bad.yml",
+		errMsg:   "'storage.tsdb.stale_series_compaction_threshold' must be in the range [0, 1]",
+	},
+	{
+		filename: "tsdb_stale_series_compaction_threshold_nan.bad.yml",
+		errMsg:   "'storage.tsdb.stale_series_compaction_threshold' must be in the range [0, 1]",
+	},
+	{
+		filename: "tsdb_retention_percentage_nan.bad.yml",
+		errMsg:   "'storage.tsdb.retention.percentage' must be in the range [0, 100]",
+	},
+	{
 		filename: "tsdb_chunk_encoding_floats.bad.yml",
 		errMsg:   `'storage.tsdb.chunk_encoding.floats' must be 'xor' or 'xor2', or the field must be omitted entirely, got "xor3"`,
 	},
