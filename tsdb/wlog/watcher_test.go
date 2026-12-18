@@ -1391,11 +1391,14 @@ func TestWatcherCheckpointGCConcurrentAccess(t *testing.T) {
 	watcher := NewWatcher(wMetrics, nil, nil, "", wt, subdir, false, false, false, nil, -1, false)
 	watcher.SetMetrics()
 	// Return from watch after this segment so Run re-enters, and rewrites
-	// lastCheckpoint, while the garbage collect goroutine reads it.
+	// lastCheckpoint, while the garbage collect goroutine reads and writes it.
 	watcher.MaxSegment = cpi + 1
 
-	// Run reads and rewrites lastCheckpoint while it tails, and watch starts the
-	// garbage collect goroutine that reads and writes the same field.
+	// Run reads and rewrites lastCheckpoint every time loop starts it again, and
+	// watch starts the garbage collect goroutine that reads and writes the same
+	// field. Collecting the same checkpoint repeatedly takes the path that reads
+	// it, and publishing a new one every couple of seconds takes the path that
+	// writes it, so both are exercised while Run is tailing.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -1404,12 +1407,23 @@ func TestWatcherCheckpointGCConcurrentAccess(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		deadline := time.Now().Add(6 * time.Second)
+		defer watcher.Stop()
+
+		// Run re-enters after five seconds without new segments, so keep this
+		// going for longer than two of those waits.
+		deadline := time.Now().Add(11 * time.Second)
+		nextCheckpoint := time.Now().Add(2 * time.Second)
+		to := cpi
 		for time.Now().Before(deadline) {
-			require.NoError(t, watcher.garbageCollectSeries(cpi))
+			require.NoError(t, watcher.garbageCollectSeries(to))
+			if time.Now().After(nextCheckpoint) {
+				to++
+				_, err := Checkpoint(promslog.NewNopLogger(), w, 2, to, func(chunks.HeadSeriesRef) bool { return true }, 0, true)
+				require.NoError(t, err)
+				nextCheckpoint = time.Now().Add(2 * time.Second)
+			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		watcher.Stop()
 	}()
 	wg.Wait()
 }
