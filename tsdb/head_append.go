@@ -1500,7 +1500,7 @@ func (acc *appenderCommitContext) collectOOORecords(a *headAppenderBase) {
 	// WBL Graphically:
 	//	WBL Before this Commit(): [old samples before this commit for chunk 1]
 	//	WBL After this Commit():  [old samples before this commit for chunk 1][new samples in this commit for chunk 1]mmapmarker1[samples for chunk 2]mmapmarker2[samples for chunk 3]
-	if acc.oooMmapMarkers != nil {
+	if len(acc.oooMmapMarkers) != 0 {
 		markers := make([]record.RefMmapMarker, 0, acc.oooMmapMarkersCount)
 		for ref, mmapRefs := range acc.oooMmapMarkers {
 			for _, mmapRef := range mmapRefs {
