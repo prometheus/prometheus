@@ -18,7 +18,9 @@ package v1
 import (
 	"github.com/pb33f/libopenapi/datamodel/high/base"
 	"github.com/pb33f/libopenapi/orderedmap"
+	"github.com/prometheus/common/model"
 
+	"github.com/prometheus/prometheus/discovery/targetgroup"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
@@ -1245,6 +1247,28 @@ func errorResponseExamples() *orderedmap.Map[string, *base.Example] {
 			"status":    "error",
 			"errorType": "internal",
 			"error":     "TSDB not ready",
+		}),
+	})
+
+	return examples
+}
+
+func httpsdResponseExamples() *orderedmap.Map[string, *base.Example] {
+	examples := orderedmap.New[string, *base.Example]()
+
+	examples.Set("discovery", &base.Example{
+		Summary: "Republishing static job",
+		Value: createYAMLNode([]*targetgroup.Group{
+			{
+				Targets: []model.LabelSet{
+					{
+						model.AddressLabel: "localhost:9090",
+					},
+				},
+				Labels: model.LabelSet{
+					"job": "prometheus",
+				},
+			},
 		}),
 	})
 

@@ -203,6 +203,15 @@ func (t *Target) Labels(b *labels.Builder) labels.Labels {
 	return b.Labels()
 }
 
+// AllLabels returns a copy of the set of all labels of the target (including reserved).
+func (t *Target) AllLabels(b *labels.Builder) labels.Labels {
+	b.Reset(labels.EmptyLabels())
+	t.labels.Range(func(l labels.Label) {
+		b.Set(l.Name, l.Value)
+	})
+	return b.Labels()
+}
+
 // LabelsRange calls f on each public label of the target.
 func (t *Target) LabelsRange(f func(l labels.Label)) {
 	t.labels.Range(func(l labels.Label) {
