@@ -176,6 +176,14 @@ func main() {
 	).Default(lintOptionAll).String()
 	agentMode := checkConfigCmd.Flag("agent", "Check config file for Prometheus in Agent mode.").Bool()
 
+	checkScrapeCmd := checkCmd.Command("scrape", "Scrape a target once and report what Prometheus would ingest, including the effect of metric relabeling and scrape limits. The target is used as if it had just been discovered; service discovery meta labels are not available.")
+	scrapeConfigFile := checkScrapeCmd.Arg("config-file", "The prometheus config file.").Required().ExistingFile()
+	scrapeJobName := checkScrapeCmd.Arg("job", "The job to use for scraping.").Required().String()
+	scrapeTarget := checkScrapeCmd.Flag("target", "Target to scrape, either host:port or a URL.").Required().String()
+	scrapeTimeout := checkScrapeCmd.Flag("timeout", "Scrape timeout. Defaults to the job's scrape_timeout.").Default("0s").Duration()
+	scrapeOutput := checkScrapeCmd.Flag("output", "Output format.").Default("table").Enum("table", "json")
+	scrapeShowSeries := checkScrapeCmd.Flag("show-series", "Print every resulting series instead of only the summary.").Bool()
+
 	queryCmd := app.Command("query", "Run query against a Prometheus server.")
 	queryCmdFmt := queryCmd.Flag("format", "Output format of the query.").Short('o').Default("promql").Enum("promql", "json")
 	queryCmd.Flag("http.config.file", httpConfigFileDescription).PlaceHolder("<filename>").ExistingFileVar(&httpConfigFilePath)
@@ -408,6 +416,9 @@ func main() {
 
 	case checkMetricsCmd.FullCommand():
 		os.Exit(CheckMetrics(*checkMetricsExtended, *checkMetricsLint))
+
+	case checkScrapeCmd.FullCommand():
+		os.Exit(CheckScrape(*scrapeConfigFile, *scrapeJobName, *scrapeTarget, *scrapeTimeout, *scrapeOutput, *scrapeShowSeries))
 
 	case pushMetricsCmd.FullCommand():
 		os.Exit(PushMetrics(remoteWriteURL, httpRoundTripper, *pushMetricsHeaders, *pushMetricsTimeout, *pushMetricsProtoMsg, *pushMetricsAPIPath, *pushMetricsLabels, *metricFiles...))

@@ -125,10 +125,15 @@ type scrapePool struct {
 	offsetSeed uint64
 }
 
-type labelLimits struct {
-	labelLimit            int
-	labelNameLengthLimit  int
-	labelValueLengthLimit int
+// LabelLimits holds the limits enforced on the label set of every sample in a
+// scrape. A zero value means the corresponding limit is disabled.
+type LabelLimits struct {
+	// LabelLimit is the maximum number of labels a sample may have.
+	LabelLimit int
+	// LabelNameLengthLimit is the maximum length of a label name.
+	LabelNameLengthLimit int
+	// LabelValueLengthLimit is the maximum length of a label value.
+	LabelValueLengthLimit int
 }
 
 const maxAheadTime = 10 * time.Minute
@@ -389,7 +394,7 @@ func (sp *scrapePool) restartLoops(reuseCache bool) {
 				client:               sp.clientForTarget(t),
 				timeout:              targetTimeout,
 				bodySizeLimit:        int64(sp.config.BodySizeLimit),
-				acceptHeader:         acceptHeader(sp.config.ScrapeProtocols, escapingScheme),
+				acceptHeader:         AcceptHeader(sp.config.ScrapeProtocols, escapingScheme),
 				acceptEncodingHeader: acceptEncodingHeader(sp.config.EnableCompression, sp.options.EnableZstdScrape),
 				enableZstd:           sp.options.EnableZstdScrape,
 				logger:               sp.logger,
@@ -523,7 +528,7 @@ func (sp *scrapePool) sync(targets []*Target) {
 					client:               sp.clientForTarget(t),
 					timeout:              targetTimeout,
 					bodySizeLimit:        int64(sp.config.BodySizeLimit),
-					acceptHeader:         acceptHeader(sp.config.ScrapeProtocols, escapingScheme),
+					acceptHeader:         AcceptHeader(sp.config.ScrapeProtocols, escapingScheme),
 					acceptEncodingHeader: acceptEncodingHeader(sp.config.EnableCompression, sp.options.EnableZstdScrape),
 					enableZstd:           sp.options.EnableZstdScrape,
 					logger:               sp.logger,
@@ -621,42 +626,47 @@ func (sp *scrapePool) disableEndOfRunStalenessMarkers(targets []*Target) {
 	}
 }
 
-func verifyLabelLimits(lset labels.Labels, limits *labelLimits) error {
+// VerifyLabelLimits checks lset against the configured label limits and returns
+// the first violation, if any. A nil limits argument disables all checks.
+func VerifyLabelLimits(lset labels.Labels, limits *LabelLimits) error {
 	if limits == nil {
 		return nil
 	}
 
 	met := lset.Get(model.MetricNameLabel)
-	if limits.labelLimit > 0 {
+	if limits.LabelLimit > 0 {
 		nbLabels := lset.Len()
-		if nbLabels > limits.labelLimit {
-			return fmt.Errorf("label_limit exceeded (metric: %.50s, number of labels: %d, limit: %d)", met, nbLabels, limits.labelLimit)
+		if nbLabels > limits.LabelLimit {
+			return fmt.Errorf("label_limit exceeded (metric: %.50s, number of labels: %d, limit: %d)", met, nbLabels, limits.LabelLimit)
 		}
 	}
 
-	if limits.labelNameLengthLimit == 0 && limits.labelValueLengthLimit == 0 {
+	if limits.LabelNameLengthLimit == 0 && limits.LabelValueLengthLimit == 0 {
 		return nil
 	}
 
 	return lset.Validate(func(l labels.Label) error {
-		if limits.labelNameLengthLimit > 0 {
+		if limits.LabelNameLengthLimit > 0 {
 			nameLength := len(l.Name)
-			if nameLength > limits.labelNameLengthLimit {
-				return fmt.Errorf("label_name_length_limit exceeded (metric: %.50s, label name: %.50s, length: %d, limit: %d)", met, l.Name, nameLength, limits.labelNameLengthLimit)
+			if nameLength > limits.LabelNameLengthLimit {
+				return fmt.Errorf("label_name_length_limit exceeded (metric: %.50s, label name: %.50s, length: %d, limit: %d)", met, l.Name, nameLength, limits.LabelNameLengthLimit)
 			}
 		}
 
-		if limits.labelValueLengthLimit > 0 {
+		if limits.LabelValueLengthLimit > 0 {
 			valueLength := len(l.Value)
-			if valueLength > limits.labelValueLengthLimit {
-				return fmt.Errorf("label_value_length_limit exceeded (metric: %.50s, label name: %.50s, value: %.50q, length: %d, limit: %d)", met, l.Name, l.Value, valueLength, limits.labelValueLengthLimit)
+			if valueLength > limits.LabelValueLengthLimit {
+				return fmt.Errorf("label_value_length_limit exceeded (metric: %.50s, label name: %.50s, value: %.50q, length: %d, limit: %d)", met, l.Name, l.Value, valueLength, limits.LabelValueLengthLimit)
 			}
 		}
 		return nil
 	})
 }
 
-func mutateSampleLabels(lset labels.Labels, target *Target, honor bool, rc []*relabel.Config) labels.Labels {
+// MutateSampleLabels applies the target labels to lset and then runs the
+// metric relabel configs. It returns an empty label set when the sample is
+// dropped by relabeling.
+func MutateSampleLabels(lset labels.Labels, target *Target, honor bool, rc []*relabel.Config) labels.Labels {
 	lb := labels.NewBuilder(lset)
 	applyTargetLabels(lb, lset, target, honor)
 	if keep := relabel.ProcessBuilder(lb, rc...); !keep {
@@ -818,10 +828,12 @@ var zstdDecoderPool = sync.Pool{
 	},
 }
 
-// acceptHeader transforms preference from the options into specific header values as
-// https://www.rfc-editor.org/rfc/rfc9110.html#name-accept defines.
-// No validation is here, we expect scrape protocols to be validated already.
-func acceptHeader(sps []config.ScrapeProtocol, scheme model.EscapingScheme) string {
+// AcceptHeader transforms the preference from the scrape protocol options into
+// specific header values as defined by
+// https://www.rfc-editor.org/rfc/rfc9110.html#name-accept.
+// No validation is done here; scrape protocols are expected to be validated
+// already.
+func AcceptHeader(sps []config.ScrapeProtocol, scheme model.EscapingScheme) string {
 	var vals []string
 	weight := len(config.ScrapeProtocolsHeaders) + 1
 	for _, sp := range sps {
@@ -1008,7 +1020,7 @@ type scrapeLoop struct {
 	// Options from config.ScrapeConfig.
 	sampleLimit                   int
 	bucketLimit                   int
-	labelLimits                   *labelLimits
+	labelLimits                   *LabelLimits
 	fallbackScrapeProtocol        string
 	mrc                           []*relabel.Config
 	validationScheme              model.ValidationScheme
@@ -2046,7 +2058,7 @@ func newScrapeLoop(opts scrapeLoopOptions) *scrapeLoop {
 		interval: opts.interval,
 		timeout:  opts.timeout,
 		sampleMutator: func(l labels.Labels) labels.Labels {
-			return mutateSampleLabels(l, opts.target, opts.sp.config.HonorLabels, opts.sp.config.MetricRelabelConfigs)
+			return MutateSampleLabels(l, opts.target, opts.sp.config.HonorLabels, opts.sp.config.MetricRelabelConfigs)
 		},
 		sampleMutatorWithMetadata: sampleMutatorWithMetadata,
 		reportSampleMutator:       func(l labels.Labels) labels.Labels { return mutateReportSampleLabels(l, opts.target) },
@@ -2064,10 +2076,10 @@ func newScrapeLoop(opts scrapeLoopOptions) *scrapeLoop {
 		sampleLimit: int(opts.sp.config.SampleLimit),
 		bucketLimit: int(opts.sp.config.NativeHistogramBucketLimit),
 		maxSchema:   pickSchema(opts.sp.config.NativeHistogramMinBucketFactor),
-		labelLimits: &labelLimits{
-			labelLimit:            int(opts.sp.config.LabelLimit),
-			labelNameLengthLimit:  int(opts.sp.config.LabelNameLengthLimit),
-			labelValueLengthLimit: int(opts.sp.config.LabelValueLengthLimit),
+		labelLimits: &LabelLimits{
+			LabelLimit:            int(opts.sp.config.LabelLimit),
+			LabelNameLengthLimit:  int(opts.sp.config.LabelNameLengthLimit),
+			LabelValueLengthLimit: int(opts.sp.config.LabelValueLengthLimit),
 		},
 		honorLabels:                   opts.sp.config.HonorLabels,
 		honorTimestamps:               opts.sp.config.HonorTimestamps,
@@ -2655,7 +2667,7 @@ loop:
 			}
 
 			// If any label limits is exceeded the scrape should fail.
-			if err = verifyLabelLimits(lset, sl.labelLimits); err != nil {
+			if err = VerifyLabelLimits(lset, sl.labelLimits); err != nil {
 				sl.metrics.targetScrapePoolExceededLabelLimits.Inc()
 				break loop
 			}

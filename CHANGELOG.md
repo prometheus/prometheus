@@ -2,6 +2,8 @@
 
 ## main / unreleased
 
+- [FEATURE] promtool: Add `check scrape` to scrape a target once and report what Prometheus would ingest, including the effect of metric relabeling and scrape limits. #20780
+
 ## 3.17.0-rc.0 / 2026-11-30
 - [SECURITY] Build: Bump Go to 1.26.10 (CVE-2026-111943). #20156
 - [SECURITY] Dependencies: Bump `golang.org/x/net` to v0.62.0 (CVE-2026-78661 / GO-2026-6860, CVE-2026-97045 / GO-2026-6866). #20211
