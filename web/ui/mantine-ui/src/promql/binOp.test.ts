@@ -3442,6 +3442,27 @@ describe("binOp", () => {
   });
 
   describe("computeVectorVectorBinOp", () => {
+    it.each(["NaN", "+Inf", "-Inf"] as const)(
+      "adds a missing series filled with %s",
+      (fill) => {
+        const { groups } = computeVectorVectorBinOp(
+          binaryOperatorType.add,
+          {
+            card: vectorMatchCardinality.oneToOne,
+            on: false,
+            labels: [],
+            include: [],
+            fillValues: { lhs: null, rhs: fill },
+          },
+          false,
+          [{ metric: {}, value: [0, "1"] }],
+          []
+        );
+        const [group] = Object.values(groups);
+        expect(group.result[0].sample.value).toEqual([0, fill]);
+      }
+    );
+
     testCases.forEach((tc) => {
       it(tc.desc, () => {
         expect(

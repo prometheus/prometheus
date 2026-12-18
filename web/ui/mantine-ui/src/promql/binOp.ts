@@ -378,7 +378,7 @@ export const computeVectorVectorBinOp = (
     if (mg.lhs.length === 0 && matching.fillValues.lhs !== null) {
       mg.lhs.push({
         metric: mg.groupLabels,
-        value: [0, formatPrometheusFloat(matching.fillValues.lhs as number)],
+        value: [0, matching.fillValues.lhs.toString()],
         filled: true,
       });
       mg.lhsCount = 1;
@@ -386,7 +386,7 @@ export const computeVectorVectorBinOp = (
     if (mg.rhs.length === 0 && matching.fillValues.rhs !== null) {
       mg.rhs.push({
         metric: mg.groupLabels,
-        value: [0, formatPrometheusFloat(matching.fillValues.rhs as number)],
+        value: [0, matching.fillValues.rhs.toString()],
         filled: true,
       });
       mg.rhsCount = 1;
