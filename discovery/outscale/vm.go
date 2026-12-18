@@ -17,9 +17,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
+	"time"
 
-	osc "github.com/outscale/osc-sdk-go/v2"
+	osc "github.com/outscale/osc-sdk-go/services/osc/v3"
+	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/prometheus/discovery/targetgroup"
@@ -38,18 +41,22 @@ const (
 )
 
 type vmDiscovery struct {
-	client *osc.APIClient
-	cfg    *SDConfig
+	cfg *SDConfig
+	rt  http.RoundTripper
 }
 
 func newVMDiscovery(conf *SDConfig) (*vmDiscovery, error) {
-	client, err := loadClient(conf)
+	// Build the RoundTripper once so HTTPClientConfig is validated at
+	// construction (matching the v2 client) and connection pooling is reused
+	// across refreshes. The osc client is still rebuilt on each refresh so a
+	// rotated secret_key_file is picked up.
+	rt, err := config.NewRoundTripperFromConfig(conf.HTTPClientConfig, "outscale_sd")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("outscale SD client config: %w", err)
 	}
 	return &vmDiscovery{
-		client: client,
-		cfg:    conf,
+		cfg: conf,
+		rt:  rt,
 	}, nil
 }
 
@@ -59,19 +66,26 @@ func (d *vmDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error)
 		return nil, err
 	}
 
-	// Merge request context with auth context so the SDK signs requests.
-	ctx = context.WithValue(ctx, osc.ContextAWSv4, osc.AWSv4{
-		AccessKey: d.cfg.AccessKey,
-		SecretKey: string(secretKey),
-	})
+	// Rebuild the client on every refresh so a rotated secret_key_file is used.
+	client, err := loadClient(d.cfg, string(secretKey), d.rt)
+	if err != nil {
+		return nil, err
+	}
 
 	tg := &targetgroup.Group{Source: d.cfg.Region}
 
 	var allVms []osc.Vm
-	req := d.client.VmApi.ReadVms(ctx).ReadVmsRequest(osc.ReadVmsRequest{})
+	var nextPageToken *string
 
 	for {
-		resp, _, err := req.Execute()
+		reqCtx := ctx
+		cancel := func() {}
+		if d.cfg.RefreshInterval > 0 {
+			reqCtx, cancel = context.WithTimeout(ctx, time.Duration(d.cfg.RefreshInterval))
+		}
+
+		resp, err := client.ReadVms(reqCtx, osc.ReadVmsRequest{NextPageToken: nextPageToken})
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("outscale ReadVms: %w", err)
 		}
@@ -81,7 +95,7 @@ func (d *vmDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error)
 		if resp.NextPageToken == nil || *resp.NextPageToken == "" {
 			break
 		}
-		req = d.client.VmApi.ReadVms(ctx).ReadVmsRequest(osc.ReadVmsRequest{NextPageToken: resp.NextPageToken})
+		nextPageToken = resp.NextPageToken
 	}
 
 	tg.Targets = vmsToLabelSets(allVms, d.cfg)
@@ -94,48 +108,37 @@ func vmsToLabelSets(vms []osc.Vm, cfg *SDConfig) []model.LabelSet {
 	for _, vm := range vms {
 		var addr string
 		switch {
-		case vm.PrivateIp != nil && *vm.PrivateIp != "":
-			addr = net.JoinHostPort(*vm.PrivateIp, strconv.Itoa(cfg.Port))
+		case vm.PrivateIp != "":
+			addr = net.JoinHostPort(vm.PrivateIp, strconv.Itoa(cfg.Port))
 		case vm.PublicIp != nil && *vm.PublicIp != "":
 			addr = net.JoinHostPort(*vm.PublicIp, strconv.Itoa(cfg.Port))
 		default:
 			continue
 		}
 
-		vmID := ""
-		if vm.VmId != nil {
-			vmID = *vm.VmId
-		}
-		state := ""
-		if vm.State != nil {
-			state = *vm.State
-		}
-
 		labels := model.LabelSet{
 			model.AddressLabel: model.LabelValue(addr),
-			vmLabelInstanceID:  model.LabelValue(vmID),
+			vmLabelInstanceID:  model.LabelValue(vm.VmId),
 			vmLabelRegion:      model.LabelValue(cfg.Region),
-			vmLabelState:       model.LabelValue(state),
+			vmLabelState:       model.LabelValue(string(vm.State)),
 		}
 
-		if vm.Placement != nil && vm.Placement.SubregionName != nil {
-			labels[vmLabelSubregion] = model.LabelValue(*vm.Placement.SubregionName)
+		if vm.Placement.SubregionName != "" {
+			labels[vmLabelSubregion] = model.LabelValue(vm.Placement.SubregionName)
 		}
-		if vm.PrivateIp != nil {
-			labels[vmLabelPrivateIP] = model.LabelValue(*vm.PrivateIp)
+		if vm.PrivateIp != "" {
+			labels[vmLabelPrivateIP] = model.LabelValue(vm.PrivateIp)
 		}
 		if vm.PublicIp != nil {
 			labels[vmLabelPublicIP] = model.LabelValue(*vm.PublicIp)
 		}
 
-		if vm.Tags != nil {
-			for _, t := range *vm.Tags {
-				if t.Key == "" || t.Value == "" {
-					continue
-				}
-				name := strutil.SanitizeLabelName(t.Key)
-				labels[vmLabelTag+model.LabelName(name)] = model.LabelValue(t.Value)
+		for _, t := range vm.Tags {
+			if t.Key == "" || t.Value == "" {
+				continue
 			}
+			name := strutil.SanitizeLabelName(t.Key)
+			labels[vmLabelTag+model.LabelName(name)] = model.LabelValue(t.Value)
 		}
 
 		out = append(out, labels)

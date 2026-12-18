@@ -21,7 +21,10 @@ import (
 	"strings"
 	"time"
 
-	osc "github.com/outscale/osc-sdk-go/v2"
+	osc "github.com/outscale/osc-sdk-go/services/osc/v3"
+	"github.com/outscale/osc-sdk-go/v3/pkg/middleware"
+	"github.com/outscale/osc-sdk-go/v3/pkg/options"
+	"github.com/outscale/osc-sdk-go/v3/pkg/profile"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
@@ -146,26 +149,36 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*refresh.Di
 	), nil
 }
 
-// loadClient builds an Outscale API client from SDConfig using the official osc-sdk-go (OAPI).
-func loadClient(conf *SDConfig) (*osc.APIClient, error) {
-	rt, err := config.NewRoundTripperFromConfig(conf.HTTPClientConfig, "outscale_sd")
+// loadClient builds an Outscale API client from SDConfig using osc-sdk-go v3.
+// secretKey is passed explicitly so callers can reload it from secret_key_file
+// on every refresh. rt is the shared Prometheus RoundTripper (built once in
+// newVMDiscovery). The profile is built as a literal so ~/.osc/config.json and
+// OSC_* environment variables are not consulted.
+func loadClient(conf *SDConfig, secretKey string, rt http.RoundTripper) (*osc.Client, error) {
+	p := &profile.Profile{
+		Fields: profile.Fields{
+			AccessKey: conf.AccessKey,
+			SecretKey: secretKey,
+			Region:    conf.Region,
+			Endpoints: map[profile.OscService]string{
+				profile.OscServiceApi: conf.Endpoint,
+			},
+		},
+	}
+
+	client, err := osc.NewClient(p,
+		middleware.WithBaseTransport(rt),
+		options.WithUseragent(version.PrometheusUserAgent()),
+		options.WithoutLogging(),
+		// Match the v2 client: no SDK retries and no default 5 req/s rate
+		// limiter (v2 had none). A per-request deadline equal to
+		// refresh_interval is applied in refresh() via context.WithTimeout,
+		// equivalent to the former http.Client.Timeout.
+		options.WithoutRetry(),
+		options.WithoutRatelimit(),
+	)
 	if err != nil {
-		return nil, fmt.Errorf("outscale SD client config: %w", err)
+		return nil, err
 	}
-
-	httpClient := &http.Client{
-		Transport: rt,
-		Timeout:   time.Duration(conf.RefreshInterval),
-	}
-
-	cfg := osc.NewConfiguration()
-	cfg.HTTPClient = httpClient
-	cfg.UserAgent = version.PrometheusUserAgent()
-	// Use a single server URL (custom endpoint or default per-region).
-	cfg.Servers = osc.ServerConfigurations{
-		osc.ServerConfiguration{URL: conf.Endpoint, Description: "Outscale API"},
-	}
-
-	client := osc.NewAPIClient(cfg)
 	return client, nil
 }
