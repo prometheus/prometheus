@@ -5,6 +5,38 @@ sort_rank: 6
 
 Promtool is a versatile CLI tool for Prometheus that supports validation, debugging, querying, unit testing, tsdb management, pushing data, and experimental PromQL editing.
 
+## JSON validation reports
+
+Use `--output=json` with `promtool check config` or `promtool check rules` to
+write one JSON report to standard output once validation completes, even if
+validation found errors. For example:
+
+```bash
+promtool check config --output=json prometheus.yml
+promtool check rules --output=json --lint-fatal rules.yml
+promtool check rules --output=json < rules.yml
+```
+
+The report has a `version` (currently `1`), an `exit_code`, and an `inputs`
+array. Each entry has a `kind` (`config` or `rules`), a `source` (`file` or
+`stdin`), and a `diagnostics` array (empty if no issues were reported). File
+entries include a `path`. When checking a configuration, referenced rule files
+that were checked appear as separate entries with a `config_path` identifying
+the referring configuration.
+
+Each diagnostic has a `severity` (`error` or `warning`), a `category`
+(`validation` or `lint`), and a `message`. One-based `line` and `column` fields
+are included when available. Messages are safe summaries; raw parser errors
+can include input values. Operational logging goes to standard error. CLI
+usage errors detected before validation, such as an unknown flag or a missing
+file argument, are reported by the CLI rather than in the JSON document.
+
+The exit codes are the same as for text output: `0` for success (including
+lint-only warnings by default), `1` for validation errors, and `3` for
+lint-only warnings with `--lint-fatal`.
+
+## HTTP client configuration
+
 Prometheus supports basic authentication and TLS. Since promtool needs to connect to Prometheus, we need to provide the authentication details. To specify those authentication details, use the `--http.config.file` for all requests that need to communicate with Prometheus.
 For instance, if you would like to check whether your local Prometheus server is healthy, you would use:
 ```bash
