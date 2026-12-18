@@ -708,7 +708,17 @@ func (db *DBReadOnly) loadDataAsQueryable(maxt int64) (storage.SampleAndChunkQue
 	}
 
 	// Also add the WAL if the current blocks don't cover the requests time range.
-	if maxBlockTime <= maxt {
+	replayWAL := maxBlockTime <= maxt
+	if replayWAL && len(blocks) > 0 {
+		// Blocks without a WAL, like a snapshot or the output of
+		// "promtool tsdb create-blocks-from", have nothing to replay.
+		// Without blocks a missing WAL is still an error, as the directory
+		// is most likely not a TSDB one.
+		if _, err := os.Stat(filepath.Join(db.dir, "wal")); os.IsNotExist(err) {
+			replayWAL = false
+		}
+	}
+	if replayWAL {
 		if err := head.Close(); err != nil {
 			return nil, err
 		}
