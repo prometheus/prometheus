@@ -3276,7 +3276,7 @@ func classifyClientScrapeError(ctx context.Context, err error, tlsFailed bool) e
 	if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
 		return err
 	}
-	if tlsFailed || errors.Is(err, http.ErrSchemeMismatch) {
+	if tlsFailed || errors.Is(err, http.ErrSchemeMismatch) || isTLSAlertError(err) {
 		return &scrapeFailureError{area: scrapeFailureAreaNetworkTLS, err: err}
 	}
 	return &scrapeFailureError{area: scrapeFailureAreaNetworkOther, err: err}
@@ -3289,10 +3289,38 @@ func classifyReadError(ctx context.Context, err, bodyErr error, compressed bool)
 	if errors.Is(err, context.Canceled) || (bodyErr != nil && errors.Is(bodyErr, context.Canceled)) || ctx.Err() == context.Canceled {
 		return err
 	}
+	if isTLSAlertError(err) || (bodyErr != nil && isTLSAlertError(bodyErr)) {
+		return &scrapeFailureError{area: scrapeFailureAreaNetworkTLS, err: err}
+	}
 	if bodyErr != nil || !compressed {
 		return &scrapeFailureError{area: scrapeFailureAreaNetworkOther, err: err}
 	}
 	return &scrapeFailureError{area: scrapeFailureAreaParse, err: err}
+}
+
+func isTLSAlertError(err error) bool {
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return true
+	}
+	// In TLS 1.3, the client can complete its handshake (reporting nil to
+	// httptrace.ClientTrace.TLSHandshakeDone) before the server sends a
+	// post-handshake alert such as certificate_required or bad_certificate.
+	// crypto/tls wraps those alerts in a *net.OpError with an unexported alert
+	// error whose message is prefixed with "tls: ".
+	for cur := err; cur != nil; {
+		opErr, ok := errors.AsType[*net.OpError](cur)
+		if !ok {
+			break
+		}
+		if (opErr.Op == "remote error" || opErr.Op == "local error") &&
+			opErr.Net == "" &&
+			opErr.Err != nil &&
+			strings.HasPrefix(opErr.Err.Error(), "tls: ") {
+			return true
+		}
+		cur = errors.Unwrap(opErr)
+	}
+	return false
 }
 
 func isScrapeLimitError(err error) bool {

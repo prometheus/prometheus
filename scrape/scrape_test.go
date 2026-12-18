@@ -5019,21 +5019,32 @@ func TestScrapeLoopFailedScrapesRealHTTP(t *testing.T) {
 		})
 
 		t.Run("tls_remote_alert_missing_client_cert", func(t *testing.T) {
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte("metric_a 1\n"))
-			}))
-			srv.TLS = &tls.Config{
-				ClientAuth: tls.RequireAnyClientCert,
-				// Force TLS 1.2 so the server rejects the handshake with a remote TLS alert.
-				MaxVersion: tls.VersionTLS12,
-			}
-			srv.StartTLS()
-			defer srv.Close()
+			for _, tc := range []struct {
+				name       string
+				minVersion uint16
+				maxVersion uint16
+			}{
+				{name: "tls12", maxVersion: tls.VersionTLS12},
+				{name: "tls13", minVersion: tls.VersionTLS13},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						_, _ = w.Write([]byte("metric_a 1\n"))
+					}))
+					srv.TLS = &tls.Config{
+						ClientAuth: tls.RequireAnyClientCert,
+						MinVersion: tc.minVersion,
+						MaxVersion: tc.maxVersion,
+					}
+					srv.StartTLS()
+					defer srv.Close()
 
-			tr := srv.Client().Transport.(*http.Transport).Clone()
-			client := &http.Client{Transport: tr}
-			defer client.CloseIdleConnections()
-			require.Equal(t, "network_tls", runTargetScrape(t, srv.URL+"/metrics", client, nil))
+					tr := srv.Client().Transport.(*http.Transport).Clone()
+					client := &http.Client{Transport: tr}
+					defer client.CloseIdleConnections()
+					require.Equal(t, "network_tls", runTargetScrape(t, srv.URL+"/metrics", client, nil))
+				})
+			}
 		})
 
 		t.Run("tls_redirect_to_connection_refused", func(t *testing.T) {
