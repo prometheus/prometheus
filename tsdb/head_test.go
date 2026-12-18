@@ -23,6 +23,8 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/metrics"
 	"sort"
 	"strconv"
 	"sync"
@@ -498,6 +500,7 @@ func BenchmarkLoadWLs(b *testing.B) {
 								}
 							}
 
+							peak := trackPeakLiveHeap()
 							b.ResetTimer()
 
 							// Load the WAL.
@@ -513,6 +516,7 @@ func BenchmarkLoadWLs(b *testing.B) {
 								h.Init(0)
 							}
 							b.StopTimer()
+							b.ReportMetric(float64(peak.stop()), "peak-live-B")
 							wal.Close()
 							if wbl != nil {
 								wbl.Close()
@@ -588,7 +592,23 @@ func BenchmarkLoadRealWLs(b *testing.B) {
 		b.SkipNow()
 	}
 
-	// Load the WAL.
+	// Like DB.Open, drop samples older than the newest in-order block or the
+	// persisted WAL truncation time. Without either, keep 0 as before.
+	minValidTime := int64(0)
+	entries, err := os.ReadDir(srcDir)
+	require.NoError(b, err)
+	for _, e := range entries {
+		meta, _, err := readMetaFile(filepath.Join(srcDir, e.Name()))
+		if err != nil || meta.Compaction.FromOutOfOrder() || meta.Compaction.FromStaleSeries() || meta.Compaction.FromSelectedSeries() {
+			continue
+		}
+		minValidTime = max(minValidTime, meta.MaxTime)
+	}
+	if t, ok, err := wlog.ReadMinValidTime(filepath.Join(srcDir, "wal")); err == nil && ok {
+		minValidTime = max(minValidTime, t)
+	}
+
+	var peak uint64
 	for b.Loop() {
 		b.StopTimer()
 		dir := b.TempDir()
@@ -596,22 +616,79 @@ func BenchmarkLoadRealWLs(b *testing.B) {
 
 		wal, err := wlog.New(nil, nil, filepath.Join(dir, "wal"), compression.None)
 		require.NoError(b, err)
-		b.Cleanup(func() { wal.Close() })
-
 		wbl, err := wlog.New(nil, nil, filepath.Join(dir, "wbl"), compression.None)
-		require.NoError(b, err)
-		b.Cleanup(func() { wbl.Close() })
+		if err != nil {
+			b.Fatal(errors.Join(err, wal.Close()))
+		}
+
+		// Discard buffers from copying the directory and refresh the live
+		// heap sample before tracking this replay.
+		runtime.GC()
+		tracker := trackPeakLiveHeap()
 		b.StartTimer()
 
 		opts := DefaultHeadOptions()
 		opts.ChunkDirRoot = dir
 		h, err := NewHead(nil, nil, wal, wbl, opts, nil)
-		require.NoError(b, err)
-		require.NoError(b, h.Init(0))
+		if err != nil {
+			tracker.stop()
+			b.Fatal(errors.Join(err, wal.Close(), wbl.Close()))
+		}
+		err = h.Init(minValidTime)
 
 		b.StopTimer()
+		peak = max(peak, tracker.stop())
+		// Keep the Head alive through the final sample. Close also closes both logs.
+		require.NoError(b, errors.Join(err, h.Close()))
 		require.NoError(b, os.RemoveAll(dir))
+		b.StartTimer()
 	}
+	b.ReportMetric(float64(peak), "peak-live-B")
+}
+
+// peakLiveHeap records the largest live heap seen at the end of a GC cycle.
+// B/op and allocs/op count allocated bytes, so they do not show how much
+// memory WAL replay keeps reachable at once.
+type peakLiveHeap struct {
+	mu   sync.Mutex
+	peak uint64
+	done bool
+}
+
+func trackPeakLiveHeap() *peakLiveHeap {
+	p := &peakLiveHeap{}
+	p.watchNextGC()
+	return p
+}
+
+// A cleanup may run late or miss a GC cycle. Ignore callbacks after stop.
+func (p *peakLiveHeap) watchNextGC() {
+	runtime.AddCleanup(new([64]byte), func(p *peakLiveHeap) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.done {
+			return
+		}
+		p.observe()
+		p.watchNextGC()
+	}, p)
+}
+
+func (p *peakLiveHeap) observe() {
+	s := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	metrics.Read(s)
+	p.peak = max(p.peak, s[0].Value.Uint64())
+}
+
+func (p *peakLiveHeap) stop() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.done = true
+	// Read the last completed cycle before a final GC replaces its sample.
+	p.observe()
+	runtime.GC()
+	p.observe()
+	return p.peak
 }
 
 // TestHead_InitAppenderRace_ErrOutOfBounds tests against init races with maxTime vs minTime on empty head concurrent appends.
