@@ -106,6 +106,45 @@ Example:
 
 ---
 
+## Concurrency and Time in Tests
+
+Tests that exercise goroutines or time should use the standard library
+[`testing/synctest`](https://pkg.go.dev/testing/synctest) package rather
+than relying on wall-clock timing. The project's minimum Go version already
+includes `testing/synctest`, so there is no build tag or shim to worry about.
+
+- Prefer `synctest.Test(t, func(t *testing.T) { ... })` over `time.Sleep`
+  polling, ad-hoc `time.After` timeouts, or `require.Eventually` when the goal
+  is to wait for goroutines to reach a known state.
+- Do not call `t.Run`, `t.Parallel`, or `t.Deadline` on the `*testing.T`
+  passed to the `synctest.Test` callback; those methods are not supported
+  inside a bubble. Run `synctest.Test` from within an existing subtest
+  instead of creating subtests inside the bubble.
+- Inside a synctest bubble, time advances virtually: once every bubbled
+  goroutine is durably blocked, the clock jumps forward, so `time.Sleep`
+  returns, timers fire, and tickers tick without slowing the test down. Use
+  `synctest.Wait()` to synchronise with background work instead of sleeps or
+  polling.
+- Start every goroutine the test needs to observe inside the
+  `synctest.Test` callback so it joins the bubble. Goroutines started from
+  `init`, package-level singletons, or before the bubble opens are not
+  controlled by it.
+- `synctest.Test` waits for every goroutine in the bubble to exit before
+  returning. Ensure components started in the callback are stopped or closed
+  inside the bubble, for example via deferred cleanup or `t.Cleanup`, so no
+  background goroutine outlives the test.
+- When fixing a flaky timing-dependent test, prefer migrating it to
+  `synctest` over adding sleeps, retries, or larger timeouts. Existing
+  examples to copy from: `TestHangingNotifier`, `TestStop_DrainingEnabled`,
+  `TestCancelCompactions`, `TestDelayedCompaction`.
+- `synctest` does not model real I/O or external events. Blocking on network
+  I/O, disk I/O such as fsync, system calls, or `sync.Mutex`/`sync.RWMutex`
+  does not count as durably blocked, so virtual time cannot advance while
+  such an operation is pending. Keep deterministic fakes at the boundary and
+  use `synctest` for the in-process portion only.
+
+---
+
 ## Performance Work
 
 Maintainers take performance seriously. For any PERF PR:
