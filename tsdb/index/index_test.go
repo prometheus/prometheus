@@ -1316,3 +1316,19 @@ func createFileReader(ctx context.Context, tb testing.TB, input indexWriterSerie
 	})
 	return ir, fn, symbols
 }
+
+func TestReader_LabelNamesForPropagatesPostingsError(t *testing.T) {
+	var input indexWriterSeriesSlice
+	for i := range 2 * checkContextEveryNIterations {
+		input = append(input, &indexWriterSeries{
+			labels: labels.FromStrings("instance", fmt.Sprintf("node-%04d", i)),
+		})
+	}
+	r, _, _ := createFileReader(t.Context(), t, input)
+	ctx, cancel := context.WithCancel(t.Context())
+	p := r.PostingsForAllLabelValues(ctx, "instance")
+	cancel()
+	names, err := r.LabelNamesFor(ctx, p)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, names)
+}
