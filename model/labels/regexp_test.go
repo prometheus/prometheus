@@ -129,6 +129,9 @@ var (
 		"(?i)(\u03c3z|az|bz|cz|dz|ez|fz|gz|hz|iz|jz|kz|lz|mz|nz|oz)",
 		"(?i)[a-z]",
 		"(?i)(\ufb01a.*|aqrs.*|bqrs.*|cqrs.*|dqrs.*|eqrs.*|fqrs.*|gqrs.*|hqrs.*|iqrs.*|jqrs.*|kqrs.*|lqrs.*|mqrs.*|nqrs.*|oqrs.*)",
+		// A literal prefix of one rune, which 'K' (U+212A) and 'ſ'
+		// (U+017F) encode in more bytes than the 'k' and 's' they fold with.
+		"(?i)(k.*|s.*|aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|ll|mm|nn|oo)",
 	}
 	values = []string{
 		"foo", " foo bar", "bar", "buzz\nbar", "bar foo", "bfoo", "\n", "\nfoo", "foo\n", "hello foo world", "hello foo\n world", "",
