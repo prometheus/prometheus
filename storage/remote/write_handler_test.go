@@ -654,6 +654,34 @@ func TestRemoteWriteHandler_V2Message(t *testing.T) {
 			expectedCode:     http.StatusBadRequest,
 			expectedRespBody: "duplicate sample for timestamp for series {__name__=\"test_metric1\", b=\"c\", baz=\"qux\", d=\"e\", foo=\"bar\"}\n",
 		},
+		{
+			desc: "Partial write; first series with many OOO samples; detailed errors are capped",
+			input: func() []writev2.TimeSeries {
+				f := proto.Clone(writeV2RequestFixture).(*writev2.Request)
+				for range 15 {
+					f.Timeseries[0].Samples = append(f.Timeseries[0].Samples, writev2.Sample{Value: 2, Timestamp: 0})
+				}
+				return f.Timeseries
+			}(),
+			expectedCode:     http.StatusBadRequest,
+			expectedRespBody: strings.Repeat("out of order sample for series {__name__=\"test_metric1\", b=\"c\", baz=\"qux\", d=\"e\", foo=\"bar\"}\n", 10) + "5 more errors omitted\n",
+		},
+		{
+			desc: "Partial write; invalid label series and OOO samples share the detailed error cap in request order",
+			input: func() []writev2.TimeSeries {
+				f := proto.Clone(writeV2RequestFixture).(*writev2.Request)
+				for range 10 {
+					f.Timeseries[0].Samples = append(f.Timeseries[0].Samples, writev2.Sample{Value: 2, Timestamp: 0})
+				}
+				// Series with test_metric1="test_metric1" labels (no metric name).
+				invalid := writev2.TimeSeries{LabelsRefs: []uint32{2, 2}, Samples: []writev2.Sample{{Value: 1, Timestamp: 1}}}
+				return append([]writev2.TimeSeries{invalid, invalid, invalid}, f.Timeseries...)
+			}(),
+			expectedCode: http.StatusBadRequest,
+			expectedRespBody: strings.Repeat("invalid metric name or labels, got {test_metric1=\"test_metric1\"}\n", 3) +
+				strings.Repeat("out of order sample for series {__name__=\"test_metric1\", b=\"c\", baz=\"qux\", d=\"e\", foo=\"bar\"}\n", 7) +
+				"3 more errors omitted\n",
+		},
 		// Non retriable errors from various parts.
 		{
 			desc:            "Internal sample append error; rollback triggered",
