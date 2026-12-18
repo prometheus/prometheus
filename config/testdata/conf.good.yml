@@ -137,6 +137,7 @@ scrape_configs:
 
     body_size_limit: 10MB
     sample_limit: 1000
+    scraped_sample_limit: 5000
     target_limit: 35
     label_limit: 35
     label_name_length_limit: 210

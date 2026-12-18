@@ -1,0 +1,10 @@
+global:
+  scraped_sample_limit: 100000
+scrape_configs:
+  - job_name: inherits
+    static_configs:
+      - targets: ['localhost:8080']
+  - job_name: overrides
+    scraped_sample_limit: 250
+    static_configs:
+      - targets: ['localhost:8081']
