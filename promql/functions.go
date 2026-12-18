@@ -2456,6 +2456,19 @@ func funcStartTimestamp(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh
 
 // linearRegression returns the slope per second and the fitted value at interceptTime.
 func linearRegression(samples []FPoint, interceptTime int64) (slope, intercept float64) {
+	slope, intercept = scaledLinearRegression(samples, interceptTime, 1)
+	if math.IsNaN(slope) || math.IsInf(slope, 0) {
+		// Even finite samples can overflow the sum, a deviation or the
+		// covariance. Retry with a power of two to leave room for both
+		// the timestamp difference and the sample count (at most 63 bits each).
+		const scale = 0x1p-128
+		slope, intercept = scaledLinearRegression(samples, interceptTime, scale)
+		return slope / scale, intercept / scale
+	}
+	return slope, intercept
+}
+
+func scaledLinearRegression(samples []FPoint, interceptTime int64, scale float64) (slope, intercept float64) {
 	// Measure time relative to the first sample. With @ or offset, the
 	// evaluation time can be far outside the range of the samples.
 	first := samples[0]
@@ -2464,13 +2477,13 @@ func linearRegression(samples []FPoint, interceptTime int64) (slope, intercept f
 	for _, sample := range samples {
 		constY = constY && sample.F == first.F
 		sumX, cX = kahansum.Inc(float64(sample.T-first.T), sumX, cX)
-		sumY, cY = kahansum.Inc(sample.F, sumY, cY)
+		sumY, cY = kahansum.Inc(sample.F*scale, sumY, cY)
 	}
 	if constY {
 		if math.IsInf(first.F, 0) {
 			return math.NaN(), math.NaN()
 		}
-		return 0, first.F
+		return 0, first.F * scale
 	}
 
 	// Center both variables before multiplying. Subtracting large, nearly
@@ -2481,7 +2494,7 @@ func linearRegression(samples []FPoint, interceptTime int64) (slope, intercept f
 	var covXY, cXY, varX, cX2 float64
 	for _, sample := range samples {
 		dx := (float64(sample.T-first.T) - meanX) / 1e3
-		dy := sample.F - meanY
+		dy := sample.F*scale - meanY
 		covXY, cXY = kahansum.Inc(dx*dy, covXY, cXY)
 		varX, cX2 = kahansum.Inc(dx*dx, varX, cX2)
 	}

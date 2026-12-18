@@ -494,6 +494,35 @@ eval instant at 1w predict_linear(gauge[1s] @ 0.01, 60)
 
 clear
 
+# The middle value minus the mean overflows, but the slope is zero.
+load 500ms
+	symmetric 1e308 -1.7e308 1e308
+	rising 1e308 1.1e308 1.2e308
+
+eval instant at 1s deriv(symmetric[2s])
+	{} 0
+
+eval instant at 1s predict_linear(symmetric[2s], 1)
+	{} 1e307
+
+# The values have a finite mean even though their sum overflows.
+eval instant at 1s deriv(rising[2s])
+	{} 2e307
+
+eval instant at 1s predict_linear(rising[2s], 1)
+	{} 1.4e308
+
+clear
+
+# The products of the centered values and timestamps can also overflow.
+load 4s
+	gauge -1e308 1e308
+
+eval instant at 4s deriv(gauge[5s])
+	{} 5e307
+
+clear
+
 # Tests for label_replace.
 load 5m
   testmetric{src="source-value-10",dst="original-destination-value"} 0
