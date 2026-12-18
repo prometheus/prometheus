@@ -716,3 +716,41 @@ func createChunk(t *testing.T, idx int, hrw *ChunkDiskMapper) (seriesRef HeadSer
 	<-awaitCb
 	return seriesRef, chunkRef, mint, maxt, chunk, isOOO
 }
+
+func TestChunkDiskMapperSequenceFloorWaitsForQueuedWrites(t *testing.T) {
+	dir := t.TempDir()
+	cdm, err := NewChunkDiskMapper(nil, dir, chunkenc.NewPool(), DefaultWriteBufferSize, 10)
+	require.NoError(t, err)
+
+	block := make(chan struct{})
+	origWrite := cdm.writeQueue.writeChunk
+	cdm.writeQueue.writeChunk = func(s HeadSeriesRef, mint, maxt int64, chk chunkenc.Chunk, ref ChunkDiskMapperRef, isOOO, cutFile bool) error {
+		<-block
+		return origWrite(s, mint, maxt, chk, ref, isOOO, cutFile)
+	}
+	ref := cdm.WriteChunk(1, 100, 200, chunkenc.NewXORChunk(), false, nil)
+	seq, _ := ref.Unpack()
+	require.Equal(t, 1, seq)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cdm.SetSequenceFloor(3)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("SetSequenceFloor completed while a queued write was pending: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	close(block)
+	require.NoError(t, <-done)
+
+	ref = cdm.WriteChunk(1, 300, 400, chunkenc.NewXORChunk(), false, nil)
+	seq, _ = ref.Unpack()
+	require.Greater(t, seq, 3)
+
+	require.NoError(t, cdm.Close())
+
+	reopened, err := NewChunkDiskMapper(nil, dir, chunkenc.NewPool(), DefaultWriteBufferSize, 10)
+	require.NoError(t, err)
+	require.NoError(t, reopened.Close())
+}

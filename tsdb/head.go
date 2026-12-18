@@ -85,6 +85,7 @@ type Head struct {
 	lastWALTruncationTime    atomic.Int64
 	lastMemoryTruncationTime atomic.Int64
 	lastSeriesID             atomic.Uint64
+
 	// All the ooo m-map chunks should be after this. This is used to truncate old ooo m-map chunks.
 	// This should be typecasted to chunks.ChunkDiskMapperRef after loading.
 	minOOOMmapRef atomic.Uint64
@@ -134,6 +135,11 @@ type Head struct {
 	// exists only in memory. The records must stay in the WAL until
 	// out-of-order compaction writes the WBL into a block.
 	wblPinnedSeriesRefs map[chunks.HeadSeriesRef]struct{}
+
+	mappedPinnedSeriesRefsMtx sync.Mutex
+	// Recovered alias references with persisted OOO mapped chunks. Each entry
+	// is retained until OOO truncation has removed chunks up to its reference.
+	mappedPinnedSeriesRefs map[chunks.HeadSeriesRef]chunks.ChunkDiskMapperRef
 
 	// TODO(codesome): Extend MemPostings to return only OOOPostings, Set OOOStatus, ... Like an additional map of ooo postings.
 	postings *index.MemPostings // Postings lists for terms.
@@ -188,6 +194,13 @@ type Head struct {
 	// The readers of queries opened while it is set skip the chunks of those series that are removed
 	// before they read them. See headChunkReader.evicting.
 	evictingSeries atomic.Pointer[evictedSeries]
+
+	// A failed metadata scan must not replace the last usable snapshot or clean startup state.
+	snapshotSeriesRecoveryFailed bool
+
+	// The persisted OOO garbage-collection watermark and whether it is established.
+	oooGCWatermark          atomic.Uint64
+	oooGCWatermarkPersisted bool
 }
 
 // pendingTombstones coordinates series eviction with the creation of replacement
@@ -517,6 +530,7 @@ func (h *Head) resetInMemoryState() error {
 	h.tombstones = tombstones.NewMemTombstones()
 	h.walExpiries = map[chunks.HeadSeriesRef]int64{}
 	h.wblPinnedSeriesRefs = map[chunks.HeadSeriesRef]struct{}{}
+	h.mappedPinnedSeriesRefs = map[chunks.HeadSeriesRef]chunks.ChunkDiskMapperRef{}
 	h.chunkRange.Store(h.opts.ChunkRange)
 	h.minTime.Store(math.MaxInt64)
 	h.maxTime.Store(math.MinInt64)
@@ -871,6 +885,19 @@ const cardinalityCacheExpirationTime = time.Duration(30) * time.Second
 // limits the ingested samples to the head min valid time.
 func (h *Head) Init(minValidTime int64) error {
 	h.minValidTime.Store(minValidTime)
+	if ref, ok, err := readOOOGCWatermark(h.opts.ChunkDirRoot); err != nil {
+		h.snapshotSeriesRecoveryFailed = true
+		return &errStartupMetadata{err: fmt.Errorf("read OOO GC watermark: %w", err)}
+	} else if ok {
+		h.oooGCWatermark.Store(uint64(ref))
+		h.oooGCWatermarkPersisted = true
+		h.minOOOMmapRef.Store(uint64(ref))
+		seq, _ := ref.Unpack()
+		if err := h.chunkDiskMapper.SetSequenceFloor(uint64(seq)); err != nil {
+			h.snapshotSeriesRecoveryFailed = true
+			return &errStartupMetadata{err: fmt.Errorf("set OOO chunk sequence floor: %w", err)}
+		}
+	}
 	defer h.resetWLReplayResources()
 	defer func() {
 		h.postings.EnsureOrder(h.opts.WALReplayConcurrency)
@@ -889,6 +916,8 @@ func (h *Head) Init(minValidTime int64) error {
 
 	snapIdx, snapOffset := -1, 0
 	refSeries := make(map[chunks.HeadSeriesRef]*memSeries)
+	var snapshotAliases []snapshotAliasEntry
+	var snapshotLastSeriesID uint64
 
 	snapshotLoaded := false
 	var chunkSnapshotLoadDuration time.Duration
@@ -919,14 +948,16 @@ func (h *Head) Init(minValidTime int64) error {
 		}
 		if loadSnapshot {
 			var err error
-			snapIdx, snapOffset, refSeries, err = h.loadChunkSnapshot()
+			snapIdx, snapOffset, refSeries, snapshotAliases, snapshotLastSeriesID, err = h.loadChunkSnapshot()
 			if err == nil {
-				snapshotLoaded = true
+				snapshotLoaded = snapIdx >= 0
 				chunkSnapshotLoadDuration = time.Since(start)
 				h.logger.Info("Chunk snapshot loading time", "duration", chunkSnapshotLoadDuration.String())
 			} else {
 				snapIdx, snapOffset = -1, 0
 				refSeries = make(map[chunks.HeadSeriesRef]*memSeries)
+				snapshotAliases = nil
+				snapshotLastSeriesID = 0
 
 				h.metrics.snapshotReplayErrorTotal.Inc()
 				h.logger.Error("Failed to load chunk snapshot", "err", err)
@@ -960,6 +991,7 @@ func (h *Head) Init(minValidTime int64) error {
 
 			// Discard snapshot data since we need to replay the WAL for the missed m-map chunks data.
 			snapIdx, snapOffset = -1, 0
+			snapshotLoaded = false
 
 			// If this fails, data will be recovered from WAL.
 			// Hence we won't lose any data (given WAL is not corrupt).
@@ -970,6 +1002,18 @@ func (h *Head) Init(minValidTime int64) error {
 		}
 		mmapChunkReplayDuration = time.Since(mmapChunkReplayStart)
 		h.logger.Info("On-disk memory mappable chunks replay completed", "duration", mmapChunkReplayDuration.String())
+	}
+
+	multiRef := map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{}
+	sidecarAliasesRestored := false
+	if snapshotLoaded && snapshotAliases != nil {
+		restored, ok := h.restoreSnapshotSeriesAliases(snapshotLastSeriesID, snapshotAliases, refSeries, mmappedChunks, oooMmappedChunks, lastMmapRef)
+		if ok {
+			multiRef = restored
+			sidecarAliasesRestored = true
+		} else {
+			h.logger.Warn("Chunk snapshot aliases could not be restored, falling back to WAL history recovery")
+		}
 	}
 
 	if h.wal == nil {
@@ -999,14 +1043,16 @@ func (h *Head) Init(minValidTime int64) error {
 		}
 		if err == nil {
 			if state.CleanShutdown {
-				h.lastSeriesID.Store(state.LastSeriesID)
-				h.logger.Info("Fast startup: clean shutdown detected, restored last series ID", "last_series_id", state.LastSeriesID)
+				id := max(h.lastSeriesID.Load(), state.LastSeriesID)
+				h.lastSeriesID.Store(id)
+				h.logger.Info("Fast startup: clean shutdown detected, restored last series ID", "last_series_id", id)
 			} else {
 				h.logger.Info("Fast startup: unclean shutdown detected, performing WAL scan", "from_segment", state.LastWALSegment, "to_segment", endAt)
-				id, scanErr := h.findLastSeriesID(state, endAt)
+				scannedID, scanErr := h.findLastSeriesID(state, endAt)
 				if scanErr != nil {
 					h.logger.Error("Fast startup: WAL scan failed, skipping fast startup", "err", scanErr)
 				} else {
+					id := max(h.lastSeriesID.Load(), scannedID)
 					h.lastSeriesID.Store(id)
 					h.logger.Info("Fast startup: WAL scan completed", "last_series_id", id)
 				}
@@ -1017,7 +1063,31 @@ func (h *Head) Init(minValidTime int64) error {
 	h.startWALReplayStatus(startFrom, endAt)
 
 	syms := labels.NewSymbolTable() // One table for the whole WAL.
-	multiRef := map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{}
+	if snapshotLoaded && (err != nil || startFrom < snapIdx) {
+		required := h.snapshotRequiredSeriesRefs(snapIdx, snapOffset, endAt, refSeries, multiRef, mmappedChunks, oooMmappedChunks)
+		if len(required) > 0 {
+			checkpoint := dir
+			if err != nil {
+				checkpoint = ""
+			}
+			alreadyRestored := make(map[chunks.HeadSeriesRef]struct{})
+			if sidecarAliasesRestored {
+				for ref := range multiRef {
+					alreadyRestored[ref] = struct{}{}
+				}
+			}
+			recovered, recoverErr := h.recoverSnapshotSeries(checkpoint, startFrom, snapIdx, snapOffset, required, alreadyRestored, mmappedChunks, oooMmappedChunks, lastMmapRef)
+			if recoverErr != nil {
+				h.snapshotSeriesRecoveryFailed = true
+				return &errSnapshotSeriesRecovery{err: recoverErr}
+			}
+			for ref, canonical := range recovered {
+				if _, ok := multiRef[ref]; !ok {
+					multiRef[ref] = canonical
+				}
+			}
+		}
+	}
 	if err == nil && startFrom >= snapIdx {
 		sr, err := wlog.NewSegmentsReader(dir)
 		if err != nil {
@@ -1132,11 +1202,15 @@ func (h *Head) Init(minValidTime int64) error {
 func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) (map[chunks.HeadSeriesRef][]*mmappedChunk, map[chunks.HeadSeriesRef][]*mmappedChunk, chunks.ChunkDiskMapperRef, error) {
 	mmappedChunks := map[chunks.HeadSeriesRef][]*mmappedChunk{}
 	oooMmappedChunks := map[chunks.HeadSeriesRef][]*mmappedChunk{}
+	minOOOMmapRef := chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())
 	var lastRef, secondLastRef chunks.ChunkDiskMapperRef
 	if err := h.chunkDiskMapper.IterateAllChunks(func(seriesRef chunks.HeadSeriesRef, chunkRef chunks.ChunkDiskMapperRef, mint, maxt int64, numSamples uint16, encoding chunkenc.Encoding, isOOO bool) error {
 		secondLastRef = lastRef
 		lastRef = chunkRef
 		if !isOOO && maxt < h.minValidTime.Load() {
+			return nil
+		}
+		if isOOO && !chunkRef.GreaterThan(minOOOMmapRef) {
 			return nil
 		}
 
@@ -1797,6 +1871,41 @@ func (h *Head) releaseWBLPinnedSeriesRefs() {
 	h.wblPinnedSeriesRefs = map[chunks.HeadSeriesRef]struct{}{}
 }
 
+// pinMappedSeriesRefs marks recovered alias references whose OOO mapped chunks
+// still need their series records retained in WAL checkpoints.
+func (h *Head) pinMappedSeriesRefs(refs map[chunks.HeadSeriesRef]chunks.ChunkDiskMapperRef) {
+	h.mappedPinnedSeriesRefsMtx.Lock()
+	defer h.mappedPinnedSeriesRefsMtx.Unlock()
+
+	for ref, latest := range refs {
+		if current, ok := h.mappedPinnedSeriesRefs[ref]; !ok || latest.GreaterThan(current) {
+			h.mappedPinnedSeriesRefs[ref] = latest
+		}
+	}
+}
+
+// isMappedPinnedSeriesRef reports whether an alias reference still has persisted
+// OOO mapped chunks that require its series record.
+func (h *Head) isMappedPinnedSeriesRef(id chunks.HeadSeriesRef) bool {
+	h.mappedPinnedSeriesRefsMtx.Lock()
+	defer h.mappedPinnedSeriesRefsMtx.Unlock()
+
+	_, ok := h.mappedPinnedSeriesRefs[id]
+	return ok
+}
+
+// releaseMappedSeriesRefs removes pins whose OOO mapped chunks were collected.
+func (h *Head) releaseMappedSeriesRefs(latest chunks.ChunkDiskMapperRef) {
+	h.mappedPinnedSeriesRefsMtx.Lock()
+	defer h.mappedPinnedSeriesRefsMtx.Unlock()
+
+	for ref, pinned := range h.mappedPinnedSeriesRefs {
+		if !pinned.GreaterThan(latest) {
+			delete(h.mappedPinnedSeriesRefs, ref)
+		}
+	}
+}
+
 // keepSeriesInWALCheckpointFn returns a function that is used to determine whether a series record should be kept in the checkpoint.
 // mint is the time before which data in the WAL is being truncated.
 func (h *Head) keepSeriesInWALCheckpointFn(mint int64) func(id chunks.HeadSeriesRef) bool {
@@ -1811,7 +1920,7 @@ func (h *Head) keepSeriesInWALCheckpointFn(mint int64) func(id chunks.HeadSeries
 		// it. The mint parameter cannot express this lifetime. An out-of-order
 		// sample has a timestamp below the in-order data that the checkpoint
 		// truncates.
-		if h.isWBLPinnedSeriesRef(id) {
+		if h.isWBLPinnedSeriesRef(id) || h.isMappedPinnedSeriesRef(id) {
 			return true
 		}
 
@@ -1904,11 +2013,29 @@ func (h *Head) truncateWAL(mint int64) error {
 // than or equal to newMinOOOMmapRef before calling truncateOOO.
 func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMapperRef) error {
 	curMinOOOMmapRef := chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load())
-	if newMinOOOMmapRef.GreaterThan(curMinOOOMmapRef) {
+	if newMinOOOMmapRef.GreaterThan(curMinOOOMmapRef) || (curMinOOOMmapRef > 0 && newMinOOOMmapRef == 0) {
 		h.WaitForPendingReadersForOOOChunksAtOrBefore(newMinOOOMmapRef)
-		h.minOOOMmapRef.Store(uint64(newMinOOOMmapRef))
+		existingWatermark := chunks.ChunkDiskMapperRef(h.oooGCWatermark.Load())
+		nextWatermark := newMinOOOMmapRef
+		if existingWatermark.GreaterThan(nextWatermark) {
+			nextWatermark = existingWatermark
+		}
+		if nextWatermark.GreaterThan(existingWatermark) {
+			if err := writeOOOGCWatermark(h.opts.ChunkDirRoot, nextWatermark); err != nil {
+				return fmt.Errorf("persist OOO GC watermark: %w", err)
+			}
+			h.oooGCWatermark.Store(uint64(nextWatermark))
+			h.oooGCWatermarkPersisted = true
+			seq, _ := nextWatermark.Unpack()
+			if err := h.chunkDiskMapper.SetSequenceFloor(uint64(seq)); err != nil {
+				return fmt.Errorf("set OOO chunk sequence floor: %w", err)
+			}
+		}
+		h.minOOOMmapRef.Store(uint64(nextWatermark))
 
 		if err := h.truncateSeriesAndChunkDiskMapper("truncateOOO"); err != nil {
+			// Restore the boundary so a retry with the same reference runs GC again.
+			h.minOOOMmapRef.Store(uint64(curMinOOOMmapRef))
 			return err
 		}
 	}
@@ -1962,6 +2089,7 @@ func (h *Head) truncateSeriesAndChunkDiskMapper(caller string) error {
 	if err := h.chunkDiskMapper.Truncate(uint32(minMmapFile)); err != nil {
 		return fmt.Errorf("truncate chunks.HeadReadWriter by file number: %w", err)
 	}
+	h.releaseMappedSeriesRefs(chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load()))
 	return nil
 }
 
@@ -2380,12 +2508,16 @@ func (h *Head) Close() error {
 		h.seriesStateWg.Wait()
 		h.seriesStateQuit = nil
 		// Flush the final clean state.
-		h.writeSeriesState(true)
+		if !h.snapshotSeriesRecoveryFailed {
+			h.writeSeriesState(true)
+		}
 	}
 
 	// mmap all but last chunk in case we're performing snapshot since that only
 	// takes samples from most recent head chunk.
-	h.mmapHeadChunks()
+	if !h.snapshotSeriesRecoveryFailed {
+		h.mmapHeadChunks()
+	}
 
 	errs := h.chunkDiskMapper.Close()
 	if h.wal != nil {
@@ -2394,7 +2526,7 @@ func (h *Head) Close() error {
 	if h.wbl != nil {
 		errs = errors.Join(errs, h.wbl.Close())
 	}
-	if errs == nil && h.opts.EnableMemorySnapshotOnShutdown {
+	if errs == nil && h.opts.EnableMemorySnapshotOnShutdown && !h.snapshotSeriesRecoveryFailed {
 		errs = errors.Join(errs, h.performChunkSnapshot())
 	}
 	return errs
@@ -3268,6 +3400,20 @@ type memSeries struct {
 
 	// txs is nil if isolation is disabled.
 	txs *txRing
+
+	// aliasRefs holds other series references merged into this series during
+	// startup. It is only mutated during initialization.
+	aliasRefs []chunks.HeadSeriesRef
+}
+
+func (s *memSeries) addAlias(ref chunks.HeadSeriesRef) {
+	if ref == s.ref {
+		return
+	}
+	if slices.Contains(s.aliasRefs, ref) {
+		return
+	}
+	s.aliasRefs = append(s.aliasRefs, ref)
 }
 
 // Layout of memSeries.state. After construction, it is only read or written with
