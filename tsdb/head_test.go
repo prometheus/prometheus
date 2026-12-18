@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -1077,6 +1078,12 @@ func TestHead_ReadWAL(t *testing.T) {
 	}
 }
 
+func TestMarkSeriesWithReplayDataReadError(t *testing.T) {
+	readErr := errors.New("transient WAL read error")
+	r := wlog.NewReader(iotest.ErrReader(readErr))
+	require.ErrorIs(t, markSeriesWithReplayData(r, 0, seriesRefBitmap{}), readErr)
+}
+
 // TestHead_ReplaySkipsSeriesWithoutData checks the head after WAL replay of
 // series whose samples are all older than the minimum valid time. With
 // EnableWALReplaySkipSeries, replay does not create such series, and the head,
@@ -1293,7 +1300,7 @@ func TestHead_ReplaySkipsSeriesWithoutData(t *testing.T) {
 			},
 			corruptTail: true,
 			created:     2,
-			skipped:     1,
+			skipped:     0, // A decode error invalidates the entire pre-scan.
 			walExpiries: map[chunks.HeadSeriesRef]int64{2: valid},
 		},
 	}

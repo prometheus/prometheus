@@ -1047,7 +1047,7 @@ func (h *Head) Init(minValidTime int64) error {
 		replayFilter, scanErr = h.newWALReplayFilter(checkpointDir, max(walFrom, snapIdx), endAt, snapIdx, snapOffset)
 		walScanDuration = time.Since(walScanStart)
 		if scanErr != nil {
-			// Replay loads all series records and reports the error.
+			// Replay without filtering so a transient scan error cannot hide samples.
 			h.logger.Warn("Failed to scan the WAL for series without data", "err", scanErr)
 		} else {
 			h.logger.Info("Scanned the WAL for series without data", "duration", walScanDuration.String())

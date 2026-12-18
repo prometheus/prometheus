@@ -354,8 +354,10 @@ Prometheus did, especially with series churn.
 With this feature, Prometheus first reads the WAL and the WBL once to find the
 series that have samples, exemplars or tombstones replay keeps, and replay does
 not create the others. This lowers the peak memory of the replay, and usually
-its duration too, when there are many such series. When there are none, the
-extra read makes the replay a few percent slower.
+its duration too, when there are many such series. Otherwise the extra scan
+adds overhead, which can be substantial for a single segment because the scan
+cannot run across multiple segments in parallel. If the scan fails, replay
+proceeds without filtering series.
 
 Series that replay skips are not counted in
 `prometheus_tsdb_head_series_created_total` and

@@ -194,10 +194,9 @@ func (f *walReplayFilter) check(s record.RefSeries, hash uint64, hasData bool) (
 // creates a series that h.gc() deletes at the end of Init.
 //
 // The files are read concurrently, one goroutine per segment, at most
-// WALReplayConcurrency at a time. If a record cannot be read or decoded, the
-// rest of that segment is not scanned. Replay stops at the same record, so it
-// does not load data after it either. An error is returned only if a file
-// cannot be opened.
+// WALReplayConcurrency at a time. Discard the whole filter if a scan fails.
+// A transient read error may not recur during replay, and a partial filter
+// could cause replay to skip series with valid samples.
 func (h *Head) newWALReplayFilter(checkpointDir string, walFrom, walTo, snapIdx, snapOffset int) (*walReplayFilter, error) {
 	wblFirst, wblLast := 0, -1
 	if h.wbl != nil {
@@ -226,8 +225,9 @@ func (h *Head) newWALReplayFilter(checkpointDir string, walFrom, walTo, snapIdx,
 				return err
 			}
 			refs := seriesRefBitmap{}
-			// Keep what is marked before a corrupted record, see above.
-			markSeriesWithReplayData(wlog.NewReader(rc), mint, refs)
+			if err := markSeriesWithReplayData(wlog.NewReader(rc), mint, refs); err != nil {
+				return err
+			}
 			mtx.Lock()
 			withData.merge(refs)
 			mtx.Unlock()
@@ -277,9 +277,8 @@ func (h *Head) newWALReplayFilter(checkpointDir string, walFrom, walTo, snapIdx,
 
 // markSeriesWithReplayData adds to refs the series references of samples,
 // histogram samples and exemplars at or after mint, and of all tombstones and
-// m-map markers in r. It does not decode series records. It stops at the first
-// record that cannot be read or decoded, where replay stops too.
-func markSeriesWithReplayData(r *wlog.Reader, mint int64, refs seriesRefBitmap) {
+// m-map markers in r. It does not decode series records.
+func markSeriesWithReplayData(r *wlog.Reader, mint int64, refs seriesRefBitmap) error {
 	var (
 		// Replay logs what the decoder warns about, for example unknown histogram schemas.
 		dec             = record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
@@ -296,7 +295,7 @@ func markSeriesWithReplayData(r *wlog.Reader, mint int64, refs seriesRefBitmap) 
 		switch dec.Type(rec) {
 		case record.Samples, record.SamplesV2:
 			if samples, err = dec.Samples(rec, samples[:0]); err != nil {
-				return
+				return err
 			}
 			for _, s := range samples {
 				if s.T >= mint {
@@ -305,7 +304,7 @@ func markSeriesWithReplayData(r *wlog.Reader, mint int64, refs seriesRefBitmap) 
 			}
 		case record.HistogramSamples, record.CustomBucketsHistogramSamples, record.HistogramSamplesV2:
 			if histograms, err = dec.HistogramSamples(rec, histograms[:0]); err != nil {
-				return
+				return err
 			}
 			for _, s := range histograms {
 				if s.T >= mint {
@@ -315,7 +314,7 @@ func markSeriesWithReplayData(r *wlog.Reader, mint int64, refs seriesRefBitmap) 
 			clear(histograms)
 		case record.FloatHistogramSamples, record.CustomBucketsFloatHistogramSamples, record.FloatHistogramSamplesV2:
 			if floatHistograms, err = dec.FloatHistogramSamples(rec, floatHistograms[:0]); err != nil {
-				return
+				return err
 			}
 			for _, s := range floatHistograms {
 				if s.T >= mint {
@@ -325,7 +324,7 @@ func markSeriesWithReplayData(r *wlog.Reader, mint int64, refs seriesRefBitmap) 
 			clear(floatHistograms)
 		case record.Exemplars:
 			if exemplars, err = dec.Exemplars(rec, exemplars[:0]); err != nil {
-				return
+				return err
 			}
 			for _, e := range exemplars {
 				if e.T >= mint {
@@ -335,20 +334,21 @@ func markSeriesWithReplayData(r *wlog.Reader, mint int64, refs seriesRefBitmap) 
 			clear(exemplars)
 		case record.Tombstones:
 			if stones, err = dec.Tombstones(rec, stones[:0]); err != nil {
-				return
+				return err
 			}
 			for _, s := range stones {
 				refs.add(chunks.HeadSeriesRef(s.Ref))
 			}
 		case record.MmapMarkers:
 			if markers, err = dec.MmapMarkers(rec, markers[:0]); err != nil {
-				return
+				return err
 			}
 			for _, m := range markers {
 				refs.add(m.Ref)
 			}
 		}
 	}
+	return r.Err()
 }
 
 // loadWAL replays the records of r. If filter is not nil, series records whose
