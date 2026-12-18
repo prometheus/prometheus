@@ -44,7 +44,7 @@ require (
 	github.com/grafana/regexp v0.0.0-20261125153703-2a302228d4e4
 	github.com/hashicorp/consul/api v1.35.0
 	github.com/hashicorp/nomad/api v0.0.0-20261126093134-4e5e3946827f
-	github.com/hetznercloud/hcloud-go/v2 v2.53.0
+	github.com/hetznercloud/hcloud-go/v2 v2.54.0
 	github.com/ionos-cloud/sdk-go/v6 v6.3.11
 	github.com/json-iterator/go v1.1.12
 	github.com/klauspost/compress v1.20.5
