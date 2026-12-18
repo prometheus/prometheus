@@ -43,6 +43,11 @@
       tags: ['prometheus-mixin'],
       // The default refresh time for all dashboards, default to 60s
       refresh: '60s',
+      // Panels' min interval follows the `interval` dashboard variable. Its default, 'auto',
+      // divides the time range into intervalAutoCount steps, but not below minimumTimeInterval.
+      minimumTimeInterval: '15s',
+      intervalAutoCount: 300,
+      intervalOptions: ['15s', '30s', '1m', '5m', '15m', '30m', '1h', '6h', '1d'],
     },
 
     // Opt-out of multi-cluster dashboards by overriding this.
