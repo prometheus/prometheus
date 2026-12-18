@@ -4555,5 +4555,15 @@ tls_config:
   [ <tls_config> ]
 ```
 
+The resource attributes of exported spans can be customized via the standard
+OpenTelemetry environment variables `OTEL_RESOURCE_ATTRIBUTES` (comma-separated
+`key=value` pairs) and `OTEL_SERVICE_NAME`, as described in the
+[OpenTelemetry specification](https://opentelemetry.io/docs/specs/otel/resource/sdk/#specifying-resource-information-via-an-environment-variable).
+They take precedence over the built-in attributes (`service.name` defaults to
+`prometheus`), and `OTEL_SERVICE_NAME` takes precedence over a `service.name`
+entry in `OTEL_RESOURCE_ATTRIBUTES`. An empty `service.name` value keeps the
+built-in default of `prometheus`. For example, to distinguish HA replicas,
+set `OTEL_RESOURCE_ATTRIBUTES=service.instance.id=replica-1` on each instance.
+
 If query logging and tracing are both enabled, a traceID and spanID will be injected
 into the query log file for use in log/trace correlation.

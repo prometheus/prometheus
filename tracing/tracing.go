@@ -15,6 +15,7 @@ package tracing
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -139,19 +140,13 @@ func buildTracerProvider(ctx context.Context, tracingCfg config.TracingConfig) (
 		return nil, nil, err
 	}
 
-	// Create a resource describing the service and the runtime.
-	res, err := resource.New(
-		ctx,
-		resource.WithSchemaURL(semconv.SchemaURL),
-		resource.WithAttributes(
-			semconv.ServiceNameKey.String(serviceName),
-			semconv.ServiceVersionKey.String(version.Version),
-		),
-		resource.WithProcessRuntimeDescription(),
-		resource.WithTelemetrySDK(),
-	)
+	res, err := buildResource(ctx)
 	if err != nil {
-		return nil, nil, err
+		if !errors.Is(err, resource.ErrPartialResource) {
+			return nil, nil, err
+		}
+		// Invalid OTEL_RESOURCE_ATTRIBUTES entries are dropped; keep the valid ones.
+		otel.Handle(err)
 	}
 
 	tp := tracesdk.NewTracerProvider(
@@ -172,6 +167,34 @@ func buildTracerProvider(ctx context.Context, tracingCfg config.TracingConfig) (
 
 		return nil
 	}, nil
+}
+
+// buildResource creates a resource describing the service and the runtime.
+// OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME take precedence over the
+// built-in attributes.
+func buildResource(ctx context.Context) (*resource.Resource, error) {
+	res, err := resource.New(
+		ctx,
+		resource.WithSchemaURL(semconv.SchemaURL),
+		resource.WithAttributes(
+			semconv.ServiceNameKey.String(serviceName),
+			semconv.ServiceVersionKey.String(version.Version),
+		),
+		resource.WithProcessRuntimeDescription(),
+		resource.WithTelemetrySDK(),
+		// Applied last so that environment variables take precedence.
+		resource.WithFromEnv(),
+	)
+	// An empty service.name (e.g. OTEL_RESOURCE_ATTRIBUTES=service.name=)
+	// would override the built-in default, so restore it.
+	if v, ok := res.Set().Value(semconv.ServiceNameKey); ok && v.AsString() == "" {
+		merged, mergeErr := resource.Merge(res, resource.NewSchemaless(semconv.ServiceNameKey.String(serviceName)))
+		if mergeErr != nil {
+			return merged, mergeErr
+		}
+		res = merged
+	}
+	return res, err
 }
 
 // getClient returns an appropriate OTLP client (either gRPC or HTTP), based
