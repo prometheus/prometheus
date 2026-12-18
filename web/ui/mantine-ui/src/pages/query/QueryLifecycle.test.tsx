@@ -37,8 +37,16 @@ vi.mock("../../state/hooks", () => ({
 }));
 vi.mock("./TimeInput", () => ({ default: () => null }));
 vi.mock("./QueryStatsDisplay", () => ({
-  default: ({ responseTime }: { responseTime: number }) => (
-    <span data-testid="duration">{responseTime}</span>
+  default: ({
+    responseTime,
+    resolution,
+  }: {
+    responseTime: number;
+    resolution?: number;
+  }) => (
+    <span data-testid="query-stats">
+      {responseTime}:{resolution ?? "none"}
+    </span>
   ),
 }));
 vi.mock("./DataTable", () => ({
@@ -119,13 +127,11 @@ beforeEach(() => {
   vi.spyOn(Date, "now").mockImplementation(() => now);
   vi.stubGlobal(
     "matchMedia",
-    vi
-      .fn()
-      .mockReturnValue({
-        matches: false,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-      }),
+    vi.fn().mockReturnValue({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }),
   );
   vi.stubGlobal(
     "ResizeObserver",
@@ -158,8 +164,12 @@ describe("graph query executions", () => {
     expect(
       new URL(pending[0].url, "http://localhost").searchParams.get("end"),
     ).toBe("100");
+    expect(
+      new URL(pending[0].url, "http://localhost").searchParams.get("stats"),
+    ).toBe("true");
     await reply(0);
     await waitFor(() => expect(chartRange().endTime).toBe(100));
+    expect(screen.getByTestId("query-stats")).toHaveTextContent(":1000");
     now = 200000;
     rerender(<Graph {...graphProps} retriggerIdx={1} />);
     expect(chartRange().endTime).toBe(100);
@@ -211,7 +221,7 @@ describe("table query executions", () => {
     expect(
       screen.getByRole("button", { name: "All results" }),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("duration")).toHaveTextContent("25");
+    expect(screen.getByTestId("query-stats")).toHaveTextContent("25:none");
     onlineManager.setOnline(false);
     rerender(<TableTab panelIdx={0} retriggerIdx={1} expr="up" />);
     expect(pending).toHaveLength(1);
@@ -226,7 +236,7 @@ describe("table query executions", () => {
     expect(
       await screen.findByRole("button", { name: "Limited results" }),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("duration")).toHaveTextContent("50");
+    expect(screen.getByTestId("query-stats")).toHaveTextContent("50:none");
     visualizer.endTime = 400000;
     rerender(<TableTab panelIdx={0} retriggerIdx={1} expr="up" />);
     expect(
