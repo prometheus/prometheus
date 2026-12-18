@@ -472,6 +472,28 @@ eval range from 10m to 20m step 5m predict_linear(http_requests_total[10m], time
 
 clear
 
+# A large baseline should not change the slope of one byte per 15 seconds.
+load 15s
+	used_bytes 1e15+1x2
+
+eval instant at 30s deriv(used_bytes[1m])
+	{} 0.06666666666666667
+
+# One week after the last sample, the increase is 2 + 604800 / 15 bytes.
+eval instant at 1w30s predict_linear(used_bytes[1m] offset 1w, 0) - 1e15
+	{} 40322
+
+clear
+
+# A distant evaluation time should not make the two timestamps indistinguishable.
+load 10ms
+	gauge 0 1
+
+eval instant at 1w predict_linear(gauge[1s] @ 0.01, 60)
+	{} 60486000
+
+clear
+
 # Tests for label_replace.
 load 5m
   testmetric{src="source-value-10",dst="original-destination-value"} 0

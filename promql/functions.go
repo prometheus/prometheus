@@ -2454,49 +2454,41 @@ func funcStartTimestamp(vectorVals []Vector, _ Matrix, _ parser.Expressions, enh
 	return enh.Out, nil
 }
 
-// linearRegression performs a least-square linear regression analysis on the
-// provided SamplePairs. It returns the slope, and the intercept value at the
-// provided time.
+// linearRegression returns the slope per second and the fitted value at interceptTime.
 func linearRegression(samples []FPoint, interceptTime int64) (slope, intercept float64) {
-	var (
-		n          float64
-		sumX, cX   float64
-		sumY, cY   float64
-		sumXY, cXY float64
-		sumX2, cX2 float64
-		initY      float64
-		constY     bool
-	)
-	initY = samples[0].F
-	constY = true
-	for i, sample := range samples {
-		// Set constY to false if any new y values are encountered.
-		if constY && i > 0 && sample.F != initY {
-			constY = false
-		}
-		n += 1.0
-		x := float64(sample.T-interceptTime) / 1e3
-		sumX, cX = kahansum.Inc(x, sumX, cX)
+	// Measure time relative to the first sample. With @ or offset, the
+	// evaluation time can be far outside the range of the samples.
+	first := samples[0]
+	constY := true
+	var sumX, cX, sumY, cY float64
+	for _, sample := range samples {
+		constY = constY && sample.F == first.F
+		sumX, cX = kahansum.Inc(float64(sample.T-first.T), sumX, cX)
 		sumY, cY = kahansum.Inc(sample.F, sumY, cY)
-		sumXY, cXY = kahansum.Inc(x*sample.F, sumXY, cXY)
-		sumX2, cX2 = kahansum.Inc(x*x, sumX2, cX2)
 	}
 	if constY {
-		if math.IsInf(initY, 0) {
+		if math.IsInf(first.F, 0) {
 			return math.NaN(), math.NaN()
 		}
-		return 0, initY
+		return 0, first.F
 	}
-	sumX += cX
-	sumY += cY
-	sumXY += cXY
-	sumX2 += cX2
 
-	covXY := sumXY - sumX*sumY/n
-	varX := sumX2 - sumX*sumX/n
+	// Center both variables before multiplying. Subtracting large, nearly
+	// equal sums can otherwise hide small changes in the sample values.
+	n := float64(len(samples))
+	meanX := (sumX + cX) / n
+	meanY := (sumY + cY) / n
+	var covXY, cXY, varX, cX2 float64
+	for _, sample := range samples {
+		dx := (float64(sample.T-first.T) - meanX) / 1e3
+		dy := sample.F - meanY
+		covXY, cXY = kahansum.Inc(dx*dy, covXY, cXY)
+		varX, cX2 = kahansum.Inc(dx*dx, varX, cX2)
+	}
 
-	slope = covXY / varX
-	intercept = sumY/n - slope*sumX/n
+	dt := (float64(interceptTime-first.T) - meanX) / 1e3
+	slope = (covXY + cXY) / (varX + cX2)
+	intercept = meanY + slope*dt
 	return slope, intercept
 }
 
@@ -2517,9 +2509,6 @@ func funcDeriv(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *EvalN
 		return enh.Out, nil
 	}
 
-	// We pass in an arbitrary timestamp that is near the values in use
-	// to avoid floating point accuracy issues, see
-	// https://github.com/prometheus/prometheus/issues/2674
 	slope, _ := linearRegression(samples.Floats, samples.Floats[0].T)
 	if len(samples.Histograms) > 0 {
 		return append(enh.Out, Sample{F: slope}), annotations.New().Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(samples.Metric), args[0].PositionRange()))
