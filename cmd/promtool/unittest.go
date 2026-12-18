@@ -55,14 +55,39 @@ func RulesUnitTestResult(results io.Writer, queryOpts promqltest.LazyLoaderOpts,
 	failed := false
 	junit := &junitxml.JUnitXML{}
 
-	var run *regexp.Regexp
+	// Individually invalid patterns can join into a valid expression, as in "("
+	// and ")", and valid patterns can join into an expression that is too
+	// large, so check each pattern first and then the joined expression.
+	var (
+		run    *regexp.Regexp
+		runErr error
+	)
 	if runStrings != nil {
-		run = regexp.MustCompile(strings.Join(runStrings, "|"))
+		for _, s := range runStrings {
+			if _, runErr = regexp.Compile(s); runErr != nil {
+				break
+			}
+		}
+		if runErr == nil {
+			run, runErr = regexp.Compile(strings.Join(runStrings, "|"))
+		}
+		if runErr != nil {
+			runErr = fmt.Errorf("invalid --run regular expression: %w", runErr)
+		}
 	}
 
 	for _, f := range files {
 		fmt.Printf("Processing test file: %s\n", f)
-		if errs := ruleUnitTest(f, queryOpts, p, run, diffFlag, debug, ignoreUnknownFields, junit.Suite(f)); errs != nil {
+		ts := junit.Suite(f)
+		var errs []error
+		if runErr != nil {
+			// No test can be selected, so fail every test file.
+			ts.Abort(runErr)
+			errs = []error{runErr}
+		} else {
+			errs = ruleUnitTest(f, queryOpts, p, run, diffFlag, debug, ignoreUnknownFields, ts)
+		}
+		if errs != nil {
 			fmt.Fprintln(os.Stderr, "  FAILED:")
 			for _, e := range errs {
 				fmt.Fprintln(os.Stderr, e.Error())
