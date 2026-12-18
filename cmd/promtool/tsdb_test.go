@@ -40,6 +40,26 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
+func TestIngestScrapesPartialBatch(t *testing.T) {
+	t.Parallel()
+
+	for _, scrapes := range []int{5, 101} {
+		t.Run(fmt.Sprintf("scrapes=%d", scrapes), func(t *testing.T) {
+			db, err := tsdb.Open(t.TempDir(), nil, nil, tsdb.DefaultOptions(), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, db.Close())
+			})
+
+			b := writeBenchmark{storage: db}
+			total, err := b.ingestScrapes([]labels.Labels{labels.FromStrings(labels.MetricName, "up")}, scrapes)
+			require.NoError(t, err)
+			require.Equal(t, uint64(scrapes), total)
+			require.Equal(t, int64(scrapes*timeDelta), db.Head().MaxTime())
+		})
+	}
+}
+
 func TestGenerateBucket(t *testing.T) {
 	t.Parallel()
 	tcs := []struct {
