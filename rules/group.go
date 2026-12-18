@@ -217,11 +217,26 @@ func (g *Group) run(ctx context.Context) {
 	defer close(g.terminated)
 
 	// Wait an initial amount to have consistently slotted intervals.
-	evalTimestamp := g.EvalTimestamp(time.Now().UnixNano()).Add(g.interval)
-	select {
-	case <-time.After(time.Until(evalTimestamp)):
-	case <-g.done:
-		return
+	g.runFrom(ctx, g.EvalTimestamp(time.Now().UnixNano()).Add(g.interval))
+}
+
+// runFrom waits for evalTimestamp, then evaluates the group at every interval.
+func (g *Group) runFrom(ctx context.Context, evalTimestamp time.Time) {
+	for {
+		select {
+		case <-time.After(time.Until(evalTimestamp)):
+		case <-g.done:
+			return
+		}
+
+		// The wait ends late if the process was frozen. The ticker below would keep that
+		// delay, and all the groups delayed by the same freeze would stay in phase, so
+		// wait for the next slot instead. The 100ms minimum lets groups with a short
+		// interval start on a busy server.
+		if time.Since(evalTimestamp) <= max(g.interval/100, 100*time.Millisecond) {
+			break
+		}
+		evalTimestamp = g.EvalTimestamp(time.Now().UnixNano()).Add(g.interval)
 	}
 
 	ctx = promql.NewOriginContext(ctx, map[string]any{
