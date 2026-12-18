@@ -109,6 +109,10 @@ const AlertsContent: FC<AlertsProps> = ({ groups = [], statsCount }) => {
   const defaultValue = useMemo(getQuerySearchFilter, []);
 
   useEffect(() => {
+    handleSearchChange(getQuerySearchFilter());
+  }, [handleSearchChange]);
+
+  useEffect(() => {
     const result: RuleGroup[] = [];
     for (const group of groupList) {
       const newGroup = {

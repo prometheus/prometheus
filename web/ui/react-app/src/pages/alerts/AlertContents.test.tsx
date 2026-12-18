@@ -1,6 +1,7 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import AlertsContent from './AlertContents';
+import { Rule } from '../../types/types';
 
 describe('AlertsContent', () => {
   const defaultProps = {
@@ -27,6 +28,29 @@ describe('AlertsContent', () => {
     expect((screen.getByRole('checkbox', { name: 'pending (2)' }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByRole('checkbox', { name: 'firing (1)' }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByRole('checkbox', { name: 'Show annotations' }) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('shows rules added when the alert groups are refreshed', () => {
+    const rule: Rule = {
+      name: 'exporter_down',
+      state: 'pending',
+      alerts: [],
+      annotations: {},
+      duration: 0,
+      keepFiringFor: 0,
+      evaluationTime: '',
+      health: 'ok',
+      labels: {},
+      lastEvaluation: '',
+      query: 'up == 0',
+      type: 'alerting',
+    };
+    const group = { name: 'exporters', file: 'rules.yml', interval: 0, labels: {}, rules: [rule] };
+    const { rerender } = render(<AlertsContent {...defaultProps} />);
+
+    rerender(<AlertsContent {...defaultProps} groups={[group]} />);
+
+    expect(screen.getByText('exporter_down')).toBeTruthy();
   });
 
   it.each(['inactive (3)', 'pending (2)', 'firing (1)'])('toggles the %s filter', (name) => {
