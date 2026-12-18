@@ -139,17 +139,7 @@ func buildTracerProvider(ctx context.Context, tracingCfg config.TracingConfig) (
 		return nil, nil, err
 	}
 
-	// Create a resource describing the service and the runtime.
-	res, err := resource.New(
-		ctx,
-		resource.WithSchemaURL(semconv.SchemaURL),
-		resource.WithAttributes(
-			semconv.ServiceNameKey.String(serviceName),
-			semconv.ServiceVersionKey.String(version.Version),
-		),
-		resource.WithProcessRuntimeDescription(),
-		resource.WithTelemetrySDK(),
-	)
+	res, err := buildResource(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -172,6 +162,23 @@ func buildTracerProvider(ctx context.Context, tracingCfg config.TracingConfig) (
 
 		return nil
 	}, nil
+}
+
+// buildResource creates a resource describing the service and the runtime.
+// OTEL_RESOURCE_ATTRIBUTES may add attributes, but the built-in service.name
+// (shared by all replicas) takes precedence over environment variables.
+func buildResource(ctx context.Context) (*resource.Resource, error) {
+	return resource.New(
+		ctx,
+		resource.WithSchemaURL(semconv.SchemaURL),
+		resource.WithFromEnv(),
+		resource.WithAttributes(
+			semconv.ServiceNameKey.String(serviceName),
+			semconv.ServiceVersionKey.String(version.Version),
+		),
+		resource.WithProcessRuntimeDescription(),
+		resource.WithTelemetrySDK(),
+	)
 }
 
 // getClient returns an appropriate OTLP client (either gRPC or HTTP), based
