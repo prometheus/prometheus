@@ -543,7 +543,7 @@ func marshalLabelToSizedBuffer(m *Label, data []byte) int {
 func sizeWhenEncoded(x uint64) (n int) {
 	if x < 255 {
 		return 1
-	} else if x <= 1<<24 {
+	} else if x <= MaxEncodableLabelLength {
 		return 4
 	}
 	panic("String too long to encode as label.")

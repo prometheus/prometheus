@@ -146,13 +146,14 @@ global:
   # name in a scrape is longer than this number post metric-relabeling, the
   # entire scrape will be treated as failed. Note that label names are UTF-8
   # encoded, and characters can take up to 4 bytes. 0 means no limit.
+  # Values cannot exceed 16777215 bytes.
   [ label_name_length_limit: <int> | default = 0 ]
 
   # Limit on the length (in bytes) of each individual label value. If any label
   # value in a scrape is longer than this number post metric-relabeling, the
   # entire scrape will be treated as failed. Note that label values are UTF-8
-  # encoded, and characters can take up to 4 bytes. 0 means no limit.
-  [ label_value_length_limit: <int> | default = 0 ]
+  # encoded, and characters can take up to 4 bytes. Values cannot exceed 16777215 bytes.
+  [ label_value_length_limit: <int> | default = 1048576 ]
 
   # Limit per scrape config on number of unique targets that will be
   # accepted. If more than this number of targets are present after target
@@ -603,13 +604,15 @@ metric_relabel_configs:
 # name in a scrape is longer than this number post metric-relabeling, the
 # entire scrape will be treated as failed. Note that label names are UTF-8
 # encoded, and characters can take up to 4 bytes. 0 means no limit.
+# Values cannot exceed 16777215 bytes.
 [ label_name_length_limit: <int> | default = 0 ]
 
 # Limit on the length (in bytes) of each individual label value. If any label
 # value in a scrape is longer than this number post metric-relabeling, the
 # entire scrape will be treated as failed. Note that label values are UTF-8
-# encoded, and characters can take up to 4 bytes. 0 means no limit.
-[ label_value_length_limit: <int> | default = 0 ]
+# encoded, and characters can take up to 4 bytes. Values cannot exceed 16777215 bytes.
+# Defaults to global.label_value_length_limit.
+[ label_value_length_limit: <int> ]
 
 # Limit per scrape config on number of unique targets that will be
 # accepted. If more than this number of targets are present after target
