@@ -39,7 +39,7 @@ func TestScrapeFailureLogFile(t *testing.T) {
 	// Tracks the number of requests made to the mock server.
 	var requestCount atomic.Int32
 
-	// Starts a server that always returns HTTP 500 errors.
+	// Start a server that fails both during HTTP retrieval and during parsing.
 	mockServerAddress := startGarbageServer(t, &requestCount)
 
 	// Create a temporary directory for Prometheus configuration and logs.
@@ -87,15 +87,16 @@ scrape_configs:
 	require.NoError(t, err, "Failed to start Prometheus")
 	defer prometheusProcess.Process.Kill()
 
-	// Wait until the mock server receives at least two requests from Prometheus.
+	// The third request means the HTTP failure and the parse failure have both completed.
 	require.Eventually(t, func() bool {
-		return requestCount.Load() >= 2
-	}, 30*time.Second, 500*time.Millisecond, "Expected at least two requests to the mock server")
+		return requestCount.Load() >= 3
+	}, 30*time.Second, 500*time.Millisecond, "Expected at least three requests to the mock server")
 
 	// Verify that the scrape failures have been logged to the specified file.
 	content, err := os.ReadFile(scrapeFailureLogFile)
 	require.NoError(t, err, "Failed to read scrape failure log")
 	require.Contains(t, string(content), "server returned HTTP status 500 Internal Server Error", "Expected scrape failure log entry not found")
+	require.Contains(t, string(content), "invalid syntax")
 
 	// Step 2: Update the Prometheus configuration to remove the scrape failure
 	// log file setting.
@@ -162,11 +163,14 @@ scrape_configs:
 	require.Greater(t, countLinesInFile(scrapeFailureLogFile), postReloadLogLineCount, "New lines should be added to the scrape failure log file after re-adding the log setting")
 }
 
-// startGarbageServer sets up a mock server that returns a 500 Internal Server Error
-// for all requests. It also increments the request count each time it's hit.
+// startGarbageServer returns malformed metrics on the second scrape and HTTP 500 on the others.
 func startGarbageServer(t *testing.T, requestCount *atomic.Int32) string {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requestCount.Inc()
+		if requestCount.Inc() == 2 {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = w.Write([]byte("probe_value invalid\n"))
+			return
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	t.Cleanup(server.Close)
