@@ -1125,49 +1125,65 @@ func TestDBAllowOOOSamples_AppendV2(t *testing.T) {
 func TestDBOutOfOrderTimeWindow_AppendV2(t *testing.T) {
 	tc := []struct {
 		outOfOrderTimeWindow, firstTs, secondTs int64
+		rejectOutOfOrder                        bool
 		expectedError                           error
 	}{
-		{0, 100, 101, nil},
-		{0, 100, 100, storage.ErrOutOfOrderSample},
-		{0, 100, 99, storage.ErrOutOfOrderSample},
-		{100, 100, 1, nil},
-		{100, 100, 0, storage.ErrOutOfOrderSample},
+		{0, 100, 101, false, nil},
+		{0, 100, 100, false, storage.ErrOutOfOrderSample},
+		{0, 100, 99, false, storage.ErrOutOfOrderSample},
+		{100, 100, 1, false, nil},
+		{100, 100, 0, false, storage.ErrOutOfOrderSample},
+		{100, 100, 101, true, nil},
+		{100, 100, 100, true, storage.ErrOutOfOrderSample},
+		{100, 100, 99, true, storage.ErrOutOfOrderSample},
+		{100, 100, 1, true, storage.ErrOutOfOrderSample},
 	}
 
 	for _, c := range tc {
-		t.Run(fmt.Sprintf("outOfOrderTimeWindow=%d, firstTs=%d, secondTs=%d, expectedError=%s", c.outOfOrderTimeWindow, c.firstTs, c.secondTs, c.expectedError), func(t *testing.T) {
+		t.Run(fmt.Sprintf("outOfOrderTimeWindow=%d, firstTs=%d, secondTs=%d, rejectOutOfOrder=%t, expectedError=%v", c.outOfOrderTimeWindow, c.firstTs, c.secondTs, c.rejectOutOfOrder, c.expectedError), func(t *testing.T) {
 			reg := prometheus.NewRegistry()
 			opts := DefaultOptions()
 			opts.OutOfOrderTimeWindow = c.outOfOrderTimeWindow
 			s := createTestAgentDB(t, reg, opts)
-			app := s.AppenderV2(context.TODO())
+			defer func() { require.NoError(t, s.Close()) }()
 
-			lbls := labelsForTest(t.Name()+"_histogram", 1)
-			lset := labels.New(lbls[0]...)
-			_, err := app.Append(0, lset, 0, c.firstTs, 0, tsdbutil.GenerateTestHistograms(1)[0], nil, storage.AOptions{})
-			require.NoError(t, err)
-			err = app.Commit()
-			require.NoError(t, err)
-			_, err = app.Append(0, lset, 0, c.secondTs, 0, tsdbutil.GenerateTestHistograms(1)[0], nil, storage.AOptions{})
-			require.ErrorIs(t, err, c.expectedError)
+			sampleCases := []struct {
+				name       string
+				v, secondV float64
+				h          *histogram.Histogram
+				fh         *histogram.FloatHistogram
+			}{
+				{name: "float", v: 1, secondV: 2},
+				{name: "stale_nan", v: 1, secondV: math.Float64frombits(value.StaleNaN)},
+				{name: "histogram", h: tsdbutil.GenerateTestHistograms(1)[0]},
+				{name: "float_histogram", fh: tsdbutil.GenerateTestFloatHistograms(1)[0]},
+			}
 
-			lbls = labelsForTest(t.Name(), 1)
-			lset = labels.New(lbls[0]...)
-			_, err = app.Append(0, lset, 0, c.firstTs, 0, nil, nil, storage.AOptions{})
-			require.NoError(t, err)
-			err = app.Commit()
-			require.NoError(t, err)
-			_, err = app.Append(0, lset, 0, c.secondTs, 0, nil, nil, storage.AOptions{})
-			require.ErrorIs(t, err, c.expectedError)
+			for _, sc := range sampleCases {
+				lset := labels.FromStrings("__name__", sc.name)
 
-			expectedAppendedSamples := float64(2)
+				app := s.AppenderV2(t.Context())
+				_, err := app.Append(0, lset, 0, c.firstTs, sc.v, sc.h, sc.fh, storage.AOptions{})
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+
+				app = s.AppenderV2(t.Context())
+				_, err = app.Append(0, lset, 0, c.secondTs, sc.secondV, sc.h, sc.fh, storage.AOptions{RejectOutOfOrder: c.rejectOutOfOrder})
+				require.ErrorIs(t, err, c.expectedError)
+				require.NoError(t, app.Rollback())
+			}
+
+			expectedAppendedSamples := float64(4)
+			expectedOOOSamples := float64(0)
 			if c.expectedError != nil {
-				expectedAppendedSamples = 1
+				expectedAppendedSamples = 2
+				expectedOOOSamples = 4
 			}
 			m := gatherFamily(t, reg, "prometheus_agent_samples_appended_total")
 			require.Equal(t, expectedAppendedSamples, m.Metric[0].Counter.GetValue(), "agent wal mismatch of total appended samples")
 			require.Equal(t, expectedAppendedSamples, m.Metric[1].Counter.GetValue(), "agent wal mismatch of total appended histograms")
-			require.NoError(t, s.Close())
+			ooo := gatherFamily(t, reg, "prometheus_agent_out_of_order_samples_total")
+			require.Equal(t, expectedOOOSamples, ooo.Metric[0].Counter.GetValue(), "agent wal mismatch of total out of order samples")
 		})
 	}
 }
