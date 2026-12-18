@@ -88,9 +88,19 @@ func (*HistogramStatsIterator) AtHistogram(*histogram.Histogram) (int64, *histog
 // the same iterator.
 //
 // The returned histogram contains only Count, Sum, CounterResetHint, and Schema.
-// Bucket data is intentionally omitted.
+// Bucket data is intentionally omitted, except for GaugeType histograms whose
+// buckets are preserved because downstream functions such as rate/increase/irate
+// still inspect buckets to detect resets on gauge histograms.
 func (hsi *HistogramStatsIterator) AtFloatHistogram(fh *histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
 	populateFH := func(src *histogram.FloatHistogram, detectReset bool) {
+		if src.CounterResetHint == histogram.GaugeType && !value.IsStaleNaN(src.Sum) {
+			if fh == nil {
+				fh = src.Copy()
+			} else {
+				src.CopyTo(fh)
+			}
+			return
+		}
 		h := histogram.FloatHistogram{
 			CounterResetHint: src.CounterResetHint,
 			Schema:           src.Schema,
