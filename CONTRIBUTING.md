@@ -23,6 +23,8 @@ Prometheus uses GitHub to manage reviews of pull requests.
 
 ## Steps to Contribute
 
+Before fixing an issue or opening a pull request, make sure the change is motivated by real Prometheus usage rather than a hypothetical edge case. Not every open issue on the issue tracker deserves to be fixed. State clearly why the issue or fix matters, who is affected, and how it shows up in practice. We follow the same principle described in [Go's guidance on bug reports and fixes in the LLM era](https://go.dev/blog/llm-era#:~:text=Bug%20reports%20and%20fixes%20must%20clearly%20state%20why%20they%20are%20important.%20What%E2%80%99s%20the%20impact%20radius%20of%20the%20bug%3F%20Is%20it%20affecting%20real%20people%20and%20projects%2C%20or%20is%20the%20impact%20hypothetical%3F%20Also%2C%20keep%20in%20mind%20that%20not%20every%20issue%20on%20the%20issue%20tracker%20deserves%20to%20be%20fixed).
+
 Should you wish to work on an issue, please claim it first by commenting on the GitHub issue that you want to work on it. This is to prevent duplicated efforts from contributors on the same issue.
 
 Please check the [`good first issue`](https://github.com/prometheus/prometheus/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) and [`help wanted`](https://github.com/prometheus/prometheus/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) labels to find issues that are good for getting started. If you have questions about one of the issues, with or without these labels, please comment on them and one of the maintainers will clarify it. For a quicker response, contact us over [IRC](https://prometheus.io/community).
@@ -52,6 +54,8 @@ If it reports an issue and you think that the warning needs to be disregarded or
 All our issues are regularly tagged so that you can also filter down the issues involving the components you want to work on. For our labeling policy refer [the wiki page](https://github.com/prometheus/prometheus/wiki/Label-Names-and-Descriptions).
 
 ## Pull Request Checklist
+
+* Clearly state the real-world motivation and user impact of the change in the pull request description.
 
 * Branch from the main branch and, if needed, rebase to the current main branch before submitting your pull request. If it doesn't merge cleanly with main you may be asked to rebase your changes.
 
