@@ -17,6 +17,7 @@ import (
 	"context"
 	"log/slog"
 	"reflect"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/config"
@@ -57,6 +58,61 @@ type DiscovererOptions struct {
 
 	// SetName identifies this discoverer set.
 	SetName string
+
+	// Context carries optional discoverer-specific configuration from the caller.
+	Context context.Context
+}
+
+// SharedState stores lazily initialized state shared across discoverers created
+// within the same scope (such as a discovery.Manager).
+type SharedState struct {
+	mu     sync.Mutex
+	values map[any]any
+}
+
+// NewSharedState creates a new SharedState.
+func NewSharedState() *SharedState {
+	return &SharedState{
+		values: make(map[any]any),
+	}
+}
+
+// GetOrCreate returns the value stored for key, or calls create to initialize
+// and store it if not yet present.
+func (s *SharedState) GetOrCreate(key any, create func() any) any {
+	if s == nil {
+		return create()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.values[key]; ok {
+		return v
+	}
+	v := create()
+	s.values[key] = v
+	return v
+}
+
+type sharedStateContextKey struct{}
+
+// ContextWithSharedState returns a copy of ctx carrying s.
+func ContextWithSharedState(ctx context.Context, s *SharedState) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sharedStateContextKey{}, s)
+}
+
+// SharedStateFromContext returns the SharedState stored in ctx, or nil.
+func SharedStateFromContext(ctx context.Context) *SharedState {
+	if ctx == nil {
+		return nil
+	}
+	s, _ := ctx.Value(sharedStateContextKey{}).(*SharedState)
+	return s
 }
 
 // RefreshMetrics are used by the "refresh" package.
