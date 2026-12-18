@@ -1290,4 +1290,20 @@ func TestAlertingRuleKeepFiringForSurvivesLongerFor(t *testing.T) {
 	// which would drop it without ever sending a resolution.
 	require.Equal(t, []string{"firing", "firing"},
 		[]string{stateAt(reloaded, 3), stateAt(reloaded, 4)})
+
+	// The hold lasts ten minutes from the last firing evaluation, so the alert
+	// is still reported as firing at minute 11 and is gone at minute 12.
+	require.Equal(t, []string{"firing", ""},
+		[]string{stateAt(reloaded, 11), stateAt(reloaded, 12)})
+
+	// Disappearing is not enough: the alert has to reach the notifier as
+	// resolved, or the resolution is never sent.
+	var notified []*Alert
+	notifyFunc := func(_ context.Context, _ string, alerts ...*Alert) {
+		notified = append(notified, alerts...)
+	}
+	resolvedAt := time.Unix(0, 0).Add(12 * time.Minute)
+	reloaded.sendAlerts(context.Background(), resolvedAt, 0, 0, notifyFunc)
+	require.Len(t, notified, 1)
+	require.Equal(t, resolvedAt, notified[0].ResolvedAt)
 }
