@@ -163,6 +163,13 @@ message ReadHints {
   repeated string grouping = 5; // List of label names used in aggregation.
   bool by = 6; // Indicate whether it is without or by.
   int64 range_ms = 7; // Range vector selector range in milliseconds.
+  // A count of zero disables sharding. Otherwise, partition the complete
+  // returned label set (including external labels) by its Prometheus stable
+  // hash modulo shard_count. Receivers may ignore hints, so callers must
+  // filter returned series as well when talking to an unknown receiver.
+  uint64 shard_count = 8;
+  // Zero-based shard index. Must be zero when sharding is disabled.
+  uint64 shard_index = 9;
 }
 
 // Chunk represents a TSDB chunk.
