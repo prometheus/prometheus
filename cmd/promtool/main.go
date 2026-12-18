@@ -324,6 +324,14 @@ func main() {
 	promQLLabelsDeleteQuery := promQLLabelsDeleteCmd.Arg("query", "PromQL query.").Required().String()
 	promQLLabelsDeleteName := promQLLabelsDeleteCmd.Arg("name", "Name of the label to delete.").Required().String()
 
+	sdCmd := app.Command("sd", "Service discovery utilities. Requires the --experimental flag.")
+	sdServeCmd := sdCmd.Command("serve", "Run service discovery from a Prometheus config file and expose HTTP-SD compatible endpoints.")
+	sdServeConfigFile := sdServeCmd.Arg("config-file", "The prometheus config file.").Required().ExistingFile()
+	sdServeListenAddress := sdServeCmd.Flag("web.listen-address", "Address to listen on for HTTP-SD endpoints and telemetry.").Default("127.0.0.1:8080").String()
+	sdServeWebConfigFile := sdServeCmd.Flag("web.config.file", "Path to configuration file that can enable TLS or authentication.").Default("").String()
+	sdServeEnableLifecycle := sdServeCmd.Flag("web.enable-lifecycle", "Enable shutdown and reload via HTTP request.").Default("false").Bool()
+	sdServeRelabel := sdServeCmd.Flag("relabel", "Apply relabel_configs to discovered targets before serving, without forwarding unmodified config defaults.").Default("false").Bool()
+
 	featureList := app.Flag("enable-feature", "Comma separated feature names to enable. Valid options: promql-experimental-functions, promql-delayed-name-removal, promql-unquoted-utf8-names. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details").Default("").Strings()
 
 	documentationCmd := app.Command("write-documentation", "Generate command line documentation. Internal use.").Hidden()
@@ -494,6 +502,10 @@ func main() {
 	case promQLLabelsDeleteCmd.FullCommand():
 		checkExperimental(*experimental)
 		os.Exit(checkErr(labelsDeletePromQL(*promQLLabelsDeleteQuery, *promQLLabelsDeleteName, promtoolParser)))
+
+	case sdServeCmd.FullCommand():
+		checkExperimental(*experimental)
+		os.Exit(ServeSD(ctx, *sdServeConfigFile, *sdServeListenAddress, *sdServeWebConfigFile, *sdServeEnableLifecycle, *sdServeRelabel))
 	}
 }
 
