@@ -1283,21 +1283,29 @@ func main() {
 			},
 		}, {
 			name: "rules",
+			validate: func(cfg *config.Config) error {
+				if agentMode {
+					// No-op in Agent mode
+					return nil
+				}
+
+				files, err := ruleFiles(cfg)
+				if err != nil {
+					return err
+				}
+				return rules.ParseFiles(files, cfg.GlobalConfig.MetricNameValidationScheme, promqlParser, logger)
+			},
 			reloader: func(cfg *config.Config) error {
 				if agentMode {
 					// No-op in Agent mode
 					return nil
 				}
 
-				// Get all rule files matching the configuration paths.
-				var files []string
-				for _, pat := range cfg.RuleFiles {
-					fs, err := filepath.Glob(pat)
-					if err != nil {
-						// The only error can be a bad pattern.
-						return fmt.Errorf("error retrieving rule files for %s: %w", pat, err)
-					}
-					files = append(files, fs...)
+				// The rule files were already parsed by validate, so this only
+				// applies the new rule set.
+				files, err := ruleFiles(cfg)
+				if err != nil {
+					return err
 				}
 				return ruleManager.Update(
 					time.Duration(cfg.GlobalConfig.EvaluationInterval),
@@ -1796,8 +1804,26 @@ func (i *safePromQLNoStepSubqueryInterval) Get(int64) int64 {
 	return i.value.Load()
 }
 
+// ruleFiles returns the rule files matching the configured rule_files patterns.
+func ruleFiles(conf *config.Config) ([]string, error) {
+	var files []string
+	for _, pat := range conf.RuleFiles {
+		fs, err := filepath.Glob(pat)
+		if err != nil {
+			// The only error can be a bad pattern.
+			return nil, fmt.Errorf("error retrieving rule files for %s: %w", pat, err)
+		}
+		files = append(files, fs...)
+	}
+	return files, nil
+}
+
 type reloader struct {
-	name     string
+	name string
+	// validate checks the new configuration without changing any running
+	// component. Every reloader that can reject a configuration has one, so
+	// that a rejected reload is reported before anything has been applied.
+	validate func(*config.Config) error
 	reloader func(*config.Config) error
 }
 
@@ -1828,6 +1854,26 @@ func reloadConfig(filename string, enableExemplarStorage bool, logger *slog.Logg
 		}
 	}
 
+	// Validate the new configuration against every reloader before changing
+	// anything: a reload that is going to be rejected must leave the running
+	// configuration untouched.
+	for _, rl := range rls {
+		if rl.validate == nil {
+			continue
+		}
+		if err := rl.validate(conf); err != nil {
+			logger.Error("Failed to validate configuration", "reloader", rl.name, "err", err)
+			return fmt.Errorf("could not validate configuration (--config.file=%q): %w", filename, err)
+		}
+	}
+
+	// The reloaders log at the level requested by the new configuration, so it
+	// is applied first; a reload that ends up being rejected restores it.
+	previousLogLevel := logLevel.String()
+	if err := logLevel.Set(string(conf.Runtime.LogLevel)); err != nil {
+		return fmt.Errorf("applying log level: %w", err)
+	}
+
 	failed := false
 	for _, rl := range rls {
 		rstart := time.Now()
@@ -1838,10 +1884,10 @@ func reloadConfig(filename string, enableExemplarStorage bool, logger *slog.Logg
 		timingsLogger = timingsLogger.With(rl.name, time.Since(rstart))
 	}
 	if failed {
+		if err := logLevel.Set(previousLogLevel); err != nil {
+			logger.Error("Failed to restore the previous log level", "err", err)
+		}
 		return fmt.Errorf("one or more errors occurred while applying the new configuration (--config.file=%q)", filename)
-	}
-	if err := logLevel.Set(string(conf.Runtime.LogLevel)); err != nil {
-		return fmt.Errorf("applying log level: %w", err)
 	}
 
 	updateGoGC(conf, logger)
