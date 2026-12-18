@@ -14,9 +14,11 @@
 package textparse
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/common/model"
@@ -1198,14 +1200,107 @@ func TestOMNullByteHandling(t *testing.T) {
 	}
 }
 
-// TestSTParseFailures tests known failure edge cases, we know does not work due
-// current OM spec limitations or clients with broken OM format.
+// TestOpenMetricsStartTimestamp covers OpenMetrics start-timestamp behavior,
+// including cases limited by the current specification or malformed clients.
 // TODO(maniktherana): Make sure OM 1.1/2.0 pass ST via metadata or exemplar-like to avoid this.
-func TestSTParseFailures(t *testing.T) {
+func TestOpenMetricsStartTimestamp(t *testing.T) {
+	t.Run("lookahead stops at invalid exemplar tokens", func(t *testing.T) {
+		p := NewOpenMetricsParser([]byte(`# TYPE c counter
+c_total{a="x",b="by"} 1
+c_created{a="x",b="by"} 100
+c_total{a="xb",b="y"} 2
+c_total 3 # {trace="bad"
+`), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+		entry, err := p.Next()
+		require.NoError(t, err)
+		require.Equal(t, EntryType, entry)
+		for _, want := range []int64{100000, 0} {
+			entry, err = p.Next()
+			require.NoError(t, err)
+			require.Equal(t, EntrySeries, entry)
+			p.Series()
+			var lset labels.Labels
+			p.Labels(&lset)
+			require.Equal(t, want, p.StartTimestamp())
+		}
+		_, err = p.Next()
+		require.ErrorContains(t, err, "expected comma or brace close")
+	})
+
+	t.Run("oversized identities retain bounded scratch and reuse timestamps", func(t *testing.T) {
+		for _, typ := range []string{"histogram", "summary"} {
+			for _, size := range []int{maxSTIdentityCapacity - 64, maxSTIdentityCapacity, 2 * maxSTIdentityCapacity} {
+				for _, labelCount := range []int{1, maxSTIdentityOffsets / 4} {
+					first, second := `h_bucket{%s,le="0.0"} 0`, `h_bucket{%s,le="+Inf"} 1`
+					if typ == "summary" {
+						first, second = `h{%s,quantile="0.5"} 0`, `h{%s,quantile="0.9"} 1`
+					}
+					labelText := fmt.Sprintf("a=%q", strings.Repeat("x", size))
+					for i := 1; i < labelCount; i++ {
+						labelText += fmt.Sprintf(",a%d=\"x\"", i)
+					}
+					input := "# TYPE h " + typ + "\n" + fmt.Sprintf(first, labelText) + "\n" + fmt.Sprintf(`h_created{%s} 100`, labelText) + "\n" + fmt.Sprintf(second, labelText) + "\n" + fmt.Sprintf(`h_count{%s} 1`, labelText) + "\n# TYPE c counter\nc_total 1\nc_created 200\n# TYPE g gauge\ng 1\n# EOF\n"
+					p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped(), WithOMParserTypeAndUnitLabels()).(*OpenMetricsParser)
+					var got []int64
+					for {
+						entry, err := p.Next()
+						if errors.Is(err, io.EOF) {
+							break
+						}
+						require.NoError(t, err)
+						if entry != EntrySeries {
+							continue
+						}
+						p.Series()
+						var lset labels.Labels
+						p.Labels(&lset)
+						got = append(got, p.StartTimestamp())
+						require.LessOrEqual(t, cap(p.stIdentity), maxSTIdentityCapacity)
+						require.LessOrEqual(t, cap(p.stScratch), maxSTIdentityCapacity)
+						require.LessOrEqual(t, cap(p.stIdentityOffsets), maxSTIdentityOffsets)
+					}
+					require.Equal(t, []int64{100000, 100000, 100000, 200000, 0}, got)
+				}
+			}
+		}
+	})
+
+	t.Run("oversized cached labels must match completely", func(t *testing.T) {
+		v := strings.Repeat("x", maxSTIdentityCapacity+1)
+		for _, other := range []string{`a="y"`, `b="` + v + `"`, "", `a="` + v + `",z="v"`} {
+			input := fmt.Sprintf("# TYPE h histogram\nh_bucket{a=%q,le=\"+Inf\"} 1\nh_created{a=%q} 100\nh_count{%s} 2\nh_created{%s} 200\n# EOF\n", v, v, other, other)
+			p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+			got := testParse(t, p)
+			var timestamps []int64
+			for _, entry := range got {
+				if entry.typ == "" {
+					timestamps = append(timestamps, entry.st)
+				}
+			}
+			require.Equal(t, []int64{100000, 200000}, timestamps)
+		}
+	})
+
+	t.Run("oversized identities from different families do not share timestamps", func(t *testing.T) {
+		v := strings.Repeat("x", 2*maxSTIdentityCapacity)
+		input := fmt.Sprintf("# TYPE h counter\nh_total{a=%q} 1\nh_created{a=%q} 100\n# TYPE c counter\nc_total{a=%q} 2\nc_created{a=%q} 200\n# EOF\n", v, v, v, v)
+		p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+		got := testParse(t, p)
+		var timestamps []int64
+		for _, entry := range got {
+			if entry.typ == "" {
+				timestamps = append(timestamps, entry.st)
+			}
+		}
+		require.Equal(t, []int64{100000, 200000}, timestamps)
+	})
+
 	for _, tcase := range []struct {
-		name     string
-		input    string
-		expected []parsedEntry
+		name                    string
+		input                   string
+		expected                []parsedEntry
+		checkValuesAndLabels    bool
+		enableTypeAndUnitLabels bool
 	}{
 		{
 			name: "_created line is a first one",
@@ -1285,11 +1380,270 @@ foo_created{a="b"} 1520872608.123
 				},
 			},
 		},
+		{
+			name: "distinct label sets with a positive cache hit",
+			input: `# TYPE c counter
+c_total{a="x",b="by"} 1
+c_created{a="x",b="by"} 100
+c_total{a="xb",b="y"} 2
+c_created{a="xb",b="y"} 200
+# EOF
+`,
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{
+					m:    `c_total{a="x",b="by"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_total", "a", "x", "b", "by"),
+					st:   100000,
+				},
+				{
+					m:    `c_total{a="xb",b="y"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_total", "a", "xb", "b", "y"),
+					st:   200000,
+				},
+			},
+			checkValuesAndLabels: true,
+		},
+		{
+			name: "labeled histograms reuse only their own start timestamp",
+			input: `# TYPE c histogram
+c_bucket{a="x",b="by",le="0.0"} 0
+c_created{a="x",b="by"} 100
+c_bucket{a="x",b="by",le="+Inf"} 1
+c_sum{a="x",b="by"} 1
+c_count{a="x",b="by"} 1
+c_bucket{a="xb",b="y",le="0.0"} 0
+c_created{a="xb",b="y"} 200
+c_bucket{a="xb",b="y",le="+Inf"} 2
+c_sum{a="xb",b="y"} 2
+c_count{a="xb",b="y"} 2
+# EOF
+`,
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeHistogram},
+				{
+					m:    `c_bucket{a="x",b="by",le="0.0"}`,
+					lset: labels.FromStrings("__name__", "c_bucket", "a", "x", "b", "by", "le", "0.0"),
+					st:   100000,
+				},
+				{
+					m:    `c_bucket{a="x",b="by",le="+Inf"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_bucket", "a", "x", "b", "by", "le", "+Inf"),
+					st:   100000,
+				},
+				{
+					m:    `c_sum{a="x",b="by"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_sum", "a", "x", "b", "by"),
+					st:   100000,
+				},
+				{
+					m:    `c_count{a="x",b="by"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_count", "a", "x", "b", "by"),
+					st:   100000,
+				},
+				{
+					m:    `c_bucket{a="xb",b="y",le="0.0"}`,
+					lset: labels.FromStrings("__name__", "c_bucket", "a", "xb", "b", "y", "le", "0.0"),
+					st:   200000,
+				},
+				{
+					m:    `c_bucket{a="xb",b="y",le="+Inf"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_bucket", "a", "xb", "b", "y", "le", "+Inf"),
+					st:   200000,
+				},
+				{
+					m:    `c_sum{a="xb",b="y"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_sum", "a", "xb", "b", "y"),
+					st:   200000,
+				},
+				{
+					m:    `c_count{a="xb",b="y"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_count", "a", "xb", "b", "y"),
+					st:   200000,
+				},
+			},
+			checkValuesAndLabels: true,
+		},
+		{
+			name: "counters include bucket and quantile labels in their identity",
+			input: `# TYPE c counter
+c_total{le="x"} 1
+c_created{le="x"} 100
+c_total{le="y"} 2
+c_created{le="y"} 200
+c_total{quantile="x"} 3
+c_created{quantile="x"} 300
+c_total{quantile="y"} 4
+c_created{quantile="y"} 400
+# EOF
+`,
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{m: `c_total{le="x"}`, st: 100000},
+				{m: `c_total{le="y"}`, st: 200000},
+				{m: `c_total{quantile="x"}`, st: 300000},
+				{m: `c_total{quantile="y"}`, st: 400000},
+			},
+		},
+		{
+			name: "label name boundaries are framed",
+			input: fmt.Sprintf(`# TYPE c counter
+c_total{a="%s"} 1
+c_created{a="%s"} 100
+c_total{ab="%s"} 2
+c_created{ab="%s"} 200
+# EOF
+`, strings.Repeat("a", 98), strings.Repeat("a", 98), strings.Repeat("a", 97), strings.Repeat("a", 97)),
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{m: `c_total{a="` + strings.Repeat("a", 98) + `"}`, st: 100000},
+				{m: `c_total{ab="` + strings.Repeat("a", 97) + `"}`, st: 200000},
+			},
+		},
+		{
+			name: "label value boundaries are framed",
+			input: fmt.Sprintf(`# TYPE c counter
+c_total{a="xb%sy"} 1
+c_created{a="xb%sy"} 100
+c_total{a="x",%s="y"} 2
+c_created{a="x",%s="y"} 200
+# EOF
+`, strings.Repeat("a", 98), strings.Repeat("a", 98), strings.Repeat("a", 98), strings.Repeat("a", 98)),
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{m: `c_total{a="xb` + strings.Repeat("a", 98) + `y"}`, st: 100000},
+				{m: `c_total{a="x",` + strings.Repeat("a", 98) + `="y"}`, st: 200000},
+			},
+		},
+		{
+			name: "family boundaries are framed",
+			input: fmt.Sprintf(`# TYPE c counter
+c_total{%s="x"} 1
+c_created{%s="x"} 100
+# TYPE cb counter
+cb_total{%s="x"} 2
+cb_created{%s="x"} 200
+# EOF
+`, strings.Repeat("a", 98), strings.Repeat("a", 98), strings.Repeat("a", 97), strings.Repeat("a", 97)),
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{m: `c_total{` + strings.Repeat("a", 98) + `="x"}`, st: 100000},
+				{m: "cb", typ: model.MetricTypeCounter},
+				{m: `cb_total{` + strings.Repeat("a", 97) + `="x"}`, st: 200000},
+			},
+		},
+		{
+			name: "distinct metric families do not share cached timestamps",
+			input: `# TYPE foo counter
+foo_total{a="bc"} 1
+foo_created{a="bc"} 100
+# TYPE cfoo counter
+cfoo_total{a="b"} 2
+cfoo_created{a="b"} 200
+# EOF
+`,
+			expected: []parsedEntry{
+				{m: "foo", typ: model.MetricTypeCounter},
+				{
+					m:    `foo_total{a="bc"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "foo_total", "a", "bc"),
+					st:   100000,
+				},
+				{m: "cfoo", typ: model.MetricTypeCounter},
+				{
+					m:    `cfoo_total{a="b"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "cfoo_total", "a", "b"),
+					st:   200000,
+				},
+			},
+			checkValuesAndLabels: true,
+		},
+		{
+			name: "lookahead ignores a different label set",
+			input: `# TYPE c counter
+c_total{a="x",b="by"} 1
+c_total{a="xb",b="y"} 2
+c_created{a="xb",b="y"} 200
+# EOF
+`,
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{
+					m:    `c_total{a="x",b="by"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_total", "a", "x", "b", "by"),
+				},
+				{
+					m:    `c_total{a="xb",b="y"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_total", "a", "xb", "b", "y"),
+					st:   200000,
+				},
+			},
+			checkValuesAndLabels: true,
+		},
+		{
+			name: "lookahead restores unit metadata",
+			input: `# TYPE c counter
+c_total{a="x",b="by"} 1
+c_created{a="x",b="by"} 100
+c_total{a="xb",b="y"} 2
+c_total 3
+# UNIT next_seconds seconds
+# TYPE next_seconds gauge
+next_seconds 4
+# EOF
+`,
+			expected: []parsedEntry{
+				{m: "c", typ: model.MetricTypeCounter},
+				{
+					m:    `c_total{a="x",b="by"}`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "c_total", "__type__", "counter", "a", "x", "b", "by"),
+					st:   100000,
+				},
+				{
+					m:    `c_total{a="xb",b="y"}`,
+					v:    2,
+					lset: labels.FromStrings("__name__", "c_total", "__type__", "counter", "a", "xb", "b", "y"),
+				},
+				{
+					m:    "c_total",
+					v:    3,
+					lset: labels.FromStrings("__name__", "c_total", "__type__", "counter"),
+				},
+				{m: "next_seconds", unit: "seconds"},
+				{m: "next_seconds", typ: model.MetricTypeGauge},
+				{
+					m:    "next_seconds",
+					v:    4,
+					lset: labels.FromStrings("__name__", "next_seconds", "__type__", "gauge", "__unit__", "seconds"),
+				},
+			},
+			checkValuesAndLabels:    true,
+			enableTypeAndUnitLabels: true,
+		},
 	} {
 		t.Run(fmt.Sprintf("case=%v", tcase.name), func(t *testing.T) {
-			p := NewOpenMetricsParser([]byte(tcase.input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+			opts := []OpenMetricsOption{WithOMParserSTSeriesSkipped()}
+			if tcase.enableTypeAndUnitLabels {
+				opts = append(opts, WithOMParserTypeAndUnitLabels())
+			}
+			p := NewOpenMetricsParser([]byte(tcase.input), labels.NewSymbolTable(), opts...)
 			got := testParse(t, p)
-			resetValAndLset(got) // Keep this test focused on metric, basic entries and ST only.
+			if !tcase.checkValuesAndLabels {
+				resetValAndLset(got) // Keep the existing failure cases focused on metric entries and ST.
+			}
 			requireEntries(t, tcase.expected, got)
 		})
 	}
