@@ -14,6 +14,7 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -73,9 +74,46 @@ func TestSDCheckResult(t *testing.T) {
 				"instance", "localhost:8080",
 				"newfoo", "bar",
 			),
-			Error: nil,
+			Error: "",
 		},
 	}
 
 	testutil.RequireEqual(t, expectedSDCheckResult, getSDCheckResult(targetGroups, scrapeConfig))
+}
+
+func TestSDCheckResultRelabelError(t *testing.T) {
+	t.Parallel()
+	targetGroups := []*targetgroup.Group{{
+		Targets: []model.LabelSet{
+			map[model.LabelName]model.LabelValue{"__address__": "host-a:9100"},
+			map[model.LabelName]model.LabelValue{"__address__": "host-b:9100"},
+		},
+	}}
+
+	reg, err := relabel.NewRegexp("(.*)")
+	require.NoError(t, err)
+
+	scrapeConfig := &config.ScrapeConfig{
+		ScrapeInterval: model.Duration(1 * time.Minute),
+		ScrapeTimeout:  model.Duration(10 * time.Second),
+		RelabelConfigs: []*relabel.Config{{
+			SourceLabels:         model.LabelNames{"__address__"},
+			Action:               relabel.Replace,
+			TargetLabel:          "__address__",
+			Regex:                reg,
+			Replacement:          "",
+			NameValidationScheme: model.UTF8Validation,
+		}},
+	}
+
+	results := getSDCheckResult(targetGroups, scrapeConfig)
+	require.Len(t, results, 2)
+	for _, r := range results {
+		require.Equal(t, "no address", r.Error)
+	}
+
+	encoded, err := json.Marshal(results)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"error":"no address"`)
+	require.NotContains(t, string(encoded), `"error":{}`)
 }
