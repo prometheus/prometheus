@@ -342,6 +342,7 @@ func TestClose(t *testing.T) {
 	require.NoError(t, w.Close())
 	require.Error(t, w.Close())
 }
+
 func TestCloseReturnsSegmentErrors(t *testing.T) {
 	dir := t.TempDir()
 	reg := prometheus.NewRegistry()
