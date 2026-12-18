@@ -68,12 +68,53 @@ const (
 	// serviceIDLabel is the name of the label containing the service ID.
 	serviceIDLabel = model.MetaLabelPrefix + "consul_service_id"
 
+	// serviceKindLabel is the name of the label containing the service kind.
+	serviceKindLabel = model.MetaLabelPrefix + "consul_service_kind"
+	// proxyServiceLabel is the name of the label containing the proxy destination service name.
+	proxyServiceLabel = model.MetaLabelPrefix + "consul_proxy_service"
+	// proxyServiceIDLabel is the name of the label containing the proxy destination service ID.
+	proxyServiceIDLabel = model.MetaLabelPrefix + "consul_proxy_service_id"
+	// proxyServiceAddressLabel is the name of the label containing the proxy's local service address.
+	proxyServiceAddressLabel = model.MetaLabelPrefix + "consul_proxy_service_address"
+	// proxyServicePortLabel is the name of the label containing the proxy's local service port.
+	proxyServicePortLabel = model.MetaLabelPrefix + "consul_proxy_service_port"
+	// proxyExposedPathLabel is the name of the label containing the exposed path.
+	proxyExposedPathLabel = model.MetaLabelPrefix + "consul_proxy_exposed_path"
+	// proxyExposedPathPortLabel is the name of the label containing the exposed listener port.
+	proxyExposedPathPortLabel = model.MetaLabelPrefix + "consul_proxy_exposed_path_port"
+	// proxyExposedPathLocalPortLabel is the name of the label containing the exposed local path port.
+	proxyExposedPathLocalPortLabel = model.MetaLabelPrefix + "consul_proxy_exposed_path_local_port"
+	// proxyExposedPathProtocolLabel is the name of the label containing the exposed path protocol.
+	proxyExposedPathProtocolLabel = model.MetaLabelPrefix + "consul_proxy_exposed_path_protocol"
+
 	// Constants for instrumentation.
 	namespace = "prometheus"
 )
 
+// Role determines which Consul targets are discovered.
+type Role string
+
+const (
+	// RoleService discovers one target per service instance.
+	RoleService Role = "service"
+	// RoleServiceExposedPaths discovers one target per explicitly exposed Connect proxy path.
+	RoleServiceExposedPaths Role = "service_exposed_paths"
+)
+
+// UnmarshalYAML implements the yaml.Unmarshaler interface.
+func (r *Role) UnmarshalYAML(unmarshal func(any) error) error {
+	if err := unmarshal((*string)(r)); err != nil {
+		return err
+	}
+	if *r == "" {
+		*r = RoleService
+	}
+	return validateRole(*r)
+}
+
 // DefaultSDConfig is the default Consul SD configuration.
 var DefaultSDConfig = SDConfig{
+	Role:             RoleService,
 	TagSeparator:     ",",
 	Scheme:           "http",
 	Server:           "localhost:8500",
@@ -88,6 +129,7 @@ func init() {
 
 // SDConfig is the configuration for Consul service discovery.
 type SDConfig struct {
+	Role         Role          `yaml:"role,omitempty"`
 	Server       string        `yaml:"server,omitempty"`
 	PathPrefix   string        `yaml:"path_prefix,omitempty"`
 	Token        config.Secret `yaml:"token,omitempty"`
@@ -152,6 +194,12 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err != nil {
 		return err
 	}
+	if c.Role == "" {
+		c.Role = RoleService
+	}
+	if err := validateRole(c.Role); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.Server) == "" {
 		return errors.New("consul SD configuration requires a server address")
 	}
@@ -170,9 +218,19 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	return c.HTTPClientConfig.Validate()
 }
 
+func validateRole(role Role) error {
+	switch role {
+	case RoleService, RoleServiceExposedPaths:
+		return nil
+	default:
+		return fmt.Errorf("unknown consul SD role %q", role)
+	}
+}
+
 // Discovery retrieves target information from a Consul server
 // and updates them via watches.
 type Discovery struct {
+	role                Role
 	client              *consul.Client
 	clientDatacenter    string
 	clientNamespace     string
@@ -192,6 +250,13 @@ type Discovery struct {
 
 // NewDiscovery returns a new Discovery for the given config.
 func NewDiscovery(conf *SDConfig, logger *slog.Logger, metrics discovery.DiscovererMetrics) (*Discovery, error) {
+	role := conf.Role
+	if role == "" {
+		role = RoleService
+	}
+	if err := validateRole(role); err != nil {
+		return nil, err
+	}
 	m, ok := metrics.(*consulMetrics)
 	if !ok {
 		return nil, errors.New("invalid discovery metrics type")
@@ -222,6 +287,7 @@ func NewDiscovery(conf *SDConfig, logger *slog.Logger, metrics discovery.Discove
 		return nil, err
 	}
 	cd := &Discovery{
+		role:                role,
 		client:              client,
 		tagSeparator:        conf.TagSeparator,
 		watchedServices:     conf.Services,
@@ -539,18 +605,24 @@ func (srv *consulService) watch(ctx context.Context, ch chan<- []*targetgroup.Gr
 	}
 
 	for _, serviceNode := range serviceNodes {
+		service := serviceNode.Service
+		proxy := service.Proxy
+		if srv.discovery.role == RoleServiceExposedPaths &&
+			(service.Kind != consul.ServiceKindConnectProxy || proxy == nil || len(proxy.Expose.Paths) == 0) {
+			continue
+		}
+
 		// We surround the separated list with the separator as well. This way regular expressions
 		// in relabeling rules don't have to consider tag positions.
 		tags := srv.tagSeparator + strings.Join(serviceNode.Service.Tags, srv.tagSeparator) + srv.tagSeparator
 
 		// If the service address is not empty it should be used instead of the node address
 		// since the service may be registered remotely through a different node.
-		var addr string
-		if serviceNode.Service.Address != "" {
-			addr = net.JoinHostPort(serviceNode.Service.Address, strconv.Itoa(serviceNode.Service.Port))
-		} else {
-			addr = net.JoinHostPort(serviceNode.Node.Address, strconv.Itoa(serviceNode.Service.Port))
+		host := serviceNode.Service.Address
+		if host == "" {
+			host = serviceNode.Node.Address
 		}
+		addr := net.JoinHostPort(host, strconv.Itoa(serviceNode.Service.Port))
 
 		labels := model.LabelSet{
 			model.AddressLabel:  model.LabelValue(addr),
@@ -583,7 +655,32 @@ func (srv *consulService) watch(ctx context.Context, ch chan<- []*targetgroup.Gr
 			labels[taggedAddressesLabel+model.LabelName(name)] = model.LabelValue(v)
 		}
 
-		tgroup.Targets = append(tgroup.Targets, labels)
+		if service.Kind != "" {
+			labels[serviceKindLabel] = model.LabelValue(service.Kind)
+		}
+		if service.Kind == consul.ServiceKindConnectProxy && proxy != nil {
+			labels[proxyServiceLabel] = model.LabelValue(proxy.DestinationServiceName)
+			labels[proxyServiceIDLabel] = model.LabelValue(proxy.DestinationServiceID)
+			labels[proxyServiceAddressLabel] = model.LabelValue(proxy.LocalServiceAddress)
+			labels[proxyServicePortLabel] = model.LabelValue(strconv.Itoa(proxy.LocalServicePort))
+		}
+		if srv.discovery.role == RoleServiceExposedPaths {
+			for _, path := range proxy.Expose.Paths {
+				pathLabels := labels.Clone()
+				pathLabels[model.AddressLabel] = model.LabelValue(net.JoinHostPort(host, strconv.Itoa(path.ListenerPort)))
+				pathLabels[proxyExposedPathLabel] = model.LabelValue(path.Path)
+				pathLabels[proxyExposedPathPortLabel] = model.LabelValue(strconv.Itoa(path.ListenerPort))
+				pathLabels[proxyExposedPathLocalPortLabel] = model.LabelValue(strconv.Itoa(path.LocalPathPort))
+				protocol := path.Protocol
+				if protocol == "" {
+					protocol = "http"
+				}
+				pathLabels[proxyExposedPathProtocolLabel] = model.LabelValue(protocol)
+				tgroup.Targets = append(tgroup.Targets, pathLabels)
+			}
+		} else {
+			tgroup.Targets = append(tgroup.Targets, labels)
+		}
 	}
 
 	select {
