@@ -5579,3 +5579,159 @@ func TestCompactionSurvivesLateAppendWithErasedWatermarkEvidence(t *testing.T) {
 		})
 	}
 }
+
+// TestOOOCompactedChunksNotReloadedAfterDeleteAndRestart verifies that once
+// out-of-order chunks are compacted into a block, restarting the DB does not
+// reload those already-compacted chunks from chunks_head even when live in-order
+// chunks keep the same chunks_head segment file on disk. Otherwise DB.Delete
+// on the compacted block would be bypassed and deleted OOO samples would revive
+// across restarts (issue #20675).
+func TestOOOCompactedChunksNotReloadedAfterDeleteAndRestart(t *testing.T) {
+	for _, snapshotOnShutdown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("snapshot=%t", snapshotOnShutdown), func(t *testing.T) {
+			opts := DefaultOptions()
+			opts.OutOfOrderTimeWindow = (3 * time.Hour).Milliseconds()
+			opts.OutOfOrderCapMax = 5
+			opts.MinBlockDuration = (2 * time.Hour).Milliseconds()
+			opts.MaxBlockDuration = (2 * time.Hour).Milliseconds()
+			opts.EnableMemorySnapshotOnShutdown = snapshotOnShutdown
+
+			db := newTestDB(t, withOpts(opts))
+			db.DisableCompactions()
+
+			m := labels.FromStrings("__name__", "m")
+			keep := labels.FromStrings("__name__", "keep")
+			hour := time.Hour.Milliseconds()
+			minute := time.Minute.Milliseconds()
+
+			// Append in-order samples for m from 2h to 3h so OOO window covers [0, 2h).
+			var mRef, keepRef storage.SeriesRef
+			app := db.AppenderV2(t.Context())
+			for ts := 2 * hour; ts <= 3*hour; ts += minute {
+				var err error
+				mRef, err = app.Append(mRef, m, 0, ts, float64(ts/minute), nil, nil, storage.AOptions{})
+				require.NoError(t, err)
+			}
+			require.NoError(t, app.Commit())
+
+			// Append out-of-order samples for m from 30m to 2h.
+			app = db.AppenderV2(t.Context())
+			for ts := 30 * minute; ts <= 2*hour-10*minute; ts += 10 * minute {
+				var err error
+				mRef, err = app.Append(mRef, m, 0, ts, float64(ts/minute), nil, nil, storage.AOptions{})
+				require.NoError(t, err)
+			}
+			require.NoError(t, app.Commit())
+
+			// Append >120 in-order samples for keep in [4h, 5h+3m] and advance headMaxt
+			// to 5h+3m so keep's full chunk [4h, 5h) is m-mapped into the same chunks_head
+			// segment file as the OOO chunk, while remaining uncompacted.
+			app = db.AppenderV2(t.Context())
+			wantKeep := make([]chunks.Sample, 0, 126)
+			for i := range 126 {
+				var err error
+				ts := 4*hour + int64(i)*30*time.Second.Milliseconds()
+				keepRef, err = app.Append(keepRef, keep, 0, ts, float64(i), nil, nil, storage.AOptions{})
+				require.NoError(t, err)
+				wantKeep = append(wantKeep, sample{t: ts, f: float64(i)})
+			}
+			require.NoError(t, app.Commit())
+
+			// Force m-mapping of completed in-order head chunks, then compact both
+			// compactable in-order range and OOO head (truncateOOO leaves 000001 on
+			// disk because keep's uncompacted in-order mmapped chunk is inside it).
+			db.head.mmapHeadChunks()
+			require.NoError(t, db.Compact(t.Context()))
+			compactedCutoff := chunks.ChunkDiskMapperRef(db.head.minOOOMmapRef.Load())
+			require.NotZero(t, compactedCutoff)
+
+			// Append enough post-compaction OOO samples (> OutOfOrderCapMax=5) so at
+			// least one new OOO chunk is genuinely m-mapped past minOOOMmapRef, plus one
+			// trailing sample still in oooHeadChunk/WBL.
+			app = db.AppenderV2(t.Context())
+			wantUncompacted := make([]chunks.Sample, 0, 7)
+			for i := range 7 {
+				ts := 3*hour + 20*minute + int64(i)*minute
+				val := 200.0 + float64(i)
+				_, err := app.Append(mRef, m, 0, ts, val, nil, nil, storage.AOptions{})
+				require.NoError(t, err)
+				wantUncompacted = append(wantUncompacted, sample{t: ts, f: val})
+			}
+			require.NoError(t, app.Commit())
+			uncompactedMinTS := wantUncompacted[0].T()
+			uncompactedMaxTS := wantUncompacted[len(wantUncompacted)-1].T()
+
+			require.NoError(t, db.Delete(t.Context(), 0, 2*hour-1, labels.MustNewMatcher(labels.MatchEqual, "__name__", "m")))
+
+			querySeries := func(d *DB, metric labels.Labels, mint, maxt int64) []chunks.Sample {
+				q, err := d.Querier(mint, maxt)
+				require.NoError(t, err)
+				res := query(t, q, labels.MustNewMatcher(labels.MatchEqual, "__name__", metric.Get("__name__")))
+				return res[metric.String()]
+			}
+
+			require.Empty(t, querySeries(db, m, 0, 2*hour-1), "deleted OOO samples must not be queryable before restart")
+			require.Equal(t, wantUncompacted, querySeries(db, m, uncompactedMinTS, uncompactedMaxTS), "uncompacted OOO samples must remain queryable")
+			require.Equal(t, wantKeep, querySeries(db, keep, 4*hour, 6*hour), "in-order keep samples must be queryable before restart")
+
+			dir := db.Dir()
+			require.NoError(t, db.Close())
+
+			ro, err := OpenDBReadOnly(dir, "", nil)
+			require.NoError(t, err)
+			roQuerier, err := ro.Querier(0, 6*hour)
+			require.NoError(t, err)
+			roAll := query(t, roQuerier, labels.MustNewMatcher(labels.MatchRegexp, "__name__", "m|keep"))
+			roSamples := roAll[m.String()]
+			roKeep := roAll[keep.String()]
+			require.NoError(t, ro.Close())
+			var roDeleted []int64
+			var roUncompacted []chunks.Sample
+			for _, s := range roSamples {
+				if s.T() < 2*hour {
+					roDeleted = append(roDeleted, s.T())
+				} else if s.T() >= uncompactedMinTS && s.T() <= uncompactedMaxTS {
+					roUncompacted = append(roUncompacted, s)
+				}
+			}
+			require.Empty(t, roDeleted, "read-only DB must not expose deleted compacted OOO samples")
+			require.Equal(t, wantUncompacted, roUncompacted, "read-only DB must still return post-compaction uncompacted OOO samples")
+			require.Equal(t, wantKeep, roKeep, "read-only DB must still return in-order keep samples")
+
+			// Reopen DB (including CleanTombstones after first reopen) and verify deleted
+			// compacted OOO samples stay deleted while uncompacted OOO chunks > minOOOMmapRef
+			// and non-OOO chunks below cutoff stay intact.
+			db2, err := Open(dir, nil, nil, opts, nil)
+			require.NoError(t, err)
+
+			var sawCompactedOOOBelowCutoff, sawUncompactedOOOAboveCutoff bool
+			require.NoError(t, db2.head.chunkDiskMapper.IterateAllChunks(func(_ chunks.HeadSeriesRef, chunkRef chunks.ChunkDiskMapperRef, _, _ int64, _ uint16, _ chunkenc.Encoding, isOOO bool) error {
+				if isOOO {
+					if !chunkRef.GreaterThan(compactedCutoff) {
+						sawCompactedOOOBelowCutoff = true
+					} else {
+						sawUncompactedOOOAboveCutoff = true
+					}
+				}
+				return nil
+			}))
+			require.True(t, sawCompactedOOOBelowCutoff, "expected compacted OOO chunk to remain in chunks_head on disk")
+			require.True(t, sawUncompactedOOOAboveCutoff, "expected post-compaction mmapped OOO chunk above minOOOMmapRef")
+
+			require.Equal(t, uncompactedMinTS, db2.head.MinOOOTime(), "loadMmappedChunks must not reload compacted OOO chunks")
+			require.Empty(t, querySeries(db2, m, 0, 2*hour-1), "deleted OOO samples must stay deleted after restart")
+			require.Equal(t, wantUncompacted, querySeries(db2, m, uncompactedMinTS, uncompactedMaxTS), "uncompacted OOO samples must survive restart")
+			require.Equal(t, wantKeep, querySeries(db2, keep, 4*hour, 6*hour), "in-order chunks below minOOOMmapRef must stay intact after restart")
+
+			require.NoError(t, db2.CleanTombstones())
+			require.NoError(t, db2.Close())
+
+			db3, err := Open(dir, nil, nil, opts, nil)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, db3.Close()) }()
+			require.Empty(t, querySeries(db3, m, 0, 2*hour-1), "deleted OOO samples must stay deleted even after CleanTombstones and second restart")
+			require.Equal(t, wantUncompacted, querySeries(db3, m, uncompactedMinTS, uncompactedMaxTS), "uncompacted OOO samples must remain after CleanTombstones")
+			require.Equal(t, wantKeep, querySeries(db3, keep, 4*hour, 6*hour), "in-order keep samples must remain after CleanTombstones")
+		})
+	}
+}
