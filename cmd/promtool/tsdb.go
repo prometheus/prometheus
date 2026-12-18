@@ -233,61 +233,102 @@ func (b *writeBenchmark) startProfiling() error {
 		return fmt.Errorf("bench: could not create cpu profile: %w", err)
 	}
 	if err := pprof.StartCPUProfile(b.cpuprof); err != nil {
-		return fmt.Errorf("bench: could not start CPU profile: %w", err)
+		return errors.Join(fmt.Errorf("bench: could not start CPU profile: %w", err), closeFile(&b.cpuprof))
 	}
 
 	// Start memory profiling.
 	b.memprof, err = os.Create(filepath.Join(b.outPath, "mem.prof"))
 	if err != nil {
-		return fmt.Errorf("bench: could not create memory profile: %w", err)
+		return errors.Join(fmt.Errorf("bench: could not create memory profile: %w", err), b.closeProfileHandles())
 	}
 	runtime.MemProfileRate = 64 * 1024
 
 	// Start fatal profiling.
 	b.blockprof, err = os.Create(filepath.Join(b.outPath, "block.prof"))
 	if err != nil {
-		return fmt.Errorf("bench: could not create block profile: %w", err)
+		return errors.Join(fmt.Errorf("bench: could not create block profile: %w", err), b.closeProfileHandles())
 	}
 	runtime.SetBlockProfileRate(20)
 
 	b.mtxprof, err = os.Create(filepath.Join(b.outPath, "mutex.prof"))
 	if err != nil {
-		return fmt.Errorf("bench: could not create mutex profile: %w", err)
+		return errors.Join(fmt.Errorf("bench: could not create mutex profile: %w", err), b.closeProfileHandles())
 	}
 	runtime.SetMutexProfileFraction(20)
 	return nil
 }
 
-func (b *writeBenchmark) stopProfiling() error {
+// closeFile closes *f if non-nil and clears the field even on error so
+// teardown is single-shot and the aggregated error is the caller's record.
+func closeFile(f **os.File) error {
+	if *f == nil {
+		return nil
+	}
+	err := (*f).Close()
+	*f = nil
+	return err
+}
+
+// closeProfileHandles closes any already-opened profiling handles on a failed
+// startProfiling without writing partial profile data.
+func (b *writeBenchmark) closeProfileHandles() error {
+	var errs []error
 	if b.cpuprof != nil {
 		pprof.StopCPUProfile()
-		b.cpuprof.Close()
-		b.cpuprof = nil
+		if err := closeFile(&b.cpuprof); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := closeFile(&b.memprof); err != nil {
+		errs = append(errs, err)
+	}
+	if b.blockprof != nil {
+		if err := closeFile(&b.blockprof); err != nil {
+			errs = append(errs, err)
+		}
+		runtime.SetBlockProfileRate(0)
+	}
+	if err := closeFile(&b.mtxprof); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (b *writeBenchmark) stopProfiling() error {
+	var errs []error
+	if b.cpuprof != nil {
+		pprof.StopCPUProfile()
+		if err := closeFile(&b.cpuprof); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if b.memprof != nil {
 		if err := pprof.Lookup("heap").WriteTo(b.memprof, 0); err != nil {
-			return fmt.Errorf("error writing mem profile: %w", err)
+			errs = append(errs, fmt.Errorf("error writing mem profile: %w", err))
 		}
-		b.memprof.Close()
-		b.memprof = nil
+		if err := closeFile(&b.memprof); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if b.blockprof != nil {
 		if err := pprof.Lookup("block").WriteTo(b.blockprof, 0); err != nil {
-			return fmt.Errorf("error writing block profile: %w", err)
+			errs = append(errs, fmt.Errorf("error writing block profile: %w", err))
 		}
-		b.blockprof.Close()
-		b.blockprof = nil
+		if err := closeFile(&b.blockprof); err != nil {
+			errs = append(errs, err)
+		}
 		runtime.SetBlockProfileRate(0)
 	}
 	if b.mtxprof != nil {
 		if err := pprof.Lookup("mutex").WriteTo(b.mtxprof, 0); err != nil {
-			return fmt.Errorf("error writing mutex profile: %w", err)
+			errs = append(errs, fmt.Errorf("error writing mutex profile: %w", err))
 		}
-		b.mtxprof.Close()
-		b.mtxprof = nil
+		if err := closeFile(&b.mtxprof); err != nil {
+			errs = append(errs, err)
+		}
 		runtime.SetMutexProfileFraction(0)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func measureTime(stage string, f func() error) (time.Duration, error) {
