@@ -3,6 +3,7 @@ import serializeNode from "./serialize";
 import ASTNode, {
   nodeType,
   matchType,
+  VectorSelector,
   aggregationType,
   unaryOperatorType,
   binaryOperatorType,
@@ -1086,6 +1087,56 @@ describe("serializeNode and formatNode", () => {
       expect(container.textContent).toBe(t.output);
     });
   });
+
+  it.each([
+    {
+      matchers: [
+        { type: matchType.equal, name: "__name__", value: "up" },
+        { type: matchType.equal, name: "__name__", value: "down" },
+      ],
+      output: '{__name__="up",__name__="down"}',
+    },
+    {
+      matchers: [
+        { type: matchType.matchRegexp, name: "__name__", value: "u.*" },
+        { type: matchType.equal, name: "__name__", value: "up" },
+      ],
+      output: '{__name__=~"u.*",__name__="up"}',
+    },
+    {
+      matchers: [
+        { type: matchType.equal, name: "__name__", value: "" },
+        { type: matchType.equal, name: "job", value: "api" },
+      ],
+      output: '{__name__="",job="api"}',
+    },
+    {
+      matchers: [{ type: matchType.equal, name: "__name__", value: "on" }],
+      output: '{"on"}',
+    },
+    {
+      matchers: [{ type: matchType.equal, name: "__name__", value: "NaN" }],
+      output: '{"NaN"}',
+    },
+  ])(
+    "preserves the metric name constraints in $output",
+    ({ matchers, output }) => {
+      const node: VectorSelector = {
+        type: nodeType.vectorSelector,
+        name: "",
+        matchers,
+        offset: 0,
+        offsetExpr: null,
+        timestamp: null,
+        startOrEnd: null,
+        anchored: false,
+        smoothed: false,
+      };
+      expect(serializeNode(node)).toBe(output);
+      const { container } = render(formatNode(node, true));
+      expect(container.textContent).toBe(output);
+    }
+  );
 
   it("should serialize duration expressions correctly", () => {
     const tests: { node: ASTNode; output: string }[] = [
