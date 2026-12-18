@@ -756,3 +756,41 @@ after_eof 1 2
 		})
 	}
 }
+
+func TestBackfillDuplicateSamplesContinuesAfterConflict(t *testing.T) {
+	input := `# TYPE test_metric gauge
+test_metric{host="A"} 12 1000
+test_metric{host="B"} 20 1001
+test_metric{host="A"} 11 1000
+test_metric{host="C"} 30 1002
+# EOF
+`
+
+	outputDir := t.TempDir()
+
+	err := backfill(
+		2,
+		[]byte(input),
+		outputDir,
+		false,
+		false,
+		time.Duration(tsdb.DefaultBlockDuration)*time.Millisecond,
+		nil,
+	)
+
+	require.NoError(t, err)
+
+	db, err := tsdb.OpenDBReadOnly(outputDir, "", nil)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, db.Close())
+	}()
+
+	blocks, err := db.Blocks()
+	require.NoError(t, err)
+
+	require.Len(t, blocks, 1)
+
+	require.Equal(t, uint64(3), blocks[0].Meta().Stats.NumSamples)
+	require.Equal(t, uint64(3), blocks[0].Meta().Stats.NumSeries)
+}
