@@ -3463,6 +3463,32 @@ describe("binOp", () => {
       }
     );
 
+    it.each([
+      { missing: "lhs", expected: "-Inf" },
+      { missing: "rhs", expected: "+Inf" },
+    ] as const)(
+      "fills the missing $missing with $expected for group_right",
+      ({ missing, expected }) => {
+        const series: InstantSample[] = [{ metric: {}, value: [0, "1"] }];
+        const { groups } = computeVectorVectorBinOp(
+          binaryOperatorType.add,
+          {
+            card: vectorMatchCardinality.oneToMany,
+            on: true,
+            labels: [],
+            include: [],
+            fillValues: { lhs: "-Inf", rhs: "+Inf" },
+          },
+          false,
+          missing === "lhs" ? [] : series,
+          missing === "rhs" ? [] : series
+        );
+        const [group] = Object.values(groups);
+        expect(group[missing][0].value).toEqual([0, expected]);
+        expect(group.result[0].sample.value).toEqual([0, expected]);
+      }
+    );
+
     testCases.forEach((tc) => {
       it(tc.desc, () => {
         expect(
