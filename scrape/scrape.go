@@ -947,19 +947,72 @@ type loop interface {
 	disableEndOfRunStalenessMarkers()
 }
 
+// staleMarkerType describes the representation used for a series' stale marker.
+// It is stored in the high byte of cacheEntry.lastIter so that tracking a sample
+// type does not increase the per-series scrape-cache footprint.
+type staleMarkerType uint8
+
+const (
+	staleMarkerFloat staleMarkerType = iota
+	staleMarkerHistogram
+	staleMarkerFloatHistogram
+	staleMarkerCustomBucketsHistogram
+	staleMarkerCustomBucketsFloatHistogram
+)
+
+const (
+	staleMarkerTypeBits      = 8
+	staleMarkerTypeShift     = 64 - staleMarkerTypeBits
+	staleMarkerTypeMask      = uint64(0xff) << staleMarkerTypeShift
+	staleMarkerIterationMask = ^staleMarkerTypeMask
+)
+
+func staleMarkerTypeForHistogram(h *histogram.Histogram, fh *histogram.FloatHistogram) staleMarkerType {
+	if h != nil {
+		if histogram.IsCustomBucketsSchema(h.Schema) {
+			return staleMarkerCustomBucketsHistogram
+		}
+		return staleMarkerHistogram
+	}
+	if fh != nil {
+		if histogram.IsCustomBucketsSchema(fh.Schema) {
+			return staleMarkerCustomBucketsFloatHistogram
+		}
+		return staleMarkerFloatHistogram
+	}
+	return staleMarkerFloat
+}
+
 type cacheEntry struct {
 	ref      storage.SeriesRef
-	lastIter uint64
+	lastIter uint64 // Low 56 bits are the scrape iteration; high 8 bits are staleMarkerType.
 	lset     labels.Labels
 
 	// st is an optional state for ST synthesis.
 	st *stCache
 }
 
+func (ce cacheEntry) lastScrapeIteration() uint64 {
+	return ce.lastIter & staleMarkerIterationMask
+}
+
+func (ce *cacheEntry) setLastScrapeIteration(iter uint64) {
+	ce.lastIter = ce.lastIter&staleMarkerTypeMask | iter&staleMarkerIterationMask
+}
+
+func (ce cacheEntry) staleMarkerType() staleMarkerType {
+	return staleMarkerType(ce.lastIter >> staleMarkerTypeShift)
+}
+
+func (ce *cacheEntry) setStaleMarkerType(markerType staleMarkerType) {
+	ce.lastIter = ce.lastScrapeIteration() | uint64(markerType)<<staleMarkerTypeShift
+}
+
 type staleSeries struct {
-	lset  labels.Labels
-	ref   storage.SeriesRef
-	alive bool
+	lset       labels.Labels
+	ref        storage.SeriesRef
+	markerType staleMarkerType
+	alive      bool
 }
 
 // seriesMetaEntry caches a series' post-relabel metadata and metric family name (meta, mfName)
@@ -1192,7 +1245,7 @@ func (c *scrapeCache) iterDone(flushCache bool) {
 		// or multiple string representations of the same metric. Clean up entries
 		// that haven't appeared in the last scrape.
 		for h, e := range c.series {
-			if c.iter != e.lastIter {
+			if c.iter != e.lastScrapeIteration() {
 				delete(c.series, h)
 				if c.seriesMeta != nil {
 					delete(c.seriesMeta, h)
@@ -1239,9 +1292,9 @@ func (c *scrapeCache) get(met []byte) (uint64, cacheEntry, bool, bool) {
 	if !ok {
 		return h, cacheEntry{}, false, false
 	}
-	alreadyScraped := e.lastIter == c.iter
+	alreadyScraped := e.lastScrapeIteration() == c.iter
 	if !alreadyScraped {
-		e.lastIter = c.iter
+		e.setLastScrapeIteration(c.iter)
 		c.series[h] = e
 	}
 	return h, e, true, alreadyScraped
@@ -1288,7 +1341,7 @@ func (c *scrapeCache) inSeriesCur(metHash uint64) bool {
 func (c *scrapeCache) deleteSeries(metHash uint64, alreadyScraped bool) {
 	if ce, ok := c.series[metHash]; ok {
 		if ce.ref != 0 {
-			old := staleSeries{ref: ce.ref, lset: ce.lset}
+			old := staleSeries{ref: ce.ref, lset: ce.lset, markerType: ce.staleMarkerType()}
 			if alreadyScraped && c.inSeriesCur(metHash) {
 				c.extraCur = append(c.extraCur, old)
 			} else {
@@ -1550,19 +1603,21 @@ func (c *scrapeCache) markLiveStaleSeries(stale []staleSeries, hasMovedRefs bool
 	return false
 }
 
-func (c *scrapeCache) prevSeries(h uint64) (storage.SeriesRef, labels.Labels, bool) {
+func (c *scrapeCache) prevSeries(h uint64) (storage.SeriesRef, labels.Labels, staleMarkerType, bool) {
 	if len(c.replacedPrev) > 0 {
 		if old, ok := c.replacedPrev[h]; ok {
-			return old.ref, old.lset, true
+			return old.ref, old.lset, old.markerType, true
 		}
 	}
 	if ce, ok := c.series[h]; ok {
-		return ce.ref, ce.lset, true
+		return ce.ref, ce.lset, ce.staleMarkerType(), true
 	}
-	return 0, labels.EmptyLabels(), false
+	return 0, labels.EmptyLabels(), staleMarkerFloat, false
 }
 
-func (c *scrapeCache) forEachStale(f func(storage.SeriesRef, labels.Labels) bool) {
+// forEachStaleWithType visits stale series with the sample representation needed
+// to append a stale marker without changing its type.
+func (c *scrapeCache) forEachStaleWithType(f func(storage.SeriesRef, labels.Labels, staleMarkerType) bool) {
 	if len(c.seriesPrev) == 0 && len(c.extraPrev) == 0 {
 		return
 	}
@@ -1676,14 +1731,15 @@ func (c *scrapeCache) forEachStale(f func(storage.SeriesRef, labels.Labels) bool
 	// or multiple disappearing entries may share the same ref.
 	if totalCandidates == 1 {
 		var (
-			ref  storage.SeriesRef
-			lset labels.Labels
-			ok   bool
+			ref        storage.SeriesRef
+			lset       labels.Labels
+			markerType staleMarkerType
+			ok         bool
 		)
 		if len(staleHashes) == 1 {
-			ref, lset, ok = c.prevSeries(staleHashes[0])
+			ref, lset, markerType, ok = c.prevSeries(staleHashes[0])
 		} else {
-			ref, lset, ok = c.extraPrev[0].ref, c.extraPrev[0].lset, true
+			ref, lset, markerType, ok = c.extraPrev[0].ref, c.extraPrev[0].lset, c.extraPrev[0].markerType, true
 		}
 		if !ok {
 			return
@@ -1713,7 +1769,7 @@ func (c *scrapeCache) forEachStale(f func(storage.SeriesRef, labels.Labels) bool
 				}
 			}
 		}
-		f(ref, lset)
+		f(ref, lset, markerType)
 		return
 	}
 
@@ -1725,11 +1781,11 @@ func (c *scrapeCache) forEachStale(f func(storage.SeriesRef, labels.Labels) bool
 		stale = make([]staleSeries, 0, totalCandidates)
 	}
 	for _, h := range staleHashes {
-		if ref, lset, ok := c.prevSeries(h); ok {
+		if ref, lset, markerType, ok := c.prevSeries(h); ok {
 			if hasMovedRefs {
 				ref = c.remapRef(ref, lset)
 			}
-			stale = append(stale, staleSeries{ref: ref, lset: lset})
+			stale = append(stale, staleSeries{ref: ref, lset: lset, markerType: markerType})
 		}
 	}
 	for _, extra := range c.extraPrev {
@@ -1737,7 +1793,7 @@ func (c *scrapeCache) forEachStale(f func(storage.SeriesRef, labels.Labels) bool
 		if hasMovedRefs {
 			ref = c.remapRef(ref, extra.lset)
 		}
-		stale = append(stale, staleSeries{ref: ref, lset: extra.lset})
+		stale = append(stale, staleSeries{ref: ref, lset: extra.lset, markerType: extra.markerType})
 	}
 	if len(stale) == 0 {
 		return
@@ -1758,10 +1814,19 @@ func (c *scrapeCache) forEachStale(f func(storage.SeriesRef, labels.Labels) bool
 		if s.alive {
 			continue
 		}
-		if !f(s.ref, s.lset) {
+		if !f(s.ref, s.lset, s.markerType) {
 			return
 		}
 	}
+}
+
+// forEachStale retains the type-agnostic callback used by scrape-cache tests and
+// callers that only need stale identity. Stale-marker emission uses
+// forEachStaleWithType above.
+func (c *scrapeCache) forEachStale(f func(storage.SeriesRef, labels.Labels) bool) {
+	c.forEachStaleWithType(func(ref storage.SeriesRef, lset labels.Labels, _ staleMarkerType) bool {
+		return f(ref, lset)
+	})
 }
 
 func yoloString(b []byte) string {
@@ -2472,12 +2537,33 @@ type appendErrors struct {
 	numExemplarOutOfOrder int
 }
 
+func staleMarkerHistogramForType(markerType staleMarkerType) (h *histogram.Histogram, fh *histogram.FloatHistogram) {
+	stale := math.Float64frombits(value.StaleNaN)
+	switch markerType {
+	case staleMarkerHistogram:
+		return &histogram.Histogram{Sum: stale}, nil
+	case staleMarkerFloatHistogram:
+		return nil, &histogram.FloatHistogram{Sum: stale}
+	case staleMarkerCustomBucketsHistogram:
+		return &histogram.Histogram{Schema: histogram.CustomBucketsSchema, Sum: stale}, nil
+	case staleMarkerCustomBucketsFloatHistogram:
+		return nil, &histogram.FloatHistogram{Schema: histogram.CustomBucketsSchema, Sum: stale}
+	default:
+		return nil, nil
+	}
+}
+
 // Update the stale markers.
 func (sl *scrapeLoop) updateStaleMarkers(app storage.Appender, defTime int64) (err error) {
-	sl.cache.forEachStale(func(ref storage.SeriesRef, lset labels.Labels) bool {
-		// Series no longer exposed, mark it stale.
+	sl.cache.forEachStaleWithType(func(ref storage.SeriesRef, lset labels.Labels, markerType staleMarkerType) bool {
+		// Series no longer exposed, mark it stale with the same representation.
 		app.SetOptions(&aOptionRejectEarlyOOO)
-		_, err = app.Append(ref, lset, defTime, math.Float64frombits(value.StaleNaN))
+		h, fh := staleMarkerHistogramForType(markerType)
+		if h != nil || fh != nil {
+			_, err = app.AppendHistogram(ref, lset, defTime, h, fh)
+		} else {
+			_, err = app.Append(ref, lset, defTime, math.Float64frombits(value.StaleNaN))
+		}
 		app.SetOptions(nil)
 		switch {
 		case errors.Is(err, storage.ErrOutOfOrderSample), errors.Is(err, storage.ErrDuplicateSampleForTimestamp):
@@ -2726,6 +2812,8 @@ loop:
 		// it in the scrape cache because we don't need to emit StaleNaNs for it when it disappears.
 		if !seriesCached && sampleAdded {
 			ce = sl.cache.addRef(metHash, ref, lset, nil)
+			ce.setStaleMarkerType(staleMarkerTypeForHistogram(h, fh))
+			sl.cache.series[metHash] = ce
 			if ce.ref != 0 && (parsedTimestamp == nil || sl.trackTimestampsStaleness) {
 				// Bypass staleness logic if there is an explicit timestamp.
 				sl.cache.trackStaleness(metHash)
@@ -2733,6 +2821,10 @@ loop:
 			if sampleLimitErr == nil && bucketLimitErr == nil {
 				seriesAdded++
 			}
+		}
+		if seriesCached && sampleAdded {
+			ce.setStaleMarkerType(staleMarkerTypeForHistogram(h, fh))
+			sl.cache.series[metHash] = ce
 		}
 
 		// Increment added even if there's an error so we correctly report the
