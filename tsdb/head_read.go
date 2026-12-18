@@ -54,14 +54,16 @@ func (h *Head) indexRange(mint, maxt int64) *headIndexReader {
 // headIndexReader provides index reading for the head block.
 // Not safe for concurrent use from multiple goroutines.
 type headIndexReader struct {
-	head       *Head
-	mint, maxt int64
+	head                     *Head
+	mint, maxt               int64
+	shardPostingsReaderLease shardPostingsReaderLease
 	// Reusable buffer for collectHeadChunks inside appendSeriesChunks,
 	// avoiding a per-series allocation during iteration.
 	headChunksBuf []*memChunk
 }
 
-func (*headIndexReader) Close() error {
+func (h *headIndexReader) Close() error {
+	h.shardPostingsReaderLease.close()
 	return nil
 }
 
@@ -161,41 +163,180 @@ func (h *headIndexReader) SortedPostings(ctx context.Context, p index.Postings) 
 	return index.NewListPostings(ep)
 }
 
-// ShardedPostings implements IndexReader. This function returns an failing postings list if sharding
+// ShardedPostings implements IndexReader. This function returns a failing postings list if sharding
 // has not been enabled in the Head.
 func (h *headIndexReader) ShardedPostings(ctx context.Context, p index.Postings, shardIndex, shardCount uint64) index.Postings {
 	if !h.head.opts.EnableSharding {
 		return index.ErrPostings(errors.New("sharding is disabled"))
 	}
+	if shardIndex >= shardCount {
+		// An out-of-range shard index selects nothing: hash % shardCount
+		// never reaches shardIndex.
+		return index.EmptyPostings()
+	}
+	if shardCount == 1 {
+		// Every series belongs to shard 0 of 1.
+		return withContextCheck(ctx, p)
+	}
+	if h.head.shardBuckets == nil || !isPowerOfTwo(shardCount) {
+		return h.shardedPostingsViaSeriesLookup(ctx, p, shardIndex, shardCount)
+	}
+	h.ensureShardPostingsReaderLease()
 
+	// Candidate bucket postings are intersected with the input postings; when
+	// the shard count exceeds the bucket count, the bucket candidates need a
+	// final shard-hash filter.
+	lists, needsShardHashFilter := h.head.shardBuckets.postingsFor(shardIndex, shardCount)
+	// Wrap the caller's postings so intersection Next and Seek loops check
+	// cancellation even when they make no progress. Keep the bucket merge
+	// uncancelled so iteration remains caller-controlled.
+	shardPostings := index.Intersect(
+		withContextCheck(ctx, p),
+		index.Merge(context.Background(), lists...),
+	)
+	if needsShardHashFilter {
+		h.head.metrics.shardedPostingsSubfiltered.Inc()
+		return newShardHashLookupFilterPostings(shardPostings, h.head.series, shardIndex, shardCount)
+	}
+	return shardPostings
+}
+
+// contextCheckedPostings checks the context periodically while postings are
+// consumed, preserving the Head ShardedPostings cancellation contract for
+// lazy postings implementations.
+type contextCheckedPostings struct {
+	ctx        context.Context
+	p          index.Postings
+	iterations int
+}
+
+func withContextCheck(ctx context.Context, p index.Postings) index.Postings {
+	return &contextCheckedPostings{ctx: ctx, p: p}
+}
+
+func (c *contextCheckedPostings) Next() bool {
+	if c.iterations%checkContextEveryNIterations == 0 && c.ctx.Err() != nil {
+		return false
+	}
+	c.iterations++
+	return c.p.Next()
+}
+
+func (c *contextCheckedPostings) Seek(v storage.SeriesRef) bool {
+	if c.iterations%checkContextEveryNIterations == 0 && c.ctx.Err() != nil {
+		return false
+	}
+	c.iterations++
+	return c.p.Seek(v)
+}
+
+func (c *contextCheckedPostings) At() storage.SeriesRef {
+	return c.p.At()
+}
+
+func (c *contextCheckedPostings) Err() error {
+	if err := c.p.Err(); err != nil {
+		return err
+	}
+	return c.ctx.Err()
+}
+
+func (h *headIndexReader) ensureShardPostingsReaderLease() {
+	if h.shardPostingsReaderLease.lifecycle == nil {
+		h.head.shardPostingsBufferLifecycle.acquireReader(&h.shardPostingsReaderLease)
+	}
+}
+
+// shardedPostingsViaSeriesLookup serves arbitrary shard counts or disabled
+// bucket indexes by looking up every input series and testing its shard hash. It
+// preserves the IndexReader modulo-sharding contract for embedders that enabled
+// head sharding before the shard bucket optimization started assuming
+// power-of-two shard counts.
+func (h *headIndexReader) shardedPostingsViaSeriesLookup(ctx context.Context, p index.Postings, shardIndex, shardCount uint64) index.Postings {
+	h.head.metrics.shardedPostingsFallback.Inc()
 	out := make([]storage.SeriesRef, 0, 128)
-	notFoundSeriesCount := 0
-
 	for i := 0; p.Next(); i++ {
 		if i%checkContextEveryNIterations == 0 && ctx.Err() != nil {
 			return index.ErrPostings(ctx.Err())
 		}
 		s := h.head.series.getByID(chunks.HeadSeriesRef(p.At()))
 		if s == nil {
-			notFoundSeriesCount++
 			continue
 		}
-
-		// Check if the series belong to the shard.
 		if s.shardHash%shardCount != shardIndex {
 			continue
 		}
-
 		out = append(out, storage.SeriesRef(s.ref))
 	}
-	if notFoundSeriesCount > 0 {
-		h.head.logger.Debug("Looked up series not found", "count", notFoundSeriesCount)
-	}
 	if err := p.Err(); err != nil {
-		return index.ErrPostings(fmt.Errorf("expand postings: %w", err))
+		return index.ErrPostings(err)
 	}
-
 	return index.NewListPostings(out)
+}
+
+// shardHashLookupFilterPostings filters candidate refs by resolving their series
+// shard hashes. It is used only after shard bucket intersection has reduced the
+// input to the single candidate bucket for shard counts larger than the bucket
+// count. Refs deleted before lookup are skipped like other stale postings.
+type shardHashLookupFilterPostings struct {
+	input      index.Postings
+	series     *stripeSeries
+	shardIndex uint64
+	shardCount uint64
+	cur        storage.SeriesRef
+}
+
+func newShardHashLookupFilterPostings(input index.Postings, series *stripeSeries, shardIndex, shardCount uint64) *shardHashLookupFilterPostings {
+	return &shardHashLookupFilterPostings{
+		input:      input,
+		series:     series,
+		shardIndex: shardIndex,
+		shardCount: shardCount,
+	}
+}
+
+func (p *shardHashLookupFilterPostings) Next() bool {
+	for p.input.Next() {
+		if p.accept(p.input.At()) {
+			return true
+		}
+	}
+	p.cur = 0
+	return false
+}
+
+func (p *shardHashLookupFilterPostings) Seek(v storage.SeriesRef) bool {
+	if p.cur != 0 && p.cur >= v {
+		return true
+	}
+	if !p.input.Seek(v) {
+		p.cur = 0
+		return false
+	}
+	if p.accept(p.input.At()) {
+		return true
+	}
+	return p.Next()
+}
+
+func (p *shardHashLookupFilterPostings) At() storage.SeriesRef {
+	return p.cur
+}
+
+func (p *shardHashLookupFilterPostings) Err() error {
+	return p.input.Err()
+}
+
+func (p *shardHashLookupFilterPostings) accept(ref storage.SeriesRef) bool {
+	s := p.series.getByID(chunks.HeadSeriesRef(ref))
+	if s == nil {
+		return false
+	}
+	if s.shardHash%p.shardCount != p.shardIndex {
+		return false
+	}
+	p.cur = ref
+	return true
 }
 
 // Series returns the series for the given reference.

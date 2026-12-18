@@ -109,7 +109,8 @@ type IndexReader interface {
 	// The names returned are sorted.
 	LabelNamesFor(ctx context.Context, postings index.Postings) ([]string, error)
 
-	// Close releases the underlying resources of the reader.
+	// Close releases the underlying resources of the reader. Returned iterators
+	// must not be used after Close.
 	Close() error
 }
 
