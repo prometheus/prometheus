@@ -2986,6 +2986,32 @@ func TestTSDBRetentionPercentageFloat(t *testing.T) {
 	require.Equal(t, 0.5, c.StorageConfig.TSDBConfig.Retention.Percentage)
 }
 
+// The range checks are inclusive, so the boundary values themselves must load.
+func TestTSDBRangeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		filename string
+		want     float64
+	}{
+		{filename: "tsdb_stale_series_compaction_threshold_zero.good.yml", want: 0},
+		{filename: "tsdb_stale_series_compaction_threshold_one.good.yml", want: 1},
+	} {
+		c, err := LoadFile("testdata/"+tc.filename, false, promslog.NewNopLogger())
+		require.NoError(t, err, tc.filename)
+		require.Equal(t, tc.want, c.StorageConfig.TSDBConfig.StaleSeriesCompactionThreshold, tc.filename)
+	}
+	for _, tc := range []struct {
+		filename string
+		want     float64
+	}{
+		{filename: "tsdb_retention_percentage_zero.good.yml", want: 0},
+		{filename: "tsdb_retention_percentage_hundred.good.yml", want: 100},
+	} {
+		c, err := LoadFile("testdata/"+tc.filename, false, promslog.NewNopLogger())
+		require.NoError(t, err, tc.filename)
+		require.Equal(t, tc.want, c.StorageConfig.TSDBConfig.Retention.Percentage, tc.filename)
+	}
+}
+
 func TestTSDBChunkEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		filename string
