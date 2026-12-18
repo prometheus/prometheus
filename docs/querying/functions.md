@@ -10,13 +10,13 @@ vector, which if not provided it will default to the value of the expression
 
 ## `abs()`
 
-`abs(v instant-vector)` returns a vector containing all float samples in the
+`abs(v instant-vector): instant-vector` returns a vector containing all float samples in the
 input vector converted to their absolute value. Histogram samples in the input
 vector are ignored silently.
 
 ## `absent()`
 
-`absent(v instant-vector)` returns an empty vector if the vector passed to it
+`absent(v instant-vector): instant-vector` returns an empty vector if the vector passed to it
 has any elements (float samples or histogram samples) and a 1-element vector
 with the value 1 if the vector passed to it has no elements.
 
@@ -39,7 +39,7 @@ of the 1-element output vector from the input vector.
 
 ## `absent_over_time()`
 
-`absent_over_time(v range-vector)` returns an empty vector if the range vector
+`absent_over_time(v range-vector): instant-vector` returns an empty vector if the range vector
 passed to it has any elements (float samples or histogram samples) and a
 1-element vector with the value 1 if the range vector passed to it has no
 elements.
@@ -63,7 +63,7 @@ labels of the 1-element output vector from the input vector.
 
 ## `ceil()`
 
-`ceil(v instant-vector)` returns a vector containing all float samples in the
+`ceil(v instant-vector): instant-vector` returns a vector containing all float samples in the
 input vector rounded up to the nearest integer value greater than or equal to
 their original value. Histogram samples in the input vector are ignored silently.
 
@@ -74,7 +74,7 @@ their original value. Histogram samples in the input vector are ignored silently
 
 ## `changes()`
 
-For each input time series, `changes(v range-vector)` returns the number of
+For each input time series, `changes(v range-vector): instant-vector` returns the number of
 times its value has changed within the provided time range as an instant
 vector. A float sample followed by a histogram sample, or vice versa, counts as
 a change. A counter histogram sample followed by a gauge histogram sample with
@@ -82,7 +82,7 @@ otherwise exactly the same values, or vice versa, does not count as a change.
 
 ## `clamp()`
 
-`clamp(v instant-vector, min scalar, max scalar)` clamps the values of all
+`clamp(v instant-vector, min scalar, max scalar): instant-vector` clamps the values of all
 float samples in `v` to have a lower limit of `min` and an upper limit of
 `max`. Histogram samples in the input vector are ignored silently.
 
@@ -94,7 +94,7 @@ Special cases:
 
 ## `clamp_max()`
 
-`clamp_max(v instant-vector, max scalar)` clamps the values of all float
+`clamp_max(v instant-vector, max scalar): instant-vector` clamps the values of all float
 samples in `v` to have an upper limit of `max`. Histogram samples in the input
 vector are ignored silently.
 
@@ -106,7 +106,7 @@ Special cases:
 
 ## `clamp_min()`
 
-`clamp_min(v instant-vector, min scalar)` clamps the values of all float
+`clamp_min(v instant-vector, min scalar): instant-vector` clamps the values of all float
 samples in `v` to have a lower limit of `min`. Histogram samples in the input
 vector are ignored silently.
 
@@ -118,14 +118,14 @@ Special cases:
 
 ## `day_of_month()`
 
-`day_of_month(v=vector(time()) instant-vector)` interprets float samples in
+`day_of_month(v=vector(time()) instant-vector): instant-vector` interprets float samples in
 `v` as timestamps (number of seconds since January 1, 1970 UTC) and returns the
 day of the month (in UTC) for each of those timestamps. Returned values are
 from 1 to 31. Histogram samples in the input vector are ignored silently.
 
 ## `day_of_week()`
 
-`day_of_week(v=vector(time()) instant-vector)` interprets float samples in `v`
+`day_of_week(v=vector(time()) instant-vector): instant-vector` interprets float samples in `v`
 as timestamps (number of seconds since January 1, 1970 UTC) and returns the day
 of the week (in UTC) for each of those timestamps. Returned values are from 0
 to 6, where 0 means Sunday etc. Histogram samples in the input vector are
@@ -133,7 +133,7 @@ ignored silently.
 
 ## `day_of_year()`
 
-`day_of_year(v=vector(time()) instant-vector)` interprets float samples in `v`
+`day_of_year(v=vector(time()) instant-vector): instant-vector` interprets float samples in `v`
 as timestamps (number of seconds since January 1, 1970 UTC) and returns the day
 of the year (in UTC) for each of those timestamps. Returned values are from 1
 to 365 for non-leap years, and 1 to 366 in leap years. Histogram samples in the
@@ -141,14 +141,14 @@ input vector are ignored silently.
 
 ## `days_in_month()`
 
-`days_in_month(v=vector(time()) instant-vector)` interprets float samples in
+`days_in_month(v=vector(time()) instant-vector): instant-vector` interprets float samples in
 `v` as timestamps (number of seconds since January 1, 1970 UTC) and returns the
 number of days in the month of each of those timestamps (in UTC). Returned
 values are from 28 to 31. Histogram samples in the input vector are ignored silently.
 
 ## `delta()`
 
-`delta(v range-vector)` calculates the difference between the
+`delta(v range-vector): instant-vector` calculates the difference between the
 first and last value of each time series element in a range vector `v`,
 returning an instant vector with the given deltas and equivalent labels.
 The delta is extrapolated to cover the full time range as specified in
@@ -173,7 +173,7 @@ warn-level annotation.
 
 ## `deriv()`
 
-`deriv(v range-vector)` calculates the per-second derivative of each float time
+`deriv(v range-vector): instant-vector` calculates the per-second derivative of each float time
 series in the range vector `v`, using [simple linear
 regression](https://en.wikipedia.org/wiki/Simple_linear_regression). The range
 vector must have at least two float samples in order to perform the
@@ -192,7 +192,7 @@ annotation.
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`end()` returns the end timestamp of the current query range evaluation as the
+`end(): scalar` returns the end timestamp of the current query range evaluation as the
 number of seconds since January 1, 1970 UTC. For instant queries, this is equal
 to the evaluation timestamp.
 
@@ -202,7 +202,7 @@ to the evaluation timestamp.
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`double_exponential_smoothing(v range-vector, sf scalar, tf scalar)` produces a
+`double_exponential_smoothing(v range-vector, sf scalar, tf scalar): instant-vector` produces a
 smoothed value for each float time series in the range in `v`. The lower the
 smoothing factor `sf`, the more importance is given to old data. The higher the
 trend factor `tf`, the more trends in the data is considered. Both `sf` and
@@ -222,7 +222,7 @@ by an info-level annotation.
 
 ## `exp()`
 
-`exp(v instant-vector)` calculates the exponential function for all float
+`exp(v instant-vector): instant-vector` calculates the exponential function for all float
 samples in `v`. Histogram samples are ignored silently. Special cases are:
 
 * `Exp(+Inf) = +Inf`
@@ -230,7 +230,7 @@ samples in `v`. Histogram samples are ignored silently. Special cases are:
 
 ## `floor()`
 
-`floor(v instant-vector)` returns a vector containing all float samples in the
+`floor(v instant-vector): instant-vector` returns a vector containing all float samples in the
 input vector rounded down to the nearest integer value smaller than or equal
 to their original value. Histogram samples in the input vector are ignored silently.
 
@@ -241,7 +241,7 @@ to their original value. Histogram samples in the input vector are ignored silen
 
 ## `histogram_avg()`
 
-`histogram_avg(v instant-vector)` returns the arithmetic average of observed
+`histogram_avg(v instant-vector): instant-vector` returns the arithmetic average of observed
 values stored in each native histogram sample in `v`. Float samples are ignored and do
 not show up in the returned vector.
 
@@ -258,11 +258,11 @@ Which is equivalent to the following query:
 
 ## `histogram_count()` and `histogram_sum()`
 
-`histogram_count(v instant-vector)` returns the count of observations stored in
+`histogram_count(v instant-vector): instant-vector` returns the count of observations stored in
 each native histogram sample in `v`. Float samples are ignored and do not show up in
 the returned vector.
 
-Similarly, `histogram_sum(v instant-vector)` returns the sum of observations
+Similarly, `histogram_sum(v instant-vector): instant-vector` returns the sum of observations
 stored in each native histogram sample.
 
 Use `histogram_count` in the following way to calculate a rate of observations
@@ -273,7 +273,7 @@ histogram samples:
 
 ## `histogram_fraction()`
 
-`histogram_fraction(lower scalar, upper scalar, b instant-vector)` returns the
+`histogram_fraction(lower scalar, upper scalar, b instant-vector): instant-vector` returns the
 estimated fraction of observations between the provided lower and upper values
 for each classic or native histogram contained in `b`. Float samples in `b` are
 considered the counts of observations in each bucket of one or more classic
@@ -322,7 +322,7 @@ non-`NaN` observations and may therefore be less than 1.
 
 ## `histogram_quantile()`
 
-`histogram_quantile(φ scalar, b instant-vector)` calculates the φ-quantile (0 ≤
+`histogram_quantile(φ scalar, b instant-vector): instant-vector` calculates the φ-quantile (0 ≤
 φ ≤ 1) from a [classic
 histogram](https://prometheus.io/docs/concepts/metric_types/#histogram) or from
 a native histogram. (See [histograms and
@@ -462,7 +462,7 @@ annotation, you should find and remove the source of the invalid data.
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`histogram_quantiles(v instant-vector, quantile_label string, φ_1 scalar, φ_2 scalar, ...)` calculates multiple (between 1 and 10) φ-quantiles (0 ≤
+`histogram_quantiles(v instant-vector, quantile_label string, φ_1 scalar, φ_2 scalar, ...): instant-vector` calculates multiple (between 1 and 10) φ-quantiles (0 ≤
 φ ≤ 1) from a [classic
 histogram](https://prometheus.io/docs/concepts/metric_types/#histogram) or from
 a native histogram. Quantile calculation works the same way as in `histogram_quantile()`.
@@ -475,26 +475,26 @@ histogram_quantiles(sum(rate(foo[1m])), "quantile", 0.9, 0.99)
 
 ## `histogram_stddev()` and `histogram_stdvar()`
 
-`histogram_stddev(v instant-vector)` returns the estimated standard deviation
+`histogram_stddev(v instant-vector): instant-vector` returns the estimated standard deviation
 of observations for each native histogram sample in `v`. For this estimation, all observations
 in a bucket are assumed to have the value of the mean of the bucket boundaries. For
 the zero bucket and for buckets with custom boundaries, the arithmetic mean is used.
 For the usual exponential buckets, the geometric mean is used. Float samples are ignored
 and do not show up in the returned vector.
 
-Similarly, `histogram_stdvar(v instant-vector)` returns the estimated
+Similarly, `histogram_stdvar(v instant-vector): instant-vector` returns the estimated
 variance of observations for each native histogram sample in `v`.
 
 ## `hour()`
 
-`hour(v=vector(time()) instant-vector)` interprets float samples in `v` as
+`hour(v=vector(time()) instant-vector): instant-vector` interprets float samples in `v` as
 timestamps (number of seconds since January 1, 1970 UTC) and returns the hour
 of the day (in UTC) for each of those timestamps. Returned values are from 0
 to 23. Histogram samples in the input vector are ignored silently.
 
 ## `idelta()`
 
-`idelta(v range-vector)` calculates the difference between the last two samples
+`idelta(v range-vector): instant-vector` calculates the difference between the last two samples
 in the range vector `v`, returning an instant vector with the given deltas and
 equivalent labels. Both samples must be either float samples or histogram
 samples. Elements in `v` where one of the last two samples is a float sample
@@ -505,7 +505,7 @@ flagged by a warn-level annotation.
 
 ## `increase()`
 
-`increase(v range-vector)` calculates the increase in the time series in the
+`increase(v range-vector): instant-vector` calculates the increase in the time series in the
 range vector. Breaks in monotonicity (such as counter resets due to target
 restarts) are automatically adjusted for. The increase is extrapolated to cover
 the full time range as specified in the range vector selector, so that it is
@@ -540,7 +540,7 @@ The behavior of this function may change in future versions of Prometheus,
 including its removal from PromQL. `info` has to be enabled via the
 [feature flag](../feature_flags.md#experimental-promql-functions) `--enable-feature=promql-experimental-functions`._
 
-`info(v instant-vector, [data-label-selector instant-vector])` finds, for each time
+`info(v instant-vector, [data-label-selector instant-vector]): instant-vector` finds, for each time
 series in `v`, all info series with matching _identifying_ labels (more on
 this later), and adds the union of their _data_ (i.e., non-identifying) labels
 to the time series. The second argument `data-label-selector` is optional.
@@ -652,7 +652,7 @@ consider all matching info series and with their appropriate identifying labels.
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`integral(v range-vector, strategy=2 scalar)` calculates the integral of the
+`integral(v range-vector, strategy=2 scalar): instant-vector` calculates the integral of the
 time series over time in seconds. The optional `strategy` controls which
 quadrature rule is used for each interval: `0` for the left-point rectangle
 rule, `1` for the right-point rectangle rule, and `2` for the trapezoidal rule
@@ -670,7 +670,7 @@ integral(hourly_cost{job="nodes"}[7d]) / 3600
 
 ## `irate()`
 
-`irate(v range-vector)` calculates the per-second instant rate of increase of
+`irate(v range-vector): instant-vector` calculates the per-second instant rate of increase of
 the time series in the range vector. This is based on the last two data points.
 Breaks in monotonicity (such as counter resets due to target restarts) are
 automatically adjusted for. Both samples must be either float samples or
@@ -701,7 +701,7 @@ counter resets when your target restarts.
 
 ## `label_join()`
 
-For each timeseries in `v`, `label_join(v instant-vector, dst_label string, separator string, src_label_1 string, src_label_2 string, ...)` joins all the values of all the `src_labels`
+For each timeseries in `v`, `label_join(v instant-vector, dst_label string, separator string, src_label_1 string, src_label_2 string, ...): instant-vector` joins all the values of all the `src_labels`
 using `separator` and returns the timeseries with the label `dst_label` containing the joined value.
 There can be any number of `src_labels` in this function.
 
@@ -715,7 +715,7 @@ label_join(up{job="api-server",src1="a",src2="b",src3="c"}, "foo", ",", "src1", 
 
 ## `label_replace()`
 
-For each timeseries in `v`, `label_replace(v instant-vector, dst_label string, replacement string, src_label string, regex string)`
+For each timeseries in `v`, `label_replace(v instant-vector, dst_label string, replacement string, src_label string, regex string): instant-vector`
 matches the [regular expression](./basics.md#regular-expressions) `regex` against the value of the label `src_label`. If it
 matches, the value of the label `dst_label` in the returned timeseries will be the expansion
 of `replacement`, together with the original labels in the input. Capturing groups in the
@@ -740,7 +740,7 @@ label_replace(up{job="api-server",service="a:c"}, "foo", "$name", "service", "(?
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`max_of(a scalar, b scalar)` returns the larger of the two scalar values `a`
+`max_of(a scalar, b scalar): scalar` returns the larger of the two scalar values `a`
 and `b`. `NaN` is only returned if both `a` and `b` are `NaN`, like for
 the [`max` aggregation operator](operators.md#min-and-max).
 
@@ -750,13 +750,13 @@ the [`max` aggregation operator](operators.md#min-and-max).
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`min_of(a scalar, b scalar)` returns the smaller of the two scalar values `a`
+`min_of(a scalar, b scalar): scalar` returns the smaller of the two scalar values `a`
 and `b`. `NaN` is only returned if both `a` and `b` are `NaN`, like for
 the [`min` aggregation operator](operators.md#min-and-max).
 
 ## `ln()`
 
-`ln(v instant-vector)` calculates the natural logarithm for all float samples
+`ln(v instant-vector): instant-vector` calculates the natural logarithm for all float samples
 in `v`. Histogram samples in the input vector are ignored silently. Special cases are:
 
 * `ln(+Inf) = +Inf`
@@ -766,26 +766,26 @@ in `v`. Histogram samples in the input vector are ignored silently. Special case
 
 ## `log2()`
 
-`log2(v instant-vector)` calculates the binary logarithm for all float samples
+`log2(v instant-vector): instant-vector` calculates the binary logarithm for all float samples
 in `v`. Histogram samples in the input vector are ignored silently. The special cases
 are equivalent to those in `ln`.
 
 ## `log10()`
 
-`log10(v instant-vector)` calculates the decimal logarithm for all float
+`log10(v instant-vector): instant-vector` calculates the decimal logarithm for all float
 samples in `v`. Histogram samples in the input vector are ignored silently. The special
 cases are equivalent to those in `ln`.
 
 ## `minute()`
 
-`minute(v=vector(time()) instant-vector)` interprets float samples in `v` as
+`minute(v=vector(time()) instant-vector): instant-vector` interprets float samples in `v` as
 timestamps (number of seconds since January 1, 1970 UTC) and returns the minute
 of the hour (in UTC) for each of those timestamps. Returned values are from 0
 to 59. Histogram samples in the input vector are ignored silently.
 
 ## `month()`
 
-`month(v=vector(time()) instant-vector)` interprets float samples in `v` as
+`month(v=vector(time()) instant-vector): instant-vector` interprets float samples in `v` as
 timestamps (number of seconds since January 1, 1970 UTC) and returns the month
 of the year (in UTC) for each of those timestamps. Returned values are from 1
 to 12, where 1 means January etc. Histogram samples in the input vector are
@@ -793,7 +793,7 @@ ignored silently.
 
 ## `predict_linear()`
 
-`predict_linear(v range-vector, t scalar)` predicts the value of time series
+`predict_linear(v range-vector, t scalar): instant-vector` predicts the value of time series
 `t` seconds from now, based on the range vector `v`, using [simple linear
 regression](https://en.wikipedia.org/wiki/Simple_linear_regression). The range
 vector must have at least two float samples in order to perform the
@@ -812,12 +812,12 @@ info-level annotation.
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`range()` returns the range duration of the current query range evaluation in
+`range(): scalar` returns the range duration of the current query range evaluation in
 seconds and is equivalent to `end() - start()`. For instant queries, this returns `0`.
 
 ## `rate()`
 
-`rate(v range-vector)` calculates the per-second average rate of increase of the
+`rate(v range-vector): instant-vector` calculates the per-second average rate of increase of the
 time series in the range vector. Breaks in monotonicity (such as counter
 resets due to target restarts) are automatically adjusted for. Also, the
 calculation extrapolates to the ends of the time range, allowing for missed
@@ -847,7 +847,7 @@ counter resets when your target restarts.
 
 ## `resets()`
 
-For each input time series, `resets(v range-vector)` returns the number of
+For each input time series, `resets(v range-vector): instant-vector` returns the number of
 counter resets within the provided time range as an instant vector. Any
 decrease in the value between two consecutive float samples is interpreted as a
 counter reset. A reset in a native histogram is detected in a more complex way:
@@ -865,7 +865,7 @@ gauges in the first place, see above).
 
 ## `round()`
 
-`round(v instant-vector, to_nearest=1 scalar)` rounds the sample values of all
+`round(v instant-vector, to_nearest=1 scalar): instant-vector` rounds the sample values of all
 elements in `v` to the nearest integer. Ties are resolved by rounding up. The
 optional `to_nearest` argument allows specifying the nearest multiple to which
 the sample values should be rounded. This multiple may also be a fraction.
@@ -874,20 +874,20 @@ Histogram samples in the input vector are ignored silently.
 ## `scalar()`
 
 Given an input vector that contains only one element with a float sample,
-`scalar(v instant-vector)` returns the sample value of that float sample as a
+`scalar(v instant-vector): scalar` returns the sample value of that float sample as a
 scalar. If the input vector does not have exactly one element with a float
 sample, `scalar` will return `NaN`. Histogram samples in the input vector are
 ignored silently.
 
 ## `sgn()`
 
-`sgn(v instant-vector)` returns a vector with all float sample values converted
+`sgn(v instant-vector): instant-vector` returns a vector with all float sample values converted
 to their sign, defined as this: 1 if v is positive, -1 if v is negative and 0
 if v is equal to zero. Histogram samples in the input vector are ignored silently.
 
 ## `sort()`
 
-`sort(v instant-vector)` returns vector elements sorted by their float sample
+`sort(v instant-vector): instant-vector` returns vector elements sorted by their float sample
 values, in ascending order. Histogram samples in the input vector are ignored silently.
 
 Please note that `sort` only affects the results of instant queries, as range
@@ -903,7 +903,7 @@ Same as `sort`, but sorts in descending order.
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`sort_by_label(v instant-vector, label string, ...)` returns vector elements
+`sort_by_label(v instant-vector, label string, ...): instant-vector` returns vector elements
 sorted by the values of the given labels in ascending order. In case these
 label values are equal, elements are sorted by their full label sets.
 `sort_by_label` acts on float and histogram samples in the same way.
@@ -924,7 +924,7 @@ Same as `sort_by_label`, but sorts in descending order.
 
 ## `sqrt()`
 
-`sqrt(v instant-vector)` calculates the square root of all float samples in
+`sqrt(v instant-vector): instant-vector` calculates the square root of all float samples in
 `v`. Histogram samples in the input vector are ignored silently.
 
 ## `start()`
@@ -933,13 +933,13 @@ Same as `sort_by_label`, but sorts in descending order.
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`start()` returns the start timestamp of the current query range evaluation as the
+`start(): scalar` returns the start timestamp of the current query range evaluation as the
 number of seconds since January 1, 1970 UTC. For instant queries, this is equal
 to the evaluation timestamp.
 
 ## `start_timestamp()`
 
-`start_timestamp(v instant-vector)` returns the start timestamp of each of the samples of
+`start_timestamp(v instant-vector): instant-vector` returns the start timestamp of each of the samples of
 the given vector as the number of seconds since January 1, 1970 UTC. It acts on
 float and histogram samples in the same way.
 
@@ -951,29 +951,29 @@ This function only works when used directly on an instant vector and when `use-s
 flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions`.**
 
-`step()` returns the query resolution step as the number of seconds. For instant
+`step(): scalar` returns the query resolution step as the number of seconds. For instant
 queries, this returns `0`.
 
 ## `time()`
 
-`time()` returns the number of seconds since January 1, 1970 UTC. Note that
+`time(): scalar` returns the number of seconds since January 1, 1970 UTC. Note that
 this does not actually return the current time, but the time at which the
 expression is to be evaluated.
 
 ## `timestamp()`
 
-`timestamp(v instant-vector)` returns the timestamp of each of the samples of
+`timestamp(v instant-vector): instant-vector` returns the timestamp of each of the samples of
 the given vector as the number of seconds since January 1, 1970 UTC. It acts on
 float and histogram samples in the same way.
 
 ## `vector()`
 
-`vector(s scalar)` converts the scalar `s` to a float sample and returns it as
+`vector(s scalar): instant-vector` converts the scalar `s` to a float sample and returns it as
 a single-element instant vector with no labels.
 
 ## `year()`
 
-`year(v=vector(time()) instant-vector)` returns the year for each of the given
+`year(v=vector(time()) instant-vector): instant-vector` returns the year for each of the given
 times in UTC. Histogram samples in the input vector are ignored silently.
 
 ## `<aggregation>_over_time()`
@@ -981,31 +981,31 @@ times in UTC. Histogram samples in the input vector are ignored silently.
 The following functions allow aggregating each series of a given range vector
 over time and return an instant vector with per-series aggregation results:
 
-* `avg_over_time(range-vector)`: the average value of all float or histogram samples in the specified interval (see details below).
-* `min_over_time(range-vector)`: the minimum value of all float samples in the specified interval.
-* `max_over_time(range-vector)`: the maximum value of all float samples in the specified interval.
-* `sum_over_time(range-vector)`: the sum of all float or histogram samples in the specified interval (see details below).
-* `count_over_time(range-vector)`: the count of all samples in the specified interval.
-* `quantile_over_time(scalar, range-vector)`: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the specified interval.
-* `stddev_over_time(range-vector)`: the population standard deviation of all float samples in the specified interval.
-* `stdvar_over_time(range-vector)`: the population variance of all float samples in the specified interval.
-* `last_over_time(range-vector)`: the most recent sample in the specified interval.
-* `first_over_time(range-vector)`: the oldest sample in the specified interval.
-* `present_over_time(range-vector)`: the value 1 for any series in the specified interval.
+* `avg_over_time(range-vector): instant-vector`: the average value of all float or histogram samples in the specified interval (see details below).
+* `min_over_time(range-vector): instant-vector`: the minimum value of all float samples in the specified interval.
+* `max_over_time(range-vector): instant-vector`: the maximum value of all float samples in the specified interval.
+* `sum_over_time(range-vector): instant-vector`: the sum of all float or histogram samples in the specified interval (see details below).
+* `count_over_time(range-vector): instant-vector`: the count of all samples in the specified interval.
+* `quantile_over_time(scalar, range-vector): instant-vector`: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the specified interval.
+* `stddev_over_time(range-vector): instant-vector`: the population standard deviation of all float samples in the specified interval.
+* `stdvar_over_time(range-vector): instant-vector`: the population variance of all float samples in the specified interval.
+* `last_over_time(range-vector): instant-vector`: the most recent sample in the specified interval.
+* `first_over_time(range-vector): instant-vector`: the oldest sample in the specified interval.
+* `present_over_time(range-vector): instant-vector`: the value 1 for any series in the specified interval.
 
 If the [feature flag](../feature_flags.md#experimental-promql-functions)
 `--enable-feature=promql-experimental-functions` is set, the following
 additional functions are available:
 
-* `mad_over_time(range-vector)`: the median absolute deviation of all float
+* `mad_over_time(range-vector): instant-vector`: the median absolute deviation of all float
   samples in the specified interval.
-* `ts_of_min_over_time(range-vector)`: the timestamp of the last float sample
+* `ts_of_min_over_time(range-vector): instant-vector`: the timestamp of the last float sample
   that has the minimum value of all float samples in the specified interval.
-* `ts_of_max_over_time(range-vector)`: the timestamp of the last float sample
+* `ts_of_max_over_time(range-vector): instant-vector`: the timestamp of the last float sample
   that has the maximum value of all float samples in the specified interval.
-* `ts_of_last_over_time(range-vector)`: the timestamp of last sample in the
+* `ts_of_last_over_time(range-vector): instant-vector`: the timestamp of last sample in the
   specified interval.
-* `ts_of_first_over_time(range-vector)`: the timestamp of earliest sample in the
+* `ts_of_first_over_time(range-vector): instant-vector`: the timestamp of earliest sample in the
   specified interval.
 
 Note that all values in the specified interval have the same weight in the
@@ -1037,21 +1037,21 @@ in range queries to ensure that the sample selected is within the range step.
 The trigonometric functions work in radians. They ignore histogram samples in
 the input vector.
 
-* `acos(v instant-vector)`: calculates the arccosine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Acos)).
-* `acosh(v instant-vector)`: calculates the inverse hyperbolic cosine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Acosh)).
-* `asin(v instant-vector)`: calculates the arcsine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Asin)).
-* `asinh(v instant-vector)`: calculates the inverse hyperbolic sine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Asinh)).
-* `atan(v instant-vector)`: calculates the arctangent of all float samples in `v` ([special cases](https://pkg.go.dev/math#Atan)).
-* `atanh(v instant-vector)`: calculates the inverse hyperbolic tangent of all float samples in `v` ([special cases](https://pkg.go.dev/math#Atanh)).
-* `cos(v instant-vector)`: calculates the cosine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Cos)).
-* `cosh(v instant-vector)`: calculates the hyperbolic cosine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Cosh)).
-* `sin(v instant-vector)`: calculates the sine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Sin)).
-* `sinh(v instant-vector)`: calculates the hyperbolic sine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Sinh)).
-* `tan(v instant-vector)`: calculates the tangent of all float samples in `v` ([special cases](https://pkg.go.dev/math#Tan)).
-* `tanh(v instant-vector)`: calculates the hyperbolic tangent of all float samples in `v` ([special cases](https://pkg.go.dev/math#Tanh)).
+* `acos(v instant-vector): instant-vector`: calculates the arccosine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Acos)).
+* `acosh(v instant-vector): instant-vector`: calculates the inverse hyperbolic cosine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Acosh)).
+* `asin(v instant-vector): instant-vector`: calculates the arcsine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Asin)).
+* `asinh(v instant-vector): instant-vector`: calculates the inverse hyperbolic sine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Asinh)).
+* `atan(v instant-vector): instant-vector`: calculates the arctangent of all float samples in `v` ([special cases](https://pkg.go.dev/math#Atan)).
+* `atanh(v instant-vector): instant-vector`: calculates the inverse hyperbolic tangent of all float samples in `v` ([special cases](https://pkg.go.dev/math#Atanh)).
+* `cos(v instant-vector): instant-vector`: calculates the cosine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Cos)).
+* `cosh(v instant-vector): instant-vector`: calculates the hyperbolic cosine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Cosh)).
+* `sin(v instant-vector): instant-vector`: calculates the sine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Sin)).
+* `sinh(v instant-vector): instant-vector`: calculates the hyperbolic sine of all float samples in `v` ([special cases](https://pkg.go.dev/math#Sinh)).
+* `tan(v instant-vector): instant-vector`: calculates the tangent of all float samples in `v` ([special cases](https://pkg.go.dev/math#Tan)).
+* `tanh(v instant-vector): instant-vector`: calculates the hyperbolic tangent of all float samples in `v` ([special cases](https://pkg.go.dev/math#Tanh)).
 
 The following are useful for converting between degrees and radians:
 
-* `deg(v instant-vector)`: converts radians to degrees for all float samples in `v`.
-* `pi()`: returns pi.
-* `rad(v instant-vector)`: converts degrees to radians for all float samples in `v`.
+* `deg(v instant-vector): instant-vector`: converts radians to degrees for all float samples in `v`.
+* `pi(): scalar`: returns pi.
+* `rad(v instant-vector): instant-vector`: converts degrees to radians for all float samples in `v`.
