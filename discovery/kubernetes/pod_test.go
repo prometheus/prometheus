@@ -19,6 +19,7 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/common/model"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -28,6 +29,83 @@ import (
 
 	"github.com/prometheus/prometheus/discovery/targetgroup"
 )
+
+func TestTrimInformerPod(t *testing.T) {
+	want := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod", Namespace: "default", UID: "pod-uid", ResourceVersion: "42",
+			Labels: map[string]string{"app": "test"}, Annotations: map[string]string{"scrape": "true"},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "owner", Controller: makeOptionalBool(true)}},
+		},
+		Spec: v1.PodSpec{
+			NodeName:       "node",
+			Containers:     []v1.Container{{Name: "main", Image: "main-image", Ports: []v1.ContainerPort{{Name: "http", ContainerPort: 8080, Protocol: v1.ProtocolTCP}}}},
+			InitContainers: []v1.Container{{Name: "init", Image: "init-image"}},
+		},
+		Status: v1.PodStatus{
+			Phase:                 v1.PodRunning,
+			PodIP:                 "10.0.0.1",
+			HostIP:                "10.0.0.2",
+			Conditions:            []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+			ContainerStatuses:     []v1.ContainerStatus{{Name: "main", ContainerID: "main-id"}},
+			InitContainerStatuses: []v1.ContainerStatus{{Name: "init", ContainerID: "init-id"}},
+		},
+	}
+	pod := want.DeepCopy()
+	pod.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "controller"}}
+	pod.Spec.Volumes = []v1.Volume{{Name: "data"}}
+	pod.Spec.Containers[0].Env = []v1.EnvVar{{Name: "ENV", Value: "value"}}
+	pod.Spec.InitContainers[0].Args = []string{"init"}
+	pod.Status.ContainerStatuses[0].ImageID = "unused-image-id"
+	pod.Status.InitContainerStatuses[0].RestartCount = 1
+	pod.Status.Conditions[0].Message = "unused message"
+	pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.PodScheduled})
+
+	for range 2 { // Applying the transform again must not change the result.
+		got, err := trimInformerObject(pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected cached pod (-want +got):\n%s", diff)
+		}
+	}
+}
+
+func TestTrimInformerPodOwners(t *testing.T) {
+	template := v1.PodTemplateSpec{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "main", Image: "image"}}}}
+	managedFields := []metav1.ManagedFieldsEntry{{Manager: "controller"}}
+
+	wantRS := makeReplicaSet("rs", "default", "deployment", "deployment-uid")
+	rs := wantRS.DeepCopy()
+	rs.ManagedFields = managedFields
+	rs.Spec.Template = template
+	rs.Status.Replicas = 3
+
+	wantJob := makeJob("job", "default", "cronjob", "cronjob-uid")
+	job := wantJob.DeepCopy()
+	job.ManagedFields = managedFields
+	job.Spec.Template = template
+	job.Status.Active = 1
+
+	for _, tc := range []struct {
+		name      string
+		obj, want metav1.Object
+	}{
+		{"ReplicaSet", rs, wantRS},
+		{"Job", job, wantJob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := trimInformerObject(tc.obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Fatalf("unexpected cached owner (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
 
 func makeOptionalBool(v bool) *bool {
 	return &v
