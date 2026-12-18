@@ -300,6 +300,31 @@ func TestDNS(t *testing.T) {
 			},
 			expected: []*targetgroup.Group{{Source: "example.com."}},
 		},
+		{
+			name: "SRV record with empty target",
+			config: SDConfig{
+				Names:           []string{"web.example.com."},
+				Type:            "SRV",
+				RefreshInterval: model.Duration(time.Minute),
+			},
+			lookup: func(string, uint16, *slog.Logger) (*dns.Msg, error) {
+				return &dns.Msg{Answer: []dns.RR{&dns.SRV{Port: 9090, Target: ""}}}, nil
+			},
+			expected: []*targetgroup.Group{{Source: "web.example.com."}},
+		},
+		{
+			name: "MX record with empty target",
+			config: SDConfig{
+				Names:           []string{"example.com."},
+				Type:            "MX",
+				Port:            25,
+				RefreshInterval: model.Duration(time.Minute),
+			},
+			lookup: func(string, uint16, *slog.Logger) (*dns.Msg, error) {
+				return &dns.Msg{Answer: []dns.RR{&dns.MX{Preference: 10, Mx: ""}}}, nil
+			},
+			expected: []*targetgroup.Group{{Source: "example.com."}},
+		},
 	}
 
 	for _, tc := range testCases {

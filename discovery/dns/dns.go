@@ -210,8 +210,9 @@ func (d *Discovery) refreshOne(ctx context.Context, name string, ch chan<- *targ
 
 		switch addr := record.(type) {
 		case *dns.SRV:
-			// A "." target means the service is not available (RFC 2782).
-			if addr.Target == "." {
+			// A "." target means the service is not available (RFC 2782). An empty
+			// target (a reply cut off after the port) has no host to scrape either.
+			if addr.Target == "." || addr.Target == "" {
 				continue
 			}
 			dnsSrvRecordTarget = model.LabelValue(addr.Target)
@@ -222,8 +223,9 @@ func (d *Discovery) refreshOne(ctx context.Context, name string, ch chan<- *targ
 
 			target = hostPort(addr.Target, int(addr.Port))
 		case *dns.MX:
-			// A "." target is a null MX record (RFC 7505).
-			if addr.Mx == "." {
+			// A "." target is a null MX record (RFC 7505). An empty target (a reply
+			// cut off after the preference) has no host to scrape either.
+			if addr.Mx == "." || addr.Mx == "" {
 				continue
 			}
 			dnsMxRecordTarget = model.LabelValue(addr.Mx)
