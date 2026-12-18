@@ -19,6 +19,8 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/prometheus/common/config"
@@ -82,6 +84,19 @@ func TestServerSDRefresh(t *testing.T) {
   "PublicKey": "...",
   "ValidUntil": "2025-04-05T13:34:56Z"
 }`)
+
+				return cfg
+			}(),
+		},
+		{
+			name: "default with credentials file",
+			cfg: func() SDConfig {
+				path := filepath.Join(t.TempDir(), "credentials.json")
+				err := os.WriteFile(path, []byte(`{"STACKIT_SERVICE_ACCOUNT_TOKEN": "`+testToken+`"}`), 0o600)
+				require.NoError(t, err)
+
+				cfg := DefaultSDConfig
+				cfg.CredentialsFilePath = path
 
 				return cfg
 			}(),
