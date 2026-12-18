@@ -14,6 +14,7 @@
 package v1
 
 import (
+	"math"
 	"strconv"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -47,9 +48,9 @@ func translateAST(node parser.Expr) any {
 				"labels":  sanitizeList(m.MatchingLabels),
 				"on":      m.On,
 				"include": sanitizeList(m.Include),
-				"fillValues": map[string]*float64{
-					"lhs": m.FillValues.LHS,
-					"rhs": m.FillValues.RHS,
+				"fillValues": map[string]any{
+					"lhs": translateFillValue(m.FillValues.LHS),
+					"rhs": translateFillValue(m.FillValues.RHS),
 				},
 			}
 		}
@@ -176,6 +177,18 @@ func translateDurationExpr(node parser.Expr) any {
 	default:
 		return translateAST(n)
 	}
+}
+
+func translateFillValue(v *float64) any {
+	if v == nil {
+		return nil
+	}
+	// Keep finite fills as JSON numbers. For NaN and infinities, use the
+	// same strings as number literals.
+	if math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return strconv.FormatFloat(*v, 'f', -1, 64)
+	}
+	return *v
 }
 
 func sanitizeList(l []string) []string {
