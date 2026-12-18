@@ -3729,6 +3729,15 @@ access_key: <string>
 # Refresh interval to re-read the targets list.
 [ refresh_interval: <duration> | default = 60s ]
 
+# Filters can be used optionally to filter the VM list.
+# Any filter of the ReadVms API call that takes a list of strings can be used,
+# for example `Tags` with values formatted as `<key>=<value>`, or `VmStateNames`.
+# Available filter criteria can be found here:
+# https://docs.outscale.com/api.html#readvms
+filters:
+  [ - name: <string>
+      values: <string>, [...] ]
+
 # HTTP client settings.
 [ <http_config> ]
 ```

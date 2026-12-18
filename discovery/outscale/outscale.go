@@ -43,6 +43,14 @@ var DefaultSDConfig = SDConfig{
 	Region:           "eu-west-2",
 }
 
+// Filter is a filter to apply to the VM listing request. Name is the name of
+// one of the filters of the Outscale API's ReadVms call that take a list of
+// strings, such as "Tags" or "VmStateNames".
+type Filter struct {
+	Name   string   `yaml:"name"`
+	Values []string `yaml:"values"`
+}
+
 // SDConfig is the configuration for Outscale VM-based service discovery
 // using the OUTSCALE API (OAPI).
 type SDConfig struct {
@@ -54,6 +62,7 @@ type SDConfig struct {
 	RefreshInterval  model.Duration          `yaml:"refresh_interval,omitempty"`
 	Port             int                     `yaml:"port"`
 	HTTPClientConfig config.HTTPClientConfig `yaml:",inline"`
+	Filters          []Filter                `yaml:"filters,omitempty"`
 }
 
 // NewDiscovererMetrics implements discovery.Config.
@@ -86,6 +95,9 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	if c.SecretKey != "" && c.SecretKeyFile != "" {
 		return errors.New("at most one of secret_key & secret_key_file must be configured")
+	}
+	if _, err := buildFiltersVM(c.Filters); err != nil {
+		return err
 	}
 	if c.Endpoint == "" {
 		c.Endpoint = "https://api." + c.Region + ".outscale.com/api/v1"

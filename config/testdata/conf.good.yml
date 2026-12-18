@@ -463,6 +463,13 @@ scrape_configs:
       - region: eu-west-2
         access_key: A1B2C3D4E5F6G7H8I9J0
         secret_key: XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+        filters:
+          - name: Tags
+            values:
+              - env=prod
+          - name: VmStateNames
+            values:
+              - running
 
 alerting:
   alertmanagers:
