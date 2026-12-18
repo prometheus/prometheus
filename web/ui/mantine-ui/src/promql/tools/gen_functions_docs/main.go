@@ -66,6 +66,7 @@ func main() {
 				"ts_of_last_over_time",
 				"ts_of_max_over_time",
 				"ts_of_min_over_time",
+				"quantile_rank_over_time",
 			} {
 				funcDocs[fn] = currentDocs
 			}
