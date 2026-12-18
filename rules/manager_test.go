@@ -66,6 +66,46 @@ func TestMain(m *testing.M) {
 	prom_testutil.TolerantVerifyLeak(m)
 }
 
+func TestRulesDurationExpressionOffset(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1ms
+			m 0+1x4000
+	`)
+	query := EngineQueryFunc(testEngine(t), storage)
+	ts := time.Unix(3, 0)
+	ctx := context.Background()
+	expr, err := testParser.ParseExpr(`m offset (1s1ms)`)
+	require.NoError(t, err)
+
+	// Use a literal offset as an independent reference for the duration expression.
+	reference, err := query(ctx, `m offset 1s1ms`, ts)
+	require.NoError(t, err)
+	require.Len(t, reference, 1)
+	require.Equal(t, float64(1999), reference[0].F)
+
+	t.Run("direct", func(t *testing.T) {
+		result, err := query(ctx, `m offset (1s1ms)`, ts)
+		require.NoError(t, err)
+		require.Len(t, result, 1)
+		require.Equal(t, reference[0].F, result[0].F)
+	})
+	t.Run("recording", func(t *testing.T) {
+		rule := NewRecordingRule("recorded", expr, labels.EmptyLabels())
+		result, err := rule.Eval(ctx, 0, ts, query, nil, 0)
+		require.NoError(t, err)
+		require.Len(t, result, 1)
+		require.Equal(t, reference[0].F, result[0].F)
+	})
+	t.Run("alerting", func(t *testing.T) {
+		rule := NewAlertingRule("OffsetAlert", expr, 0, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil)
+		_, err := rule.Eval(ctx, 0, ts, query, nil, 0)
+		require.NoError(t, err)
+		alerts := rule.ActiveAlerts()
+		require.Len(t, alerts, 1)
+		require.Equal(t, reference[0].F, alerts[0].Value)
+	})
+}
+
 func TestAlertingRule(t *testing.T) {
 	storage := promqltest.LoadedStorage(t, `
 		load 5m
