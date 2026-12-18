@@ -123,3 +123,53 @@ remote_write:
 		require.ErrorContains(t, qc.Validate(), "shard_by_labels must not contain empty label names")
 	})
 }
+
+func TestRemoteWriteUniqueSeriesPerSend(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   bool
+	}{
+		{
+			name: "unset defaults to false",
+			config: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+`,
+			want: false,
+		},
+		{
+			name: "explicit false",
+			config: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    queue_config:
+      unique_series_per_send: false
+`,
+			want: false,
+		},
+		{
+			name: "explicit true",
+			config: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    queue_config:
+      unique_series_per_send: true
+`,
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(tc.config, promslog.NewNopLogger())
+			require.NoError(t, err)
+			require.Len(t, cfg.RemoteWriteConfigs, 1)
+			require.Equal(t, tc.want, cfg.RemoteWriteConfigs[0].QueueConfig.UniqueSeriesPerSend)
+
+			out, err := yaml.Marshal(cfg)
+			require.NoError(t, err)
+			roundTripped, err := Load(string(out), promslog.NewNopLogger())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, roundTripped.RemoteWriteConfigs[0].QueueConfig.UniqueSeriesPerSend)
+		})
+	}
+}
