@@ -96,6 +96,22 @@ tests:
         eval_time: 5m
         exp_samples: []
 
+  - name: expression between rule evaluations
+    interval: 15s
+    input_series:
+      - series: up
+        values: "1 0"
+    promql_expr_test:
+      - expr: up == 0
+        eval_time: 15s
+        exp_samples:
+          - labels: up
+            value: 0
+      - expr: timestamp(fixed_data)
+        eval_time: 15s
+        exp_samples:
+          - value: 0
+
   # Minimal test case to check edge case of a single sample.
   - input_series:
       - series: test
