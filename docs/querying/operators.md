@@ -288,9 +288,16 @@ operators. Set operators match with all possible entries on either side by defau
 
 **One-to-one** finds a unique pair of entries from each side of the operation.
 In the default case, that is an operation following the format `vector1 <operator> vector2`.
-Two entries match if they have the exact same set of labels and corresponding values.
-The `ignoring` keyword allows ignoring certain labels when matching, while the
-`on` keyword allows reducing the set of considered labels to a provided list:
+Which labels are compared depends on the matching keywords used in the expression:
+
+* Without `on` or `ignoring`, every label is compared except `__name__`, `__unit__`
+  and `__type__`. Two entries that differ only in one of those do match.
+* `on(<label list>)` compares exactly the labels in the list, so
+  `on(__name__)` compares the metric name and nothing else.
+* `ignoring(<label list>)` compares every label except the ones in the list, and
+  still leaves out `__name__`, `__unit__` and `__type__`.
+
+Both keywords take a label list:
 
     <vector expr> <bin-op> ignoring(<label list>) <vector expr>
     <vector expr> <bin-op> on(<label list>) <vector expr>
