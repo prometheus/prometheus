@@ -3930,7 +3930,7 @@ entities and provide advanced modifications to the used API path, which is expos
 through the `__alerts_path__` label.
 
 ```yaml
-# Per-target Alertmanager timeout when pushing alerts.
+# Per-target Alertmanager timeout when pushing alerts. Must be greater than 0s.
 [ timeout: <duration> | default = 10s ]
 
 # The api version of Alertmanager.

@@ -2759,6 +2759,10 @@ var expectedErrors = []struct {
 		errMsg:   "empty or null Alertmanager target relabeling rule",
 	},
 	{
+		filename: "alertmanager_timeout_zero.bad.yml",
+		errMsg:   "timeout for alertmanager must be positive",
+	},
+	{
 		filename: "empty_rw_relabel_config.bad.yml",
 		errMsg:   "empty or null relabeling rule in remote write config",
 	},

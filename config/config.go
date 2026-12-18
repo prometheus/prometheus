@@ -1469,6 +1469,10 @@ func (c *AlertmanagerConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		return errors.New("at most one of basic_auth, authorization, oauth2, & sigv4 must be configured")
 	}
 
+	if c.Timeout <= 0 {
+		return errors.New("timeout for alertmanager must be positive")
+	}
+
 	// Check for users putting URLs in target groups.
 	if len(c.RelabelConfigs) == 0 {
 		if err := checkStaticTargets(c.ServiceDiscoveryConfigs); err != nil {
