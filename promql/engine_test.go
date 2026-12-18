@@ -60,85 +60,99 @@ func TestMain(m *testing.M) {
 	testutil.TolerantVerifyLeak(m)
 }
 
+// TestQueryConcurrency verifies that the engine runs at most maxConcurrency
+// queries at once and starts a waiting query when a running one finishes.
+//
+// The test runs inside a synctest bubble: its timers use a fake clock and
+// synctest.Wait returns once every query goroutine is blocked, so a slow
+// runner can no longer change the outcome.
 func TestQueryConcurrency(t *testing.T) {
-	maxConcurrency := 10
+	synctest.Test(t, func(t *testing.T) {
+		maxConcurrency := 10
 
-	queryTracker, err := promql.NewActiveQueryTracker(t.TempDir(), maxConcurrency, nil)
-	require.NoError(t, err)
-	opts := promql.EngineOpts{
-		Logger:             nil,
-		Reg:                nil,
-		MaxSamples:         10,
-		Timeout:            100 * time.Second,
-		ActiveQueryTracker: queryTracker,
-	}
-	engine := promqltest.NewTestEngineWithOpts(t, opts)
+		queryTracker, err := promql.NewActiveQueryTracker(t.TempDir(), maxConcurrency, nil)
+		require.NoError(t, err)
+		opts := promql.EngineOpts{
+			Logger:             nil,
+			Reg:                nil,
+			MaxSamples:         10,
+			Timeout:            100 * time.Second,
+			ActiveQueryTracker: queryTracker,
+		}
+		engine := promqltest.NewTestEngineWithOpts(t, opts)
 
-	ctx, cancelCtx := context.WithCancel(context.Background())
-	t.Cleanup(cancelCtx)
+		ctx, cancelCtx := context.WithCancel(context.Background())
+		t.Cleanup(cancelCtx)
 
-	block := make(chan struct{})
-	processing := make(chan struct{})
-	done := make(chan int)
-	t.Cleanup(func() {
-		close(done)
-	})
+		block := make(chan struct{})
+		processing := make(chan struct{})
+		done := make(chan int)
+		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			// Release the queries and wait for them before the engine closes,
+			// so a failure reports its message rather than a crash.
+			close(done)
+			wg.Wait()
+		})
 
-	f := func(context.Context) error {
-		select {
-		case processing <- struct{}{}:
-		case <-done:
+		f := func(context.Context) error {
+			select {
+			case processing <- struct{}{}:
+			case <-done:
+			}
+
+			select {
+			case <-block:
+			case <-done:
+			}
+			return nil
 		}
 
-		select {
-		case <-block:
-		case <-done:
+		for range maxConcurrency {
+			q := engine.NewTestQuery(f)
+			wg.Go(func() {
+				q.Exec(ctx)
+			})
+			synctest.Wait()
+			select {
+			case <-processing:
+				// Expected.
+			default:
+				require.Fail(t, "Query within concurrency threshold not being executed")
+			}
 		}
-		return nil
-	}
 
-	var wg sync.WaitGroup
-	for range maxConcurrency {
 		q := engine.NewTestQuery(f)
 		wg.Go(func() {
 			q.Exec(ctx)
 		})
+
+		synctest.Wait()
+		select {
+		case <-processing:
+			require.Fail(t, "Query above concurrency threshold being executed")
+		default:
+			// Expected.
+		}
+
+		// Terminate a running query.
+		block <- struct{}{}
+
+		synctest.Wait()
 		select {
 		case <-processing:
 			// Expected.
-		case <-time.After(20 * time.Millisecond):
+		default:
 			require.Fail(t, "Query within concurrency threshold not being executed")
 		}
-	}
 
-	q := engine.NewTestQuery(f)
-	wg.Go(func() {
-		q.Exec(ctx)
+		// Terminate remaining queries.
+		for range maxConcurrency {
+			block <- struct{}{}
+		}
+
+		wg.Wait()
 	})
-
-	select {
-	case <-processing:
-		require.Fail(t, "Query above concurrency threshold being executed")
-	case <-time.After(20 * time.Millisecond):
-		// Expected.
-	}
-
-	// Terminate a running query.
-	block <- struct{}{}
-
-	select {
-	case <-processing:
-		// Expected.
-	case <-time.After(20 * time.Millisecond):
-		require.Fail(t, "Query within concurrency threshold not being executed")
-	}
-
-	// Terminate remaining queries.
-	for range maxConcurrency {
-		block <- struct{}{}
-	}
-
-	wg.Wait()
 }
 
 // contextDone returns an error if the context was canceled or timed out.

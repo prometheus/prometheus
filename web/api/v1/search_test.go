@@ -47,11 +47,11 @@ import (
 	"github.com/prometheus/prometheus/util/searchexpr"
 )
 
-// newSearchTestAPI creates a minimal API suitable for search endpoint testing.
 // searchAll matches every metric name and every label name of the test data.
 // The metric_names and label_names endpoints require a search.
 const searchAll = "_ OR up OR instance OR job"
 
+// newSearchTestAPI creates a minimal API suitable for search endpoint testing.
 func newSearchTestAPI(t *testing.T) *API {
 	t.Helper()
 
@@ -2649,8 +2649,11 @@ func TestSearchCursorRejected(t *testing.T) {
 		{"limit above maximum", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Limit = 51 })}}, "invalid cursor: limit 51 exceeds the configured maximum"},
 		{"algorithm", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Algorithm = "soundex" })}}, `invalid cursor: unsupported algorithm \"soundex\"`},
 		{"invalid search", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search = "go AND" })}}, "invalid cursor: invalid search"},
+		{"search that does not compile", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Search = "NOT go" })}}, "invalid cursor: invalid search: search expression: every accepting path must require a positive term"},
 		{"matcher", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Match = []string{`{job=~".*"}`} })}}, "invalid cursor: match[] must contain at least one non-empty matcher"},
 		{"inverted time range", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Start, c.End = int64Ptr(2), int64Ptr(1) })}}, "invalid cursor: end timestamp must not be before start timestamp"},
+		{"missing search on metric_names", "/search/metric_names", url.Values{"cursor": {with(func(c *searchCursor) { c.Endpoint = "metric_names"; c.Label = ""; c.Search = "" })}}, `invalid cursor: missing required parameter \"search\"`},
+		{"missing search on label_names", "/search/label_names", url.Values{"cursor": {with(func(c *searchCursor) { c.Endpoint = "label_names"; c.Label = ""; c.Search = "" })}}, `invalid cursor: missing required parameter \"search\"`},
 		{"missing label", "/search/label_values", url.Values{"cursor": {with(func(c *searchCursor) { c.Label = "" })}}, `missing required parameter \"label\"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

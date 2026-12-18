@@ -871,7 +871,8 @@ Common URL query parameters:
 - `cursor=<string>`: The `next_cursor` of the previous page. Optional. It must
   not be combined with any other search parameter, including `label`.
 
-Prometheus ignores a parameter that this section does not list. The first
+Prometheus ignores any parameter not listed for the search endpoints
+(either above or in the endpoint-specific parameter lists below). The first
 batch line then has a warning that names each such parameter, for example
 `ignored unknown parameters: "search_expr"`. If Prometheus rejects the
 request with HTTP 400, the error message ends with the same text, after `; `.
