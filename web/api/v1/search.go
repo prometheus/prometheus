@@ -117,6 +117,11 @@ var searchRequestParams = []string{
 	"limit",
 	"batch_size",
 	"label",
+	"expr",
+	"data_match[]",
+	"time",
+	"lookback_delta",
+	"timeout",
 }
 
 var (
@@ -241,8 +246,9 @@ func (nw *ndjsonWriter) writeLine(v any) error {
 }
 
 // parseSearchParams parses the common query parameters for search endpoints.
-// It also compiles search into sp.filter.
-func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
+// It also compiles search into sp.filter. Timestamps are always parsed;
+// validateTimeRange controls only start/end ordering validation.
+func (api *API) parseSearchParams(r *http.Request, validateTimeRange bool) (searchParams, *apiError) {
 	var sp searchParams
 
 	now := api.now()
@@ -262,7 +268,7 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 	// this instant" search. Only strictly inverted ranges are rejected, so
 	// a client that accidentally sets end < start gets an immediate error
 	// rather than empty (and possibly misleading) results.
-	if sp.end.Before(sp.start) {
+	if validateTimeRange && sp.end.Before(sp.start) {
 		return sp, &apiError{errorBadData, errors.New("end timestamp must not be before start timestamp")}
 	}
 
@@ -780,6 +786,8 @@ func streamContextDone(ctx context.Context, nw *ndjsonWriter) bool {
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		writeStreamSearchError(nw, err)
+	} else if cause := context.Cause(ctx); errors.Is(cause, context.DeadlineExceeded) {
+		writeStreamSearchError(nw, cause)
 	}
 	return true
 }
@@ -944,7 +952,7 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 		trailerWarnings = nil
 	}
 	trailer := searchTrailer{Status: "success", HasMore: streamer.hasMore, Returned: streamer.emitted, Warnings: trailerWarnings}
-	if streamer.hasMore {
+	if streamer.hasMore && cursor != nil {
 		next, err := encodeSearchCursor(*cursor, streamer.lastValue, streamer.lastScore)
 		if err != nil {
 			trailer.Warnings = append(trailer.Warnings, err.Error())
@@ -1077,23 +1085,27 @@ func filterChainHasExpensiveScoring(threshold int, algorithm string) bool {
 	return threshold > 0
 }
 
-// searchRequest holds the common objects prepared by newSearchRequest for a search request.
-type searchRequest struct {
-	sp       searchParams
-	hints    *storage.SearchHints
-	searcher storage.Searcher
-	q        storage.Querier
-	// cursor is the search that next_cursor resumes. Handlers set the
-	// endpoint-specific fields.
+// preparedSearchRequest holds validated search parameters and hints before
+// storage is opened.
+type preparedSearchRequest struct {
+	sp     searchParams
+	hints  *storage.SearchHints
 	cursor *searchCursor
 }
 
-// newSearchRequest handles the setup shared by all search endpoints: CORS headers,
-// feature-gate checks, form parsing, common parameter parsing, sort_by
-// validation, querier acquisition, and search hint construction. On success a
-// non-nil searchRequest is returned and the caller must defer req.q.Close(). On
-// failure the error has already been written to w and nil is returned.
-func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoint string) *searchRequest {
+type searchRequestOptions struct {
+	exprControlsTimeRange bool
+}
+
+// searchRequest owns an acquired search-capable querier. Callers must close q.
+type searchRequest struct {
+	preparedSearchRequest
+	searcher storage.Searcher
+	q        storage.Querier
+}
+
+// prepareSearchRequest validates common search parameters without opening storage.
+func (api *API) prepareSearchRequest(w http.ResponseWriter, r *http.Request, endpoint string, opts searchRequestOptions) *preparedSearchRequest {
 	httputil.SetCORS(w, api.CORSOrigin, r)
 
 	if !api.enableSearch {
@@ -1116,6 +1128,10 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 
 	var cursor *searchCursor
 	if _, ok := r.Form["cursor"]; ok {
+		if strings.HasPrefix(endpoint, "info_") {
+			api.respondSearchRequestError(w, &apiError{errorBadData, errors.New("cursor is not supported by info-label search endpoints")}, unknownParams)
+			return nil
+		}
 		c, err := decodeSearchCursor(r.Form, endpoint)
 		if err != nil {
 			api.respondSearchRequestError(w, &apiError{errorBadData, err}, unknownParams)
@@ -1127,11 +1143,12 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 		cursor = c
 	}
 
-	sp, apiErr := api.parseSearchParams(r)
+	validateTimeRange := !opts.exprControlsTimeRange || r.FormValue("expr") == ""
+	sp, apiErr := api.parseSearchParams(r, validateTimeRange)
 	// Without a search, metric_names and label_names list every name, so a
 	// misspelled search parameter would look like a search that matches
 	// everything.
-	if apiErr == nil && sp.filter == nil && endpoint != "label_values" {
+	if apiErr == nil && sp.filter == nil && (endpoint == "metric_names" || endpoint == "label_names") {
 		apiErr = &apiError{errorBadData, errors.New("missing required parameter \"search\"")}
 	}
 	if apiErr != nil {
@@ -1162,19 +1179,6 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 		return nil
 	}
 
-	q, err := api.Queryable.Querier(timestamp.FromTime(sp.start), timestamp.FromTime(sp.end))
-	if err != nil {
-		api.respondPreStreamSearchError(w, err)
-		return nil
-	}
-
-	searcher, ok := q.(storage.Searcher)
-	if !ok {
-		_ = q.Close()
-		api.respondError(w, &apiError{errorUnavailable, errors.New("search not supported by storage")}, nil)
-		return nil
-	}
-
 	hints := &storage.SearchHints{
 		Filter: sp.filter,
 		Limit:  searchHintsLimit(sp.limit), // Fetch one extra to detect has_more (with saturation guard).
@@ -1184,28 +1188,56 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 	hints.ScoreAfter = sp.scoreAfter
 
 	start, end := timestamp.FromTime(sp.start), timestamp.FromTime(sp.end)
-	next := &searchCursor{
-		Version:       searchCursorVersion,
-		Endpoint:      endpoint,
-		Match:         r.Form["match[]"],
-		Search:        r.FormValue("search"),
-		Threshold:     sp.threshold,
-		Algorithm:     sp.algorithm,
-		CaseSensitive: sp.caseSensitive,
-		SortDir:       sp.sortDir,
-		IncludeScore:  sp.includeScore,
-		Start:         &start,
-		End:           &end,
-		Limit:         sp.limit,
-		BatchSize:     sp.batchSize,
+	var next *searchCursor
+	if !strings.HasPrefix(endpoint, "info_") {
+		next = &searchCursor{
+			Version:       searchCursorVersion,
+			Endpoint:      endpoint,
+			Match:         r.Form["match[]"],
+			Search:        r.FormValue("search"),
+			Threshold:     sp.threshold,
+			Algorithm:     sp.algorithm,
+			CaseSensitive: sp.caseSensitive,
+			SortDir:       sp.sortDir,
+			IncludeScore:  sp.includeScore,
+			Start:         &start,
+			End:           &end,
+			Limit:         sp.limit,
+			BatchSize:     sp.batchSize,
+		}
+		if hints.OrderBy == storage.OrderByScoreDesc {
+			next.SortBy = "score"
+			// parseSearchParams defaults sort_dir to "asc", which sort_by=score
+			// does not use.
+			next.SortDir = ""
+		}
 	}
-	if hints.OrderBy == storage.OrderByScoreDesc {
-		next.SortBy = "score"
-		// parseSearchParams defaults sort_dir to "asc", which sort_by=score
-		// does not use.
-		next.SortDir = ""
+	return &preparedSearchRequest{sp: sp, hints: hints, cursor: next}
+}
+
+// newSearchRequest prepares a request and opens storage over its start/end range.
+func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoint string) *searchRequest {
+	prepared := api.prepareSearchRequest(w, r, endpoint, searchRequestOptions{})
+	if prepared == nil {
+		return nil
 	}
-	return &searchRequest{sp: sp, hints: hints, searcher: searcher, q: q, cursor: next}
+	q, err := api.Queryable.Querier(timestamp.FromTime(prepared.sp.start), timestamp.FromTime(prepared.sp.end))
+	if err != nil {
+		api.respondPreStreamSearchError(w, err)
+		return nil
+	}
+	return api.searchRequestFromQuerier(w, prepared, q)
+}
+
+// searchRequestFromQuerier transfers ownership of q, closing it on failure.
+func (api *API) searchRequestFromQuerier(w http.ResponseWriter, prepared *preparedSearchRequest, q storage.Querier) *searchRequest {
+	searcher, ok := q.(storage.Searcher)
+	if !ok {
+		_ = q.Close()
+		api.respondError(w, &apiError{errorUnavailable, errors.New("search not supported by storage")}, nil)
+		return nil
+	}
+	return &searchRequest{preparedSearchRequest: *prepared, searcher: searcher, q: q}
 }
 
 // searchMetricNames handles GET/POST /api/v1/search/metric_names.
