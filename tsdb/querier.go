@@ -1072,6 +1072,24 @@ type populateWithDelChunkSeriesIterator struct {
 	// removed).
 	chunksFromIterable    []chunks.Meta
 	chunksFromIterableIdx int
+
+	// hBuf and fhBuf are reused in AtHistogram/AtFloatHistogram across samples when re-encoding chunks.
+	hBuf  *histogram.Histogram
+	fhBuf *histogram.FloatHistogram
+}
+
+func (p *populateWithDelChunkSeriesIterator) atHistogram() (int64, *histogram.Histogram) {
+	if p.hBuf == nil {
+		p.hBuf = &histogram.Histogram{}
+	}
+	return p.currDelIter.AtHistogram(p.hBuf)
+}
+
+func (p *populateWithDelChunkSeriesIterator) atFloatHistogram() (int64, *histogram.FloatHistogram) {
+	if p.fhBuf == nil {
+		p.fhBuf = &histogram.FloatHistogram{}
+	}
+	return p.currDelIter.AtFloatHistogram(p.fhBuf)
 }
 
 func (p *populateWithDelChunkSeriesIterator) reset(blockID ulid.ULID, cr ChunkReader, chks []chunks.Meta, intervals tombstones.Intervals) {
@@ -1165,14 +1183,14 @@ loop:
 			app.Append(st, t, v)
 		case chunkenc.ValHistogram:
 			var h *histogram.Histogram
-			t, h = p.currDelIter.AtHistogram(nil)
+			t, h = p.atHistogram()
 			_, _, app, err = app.AppendHistogram(nil, st, t, h, true)
 			if err != nil {
 				break loop
 			}
 		case chunkenc.ValFloatHistogram:
 			var h *histogram.FloatHistogram
-			t, h = p.currDelIter.AtFloatHistogram(nil)
+			t, h = p.atFloatHistogram()
 			_, _, app, err = app.AppendFloatHistogram(nil, st, t, h, true)
 			if err != nil {
 				break loop
@@ -1284,7 +1302,7 @@ func (p *populateWithDelChunkSeriesIterator) populateChunksFromIterable() bool {
 		case chunkenc.ValHistogram:
 			{
 				var v *histogram.Histogram
-				t, v = p.currDelIter.AtHistogram(nil)
+				t, v = p.atHistogram()
 				// No need to set prevApp as AppendHistogram will set the
 				// counter reset header for the appender that's returned.
 				newChunk, recoded, app, err = app.AppendHistogram(nil, st, t, v, false)
@@ -1292,7 +1310,7 @@ func (p *populateWithDelChunkSeriesIterator) populateChunksFromIterable() bool {
 		case chunkenc.ValFloatHistogram:
 			{
 				var v *histogram.FloatHistogram
-				t, v = p.currDelIter.AtFloatHistogram(nil)
+				t, v = p.atFloatHistogram()
 				// No need to set prevApp as AppendHistogram will set the
 				// counter reset header for the appender that's returned.
 				newChunk, recoded, app, err = app.AppendFloatHistogram(nil, st, t, v, false)
