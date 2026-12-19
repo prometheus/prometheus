@@ -15,6 +15,7 @@ package main
 
 import (
 	"archive/tar"
+	"errors"
 	"fmt"
 	"os"
 
@@ -43,14 +44,15 @@ func newTarGzFileWriter(archiveName string) (*tarGzFileWriter, error) {
 	}, nil
 }
 
+// close closes all three layers unconditionally so the underlying file handle is
+// always released. Errors are joined in close order; if tarWriter.Close fails on
+// a broken stream, gzWriter.Close may return a secondary flush error.
 func (w *tarGzFileWriter) close() error {
-	if err := w.tarWriter.Close(); err != nil {
-		return err
-	}
-	if err := w.gzWriter.Close(); err != nil {
-		return err
-	}
-	return w.file.Close()
+	return errors.Join(
+		w.tarWriter.Close(),
+		w.gzWriter.Close(),
+		w.file.Close(),
+	)
 }
 
 func (w *tarGzFileWriter) write(filename string, b []byte) error {
