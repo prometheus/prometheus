@@ -1,3 +1,5 @@
 otlp:
+  # With an empty translation strategy, every field of the OTLP config is zero.
+  translation_strategy: ""
   label_name_underscore_sanitization: false
   label_name_preserve_multiple_underscores: false

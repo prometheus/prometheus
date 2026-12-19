@@ -2172,6 +2172,15 @@ func TestOTLPLabelUnderscoreSanitization(t *testing.T) {
 		// When explicitly set to false, they should be false
 		require.False(t, conf.OTLPConfig.LabelNameUnderscoreSanitization)
 		require.False(t, conf.OTLPConfig.LabelNamePreserveMultipleUnderscores)
+
+		// The false values must survive marshaling, since they differ from the defaults.
+		out, err := yaml.Marshal(conf)
+		require.NoError(t, err)
+		var got Config
+		require.NoError(t, yaml.UnmarshalStrict(out, &got))
+
+		require.False(t, got.OTLPConfig.LabelNameUnderscoreSanitization)
+		require.False(t, got.OTLPConfig.LabelNamePreserveMultipleUnderscores)
 	})
 
 	t.Run("empty config uses defaults", func(t *testing.T) {
