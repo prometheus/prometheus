@@ -9483,6 +9483,10 @@ func TestPickSchema(t *testing.T) {
 			factor: 0,
 			schema: 8,
 		},
+		{
+			factor: math.NaN(),
+			schema: 8,
+		},
 	}
 
 	for _, tc := range tcs {
