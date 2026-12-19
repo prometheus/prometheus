@@ -70,7 +70,7 @@ func NewManager(
 		return nil, errors.New("scrape.NewManager: provide either appendable or appendableV2")
 	}
 
-	sm, err := newScrapeMetrics(registerer)
+	sm, err := newScrapeMetrics(registerer, o.WarnDuplicateTargets)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scrape manager due to error: %w", err)
 	}
@@ -115,6 +115,9 @@ type Options struct {
 	AppendMetadata bool
 	// Option to increase the interval used by scrape manager to throttle target groups updates.
 	DiscoveryReloadInterval model.Duration
+
+	// WarnDuplicateTargets enables warnings and a metric for duplicate public target label sets.
+	WarnDuplicateTargets bool
 
 	// Option to enable the ingestion of the created timestamp as a synthetic zero sample.
 	// See: https://github.com/prometheus/proposals/blob/main/proposals/2023-06-13_created-timestamp.md
@@ -318,6 +321,51 @@ func (m *Manager) reload() {
 	}
 	m.mtxScrape.Unlock()
 	wg.Wait()
+
+	if m.metrics.targetDuplicates != nil {
+		m.metrics.targetDuplicates.Set(float64(m.warnIfDuplicateTargetLabelSets()))
+	}
+}
+
+func (m *Manager) warnIfDuplicateTargetLabelSets() int {
+	targetsByPool := m.TargetsActive()
+	totalTargets := 0
+	for _, targets := range targetsByPool {
+		totalTargets += len(targets)
+	}
+
+	type targetSource struct {
+		pool   string
+		target *Target
+	}
+	firstSourceByLabelSet := make(map[string]targetSource, totalTargets)
+	// Reuse the builder and encoding buffer across targets.
+	labelBuilder := labels.NewBuilder(labels.EmptyLabels())
+	var labelBytes []byte
+
+	for pool, targets := range targetsByPool {
+		for _, target := range targets {
+			publicLabels := target.Labels(labelBuilder)
+			// Use the complete public label encoding as the key for exact matches.
+			labelBytes = publicLabels.Bytes(labelBytes)
+			labelKey := string(labelBytes)
+
+			firstSource, seen := firstSourceByLabelSet[labelKey]
+			if !seen {
+				firstSourceByLabelSet[labelKey] = targetSource{pool: pool, target: target}
+				continue
+			}
+			m.logger.Warn("Found duplicate target label sets",
+				"labels", publicLabels.String(),
+				"scrape_pool", pool,
+				"other_scrape_pool", firstSource.pool,
+				"target", target,
+				"other_target", firstSource.target,
+			)
+		}
+	}
+
+	return totalTargets - len(firstSourceByLabelSet)
 }
 
 // setOffsetSeed calculates a global offsetSeed per server relying on extra label set.
