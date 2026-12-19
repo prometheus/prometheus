@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"errors"
 
 	"github.com/prometheus/client_golang/prometheus"
 	client_testutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -343,27 +344,86 @@ func TestClose(t *testing.T) {
 	require.Error(t, w.Close())
 }
 
+type errSegmentFile struct {
+	SegmentFile
+	syncErr  error
+	closeErr error
+	closed   bool
+}
+
+func (f *errSegmentFile) Sync() error {
+	if f.syncErr != nil {
+		return f.syncErr
+	}
+	return f.SegmentFile.Sync()
+}
+
+func (f *errSegmentFile) Close() error {
+	f.closed = true
+	err := f.SegmentFile.Close()
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	return err
+}
+
 func TestCloseReturnsSegmentErrors(t *testing.T) {
-	dir := t.TempDir()
-	reg := prometheus.NewRegistry()
-	w, err := NewSize(nil, reg, dir, pageSize, compression.None)
-	require.NoError(t, err)
+	syncErr := errors.New("sync failure")
+	closeErr := errors.New("close failure")
 
-	// Close the underlying segment file before WL.Close() so both fsync and Close fail.
-	require.NoError(t, w.segment.Close())
+	cases := []struct {
+		name     string
+		syncErr  error
+		closeErr error
+	}{
+		{
+			name:     "sync and close errors",
+			syncErr:  syncErr,
+			closeErr: closeErr,
+		},
+		{
+			name:    "sync error only",
+			syncErr: syncErr,
+		},
+		{
+			name:     "close error only",
+			closeErr: closeErr,
+		},
+	}
 
-	err = w.Close()
-	require.ErrorIs(t, err, os.ErrClosed)
-	require.ErrorContains(t, err, "sync")
-	require.ErrorContains(t, err, "close")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reg := prometheus.NewRegistry()
+			w, err := NewSize(nil, reg, dir, pageSize, compression.None)
+			require.NoError(t, err)
 
-	// Ensure cleanup still ran despite the sync/close errors:
-	// 1. WAL is marked closed and a second Close does not block.
-	require.ErrorContains(t, w.Close(), "wlog already closed")
-	// 2. Metrics were unregistered from the registry.
-	mfs, err := reg.Gather()
-	require.NoError(t, err)
-	require.Empty(t, mfs)
+			sf := &errSegmentFile{
+				SegmentFile: w.segment.SegmentFile,
+				syncErr:     tc.syncErr,
+				closeErr:    tc.closeErr,
+			}
+			w.segment.SegmentFile = sf
+
+			err = w.Close()
+			if tc.syncErr != nil {
+				require.ErrorIs(t, err, tc.syncErr)
+			}
+			if tc.closeErr != nil {
+				require.ErrorIs(t, err, tc.closeErr)
+			}
+
+			// Ensure cleanup still ran despite segment errors:
+			// 1. Underlying segment Close was still invoked.
+			require.True(t, sf.closed)
+			// 2. WAL is marked closed and a second Close does not block.
+			require.ErrorContains(t, w.Close(), "wlog already closed")
+			// 3. Metrics were unregistered from the registry.
+			mfs, err := reg.Gather()
+			require.NoError(t, err)
+			require.Empty(t, mfs)
+		})
+	}
 }
 
 func TestSegmentMetric(t *testing.T) {
