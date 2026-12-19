@@ -303,7 +303,7 @@ type Config struct {
 
 	RemoteWriteConfigs []*RemoteWriteConfig `yaml:"remote_write,omitempty"`
 	RemoteReadConfigs  []*RemoteReadConfig  `yaml:"remote_read,omitempty"`
-	OTLPConfig         OTLPConfig           `yaml:"otlp,omitempty"`
+	OTLPConfig         OTLPConfig           `yaml:"otlp"`
 
 	loaded bool // Certain methods require configuration to use Load validation.
 }
