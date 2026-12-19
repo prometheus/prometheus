@@ -834,7 +834,7 @@ func (w *WL) Sync() error {
 }
 
 // Close flushes all writes and closes active segment.
-func (w *WL) Close() (err error) {
+func (w *WL) Close() error {
 	w.mtx.Lock()
 	defer w.mtx.Unlock()
 
@@ -860,16 +860,18 @@ func (w *WL) Close() (err error) {
 	w.stopc <- donec
 	<-donec
 
-	if err = w.fsync(w.segment); err != nil {
-		w.logger.Error("sync previous segment", "err", err)
+	syncErr := w.fsync(w.segment)
+	if syncErr != nil {
+		w.logger.Error("sync previous segment", "err", syncErr)
 	}
-	if err := w.segment.Close(); err != nil {
-		w.logger.Error("close previous segment", "err", err)
+	closeErr := w.segment.Close()
+	if closeErr != nil {
+		w.logger.Error("close previous segment", "err", closeErr)
 	}
 
 	w.metrics.Unregister()
 	w.closed = true
-	return nil
+	return errors.Join(syncErr, closeErr)
 }
 
 // Segments returns the range [first, n] of currently existing segments.
