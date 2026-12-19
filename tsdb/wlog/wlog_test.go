@@ -17,6 +17,7 @@ package wlog
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -341,6 +342,81 @@ func TestClose(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
 	require.Error(t, w.Close())
+}
+
+type closeErrSegmentFile struct {
+	SegmentFile
+	syncErr  error
+	closeErr error
+}
+
+func (f *closeErrSegmentFile) Sync() error {
+	if f.syncErr != nil {
+		return f.syncErr
+	}
+	return f.SegmentFile.Sync()
+}
+
+func (f *closeErrSegmentFile) Close() error {
+	err := f.SegmentFile.Close()
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	return err
+}
+
+// TestCloseErrorPropagation ensures that WL.Close propagates segment sync and
+// close errors while still marking the write log closed and unregistering metrics.
+func TestCloseErrorPropagation(t *testing.T) {
+	errSync := errors.New("sync failed")
+	errClose := errors.New("close failed")
+
+	tests := map[string]struct {
+		syncErr  error
+		closeErr error
+	}{
+		"fsync error": {
+			syncErr: errSync,
+		},
+		"segment close error": {
+			closeErr: errClose,
+		},
+		"both fsync and segment close errors": {
+			syncErr:  errSync,
+			closeErr: errClose,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			w, err := NewSize(nil, reg, t.TempDir(), pageSize, compression.None)
+			require.NoError(t, err)
+			require.NoError(t, w.Log([]byte("record")))
+
+			w.segment.SegmentFile = &closeErrSegmentFile{
+				SegmentFile: w.segment.SegmentFile,
+				syncErr:     tc.syncErr,
+				closeErr:    tc.closeErr,
+			}
+
+			err = w.Close()
+			if tc.syncErr != nil {
+				require.ErrorIs(t, err, tc.syncErr)
+			}
+			if tc.closeErr != nil {
+				require.ErrorIs(t, err, tc.closeErr)
+			}
+
+			// Calling Close again should return the already-closed error rather than hanging.
+			require.Error(t, w.Close())
+
+			// Metrics must have been unregistered even when Close returned an error.
+			w2, err := NewSize(nil, reg, t.TempDir(), pageSize, compression.None)
+			require.NoError(t, err)
+			require.NoError(t, w2.Close())
+		})
+	}
 }
 
 func TestSegmentMetric(t *testing.T) {
