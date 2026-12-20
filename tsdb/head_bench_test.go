@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"runtime/metrics"
 	"strconv"
 	"testing"
 
@@ -373,6 +374,166 @@ func BenchmarkHeadAppenderV2_Append_OldST(b *testing.B) {
 			for b.Loop() {
 				appendAll()
 			}
+		})
+	}
+}
+
+func readMutexWaitSeconds() float64 {
+	samples := []metrics.Sample{{Name: "/sync/mutex/wait/total:seconds"}}
+	metrics.Read(samples)
+	return samples[0].Value.Float64()
+}
+
+func BenchmarkStripeSeries_gc(b *testing.B) {
+	const seriesCount = 50_000
+
+	survivingChunks := []*mmappedChunk{
+		{ref: chunks.ChunkDiskMapperRef(1 << 32), minTime: 0, maxTime: 100},
+		{ref: chunks.ChunkDiskMapperRef(2 << 32), minTime: 100, maxTime: 200},
+		{ref: chunks.ChunkDiskMapperRef(3 << 32), minTime: 200, maxTime: 300},
+		{ref: chunks.ChunkDiskMapperRef(4 << 32), minTime: 300, maxTime: 400},
+	}
+	expiredChunk := &mmappedChunk{ref: chunks.ChunkDiskMapperRef(1 << 32), minTime: 0, maxTime: 50}
+	liveHeadChunk := &memChunk{minTime: 400, maxTime: 500}
+
+	lsets := make([]labels.Labels, seriesCount)
+	hashes := make([]uint64, seriesCount)
+	for i := range seriesCount {
+		lsets[i] = labels.FromStrings("__name__", "bench", "i", strconv.Itoa(i))
+		hashes[i] = lsets[i].Hash()
+	}
+
+	for _, stripeSize := range []int{256, 1024, 16384} {
+		for _, deletePct := range []int{0, 10, 100} {
+			deleteCount := seriesCount * deletePct / 100
+			b.Run(fmt.Sprintf("stripes=%d/deletePct=%d", stripeSize, deletePct), func(b *testing.B) {
+				ss := newStripeSeries(stripeSize, noopSeriesLifecycleCallback{})
+				seriesList := make([]*memSeries, seriesCount)
+				// Pre-allocate per-series backing slices so per-iteration resets do not allocate.
+				chunkBacking := make([][4]*mmappedChunk, seriesCount)
+				for i := range seriesCount {
+					ms := newMemSeries(lsets[i], chunks.HeadSeriesRef(i+1), 0, true, false)
+					seriesList[i] = ms
+					if i < deleteCount {
+						chunkBacking[i][0] = expiredChunk
+						ms.mmappedChunks = chunkBacking[i][:1]
+					} else {
+						copy(chunkBacking[i][:], survivingChunks)
+						ms.mmappedChunks = chunkBacking[i][:4]
+						ms.setHeadChunks(liveHeadChunk, 1)
+					}
+					ss.setUnlessAlreadySet(hashes[i], lsets[i], ms)
+				}
+
+				reset := func() {
+					for i := range seriesCount {
+						ms := seriesList[i]
+						ms.firstChunkID = 0
+						if i < deleteCount {
+							ms.state = 0
+							chunkBacking[i][0] = expiredChunk
+							ms.mmappedChunks = chunkBacking[i][:1]
+							ss.setUnlessAlreadySet(hashes[i], lsets[i], ms)
+						} else {
+							copy(chunkBacking[i][:], survivingChunks)
+							ms.mmappedChunks = chunkBacking[i][:4]
+						}
+					}
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					deleted, _, _, _, _, _, _, _, _ := ss.gc(150, 0)
+					if len(deleted) != deleteCount {
+						b.Fatalf("expected %d deleted series, got %d", deleteCount, len(deleted))
+					}
+					b.StopTimer()
+					reset()
+					b.StartTimer()
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkStripeSeries_gc_ConcurrentLookups(b *testing.B) {
+	const seriesCount = 50_000
+
+	survivingChunks := []*mmappedChunk{
+		{ref: chunks.ChunkDiskMapperRef(1 << 32), minTime: 0, maxTime: 100},
+		{ref: chunks.ChunkDiskMapperRef(2 << 32), minTime: 100, maxTime: 200},
+		{ref: chunks.ChunkDiskMapperRef(3 << 32), minTime: 200, maxTime: 300},
+		{ref: chunks.ChunkDiskMapperRef(4 << 32), minTime: 300, maxTime: 400},
+	}
+	liveHeadChunk := &memChunk{minTime: 400, maxTime: 500}
+
+	lsets := make([]labels.Labels, seriesCount)
+	hashes := make([]uint64, seriesCount)
+	refs := make([]chunks.HeadSeriesRef, seriesCount)
+	for i := range seriesCount {
+		lsets[i] = labels.FromStrings("__name__", "bench", "i", strconv.Itoa(i))
+		hashes[i] = lsets[i].Hash()
+		refs[i] = chunks.HeadSeriesRef(i + 1)
+	}
+
+	for _, stripeSize := range []int{256, 1024, 16384} {
+		b.Run(fmt.Sprintf("stripes=%d", stripeSize), func(b *testing.B) {
+			ss := newStripeSeries(stripeSize, noopSeriesLifecycleCallback{})
+			for i := range seriesCount {
+				ms := newMemSeries(lsets[i], refs[i], 0, true, false)
+				ms.mmappedChunks = append([]*mmappedChunk(nil), survivingChunks...)
+				ms.setHeadChunks(liveHeadChunk, 1)
+				ss.setUnlessAlreadySet(hashes[i], lsets[i], ms)
+			}
+
+			stop := make(chan struct{})
+			gcStarted := make(chan struct{})
+			gcDone := make(chan struct{})
+			go func() {
+				defer close(gcDone)
+				// Complete one GC pass before signaling so caches are warm and the loop is active.
+				ss.gc(0, 0)
+				close(gcStarted)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						ss.gc(0, 0)
+					}
+				}
+			}()
+			<-gcStarted
+
+			var workerID atomic.Uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			waitStart := readMutexWaitSeconds()
+			b.RunParallel(func(pb *testing.PB) {
+				idx := int(workerID.Inc()*997) % seriesCount
+				for pb.Next() {
+					if idx&1 == 0 {
+						if ss.getByHash(hashes[idx], lsets[idx]) == nil {
+							b.Fatal("expected series by hash")
+						}
+					} else {
+						if ss.getByID(refs[idx]) == nil {
+							b.Fatal("expected series by ID")
+						}
+					}
+					idx++
+					if idx == seriesCount {
+						idx = 0
+					}
+				}
+			})
+			waitEnd := readMutexWaitSeconds()
+			b.StopTimer()
+			close(stop)
+			<-gcDone
+
+			b.ReportMetric((waitEnd-waitStart)*1e9/float64(b.N), "mutex-wait-nanos/op")
 		})
 	}
 }
