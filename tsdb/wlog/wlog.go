@@ -1041,6 +1041,20 @@ func (r *segmentBufReader) Read(b []byte) (n int, err error) {
 	return n, nil
 }
 
+// readNoPad reads len(b) bytes from the current segment without synthesizing
+// zero padding or advancing to the next segment on EOF.
+func (r *segmentBufReader) readNoPad(b []byte) (int, error) {
+	if len(r.segs) == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	n, err := io.ReadFull(r.buf, b)
+	r.off += n
+	if errors.Is(err, io.EOF) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 // Size computes the size of the write log.
 // We do this by adding the sizes of all the files under the WAL dir.
 func (w *WL) Size() (int64, error) {

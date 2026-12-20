@@ -109,7 +109,7 @@ func (r *Reader) nextNew() (err error) {
 			}
 			continue
 		}
-		n, err := io.ReadFull(r.rdr, hdr[1:])
+		n, err := r.readNoPad(hdr[1:])
 		if err != nil {
 			return fmt.Errorf("read remaining header: %w", err)
 		}
@@ -123,7 +123,7 @@ func (r *Reader) nextNew() (err error) {
 		if length > pageSize-recordHeaderSize {
 			return fmt.Errorf("invalid record size %d", length)
 		}
-		n, err = io.ReadFull(r.rdr, buf[:length])
+		n, err = r.readNoPad(buf[:length])
 		if err != nil {
 			return err
 		}
@@ -146,6 +146,28 @@ func (r *Reader) nextNew() (err error) {
 		// to determine valid content record sequences.
 		i++
 	}
+}
+
+// readNoPad reads len(b) bytes without allowing segmentBufReader to synthesize
+// zero padding on a short segment EOF. Any EOF is mapped to io.ErrUnexpectedEOF
+// so Next reports corruption instead of treating it as a clean end of stream.
+func (r *Reader) readNoPad(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	var (
+		n   int
+		err error
+	)
+	if sbr, ok := r.rdr.(*segmentBufReader); ok {
+		n, err = sbr.readNoPad(b)
+	} else {
+		n, err = io.ReadFull(r.rdr, b)
+	}
+	if errors.Is(err, io.EOF) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // Err returns the last encountered error wrapped in a corruption error.
