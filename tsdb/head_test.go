@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/rand"
 	"os"
@@ -4001,6 +4002,326 @@ func TestStripeSeries_gc(t *testing.T) {
 		require.False(t, series.unmarkPendingCommit())
 		require.Zero(t, series.pendingCommitCount())
 		require.True(t, series.isGCed())
+	})
+
+	// labelsForHashStripe returns the (skip+1)-th label set whose hash falls in targetStripe.
+	labelsForHashStripe := func(stripeSize, targetStripe, skip int) labels.Labels {
+		mask := uint64(stripeSize - 1)
+		seen := 0
+		for i := 0; ; i++ {
+			lset := labels.FromStrings("a", strconv.Itoa(i))
+			if int(lset.Hash()&mask) == targetStripe {
+				if seen == skip {
+					return lset
+				}
+				seen++
+			}
+		}
+	}
+
+	t.Run("releases stripe lock while truncating series", func(t *testing.T) {
+		// Stripe 0 contains an empty series whose PostDeletion callback signals that
+		// gc is live and entering stripe 1, where s1 is locked by the test.
+		stripe0Done := make(chan struct{})
+		cb := seriesEvictionPostDeletionCallback{
+			postDeletion: func(deleted map[chunks.HeadSeriesRef]labels.Labels) {
+				if _, ok := deleted[2]; ok {
+					close(stripe0Done)
+				}
+			},
+		}
+		s := newStripeSeries(2, cb)
+
+		lset0 := labelsForHashStripe(2, 0, 0)
+		s0 := newMemSeries(lset0, 2, 0, defaultIsolationDisabled, false)
+		_, created, _ := s.setUnlessAlreadySet(lset0.Hash(), lset0, s0)
+		require.True(t, created)
+
+		lset1 := labelsForHashStripe(2, 1, 0)
+		s1 := newMemSeries(lset1, 1, 0, defaultIsolationDisabled, false)
+		_, created, _ = s.setUnlessAlreadySet(lset1.Hash(), lset1, s1)
+		require.True(t, created)
+
+		// Hold s1's lock so Phase 1 blocks when truncating stripe 1.
+		s1.Lock()
+		gcDone := make(chan struct{})
+		go func() {
+			defer close(gcDone)
+			s.gc(0, 0)
+		}()
+
+		select {
+		case <-stripe0Done:
+		case <-time.After(5 * time.Second):
+			s1.Unlock()
+			t.Fatal("gc did not finish stripe 0")
+		}
+		select {
+		case <-gcDone:
+			s1.Unlock()
+			t.Fatal("gc returned while s1.Lock() was still held")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Stripe 1 must be unlocked while Phase 1 waits on s1.Lock().
+		gotStripeLock := s.locks[1].TryLock()
+		if gotStripeLock {
+			s.locks[1].Unlock()
+		}
+		require.True(t, gotStripeLock, "gc held stripe lock while blocked on series.Lock()")
+
+		// Concurrent operations on stripe 1 must proceed without blocking. Use a distinct
+		// hash for getByHash so this also avoids s1.Lock() under -tags dedupelabels.
+		require.Same(t, s1, s.getByID(s1.ref))
+		otherLset := labelsForHashStripe(2, 1, 1)
+		otherSeries := newMemSeries(otherLset, 3, 0, defaultIsolationDisabled, false)
+		got, created, _ := s.setUnlessAlreadySet(otherLset.Hash(), otherLset, otherSeries)
+		require.True(t, created)
+		require.Same(t, otherSeries, got)
+		require.Same(t, otherSeries, s.getByHash(otherLset.Hash(), otherLset))
+
+		s1.Unlock()
+		select {
+		case <-gcDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("gc did not complete after s1.Unlock()")
+		}
+
+		require.Nil(t, s.getByID(s1.ref))
+		// otherSeries was inserted after stripe 1's Phase 1 snapshot, so it is left intact.
+		require.Same(t, otherSeries, s.getByID(otherSeries.ref))
+	})
+
+	t.Run("retains series revived between Phase 1 and Phase 2", func(t *testing.T) {
+		const mint = int64(100)
+		// Place the series at hashShard=0 and refStripe=1 so Phase 2 locks stripe 0
+		// first and blocks on stripe 1 (held by the test) before re-locking the series.
+		lset := labelsForHashStripe(2, 0, 0)
+		hash := lset.Hash()
+
+		cases := []struct {
+			name            string
+			revive          func(*memSeries)
+			wantActualMint  int64
+			wantMinMmapFile int
+			wantMinOOOTime  int64
+			wantAppNil      bool
+		}{
+			{
+				name: "head chunk",
+				revive: func(ms *memSeries) {
+					ms.setHeadChunks(&memChunk{minTime: 120, maxTime: 150}, 1)
+				},
+				wantActualMint:  120,
+				wantMinMmapFile: math.MaxInt32,
+				wantMinOOOTime:  math.MaxInt64,
+			},
+			{
+				name: "pending commit",
+				revive: func(ms *memSeries) {
+					ms.markPendingCommit()
+				},
+				wantActualMint:  math.MinInt64,
+				wantMinMmapFile: math.MaxInt32,
+				wantMinOOOTime:  math.MaxInt64,
+			},
+			{
+				name: "mmapped chunk",
+				revive: func(ms *memSeries) {
+					ms.mmappedChunks = []*mmappedChunk{
+						{ref: chunks.ChunkDiskMapperRef(7 << 32), minTime: 130, maxTime: 180},
+					}
+				},
+				wantActualMint:  130,
+				wantMinMmapFile: 7,
+				wantMinOOOTime:  math.MaxInt64,
+			},
+			{
+				name: "OOO head chunk",
+				revive: func(ms *memSeries) {
+					ms.ooo = &memSeriesOOOFields{
+						oooHeadChunk: &oooHeadChunk{minTime: 80, maxTime: 90},
+					}
+				},
+				wantActualMint:  math.MinInt64,
+				wantMinMmapFile: math.MaxInt32,
+				wantMinOOOTime:  80,
+			},
+			{
+				name: "exemplar",
+				revive: func(ms *memSeries) {
+					ms.updateExemplarTimestampLocked(mint)
+				},
+				wantActualMint:  mint,
+				wantMinMmapFile: math.MaxInt32,
+				wantMinOOOTime:  math.MaxInt64,
+				wantAppNil:      true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := newStripeSeries(2, noopSeriesLifecycleCallback{})
+				series := newMemSeries(lset, 1, 0, defaultIsolationDisabled, false)
+				series.mmappedChunks = []*mmappedChunk{
+					{ref: chunks.ChunkDiskMapperRef(1 << 32), minTime: 0, maxTime: 50},
+				}
+				app, err := chunkenc.NewXORChunk().Appender()
+				require.NoError(t, err)
+				series.app = app
+				_, created, _ := s.setUnlessAlreadySet(hash, lset, series)
+				require.True(t, created)
+
+				// Hold refStripe (1) so Phase 2 pauses after acquiring hashShard (0)
+				// and before acquiring series.Lock().
+				s.locks[1].Lock()
+				refStripeLocked := true
+				defer func() {
+					if refStripeLocked {
+						s.locks[1].Unlock()
+					}
+				}()
+
+				type gcResult struct {
+					deleted     map[storage.SeriesRef]struct{}
+					actualMint  int64
+					minOOOTime  int64
+					minMmapFile int
+				}
+				done := make(chan gcResult, 1)
+				go func() {
+					deleted, _, _, _, _, _, actualMint, minOOOTime, minMmapFile := s.gc(mint, 0)
+					done <- gcResult{
+						deleted:     deleted,
+						actualMint:  actualMint,
+						minOOOTime:  minOOOTime,
+						minMmapFile: minMmapFile,
+					}
+				}()
+
+				// Phase 1 only takes RLock on stripe 0; TryRLock fails only once Phase 2
+				// has finished Phase 1, unlocked series, and acquired Lock on stripe 0.
+				var reachedPhase2 bool
+				require.Eventually(t, func() bool {
+					select {
+					case <-done:
+						return true
+					default:
+					}
+					if s.locks[0].TryRLock() {
+						s.locks[0].RUnlock()
+						return false
+					}
+					reachedPhase2 = true
+					return true
+				}, 5*time.Second, 100*time.Microsecond)
+				require.True(t, reachedPhase2, "gc exited before reaching Phase 2")
+
+				series.Lock()
+				tc.revive(series)
+				series.Unlock()
+				refStripeLocked = false
+				s.locks[1].Unlock()
+
+				res := <-done
+				require.Empty(t, res.deleted)
+				require.Same(t, series, s.getByID(series.ref))
+				require.Same(t, series, s.getByHash(hash, lset))
+				require.Equal(t, tc.wantActualMint, res.actualMint)
+				require.Equal(t, tc.wantMinMmapFile, res.minMmapFile)
+				require.Equal(t, tc.wantMinOOOTime, res.minOOOTime)
+
+				series.Lock()
+				require.False(t, series.isGCed())
+				if tc.wantAppNil {
+					require.Nil(t, series.app)
+				} else {
+					require.NotNil(t, series.app)
+				}
+				series.Unlock()
+			})
+		}
+	})
+
+	t.Run("deletes across all stripe lock orders and skips empty PostDeletion callbacks", func(t *testing.T) {
+		var (
+			callbackCalls int
+			notifiedRefs  = map[chunks.HeadSeriesRef]labels.Labels{}
+		)
+		cb := seriesEvictionPostDeletionCallback{
+			postDeletion: func(deleted map[chunks.HeadSeriesRef]labels.Labels) {
+				require.NotEmpty(t, deleted, "PostDeletion must not be called for stripes with no deletions")
+				callbackCalls++
+				maps.Copy(notifiedRefs, deleted)
+			},
+		}
+		s := newStripeSeries(4, cb)
+
+		// Exercise hashShard < refStripe (0,3), hashShard > refStripe (3,0),
+		// hashShard == refStripe (1,1), and a surviving stripe (2,2).
+		toDeleteSpecs := []struct {
+			hashShard int
+			ref       chunks.HeadSeriesRef
+		}{
+			{hashShard: 0, ref: 3}, // 0 < 3
+			{hashShard: 3, ref: 4}, // 3 > 0
+			{hashShard: 1, ref: 1}, // 1 == 1
+		}
+		deletedSeries := make([]*memSeries, 0, len(toDeleteSpecs))
+		for _, spec := range toDeleteSpecs {
+			lset := labelsForHashStripe(4, spec.hashShard, 0)
+			ms := newMemSeries(lset, spec.ref, 0, defaultIsolationDisabled, false)
+			_, created, _ := s.setUnlessAlreadySet(lset.Hash(), lset, ms)
+			require.True(t, created)
+			deletedSeries = append(deletedSeries, ms)
+		}
+
+		survivingLset := labelsForHashStripe(4, 2, 0)
+		surviving := newMemSeries(survivingLset, 2, 0, defaultIsolationDisabled, false)
+		surviving.setHeadChunks(&memChunk{minTime: 100, maxTime: 200}, 1)
+		_, created, _ := s.setUnlessAlreadySet(survivingLset.Hash(), survivingLset, surviving)
+		require.True(t, created)
+
+		deleted, _, _, _, _, _, _, _, _ := s.gc(50, 0)
+		require.Len(t, deleted, len(deletedSeries))
+		require.Equal(t, len(deletedSeries), callbackCalls, "expected one PostDeletion call per stripe with deletions")
+		for _, ms := range deletedSeries {
+			require.Contains(t, deleted, storage.SeriesRef(ms.ref))
+			require.Contains(t, notifiedRefs, ms.ref)
+			require.Nil(t, s.getByID(ms.ref))
+			require.Nil(t, s.getByHash(ms.lset.Hash(), ms.lset))
+			ms.Lock()
+			require.True(t, ms.isGCed())
+			ms.Unlock()
+		}
+		require.Same(t, surviving, s.getByID(surviving.ref))
+		require.Same(t, surviving, s.getByHash(survivingLset.Hash(), survivingLset))
+	})
+
+	t.Run("deletes one series in a hash collision while retaining the other", func(t *testing.T) {
+		for _, deleteUnique := range []bool{true, false} {
+			name := "delete conflicts entry"
+			if deleteUnique {
+				name = "delete unique entry"
+			}
+			t.Run(name, func(t *testing.T) {
+				s, ms1, ms2 := stripeSeriesWithCollidingSeries(t)
+				hash := ms1.lset.Hash()
+				// ms1 is stored in unique, ms2 is stored in conflicts.
+				keeper, victim := ms1, ms2
+				if deleteUnique {
+					keeper, victim = ms2, ms1
+				}
+				keeper.setHeadChunks(&memChunk{minTime: 100, maxTime: 200}, 1)
+
+				deleted, _, _, _, _, _, _, _, _ := s.gc(50, 0)
+				require.Equal(t, map[storage.SeriesRef]struct{}{storage.SeriesRef(victim.ref): {}}, deleted)
+				require.Nil(t, s.getByID(victim.ref))
+				require.Nil(t, s.getByHash(hash, victim.lset))
+				require.Same(t, keeper, s.getByID(keeper.ref))
+				require.Same(t, keeper, s.getByHash(hash, keeper.lset))
+			})
+		}
 	})
 }
 
