@@ -355,7 +355,8 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 
 		// All timestamps in OpenMetrics are Unix Epoch in seconds. Convert to milliseconds.
 		// https://github.com/prometheus/OpenMetrics/blob/v1.0.0/specification/OpenMetrics.md#timestamps
-		st := int64(p.val * 1000.0)
+		var tsBuf [64]byte
+		st := parseTimestampMilliseconds(string(strconv.AppendFloat(tsBuf[:0], p.val, 'f', -1, 64)))
 		p.setSTParseValues(st, currHash, currName, true)
 		return st
 	}
@@ -604,14 +605,15 @@ func (p *OpenMetricsParser) parseComment() error {
 	case tTimestamp:
 		p.hasExemplarTs = true
 		var ts float64
+		rawTS := yoloString(p.l.buf()[1:])
 		// A float is enough to hold what we need for millisecond resolution.
-		if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
+		if ts, err = parseFloat(rawTS); err != nil {
 			return fmt.Errorf("%w while parsing: %q", err, p.l.b[p.start:p.l.i])
 		}
 		if math.IsNaN(ts) || math.IsInf(ts, 0) {
 			return fmt.Errorf("invalid exemplar timestamp %f", ts)
 		}
-		p.exemplarTs = int64(ts * 1000)
+		p.exemplarTs = parseTimestampMilliseconds(rawTS)
 		switch t3 := p.nextToken(); t3 {
 		case tLinebreak:
 		default:
@@ -726,14 +728,15 @@ func (p *OpenMetricsParser) parseSeriesEndOfLine(t token) error {
 	case tTimestamp:
 		p.hasTS = true
 		var ts float64
+		rawTS := yoloString(p.l.buf()[1:])
 		// A float is enough to hold what we need for millisecond resolution.
-		if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
+		if ts, err = parseFloat(rawTS); err != nil {
 			return fmt.Errorf("%w while parsing: %q", err, p.l.b[p.start:p.l.i])
 		}
 		if math.IsNaN(ts) || math.IsInf(ts, 0) {
 			return fmt.Errorf("invalid timestamp %f", ts)
 		}
-		p.ts = int64(ts * 1000)
+		p.ts = parseTimestampMilliseconds(rawTS)
 		switch t3 := p.nextToken(); t3 {
 		case tLinebreak:
 		case tComment:

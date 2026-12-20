@@ -134,6 +134,45 @@ foo_total 17.0 1520879607.789 # {id="counter-test"} 5 1520879600.789
 	requireEntries(t, exp, got)
 }
 
+func TestOpenMetrics2ParseTimestampRounding(t *testing.T) {
+	input := `# TYPE metric_a gauge
+metric_a 1 1.001
+# TYPE requests_total counter
+requests_total 42.0 st@1.001
+# TYPE foo_total counter
+foo_total 17.0 # {id="a"} 1 1.001
+# EOF
+`
+	exp := []parsedEntry{
+		{m: "metric_a", typ: model.MetricTypeGauge},
+		{
+			m:    "metric_a",
+			v:    1,
+			t:    int64p(1001),
+			lset: labels.FromStrings("__name__", "metric_a"),
+		},
+		{m: "requests_total", typ: model.MetricTypeCounter},
+		{
+			m:    "requests_total",
+			v:    42,
+			st:   1001,
+			lset: labels.FromStrings("__name__", "requests_total"),
+		},
+		{m: "foo_total", typ: model.MetricTypeCounter},
+		{
+			m:    "foo_total",
+			v:    17,
+			lset: labels.FromStrings("__name__", "foo_total"),
+			es: []exemplar.Exemplar{
+				{Labels: labels.FromStrings("id", "a"), Value: 1, HasTs: true, Ts: 1001},
+			},
+		},
+	}
+	p := NewOpenMetrics2Parser([]byte(input), labels.NewSymbolTable(), ParserOptions{})
+	got := testParse(t, p)
+	requireEntries(t, exp, got)
+}
+
 func TestOpenMetrics2ParseStartTimestamp(t *testing.T) {
 	input := `# TYPE requests_total counter
 requests_total 42.0 1000000.0 st@500000.0

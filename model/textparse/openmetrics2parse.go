@@ -704,13 +704,14 @@ func (p *openMetrics2Parser) parseAfterValue(t token) error {
 			p.hasTS = true
 			var ts float64
 			var err error
-			if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
+			rawTS := yoloString(p.l.buf()[1:])
+			if ts, err = parseFloat(rawTS); err != nil {
 				return fmt.Errorf("%w while parsing: %q", err, p.l.b[p.start:p.l.i])
 			}
 			if math.IsNaN(ts) || math.IsInf(ts, 0) {
 				return fmt.Errorf("invalid timestamp %f", ts)
 			}
-			p.ts = int64(ts * 1000)
+			p.ts = parseTimestampMilliseconds(rawTS)
 		case tStartTimestamp:
 			if p.hasST {
 				return fmt.Errorf("duplicate start timestamp: %q", p.l.b[p.start:p.l.i])
@@ -722,13 +723,14 @@ func (p *openMetrics2Parser) parseAfterValue(t token) error {
 			}
 			var st float64
 			var err error
-			if st, err = parseFloat(yoloString(raw[4:])); err != nil {
+			rawST := yoloString(raw[4:])
+			if st, err = parseFloat(rawST); err != nil {
 				return fmt.Errorf("%w while parsing start timestamp: %q", err, p.l.b[p.start:p.l.i])
 			}
 			if math.IsNaN(st) || math.IsInf(st, 0) {
 				return fmt.Errorf("invalid start timestamp %f", st)
 			}
-			p.st = int64(st * 1000)
+			p.st = parseTimestampMilliseconds(rawST)
 			p.hasST = true
 		case tComment:
 			// Parse all exemplars on this line; parseExemplars consumes
@@ -792,7 +794,8 @@ func (p *openMetrics2Parser) parseSingleExemplar() (done bool, err error) {
 		return false, errors.New("data does not end with # EOF")
 	case tTimestamp:
 		var ts float64
-		if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
+		rawTS := yoloString(p.l.buf()[1:])
+		if ts, err = parseFloat(rawTS); err != nil {
 			return false, fmt.Errorf("%w while parsing exemplar timestamp: %q", err, p.l.b[p.start:p.l.i])
 		}
 		if math.IsNaN(ts) || math.IsInf(ts, 0) {
@@ -802,7 +805,7 @@ func (p *openMetrics2Parser) parseSingleExemplar() (done bool, err error) {
 			offsetsStart: offsetsStart,
 			offsetsEnd:   offsetsEnd,
 			val:          val,
-			ts:           int64(ts * 1000),
+			ts:           parseTimestampMilliseconds(rawTS),
 		})
 		// After the exemplar timestamp, the line may end (tLinebreak) or
 		// another exemplar may follow (tComment).

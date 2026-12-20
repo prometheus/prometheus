@@ -586,3 +586,89 @@ func parseFloat(s string) (float64, error) {
 	}
 	return strconv.ParseFloat(s, 64)
 }
+
+// parseTimestampMilliseconds converts a decimal seconds string to whole milliseconds,
+// truncating sub-millisecond digits. It avoids float64 rounding errors that can drop
+// a millisecond from values such as 1.001.
+func parseTimestampMilliseconds(s string) int64 {
+	neg := false
+	i := 0
+	if i < len(s) && (s[i] == '-' || s[i] == '+') {
+		neg = s[i] == '-'
+		i++
+	}
+	var value uint64
+	var overflow bool
+	fracDigits := 0
+	dotSeen := false
+	expSeen := false
+	expNeg := false
+	exp := 0
+	for ; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			if expSeen {
+				exp = min(exp*10+int(c-'0'), 1000)
+				continue
+			}
+			if dotSeen {
+				fracDigits++
+			}
+			digit := uint64(c - '0')
+			if value > (math.MaxUint64-digit)/10 {
+				overflow = true
+				continue
+			}
+			value = value*10 + digit
+		case c == '.':
+			if !dotSeen && !expSeen {
+				dotSeen = true
+			}
+		case c == 'e' || c == 'E':
+			if !expSeen {
+				expSeen = true
+				if i+1 < len(s) && (s[i+1] == '-' || s[i+1] == '+') {
+					expNeg = s[i+1] == '-'
+					i++
+				}
+			}
+		}
+	}
+	if expNeg {
+		exp = -exp
+	}
+	shift := exp - fracDigits + 3
+	if shift >= 0 {
+		for range shift {
+			if overflow || value > math.MaxUint64/10 {
+				overflow = true
+				break
+			}
+			value *= 10
+		}
+	} else {
+		if overflow {
+			// A value too large for uint64 stays saturated after scaling down.
+			if neg {
+				return math.MinInt64
+			}
+			return math.MaxInt64
+		}
+		for range -shift {
+			if value == 0 {
+				break
+			}
+			value /= 10
+		}
+	}
+	if overflow || value > math.MaxInt64 {
+		if neg {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	if neg {
+		return -int64(value)
+	}
+	return int64(value)
+}
