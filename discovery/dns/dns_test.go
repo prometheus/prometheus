@@ -366,6 +366,96 @@ func TestSDConfigUnmarshalYAML(t *testing.T) {
 			expectErr: true,
 		},
 		{
+			name: "invalid negative port",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "MX",
+				Port:  -1,
+			},
+			expectErr: true,
+		},
+		{
+			name: "invalid zero port",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "MX",
+				Port:  0,
+			},
+			expectErr: true,
+		},
+		{
+			name: "valid minimum port",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "MX",
+				Port:  1,
+			},
+			expectErr: false,
+		},
+		{
+			name: "valid maximum port",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "MX",
+				Port:  65535,
+			},
+			expectErr: false,
+		},
+		{
+			name: "invalid port above maximum",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "MX",
+				Port:  65536,
+			},
+			expectErr: true,
+		},
+		{
+			name: "valid ns",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "NS",
+				Port:  5300,
+			},
+			expectErr: false,
+		},
+		{
+			name: "invalid a port above maximum",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "A",
+				Port:  65536,
+			},
+			expectErr: true,
+		},
+		{
+			name: "invalid aaaa port above maximum",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "AAAA",
+				Port:  65536,
+			},
+			expectErr: true,
+		},
+		{
+			name: "invalid ns port above maximum",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "NS",
+				Port:  65536,
+			},
+			expectErr: true,
+		},
+		{
+			name: "valid srv ignores out of range port",
+			input: SDConfig{
+				Names: []string{"a.example.com", "b.example.com"},
+				Type:  "SRV",
+				Port:  65536,
+			},
+			expectErr: false,
+		},
+		{
 			name: "invalid empty names",
 			input: SDConfig{
 				Names: []string{},
