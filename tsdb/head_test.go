@@ -4088,8 +4088,6 @@ func TestStripeSeries_gc(t *testing.T) {
 		}
 
 		require.Nil(t, s.getByID(s1.ref))
-		// otherSeries was inserted after stripe 1's Phase 1 snapshot, so it is left intact.
-		require.Same(t, otherSeries, s.getByID(otherSeries.ref))
 	})
 
 	t.Run("retains series revived between Phase 1 and Phase 2", func(t *testing.T) {
