@@ -41,9 +41,9 @@ const (
 	// point has a zero count but a non-zero sum, for both exponential and
 	// classic (NHCB) histograms.
 	WarningCategoryHistogramZeroCountNonZeroSum WarningCategory = "histogram_zero_count_non_zero_sum"
-	// WarningCategoryHistogramPlusInfBound is set when a classic histogram data
-	// point defines +Inf as an explicit bound; its le="+Inf" series is taken
-	// from count instead.
+	// WarningCategoryHistogramPlusInfBound is set when a histogram data point
+	// defines +Inf as an explicit bound. Classic histograms use the count for
+	// le="+Inf" and NHCB uses its implicit +Inf bucket.
 	WarningCategoryHistogramPlusInfBound WarningCategory = "histogram_plus_inf_bound"
 	// WarningCategoryHistogramMissingSum is set when an exponential or NHCB
 	// histogram data point has no sum set and NoRecordedValue is false, and is
