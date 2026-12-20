@@ -159,8 +159,62 @@ func (node *BinaryExpr) returnBool() string {
 }
 
 func (node *BinaryExpr) String() string {
-	matching := node.getMatchingStr()
-	return node.lhs().String() + " " + node.Op.String() + node.returnBool() + matching + " " + node.RHS.String()
+	var b bytes.Buffer
+	b.Grow(estimateSize(node))
+	node.writeTo(&b)
+	return b.String()
+}
+
+// writeTo writes the expression into b without building an intermediate string
+// for each nested operand, so printing an expression tree allocates once for
+// the whole tree rather than once per level.
+func (node *BinaryExpr) writeTo(b *bytes.Buffer) {
+	writeToExpr(b, node.lhs())
+	b.WriteByte(' ')
+	b.WriteString(node.Op.String())
+	b.WriteString(node.returnBool())
+	b.WriteString(node.getMatchingStr())
+	b.WriteByte(' ')
+	writeToExpr(b, node.RHS)
+}
+
+// estimateSize returns a capacity hint for printing e. It counts nodes rather
+// than characters, which is enough to allocate the buffer once for a deeply
+// nested tree, and it allocates nothing itself.
+func estimateSize(e Expr) int {
+	switch node := e.(type) {
+	case *BinaryExpr:
+		return 2 + estimateSize(node.LHS) + estimateSize(node.RHS) + len(node.Op.String()) + len(node.getMatchingStr())
+	case *ParenExpr:
+		return 2 + estimateSize(node.Expr)
+	case *UnaryExpr:
+		return 1 + estimateSize(node.Expr)
+	case *VectorSelector:
+		n := len(node.Name)
+		for _, matcher := range node.LabelMatchers {
+			if matcher == nil {
+				continue
+			}
+			n += len(matcher.Name) + len(matcher.Value) + 4
+		}
+		return n + 8
+	}
+	return 16
+}
+
+// writeToExpr writes e into b, using e's own writeTo where it has one so nested
+// expressions share a single buffer.
+func writeToExpr(b *bytes.Buffer, e Expr) {
+	switch node := e.(type) {
+	case *BinaryExpr:
+		node.writeTo(b)
+	case *ParenExpr:
+		node.writeTo(b)
+	case *UnaryExpr:
+		node.writeTo(b)
+	default:
+		b.WriteString(e.String())
+	}
 }
 
 // lhs returns the left operand to print, in parentheses if it is the base of
@@ -433,7 +487,16 @@ func (node *NumberLiteral) String() string {
 }
 
 func (node *ParenExpr) String() string {
-	return "(" + node.Expr.String() + ")"
+	var b bytes.Buffer
+	b.Grow(estimateSize(node))
+	node.writeTo(&b)
+	return b.String()
+}
+
+func (node *ParenExpr) writeTo(b *bytes.Buffer) {
+	b.WriteByte('(')
+	writeToExpr(b, node.Expr)
+	b.WriteByte(')')
 }
 
 func (node *StringLiteral) String() string {
@@ -441,7 +504,15 @@ func (node *StringLiteral) String() string {
 }
 
 func (node *UnaryExpr) String() string {
-	return node.Op.String() + node.Expr.String()
+	var b bytes.Buffer
+	b.Grow(estimateSize(node))
+	node.writeTo(&b)
+	return b.String()
+}
+
+func (node *UnaryExpr) writeTo(b *bytes.Buffer) {
+	b.WriteString(node.Op.String())
+	writeToExpr(b, node.Expr)
 }
 
 func (node *UnaryExpr) ShortString() string {

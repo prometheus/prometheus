@@ -14,6 +14,7 @@
 package parser
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -418,6 +419,15 @@ func BenchmarkExprString(b *testing.B) {
 		`sum by (pod) ((kube_pod_container_status_restarts_total{cluster="mycluster",namespace="mynamespace"} - kube_pod_container_status_restarts_total{cluster="mycluster",namespace="mynamespace}"} offset 10m) >= 1 and ignoring (reason) min_over_time(kube_pod_container_status_last_terminated_reason{cluster="mycluster",namespace="mynamespace",reason="OOMKilled"}[10m]) == 1)`, // Sort matchers.
 		`label_replace(testmetric, "dst", "destination-value-$1", "src", "source-value-(.*)")`,
 	}
+
+	// A machine-generated expression with a long chain of binary operators.
+	// Printing copies each subtree once per level, so the cost of this case is
+	// quadratic in the number of operators.
+	deep := "metric_0"
+	for i := 1; i < 128; i++ {
+		deep += fmt.Sprintf(" + metric_%d", i)
+	}
+	inputs = append(inputs, deep)
 
 	for _, test := range inputs {
 		b.Run(readable(test), func(b *testing.B) {
