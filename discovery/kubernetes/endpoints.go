@@ -416,7 +416,7 @@ func (e *Endpoints) buildEndpoints(eps *apiv1.Endpoints) *targetgroup.Group {
 		containers := append(pod.Spec.Containers, pod.Spec.InitContainers...)
 		for i, c := range containers {
 			for _, cport := range c.Ports {
-				if port.Port != cport.ContainerPort {
+				if port.Port != cport.ContainerPort || endpointPortProtocol(&port.Protocol) != containerPortProtocol(cport.Protocol) {
 					continue
 				}
 				ports := strconv.FormatUint(uint64(port.Port), 10)
@@ -426,7 +426,7 @@ func (e *Endpoints) buildEndpoints(eps *apiv1.Endpoints) *targetgroup.Group {
 				target[podContainerImageLabel] = lv(c.Image)
 				target[podContainerPortNameLabel] = lv(cport.Name)
 				target[podContainerPortNumberLabel] = lv(ports)
-				target[podContainerPortProtocolLabel] = lv(string(port.Protocol))
+				target[podContainerPortProtocolLabel] = lv(string(endpointPortProtocol(&port.Protocol)))
 				target[podContainerIsInit] = lv(strconv.FormatBool(isInit))
 				break
 			}
@@ -472,7 +472,7 @@ func (e *Endpoints) buildEndpoints(eps *apiv1.Endpoints) *targetgroup.Group {
 			for _, cport := range c.Ports {
 				hasSeenPort := func() bool {
 					for _, eport := range pe.servicePorts {
-						if cport.ContainerPort == eport.Port {
+						if cport.ContainerPort == eport.Port && containerPortProtocol(cport.Protocol) == endpointPortProtocol(&eport.Protocol) {
 							return true
 						}
 					}
@@ -570,4 +570,22 @@ func addNamespaceLabels(tg model.LabelSet, namespaceInf cache.SharedInformer, lo
 	namespaceLabelset := make(model.LabelSet)
 	addNamespaceMetaLabels(namespaceLabelset, n.ObjectMeta)
 	return tg.Merge(namespaceLabelset)
+}
+
+// endpointPortProtocol returns the effective protocol of an endpoint port,
+// defaulting to TCP like Kubernetes does when the protocol is not set.
+func endpointPortProtocol(protocol *apiv1.Protocol) apiv1.Protocol {
+	if protocol == nil || *protocol == "" {
+		return apiv1.ProtocolTCP
+	}
+	return *protocol
+}
+
+// containerPortProtocol returns the effective protocol of a container port,
+// defaulting to TCP like Kubernetes does when the protocol is not set.
+func containerPortProtocol(protocol apiv1.Protocol) apiv1.Protocol {
+	if protocol == "" {
+		return apiv1.ProtocolTCP
+	}
+	return protocol
 }

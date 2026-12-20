@@ -426,7 +426,7 @@ func (e *EndpointSlice) buildEndpointSlice(eps v1.EndpointSlice) *targetgroup.Gr
 					continue
 				}
 
-				if *port.Port == cport.ContainerPort {
+				if *port.Port == cport.ContainerPort && endpointPortProtocol(port.Protocol) == containerPortProtocol(cport.Protocol) {
 					ports := strconv.FormatUint(uint64(*port.Port), 10)
 					isInit := i >= len(pod.Spec.Containers)
 
@@ -434,7 +434,7 @@ func (e *EndpointSlice) buildEndpointSlice(eps v1.EndpointSlice) *targetgroup.Gr
 					target[podContainerImageLabel] = lv(c.Image)
 					target[podContainerPortNameLabel] = lv(cport.Name)
 					target[podContainerPortNumberLabel] = lv(ports)
-					target[podContainerPortProtocolLabel] = lv(string(cport.Protocol))
+					target[podContainerPortProtocolLabel] = lv(string(endpointPortProtocol(port.Protocol)))
 					target[podContainerIsInit] = lv(strconv.FormatBool(isInit))
 					break
 				}
@@ -471,7 +471,7 @@ func (e *EndpointSlice) buildEndpointSlice(eps v1.EndpointSlice) *targetgroup.Gr
 						if eport.Port == nil {
 							continue
 						}
-						if cport.ContainerPort == *eport.Port {
+						if cport.ContainerPort == *eport.Port && containerPortProtocol(cport.Protocol) == endpointPortProtocol(eport.Protocol) {
 							return true
 						}
 					}
