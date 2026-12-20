@@ -36,6 +36,9 @@ const (
 	// DefaultMaxBatchSize is the default maximum number of alerts to send in a single request to the alertmanager.
 	DefaultMaxBatchSize = 256
 
+	// DefaultQueueCapacity is the default capacity of the queue for pending Alertmanager notifications.
+	DefaultQueueCapacity = 10000
+
 	contentTypeJSON = "application/json"
 )
 
@@ -94,6 +97,12 @@ func NewManager(o *Options, nameValidationScheme model.ValidationScheme, logger 
 	// Set default MaxBatchSize if not provided.
 	if o.MaxBatchSize <= 0 {
 		o.MaxBatchSize = DefaultMaxBatchSize
+	}
+	// Set default QueueCapacity if not provided. A negative capacity would
+	// panic when a send loop allocates its queue, and a zero capacity would
+	// drop every alert.
+	if o.QueueCapacity <= 0 {
+		o.QueueCapacity = DefaultQueueCapacity
 	}
 	if logger == nil {
 		logger = promslog.NewNopLogger()

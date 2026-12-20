@@ -670,7 +670,7 @@ func main() {
 		Hidden().Default("2ms").DurationVar(&scrape.ScrapeTimestampTolerance)
 
 	serverOnlyFlag(a, "alertmanager.notification-queue-capacity", "The capacity of the queue for pending Alertmanager notifications.").
-		Default("10000").IntVar(&cfg.notifier.QueueCapacity)
+		Default(strconv.Itoa(notifier.DefaultQueueCapacity)).IntVar(&cfg.notifier.QueueCapacity)
 
 	serverOnlyFlag(a, "alertmanager.notification-batch-size", "The maximum number of notifications per batch to send to the Alertmanager.").
 		Default(strconv.Itoa(notifier.DefaultMaxBatchSize)).IntVar(&cfg.notifier.MaxBatchSize)
@@ -756,6 +756,11 @@ func main() {
 
 	if cfg.web.MaxSearchLimit < 0 {
 		fmt.Fprintf(os.Stderr, "--web.search.max-limit must be non-negative; got %d (use 0 to disable the cap)\n", cfg.web.MaxSearchLimit)
+		os.Exit(1)
+	}
+
+	if cfg.notifier.QueueCapacity <= 0 {
+		fmt.Fprintf(os.Stderr, "--alertmanager.notification-queue-capacity must be greater than 0; got %d\n", cfg.notifier.QueueCapacity)
 		os.Exit(1)
 	}
 
