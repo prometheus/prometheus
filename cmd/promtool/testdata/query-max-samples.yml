@@ -1,0 +1,24 @@
+evaluation_interval: 1s
+tests:
+  - name: large
+    interval: 1s
+    input_series:
+      - series: m
+        values: '1+0x10000'
+    promql_expr_test:
+      - expr: sum_over_time(m[10001s])
+        eval_time: 10000s
+        exp_samples:
+          - labels: '{}'
+            value: 10001
+  - name: small
+    interval: 1s
+    input_series:
+      - series: m
+        values: '1+0x100'
+    promql_expr_test:
+      - expr: sum_over_time(m[101s])
+        eval_time: 100s
+        exp_samples:
+          - labels: '{}'
+            value: 101

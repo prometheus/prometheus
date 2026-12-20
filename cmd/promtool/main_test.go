@@ -64,6 +64,41 @@ func TestMain(m *testing.M) {
 	os.Exit(exitCode)
 }
 
+func TestRulesQueryMaxSamples(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		group string
+		flag  string
+		err   string
+	}{
+		{name: "default_rejects_large_query", group: "large", err: "query processing would load too many samples into memory"},
+		{name: "raised", group: "large", flag: "--query.max-samples=20000"},
+		{name: "default_allows_small_query", group: "small"},
+		{name: "lowered_rejects_small_query", group: "small", flag: "--query.max-samples=100", err: "query processing would load too many samples into memory"},
+		{name: "disabled", group: "large", flag: "--query.max-samples=0"},
+		{name: "negative", group: "small", flag: "--query.max-samples=-1", err: "--query.max-samples must be non-negative"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := []string{"-test.main", "test", "rules", "--run=^" + tc.group + "$"}
+			if tc.flag != "" {
+				args = append(args, tc.flag)
+			}
+			args = append(args, "testdata/query-max-samples.yml")
+			out, err := exec.CommandContext(t.Context(), promtoolPath, args...).CombinedOutput()
+			if tc.err == "" {
+				require.NoError(t, err, "%s", out)
+				return
+			}
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr, "%s", out)
+			require.Equal(t, 1, exitErr.ExitCode(), "%s", out)
+			require.Contains(t, string(out), tc.err)
+		})
+	}
+}
+
 func TestQueryRange(t *testing.T) {
 	t.Parallel()
 	s, getRequest := mockServer(200, `{"status": "success", "data": {"resultType": "matrix", "result": []}}`)
