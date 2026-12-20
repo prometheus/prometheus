@@ -14,6 +14,7 @@
 package v1
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2153,11 +2154,6 @@ func (api *API) metricMetadata(r *http.Request) apiFuncResult {
 				for _, mm := range t.ListMetadata() {
 					m := metadata.Metadata{Type: mm.Type, Help: mm.Help, Unit: mm.Unit}
 					ms, ok := metrics[mm.MetricFamily]
-
-					if limitPerMetric > 0 && len(ms) >= limitPerMetric {
-						continue
-					}
-
 					if !ok {
 						ms = map[metadata.Metadata]struct{}{}
 						metrics[mm.MetricFamily] = ms
@@ -2170,11 +2166,6 @@ func (api *API) metricMetadata(r *http.Request) apiFuncResult {
 			if md, ok := t.GetMetadata(metric); ok {
 				m := metadata.Metadata{Type: md.Type, Help: md.Help, Unit: md.Unit}
 				ms, ok := metrics[md.MetricFamily]
-
-				if limitPerMetric > 0 && len(ms) >= limitPerMetric {
-					continue
-				}
-
 				if !ok {
 					ms = map[metadata.Metadata]struct{}{}
 					metrics[md.MetricFamily] = ms
@@ -2184,16 +2175,35 @@ func (api *API) metricMetadata(r *http.Request) apiFuncResult {
 		}
 	}
 
-	// Put the elements from the pseudo-set into a slice for marshaling.
+	// Put the elements from the pseudo-set into a slice for marshaling. Sort
+	// both the names and the metadata, and only then apply the limits, so that
+	// limit and limit_per_metric select a deterministic subset and each
+	// metric's metadata has a stable order.
 	res := map[string][]metadata.Metadata{}
-	for name, set := range metrics {
+	names := make([]string, 0, len(metrics))
+	for name := range metrics {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
 		if limit >= 0 && len(res) >= limit {
 			break
 		}
 
-		s := []metadata.Metadata{}
-		for metadata := range set {
-			s = append(s, metadata)
+		set := metrics[name]
+		s := make([]metadata.Metadata, 0, len(set))
+		for m := range set {
+			s = append(s, m)
+		}
+		slices.SortFunc(s, func(a, b metadata.Metadata) int {
+			return cmp.Or(
+				cmp.Compare(a.Type, b.Type),
+				cmp.Compare(a.Unit, b.Unit),
+				cmp.Compare(a.Help, b.Help),
+			)
+		})
+		if limitPerMetric > 0 && len(s) > limitPerMetric {
+			s = s[:limitPerMetric]
 		}
 		res[name] = s
 	}
