@@ -789,6 +789,7 @@ func (rp *removedPostings) Next() bool {
 	}
 	for {
 		if !rp.fok {
+			rp.cur = 0
 			return false
 		}
 
@@ -865,6 +866,7 @@ func (it *listPostings) Seek(x storage.SeriesRef) bool {
 		return true
 	}
 	if len(it.list) == 0 {
+		it.cur = 0
 		return false
 	}
 
@@ -873,6 +875,7 @@ func (it *listPostings) Seek(x storage.SeriesRef) bool {
 		i, _ = slices.BinarySearch(it.list, x)
 		if i >= len(it.list) { // Off the end - terminate the iterator.
 			it.list = nil
+			it.cur = 0
 			return false
 		}
 	}
@@ -893,8 +896,9 @@ func (it *listPostings) Len() int {
 // bigEndianPostings implements the Postings interface over a byte stream of
 // big endian numbers.
 type bigEndianPostings struct {
-	list []byte
-	cur  uint32
+	list      []byte
+	cur       uint32
+	exhausted bool
 }
 
 func newBigEndianPostings(list []byte) *bigEndianPostings {
@@ -911,10 +915,14 @@ func (it *bigEndianPostings) Next() bool {
 		it.list = it.list[4:]
 		return true
 	}
+	it.exhausted = true
 	return false
 }
 
 func (it *bigEndianPostings) Seek(x storage.SeriesRef) bool {
+	if it.exhausted {
+		return false
+	}
 	if storage.SeriesRef(it.cur) >= x {
 		return true
 	}
@@ -931,6 +939,7 @@ func (it *bigEndianPostings) Seek(x storage.SeriesRef) bool {
 		return true
 	}
 	it.list = nil
+	it.exhausted = true
 	return false
 }
 

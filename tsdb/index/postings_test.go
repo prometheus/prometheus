@@ -1595,3 +1595,41 @@ func TestMemPostings_LabelValuesLimitSmallest(t *testing.T) {
 	})
 	require.Equal(t, []string{"a", "b", "d"}, p.LabelValues(ctx, "lbl", &storage.LabelHints{Limit: 3, LimitSmallest: true}))
 }
+
+func TestPostingsSeekAfterExhaustion(t *testing.T) {
+	beBytes := func(ids ...uint32) []byte {
+		b := make([]byte, 0, len(ids)*4)
+		for _, id := range ids {
+			b = binary.BigEndian.AppendUint32(b, id)
+		}
+		return b
+	}
+
+	cases := []struct {
+		name string
+		newP func() Postings
+	}{
+		{"list", func() Postings { return NewListPostings([]storage.SeriesRef{1, 2}) }},
+		{"bigEndian", func() Postings { return newBigEndianPostings(beBytes(1, 2)) }},
+		{"removed", func() Postings {
+			return Without(NewListPostings([]storage.SeriesRef{1, 2}), NewListPostings([]storage.SeriesRef{3}))
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/after_next", func(t *testing.T) {
+			p := tc.newP()
+			require.True(t, p.Seek(2))
+			require.Equal(t, storage.SeriesRef(2), p.At())
+			require.False(t, p.Next())
+			require.False(t, p.Seek(2))
+		})
+		t.Run(tc.name+"/after_seek_past_end", func(t *testing.T) {
+			p := tc.newP()
+			require.True(t, p.Next())
+			require.Equal(t, storage.SeriesRef(1), p.At())
+			require.False(t, p.Seek(10))
+			require.False(t, p.Seek(1))
+		})
+	}
+}
