@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -72,12 +73,15 @@ func TestRulesQueryMaxSamples(t *testing.T) {
 		flag  string
 		err   string
 	}{
-		{name: "default_rejects_large_query", group: "large", err: "query processing would load too many samples into memory"},
+		{name: "default_allows_large_query", group: "large"},
+		{name: "old_limit_rejects_large_query", group: "large", flag: "--query.max-samples=10000", err: "query processing would load too many samples into memory"},
 		{name: "raised", group: "large", flag: "--query.max-samples=20000"},
 		{name: "default_allows_small_query", group: "small"},
 		{name: "lowered_rejects_small_query", group: "small", flag: "--query.max-samples=100", err: "query processing would load too many samples into memory"},
 		{name: "disabled", group: "large", flag: "--query.max-samples=0"},
-		{name: "negative", group: "small", flag: "--query.max-samples=-1", err: "--query.max-samples must be non-negative"},
+		{name: "negative", group: "small", flag: "--query.max-samples=-1", err: "invalid syntax"},
+		{name: "max_int", group: "small", flag: "--query.max-samples=" + strconv.Itoa(math.MaxInt)},
+		{name: "overflow", group: "small", flag: "--query.max-samples=" + strconv.FormatUint(uint64(math.MaxInt)+1, 10), err: "--query.max-samples must be at most"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
