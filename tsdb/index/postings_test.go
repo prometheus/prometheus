@@ -1597,39 +1597,31 @@ func TestMemPostings_LabelValuesLimitSmallest(t *testing.T) {
 }
 
 func TestPostingsSeekAfterExhaustion(t *testing.T) {
-	beBytes := func(ids ...uint32) []byte {
-		b := make([]byte, 0, len(ids)*4)
-		for _, id := range ids {
-			b = binary.BigEndian.AppendUint32(b, id)
-		}
-		return b
-	}
-
+	be12 := []byte{0, 0, 0, 1, 0, 0, 0, 2}
 	cases := []struct {
-		name string
-		newP func() Postings
+		name         string
+		newP, newEmp func() Postings
 	}{
-		{"list", func() Postings { return NewListPostings([]storage.SeriesRef{1, 2}) }},
-		{"bigEndian", func() Postings { return newBigEndianPostings(beBytes(1, 2)) }},
-		{"removed", func() Postings {
-			return Without(NewListPostings([]storage.SeriesRef{1, 2}), NewListPostings([]storage.SeriesRef{3}))
-		}},
+		{"list", func() Postings { return newListPostings(1, 2) }, func() Postings { return newListPostings() }},
+		{"bigEndian", func() Postings { return newBigEndianPostings(be12) }, func() Postings { return newBigEndianPostings(nil) }},
+		{"removed", func() Postings { return Without(newListPostings(1, 2), newListPostings(3)) }, func() Postings { return Without(newListPostings(1), newListPostings(1)) }},
 	}
-
 	for _, tc := range cases {
-		t.Run(tc.name+"/after_next", func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, tc.newEmp().Seek(0))
+			for _, start := range []storage.SeriesRef{0, 2} {
+				p := tc.newP()
+				require.True(t, p.Seek(start))
+				require.Equal(t, max(start, 1), p.At())
+				require.False(t, p.Seek(10))
+				require.False(t, p.Seek(max(start, 1)))
+				require.False(t, p.Seek(0))
+			}
 			p := tc.newP()
 			require.True(t, p.Seek(2))
-			require.Equal(t, storage.SeriesRef(2), p.At())
 			require.False(t, p.Next())
 			require.False(t, p.Seek(2))
-		})
-		t.Run(tc.name+"/after_seek_past_end", func(t *testing.T) {
-			p := tc.newP()
-			require.True(t, p.Next())
-			require.Equal(t, storage.SeriesRef(1), p.At())
-			require.False(t, p.Seek(10))
-			require.False(t, p.Seek(1))
+			require.False(t, p.Seek(0))
 		})
 	}
 }
