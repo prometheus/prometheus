@@ -984,6 +984,9 @@ func NewSegmentBufReaderWithOffset(offset int, segs ...*Segment) (io.ReadCloser,
 	sbr := &segmentBufReader{
 		buf:  bufio.NewReaderSize(segs[0], 16*pageSize),
 		segs: segs,
+		// off tracks the position in the segment, not in this reader, so that
+		// Err and the truncation check compare against the file size.
+		off: offset,
 	}
 	var err error
 	if offset > 0 {

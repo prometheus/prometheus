@@ -94,3 +94,37 @@ func TestReaderTruncatedMultiFragment(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, lengths, "a truncated record must not be returned as its prefix")
 }
+
+// TestReaderTruncatedRecordHeaderAtOffset covers a reader created with an
+// offset, as tsdb.Open does when replaying from a checkpoint. The offset has to
+// count towards the position in the segment, otherwise a truncation after the
+// offset is measured from zero and the padding is accepted.
+func TestReaderTruncatedRecordHeaderAtOffset(t *testing.T) {
+	dir := t.TempDir()
+
+	// Page 0 holds a recFirst fragment that fills it exactly; page 1 starts with
+	// the recFull type byte and then the file ends.
+	var buf []byte
+	buf = append(buf, encodedRecord(recFirst, make([]byte, pageSize-recordHeaderSize))...)
+	buf = append(buf, byte(recFull))
+	require.Len(t, buf, pageSize+1)
+
+	path := filepath.Join(dir, "00000000")
+	require.NoError(t, os.WriteFile(path, buf, 0o600))
+
+	seg, err := OpenReadSegment(path)
+	require.NoError(t, err)
+	defer seg.Close()
+
+	sr, err := NewSegmentBufReaderWithOffset(pageSize, seg)
+	require.NoError(t, err)
+	defer sr.Close()
+
+	r := NewReader(sr)
+	var lengths []int
+	for r.Next() {
+		lengths = append(lengths, len(r.Record()))
+	}
+	require.Error(t, r.Err(), "a truncated header was accepted when reading from an offset")
+	require.Empty(t, lengths)
+}
