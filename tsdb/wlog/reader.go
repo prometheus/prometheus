@@ -37,6 +37,28 @@ type Reader struct {
 	curRecTyp   recType // Used for checking that the last record is not torn.
 }
 
+// truncated reports whether the last read consumed bytes past the end of the
+// segment on disk. segmentBufReader pads a short segment with zero bytes so that
+// Err reports the right segment, but those fabricated bytes decode as a valid
+// empty record: a zero length and a zero checksum, which is the CRC32 of an
+// empty payload. Segment files are written a page at a time, so a segment that
+// ends off a page boundary was torn mid-write and anything read past that point
+// is padding, not data.
+func (r *Reader) truncated() error {
+	b, ok := r.rdr.(*segmentBufReader)
+	if !ok || b.cur >= len(b.segs) {
+		return nil
+	}
+	st, err := b.segs[b.cur].Stat()
+	if err != nil {
+		return nil
+	}
+	if int64(b.off) > st.Size() {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
 // NewReader returns a new reader.
 func NewReader(r io.Reader) *Reader {
 	return &Reader{rdr: r, decBuf: compression.NewSyncDecodeBuffer()}
@@ -113,6 +135,9 @@ func (r *Reader) nextNew() (err error) {
 		if err != nil {
 			return fmt.Errorf("read remaining header: %w", err)
 		}
+		if err := r.truncated(); err != nil {
+			return fmt.Errorf("read remaining header: %w", err)
+		}
 		r.total += int64(n)
 
 		var (
@@ -125,6 +150,9 @@ func (r *Reader) nextNew() (err error) {
 		}
 		n, err = io.ReadFull(r.rdr, buf[:length])
 		if err != nil {
+			return err
+		}
+		if err := r.truncated(); err != nil {
 			return err
 		}
 		r.total += int64(n)
@@ -156,11 +184,17 @@ func (r *Reader) Err() error {
 		return nil
 	}
 	if b, ok := r.rdr.(*segmentBufReader); ok {
+		// Report where real data ends, not where the padded read stopped: Repair
+		// truncates the segment to this offset.
+		offset := int64(b.off)
+		if st, err := b.segs[b.cur].Stat(); err == nil && offset > st.Size() {
+			offset = st.Size()
+		}
 		return &WLCorruptionErr{
 			Err:     r.err,
 			Dir:     b.segs[b.cur].Dir(),
 			Segment: b.segs[b.cur].Index(),
-			Offset:  int64(b.off),
+			Offset:  offset,
 		}
 	}
 	return &WLCorruptionErr{
