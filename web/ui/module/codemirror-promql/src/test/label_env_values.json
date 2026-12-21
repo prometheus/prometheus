@@ -1,0 +1,9 @@
+{
+  "status": "success",
+  "data": [
+    "demo",
+    "\\x2d",
+    "quoted\"value",
+    "multi\nline"
+  ]
+}
