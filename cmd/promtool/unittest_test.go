@@ -17,6 +17,8 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -300,4 +302,55 @@ func TestRulesUnitTestRun(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestRulesUnitTestYAMLAnchorMergeKey(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "alerts.yml")
+	rulesYAML := `groups:
+  - name: test
+    rules:
+      - alert: HighLoad
+        expr: up == 0
+        labels: &rule_labels
+          severity: warning
+          team: core
+      - alert: CriticalLoad
+        expr: up == 2
+        labels:
+          <<: *rule_labels
+          severity: critical
+`
+	require.NoError(t, os.WriteFile(rulesPath, []byte(rulesYAML), 0o600))
+
+	testPath := filepath.Join(dir, "unittest.yml")
+	testYAML := `rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{instance="localhost:9090"}'
+        values: '0 2'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: HighLoad
+        exp_alerts:
+          - exp_labels: &exp
+              instance: localhost:9090
+              severity: warning
+              team: core
+      - eval_time: 1m
+        alertname: CriticalLoad
+        exp_alerts:
+          - exp_labels:
+              <<: *exp
+              severity: critical
+`
+	require.NoError(t, os.WriteFile(testPath, []byte(testYAML), 0o600))
+
+	got := RulesUnitTest(promqltest.LazyLoaderOpts{}, parser.NewParser(parser.Options{}), nil, false, false, false, testPath)
+	require.Equal(t, 0, got)
 }

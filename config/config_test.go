@@ -3982,3 +3982,83 @@ remote_write:
 		})
 	}
 }
+
+func TestLoadYAMLAnchorMergeKeys(t *testing.T) {
+	t.Run("merge single anchor with key override", func(t *testing.T) {
+		input := `
+scrape_configs:
+  - job_name: base
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels: &base_labels
+          env: prod
+          team: core
+  - job_name: override
+    static_configs:
+      - targets: ["localhost:9091"]
+        labels:
+          <<: *base_labels
+          env: staging
+`
+		cfg, err := Load(input, promslog.NewNopLogger())
+		require.NoError(t, err)
+		require.Len(t, cfg.ScrapeConfigs, 2)
+
+		sdCfgs := cfg.ScrapeConfigs[1].ServiceDiscoveryConfigs
+		require.Len(t, sdCfgs, 1)
+		staticCfg := sdCfgs[0].(discovery.StaticConfig)
+		require.Len(t, staticCfg, 1)
+		require.Equal(t, model.LabelSet{
+			"env":  "staging",
+			"team": "core",
+		}, staticCfg[0].Labels)
+	})
+
+	t.Run("merge sequence of anchors with precedence", func(t *testing.T) {
+		input := `
+scrape_configs:
+  - job_name: one
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels: &lbl_a
+          a: "1"
+          shared: from_a
+  - job_name: two
+    static_configs:
+      - targets: ["localhost:9091"]
+        labels: &lbl_b
+          b: "2"
+          shared: from_b
+  - job_name: merged
+    static_configs:
+      - targets: ["localhost:9092"]
+        labels:
+          <<: [*lbl_a, *lbl_b]
+          c: "3"
+`
+		cfg, err := Load(input, promslog.NewNopLogger())
+		require.NoError(t, err)
+		require.Len(t, cfg.ScrapeConfigs, 3)
+
+		staticCfg := cfg.ScrapeConfigs[2].ServiceDiscoveryConfigs[0].(discovery.StaticConfig)
+		require.Equal(t, model.LabelSet{
+			"a":      "1",
+			"b":      "2",
+			"c":      "3",
+			"shared": "from_a",
+		}, staticCfg[0].Labels)
+	})
+
+	t.Run("unknown field inside merged anchor still fails strict check", func(t *testing.T) {
+		input := `
+global: &g
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: bad
+    <<: *g
+    unknown_field: true
+`
+		_, err := Load(input, promslog.NewNopLogger())
+		require.ErrorContains(t, err, "unknown_field")
+	})
+}
