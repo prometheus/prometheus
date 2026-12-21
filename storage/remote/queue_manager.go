@@ -172,21 +172,21 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "samples_failed_total",
-		Help:        "Total number of samples that remote write failed to deliver, including those left unwritten after a partial write or discarded during a hard shutdown.",
+		Help:        "Total number of samples that failed to send to remote storage due to non-recoverable errors, were left unwritten after a partial write, or were discarded after exceeding the flush deadline during shutdown, reload, or resharding.",
 		ConstLabels: constLabels,
 	})
 	m.failedExemplarsTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "exemplars_failed_total",
-		Help:        "Total number of exemplars that remote write failed to deliver, including those left unwritten after a partial write or discarded during a hard shutdown.",
+		Help:        "Total number of exemplars that failed to send to remote storage due to non-recoverable errors, were left unwritten after a partial write, or were discarded after exceeding the flush deadline during shutdown, reload, or resharding.",
 		ConstLabels: constLabels,
 	})
 	m.failedHistogramsTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "histograms_failed_total",
-		Help:        "Total number of histograms that remote write failed to deliver, including those left unwritten after a partial write or discarded during a hard shutdown.",
+		Help:        "Total number of histograms that failed to send to remote storage due to non-recoverable errors, were left unwritten after a partial write, or were discarded after exceeding the flush deadline during shutdown, reload, or resharding.",
 		ConstLabels: constLabels,
 	})
 	m.failedMetadataTotal = prometheus.NewCounter(prometheus.CounterOpts{
@@ -228,21 +228,21 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "samples_dropped_total",
-		Help:        "Total number of samples dropped by remote write after being read from the WAL, for reasons such as relabeling, exceeding the sample age limit, or remote write mode restrictions.",
+		Help:        "Total number of samples dropped by remote write after being read from the WAL, for reasons such as relabeling, exceeding the sample age limit, remote write mode restrictions, or an unknown reference ID.",
 		ConstLabels: constLabels,
 	}, []string{"reason"})
 	m.droppedExemplarsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "exemplars_dropped_total",
-		Help:        "Total number of exemplars dropped by remote write after being read from the WAL, for reasons such as relabeling, exceeding the sample age limit, or remote write mode restrictions.",
+		Help:        "Total number of exemplars dropped by remote write after being read from the WAL, for reasons such as relabeling, exceeding the sample age limit, remote write mode restrictions, or an unknown reference ID.",
 		ConstLabels: constLabels,
 	}, []string{"reason"})
 	m.droppedHistogramsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "histograms_dropped_total",
-		Help:        "Total number of histograms dropped by remote write after being read from the WAL, for reasons such as relabeling, exceeding the sample age limit, or remote write mode restrictions.",
+		Help:        "Total number of histograms dropped by remote write after being read from the WAL, for reasons such as relabeling, exceeding the sample age limit, remote write mode restrictions, or an unknown reference ID.",
 		ConstLabels: constLabels,
 	}, []string{"reason"})
 	m.enqueueRetriesTotal = prometheus.NewCounter(prometheus.CounterOpts{
