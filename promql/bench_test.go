@@ -493,6 +493,14 @@ func BenchmarkNativeHistograms(b *testing.B) {
 			query: "sum(rate(native_histogram_series[20m]))",
 		},
 		{
+			name:  "rate with long rate interval",
+			query: "rate(native_histogram_series[20m])",
+		},
+		{
+			name:  "rate with very long rate interval",
+			query: "rate(native_histogram_series[1h])",
+		},
+		{
 			name:  "histogram_count with short rate interval",
 			query: "histogram_count(sum(rate(native_histogram_series[2m])))",
 		},

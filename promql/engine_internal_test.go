@@ -547,6 +547,186 @@ func TestFloatWindowCompactionAndGrowth(t *testing.T) {
 	})
 }
 
+// requireUniqueHistograms checks the matrixSelectorHPool contract: no two slots
+// of the backing array may reference the same histogram, since slots are reused
+// for in-place decoding across steps and queries.
+func requireUniqueHistograms(t *testing.T, buf []HPoint) {
+	t.Helper()
+	seen := make(map[*histogram.FloatHistogram]int, cap(buf))
+	for i, p := range buf[:cap(buf)] {
+		if p.H == nil {
+			continue
+		}
+		j, dup := seen[p.H]
+		require.False(t, dup, "duplicate histogram pointer in slots %d and %d", j, i)
+		seen[p.H] = i
+	}
+}
+
+func TestHistWindowCompactionAndGrowth(t *testing.T) {
+	appendH := func(w *histWindow, i int, sts *StartTimestamps) {
+		pt := w.nextSlot(sts)
+		if pt.H == nil {
+			pt.H = &histogram.FloatHistogram{}
+		}
+		pt.T = int64(i * 1000)
+		pt.H.Sum = float64(i)
+		if sts != nil {
+			w.appendST(int64(i*100), sts)
+		}
+	}
+
+	for _, withST := range []bool{false, true} {
+		name := "st=false"
+		if withST {
+			name = "st=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			var empty histWindow
+			require.Nil(t, empty.activeSlice())
+
+			var sts *StartTimestamps
+			if withST {
+				sts = &StartTimestamps{}
+			}
+
+			// Compact in place at the exact off >= n/4 threshold (off=4, n=12, n/4=3).
+			w := histWindow{buf: make([]HPoint, 0, 16)}
+			for i := range 16 {
+				appendH(&w, i, sts)
+			}
+			w.drop(4, sts)
+			require.Equal(t, 4, w.off)
+			appendH(&w, 16, sts)
+			require.Zero(t, w.off)
+			require.Equal(t, 16, cap(w.buf))
+			require.Len(t, w.activeSlice(), 13)
+			require.Equal(t, int64(4000), w.activeSlice()[0].T)
+			require.Equal(t, int64(16_000), w.activeSlice()[12].T)
+			requireUniqueHistograms(t, w.buf)
+			if withST {
+				require.Len(t, sts.Histograms, 13)
+				require.Equal(t, int64(400), sts.Histograms[0])
+				require.Equal(t, int64(1600), sts.Histograms[12])
+			}
+
+			// dropLast after compaction (stale sample, before appendST) keeps
+			// points and start timestamps aligned.
+			pt := w.nextSlot(sts)
+			if pt.H == nil {
+				pt.H = &histogram.FloatHistogram{}
+			}
+			pt.T, pt.H.Sum = 17_000, 17
+			w.dropLast()
+			require.Len(t, w.activeSlice(), 13)
+			requireUniqueHistograms(t, w.buf)
+			if withST {
+				require.Len(t, sts.Histograms, 13)
+				require.Equal(t, int64(1600), sts.Histograms[12])
+			}
+
+			// Grow when 0 < off < n/4 (off=2, n=14, n/4=3 -> newCap = 14 + max(7, 16) = 30).
+			wGrow := histWindow{buf: make([]HPoint, 0, 16)}
+			for i := range 16 {
+				appendH(&wGrow, i, sts)
+			}
+			wGrow.drop(2, sts)
+			appendH(&wGrow, 16, sts)
+			require.Zero(t, wGrow.off)
+			require.Equal(t, 30, cap(wGrow.buf))
+			require.Len(t, wGrow.activeSlice(), 15)
+			require.Equal(t, int64(2000), wGrow.activeSlice()[0].T)
+			requireUniqueHistograms(t, wGrow.buf)
+			if withST {
+				require.Len(t, sts.Histograms, 15)
+				require.Equal(t, int64(200), sts.Histograms[0])
+				require.Equal(t, int64(1600), sts.Histograms[14])
+			}
+
+			// The old backing array must not be pooled: it still references the
+			// histograms now live in wGrow, and another query would decode into them.
+			live := make(map[*histogram.FloatHistogram]bool)
+			for _, p := range wGrow.buf[:cap(wGrow.buf)] {
+				if p.H != nil {
+					live[p.H] = true
+				}
+			}
+			var drained [][]HPoint
+			for {
+				p := matrixSelectorHPool.Get()
+				if p == nil {
+					break
+				}
+				drained = append(drained, p)
+			}
+			for _, p := range drained {
+				for _, q := range p[:cap(p)] {
+					require.False(t, q.H != nil && live[q.H], "pooled slice aliases a live histogram of another window")
+				}
+			}
+			for _, p := range drained {
+				putMatrixSelectorHPointSlice(p)
+			}
+
+			// Growth when off == 0 lets append grow normally without compacting.
+			wZeroOff := histWindow{buf: make([]HPoint, 0, 16)}
+			for i := range 17 {
+				appendH(&wZeroOff, i, sts)
+			}
+			require.Zero(t, wZeroOff.off)
+			require.Greater(t, cap(wZeroOff.buf), 16)
+			require.Len(t, wZeroOff.activeSlice(), 17)
+			requireUniqueHistograms(t, wZeroOff.buf)
+			if withST {
+				require.Len(t, sts.Histograms, 17)
+			}
+		})
+	}
+
+	t.Run("large pooled buf bounds stBuf capacity", func(t *testing.T) {
+		sts := &StartTimestamps{}
+		w := histWindow{buf: make([]HPoint, 0, 5000)}
+		for i := range 10 {
+			appendH(&w, i, sts)
+		}
+		for step := 10; step < 210; step++ {
+			w.drop(1, sts)
+			appendH(&w, step, sts)
+			require.Len(t, w.activeSlice(), 10)
+			require.Len(t, sts.Histograms, 10)
+			require.Equal(t, int64((step-9)*1000), w.activeSlice()[0].T)
+			require.Equal(t, int64((step-9)*100), sts.Histograms[0])
+			require.Equal(t, int64(step*100), sts.Histograms[9])
+			if step%10 == 0 {
+				requireUniqueHistograms(t, w.buf)
+			}
+		}
+		require.Equal(t, 5000, cap(w.buf), "large pooled w.buf should compact in place without reallocating")
+		require.LessOrEqual(t, cap(w.stBuf), 32, "w.stBuf capacity should stay bounded by active window size")
+		requireUniqueHistograms(t, w.buf)
+	})
+
+	t.Run("reset to nil startTimestamps then compact", func(t *testing.T) {
+		sts := &StartTimestamps{}
+		var w histWindow
+		t.Cleanup(func() { putMatrixSelectorHPointSlice(w.buf) })
+		for i := range 16 {
+			appendH(&w, i, sts)
+		}
+		w.reset(nil)
+		require.NotPanics(t, func() {
+			for i := 16; i < 32; i++ {
+				appendH(&w, i, nil)
+			}
+			for i := 32; i < 56; i++ {
+				w.drop(1, nil)
+				appendH(&w, i, nil)
+			}
+		})
+		requireUniqueHistograms(t, w.buf)
+	})
+}
+
 func TestFloatWinScanAppendEvent(t *testing.T) {
 	t.Run("compacts in place when eventOff >= n/4", func(t *testing.T) {
 		s := &floatWinScan{eventSeqs: make([]int, 0, 16)}

@@ -2407,6 +2407,7 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 	mat := make(Matrix, 0, len(series))
 	var annos annotations.Annotations
 	var floatsWin floatWindow
+	var histsWin histWindow
 
 	for _, s := range series {
 		ss := Series{Metric: s.Labels()}
@@ -2415,6 +2416,7 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 		it.Reset(chkIter)
 
 		floatsWin.reset(nil)
+		histsWin.reset(nil)
 		var hists []HPoint
 		metricName := s.Labels().Get(labels.MetricName)
 
@@ -2425,7 +2427,7 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 			matrixEnd := dataTS + lb
 
 			var floats []FPoint
-			floats, hists, _ = ev.matrixIterSlice(ctx, it, matrixStart, matrixEnd, &floatsWin, hists, nil, int((evalTS-ev.startTimestamp)/ev.interval))
+			floats, hists, _ = ev.matrixIterSlice(ctx, it, matrixStart, matrixEnd, &floatsWin, &histsWin, nil, int((evalTS-ev.startTimestamp)/ev.interval))
 			if len(floats) == 0 && len(hists) == 0 {
 				continue
 			}
@@ -2507,6 +2509,7 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 		}
 	}
 	putFPointSlice(floatsWin.buf)
+	putMatrixSelectorHPointSlice(histsWin.buf)
 
 	return mat, annos
 }
@@ -2950,6 +2953,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		var localFloatsWin floatWindow
 		floatsWin := &localFloatsWin
 		var floats []FPoint
+		var histsWin histWindow
 		var histograms []HPoint
 		var prevSS *Series
 		inMatrix := make(Matrix, 1)
@@ -2999,14 +3003,13 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 				ev.error(err)
 			}
 			ev.currentSamples -= len(floats) + totalHPointSize(histograms)
-			if histograms != nil {
-				histograms = histograms[:0]
-			}
 			if startTimestamps != nil {
 				startTimestamps.Reset()
 			}
 			floatsWin.reset(startTimestamps)
+			histsWin.reset(startTimestamps)
 			floats = floatsWin.activeSlice()
+			histograms = histsWin.activeSlice()
 			chkIter = s.Iterator(chkIter)
 			it.Reset(chkIter)
 
@@ -3062,7 +3065,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 					if matrixFromSubquery {
 						readStep = -1
 					}
-					floats, histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, floatsWin, histograms, startTimestamps, readStep)
+					floats, histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, floatsWin, &histsWin, startTimestamps, readStep)
 				}
 				if len(floats)+len(histograms) == 0 {
 					continue
@@ -3159,7 +3162,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		if enh.floatWinScan != nil {
 			putWinEventSeqs(enh.floatWinScan.eventSeqs)
 		}
-		putMatrixSelectorHPointSlice(histograms)
+		putMatrixSelectorHPointSlice(histsWin.buf)
 
 		// The absent_over_time function returns 0 or 1 series. So far, the matrix
 		// contains multiple series. The following code will create a new series
@@ -3744,6 +3747,119 @@ func (w *floatWindow) append(pt FPoint, st int64, startTimestamps *StartTimestam
 	}
 }
 
+// histWindow is a sliding window of histogram points over a pooled backing
+// slice, advancing the left boundary by offset instead of shifting on every
+// step. startTimestamps nil-ness must stay constant between reset calls.
+type histWindow struct {
+	buf   []HPoint
+	stBuf []int64
+	off   int
+}
+
+func (w *histWindow) activeSlice() []HPoint {
+	if w.buf == nil {
+		return nil
+	}
+	return w.buf[w.off:]
+}
+
+func (w *histWindow) checkStartTimestamps(startTimestamps *StartTimestamps) {
+	if (startTimestamps != nil && len(w.stBuf) != len(w.buf)) || (startTimestamps == nil && len(w.stBuf) != 0) {
+		panic("histWindow: startTimestamps nil-ness must remain constant between reset calls")
+	}
+}
+
+func (w *histWindow) drop(n int, startTimestamps *StartTimestamps) {
+	w.checkStartTimestamps(startTimestamps)
+	w.off += n
+	if startTimestamps != nil {
+		startTimestamps.Histograms = w.stBuf[w.off:]
+	}
+}
+
+func (w *histWindow) reset(startTimestamps *StartTimestamps) {
+	if w.buf != nil {
+		w.buf = w.buf[:0]
+	}
+	if w.stBuf != nil {
+		w.stBuf = w.stBuf[:0]
+	}
+	w.off = 0
+	if startTimestamps != nil {
+		startTimestamps.Histograms = w.stBuf
+	}
+}
+
+// nextSlot extends the window by one point for in-place decoding, reusing the
+// slot's histogram. Keep it and call appendST, or discard it with dropLast.
+func (w *histWindow) nextSlot(startTimestamps *StartTimestamps) *HPoint {
+	w.checkStartTimestamps(startTimestamps)
+	if w.buf == nil {
+		w.buf = getMatrixSelectorHPoints()
+	}
+	if startTimestamps != nil && w.stBuf == nil {
+		w.stBuf = make([]int64, 0, 16)
+	}
+	if w.off > 0 && (len(w.buf) == cap(w.buf) || (startTimestamps != nil && len(w.stBuf) == cap(w.stBuf))) {
+		n := len(w.buf) - w.off
+		newCap := 0
+		if w.off < n/4 {
+			// Grow to 1.5x so subsequent step slides have O(n) tail slack without
+			// doubling peak memory.
+			newCap = n + max(n/2, 16)
+		}
+		if cap(w.buf) < newCap {
+			newBuf := make([]HPoint, n, newCap)
+			copy(newBuf, w.buf[w.off:])
+			// Keep the dropped prefix and tail slots for histogram reuse. The old
+			// backing array must not be pooled: it still references the histograms
+			// now live in newBuf, which another query would decode into.
+			copy(newBuf[n:cap(newBuf)], w.buf[:w.off])
+			copy(newBuf[n+w.off:cap(newBuf)], w.buf[len(w.buf):cap(w.buf)])
+			w.buf = newBuf
+		} else {
+			// Rotate left by off so every histogram pointer stays unique in the
+			// backing array; a plain copy would alias active histograms in the
+			// tail slots and corrupt them on the next in-place decode.
+			slices.Reverse(w.buf[:w.off])
+			slices.Reverse(w.buf[w.off:len(w.buf)])
+			slices.Reverse(w.buf[:len(w.buf)])
+			w.buf = w.buf[:n]
+		}
+		if startTimestamps != nil {
+			if cap(w.stBuf) < newCap {
+				newST := make([]int64, n, newCap)
+				copy(newST, w.stBuf[w.off:])
+				w.stBuf = newST
+			} else {
+				copy(w.stBuf, w.stBuf[w.off:])
+				w.stBuf = w.stBuf[:n]
+			}
+			startTimestamps.Histograms = w.stBuf
+		}
+		w.off = 0
+	}
+	n := len(w.buf)
+	if n < cap(w.buf) {
+		w.buf = w.buf[:n+1]
+	} else {
+		w.buf = append(w.buf, HPoint{H: &histogram.FloatHistogram{}})
+	}
+	return &w.buf[n]
+}
+
+// dropLast discards the point most recently returned by nextSlot.
+func (w *histWindow) dropLast() {
+	w.buf = w.buf[:len(w.buf)-1]
+}
+
+// appendST records the start timestamp of the point most recently returned by
+// nextSlot. It must only be called with a non-nil startTimestamps.
+func (w *histWindow) appendST(st int64, startTimestamps *StartTimestamps) {
+	w.stBuf = append(w.stBuf, st)
+	startTimestamps.Histograms = w.stBuf[w.off:]
+}
+
 // putFPointSlice will return a FPoint slice of size max(maxPointsSliceSize, sz).
 // This function is called with an estimated size which often can be over-estimated.
 func putFPointSlice(p []FPoint) {
@@ -3837,7 +3953,8 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 			startTimestamps = &StartTimestamps{}
 		}
 		var floatsWin floatWindow
-		ss.Floats, ss.Histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, &floatsWin, nil, startTimestamps, 0)
+		var histsWin histWindow
+		ss.Floats, ss.Histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, &floatsWin, &histsWin, startTimestamps, 0)
 		switch {
 		case vs.Anchored:
 			if ss.Histograms != nil {
@@ -3887,19 +4004,20 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 // each float/histogram datapoint if the passed-in startTimestamps is non-nil.
 // Float points and float start timestamps are owned by floatsWin (whose backing
 // slice floatsWin.buf, not the returned offset subslice, must be passed to
-// putFPointSlice when finished). For histograms, the caller must keep
-// startTimestamps.Histograms length-aligned with histograms (typically by
-// passing empty slices or the values returned by a previous call).
+// putFPointSlice when finished). Histogram points and histogram start timestamps
+// are owned by histsWin (whose backing slice histsWin.buf must be passed to
+// putMatrixSelectorHPointSlice when finished).
 // ReadStep attributes newly consumed storage points to their evaluation step.
 // A negative value skips charging matrices materialized by a subquery, which
 // already charged its storage reads during evaluation.
 func (ev *evaluator) matrixIterSlice(
 	ctx context.Context, it *matrixIterator, mint, maxt int64,
-	floatsWin *floatWindow, histograms []HPoint, startTimestamps *StartTimestamps, readStep int,
+	floatsWin *floatWindow, histsWin *histWindow, startTimestamps *StartTimestamps, readStep int,
 ) ([]FPoint, []HPoint, *StartTimestamps) {
 	it.beginFrame(ctx, readStep)
 	mintFloats, mintHistograms := mint, mint
 	floats := floatsWin.activeSlice()
+	histograms := histsWin.activeSlice()
 
 	// First floats...
 	if len(floats) > 0 && floats[len(floats)-1].T > mint {
@@ -3931,33 +4049,15 @@ func (ev *evaluator) matrixIterSlice(
 		var drop int
 		for drop = 0; histograms[drop].T <= mint; drop++ {
 		}
-		droppedSize := totalHPointSize(histograms[:drop])
-		// Rotate the buffer around the drop index so that points before mint can be
-		// reused to store new histograms.
-		tail := make([]HPoint, drop)
-		copy(tail, histograms[:drop])
-		copy(histograms, histograms[drop:])
-		copy(histograms[len(histograms)-drop:], tail)
-		histograms = histograms[:len(histograms)-drop]
-		ev.currentSamples -= droppedSize
+		ev.currentSamples -= totalHPointSize(histograms[:drop])
+		histsWin.drop(drop, startTimestamps)
+		histograms = histsWin.activeSlice()
 		// Only append points with timestamps after the last timestamp we have.
 		mintHistograms = histograms[len(histograms)-1].T
-
-		if startTimestamps != nil {
-			// Truncate startTimestamps at the same drop point.
-			copy(startTimestamps.Histograms, startTimestamps.Histograms[drop:])
-			startTimestamps.Histograms = startTimestamps.Histograms[:len(startTimestamps.Histograms)-drop]
-		}
 	} else {
 		ev.currentSamples -= totalHPointSize(histograms)
-		if histograms != nil {
-			histograms = histograms[:0]
-		}
-
-		if startTimestamps != nil {
-			// Clear the startTimestamps since we are clearing histograms now.
-			startTimestamps.Histograms = startTimestamps.Histograms[:0]
-		}
+		histsWin.reset(startTimestamps)
+		histograms = histsWin.activeSlice()
 	}
 
 	if mint == maxt {
@@ -3983,28 +4083,20 @@ loop:
 			t := buf.AtT()
 			// Values in the buffer are guaranteed to be smaller than maxt.
 			if t > mintHistograms {
-				if histograms == nil {
-					histograms = getMatrixSelectorHPoints()
-				}
-				n := len(histograms)
-				if n < cap(histograms) {
-					histograms = histograms[:n+1]
-				} else {
-					histograms = append(histograms, HPoint{H: &histogram.FloatHistogram{}})
-				}
-				histograms[n].T, histograms[n].H = buf.AtFloatHistogram(histograms[n].H)
-				if value.IsStaleNaN(histograms[n].H.Sum) {
-					histograms = histograms[:n]
+				pt := histsWin.nextSlot(startTimestamps)
+				pt.T, pt.H = buf.AtFloatHistogram(pt.H)
+				if value.IsStaleNaN(pt.H.Sum) {
+					histsWin.dropLast()
 					continue loop
 				}
-				ev.consumeMatrixSamples(int64(histograms[n].size()), readStep)
-				ev.currentSamples += histograms[n].size()
+				ev.consumeMatrixSamples(int64(pt.size()), readStep)
+				ev.currentSamples += pt.size()
 				if ev.currentSamples > ev.maxSamples {
 					ev.error(ErrTooManySamples(env))
 				}
 
 				if startTimestamps != nil {
-					startTimestamps.Histograms = append(startTimestamps.Histograms, buf.AtST())
+					histsWin.appendST(buf.AtST(), startTimestamps)
 				}
 			}
 		case chunkenc.ValFloat:
@@ -4034,33 +4126,25 @@ loop:
 		if it.AtT() != maxt {
 			break
 		}
-		if histograms == nil {
-			histograms = getMatrixSelectorHPoints()
-		}
-		n := len(histograms)
-		if n < cap(histograms) {
-			histograms = histograms[:n+1]
-		} else {
-			histograms = append(histograms, HPoint{H: &histogram.FloatHistogram{}})
-		}
-		if histograms[n].H == nil {
+		pt := histsWin.nextSlot(startTimestamps)
+		if pt.H == nil {
 			// Make sure to pass non-nil H to AtFloatHistogram so that it does a deep-copy.
 			// Not an issue in the loop above since that uses an intermediate buffer.
-			histograms[n].H = &histogram.FloatHistogram{}
+			pt.H = &histogram.FloatHistogram{}
 		}
-		histograms[n].T, histograms[n].H = it.AtFloatHistogram(histograms[n].H)
-		if value.IsStaleNaN(histograms[n].H.Sum) {
-			histograms = histograms[:n]
+		pt.T, pt.H = it.AtFloatHistogram(pt.H)
+		if value.IsStaleNaN(pt.H.Sum) {
+			histsWin.dropLast()
 			break
 		}
-		ev.consumeMatrixSamples(int64(histograms[n].size()), readStep)
-		ev.currentSamples += histograms[n].size()
+		ev.consumeMatrixSamples(int64(pt.size()), readStep)
+		ev.currentSamples += pt.size()
 		if ev.currentSamples > ev.maxSamples {
 			ev.error(ErrTooManySamples(env))
 		}
 
 		if startTimestamps != nil {
-			startTimestamps.Histograms = append(startTimestamps.Histograms, it.AtST())
+			histsWin.appendST(it.AtST(), startTimestamps)
 		}
 	case chunkenc.ValFloat:
 		t, f := it.At()
@@ -4079,7 +4163,7 @@ loop:
 	}
 	it.checkContext()
 	ev.samplesStats.UpdatePeak(ev.currentSamples)
-	return floatsWin.activeSlice(), histograms, startTimestamps
+	return floatsWin.activeSlice(), histsWin.activeSlice(), startTimestamps
 }
 
 func (*evaluator) VectorAnd(lhs, rhs Vector, matching *parser.VectorMatching, lhsh, rhsh []EvalSeriesHelper, enh *EvalNodeHelper) Vector {
