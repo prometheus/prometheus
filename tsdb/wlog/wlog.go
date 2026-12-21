@@ -987,7 +987,7 @@ func NewSegmentBufReaderWithOffset(offset int, segs ...*Segment) (io.ReadCloser,
 	}
 	var err error
 	if offset > 0 {
-		_, err = sbr.buf.Discard(offset)
+		sbr.off, err = sbr.buf.Discard(offset)
 	}
 	return sbr, err
 }
