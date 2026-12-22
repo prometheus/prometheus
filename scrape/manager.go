@@ -211,7 +211,11 @@ type Manager struct {
 
 	graceShut chan struct{}
 
-	offsetSeed             uint64     // Global offsetSeed seed is used to spread scrape workload across HA setup.
+	offsetSeed uint64 // Global offsetSeed seed is used to spread scrape workload across HA setup.
+
+	// Only the reloader accesses the targets that shared public labels in the last sync.
+	previousDuplicateTargets map[*Target]bool
+
 	mtxScrape              sync.Mutex // Guards the fields below.
 	scrapeConfigs          map[string]*config.ScrapeConfig
 	scrapePools            map[string]*scrapePool
@@ -323,12 +327,11 @@ func (m *Manager) reload() {
 	wg.Wait()
 
 	if m.metrics.targetDuplicates != nil {
-		m.metrics.targetDuplicates.Set(float64(m.warnIfDuplicateTargetLabelSets()))
+		m.metrics.targetDuplicates.Set(float64(m.warnIfDuplicateTargetLabelSets(m.TargetsActive())))
 	}
 }
 
-func (m *Manager) warnIfDuplicateTargetLabelSets() int {
-	targetsByPool := m.TargetsActive()
+func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Target) int {
 	totalTargets := 0
 	for _, targets := range targetsByPool {
 		totalTargets += len(targets)
@@ -340,31 +343,56 @@ func (m *Manager) warnIfDuplicateTargetLabelSets() int {
 	}
 	firstSourceByLabelSet := make(map[string]targetSource, totalTargets)
 	// Reuse the builder and encoding buffer across targets.
-	labelBuilder := labels.NewBuilder(labels.EmptyLabels())
+	labelBuilder := labels.NewScratchBuilder(8)
+	var publicLabels labels.Labels
 	var labelBytes []byte
+	duplicateTargets := make(map[*Target]bool)
 
-	for pool, targets := range targetsByPool {
-		for _, target := range targets {
-			publicLabels := target.Labels(labelBuilder)
-			// Use the complete public label encoding as the key for exact matches.
-			labelBytes = publicLabels.Bytes(labelBytes)
-			labelKey := string(labelBytes)
+	// Visit surviving duplicates first so each new target is compared with an existing one.
+	for _, previouslyDuplicate := range []bool{true, false} {
+		if previouslyDuplicate && len(m.previousDuplicateTargets) == 0 {
+			continue
+		}
+		for pool, targets := range targetsByPool {
+			for _, target := range targets {
+				if m.previousDuplicateTargets[target] != previouslyDuplicate {
+					continue
+				}
+				labelBuilder.Reset()
+				target.LabelsRange(func(l labels.Label) {
+					labelBuilder.Add(l.Name, l.Value)
+				})
+				labelBuilder.Overwrite(&publicLabels)
+				// Use the complete public label encoding as the key for exact matches.
+				labelBytes = publicLabels.Bytes(labelBytes)
+				labelKey := string(labelBytes)
 
-			firstSource, seen := firstSourceByLabelSet[labelKey]
-			if !seen {
-				firstSourceByLabelSet[labelKey] = targetSource{pool: pool, target: target}
-				continue
+				firstSource, seen := firstSourceByLabelSet[labelKey]
+				if !seen {
+					firstSourceByLabelSet[labelKey] = targetSource{pool: pool, target: target}
+					continue
+				}
+				// Track both targets for the next sync.
+				duplicateTargets[target] = true
+				duplicateTargets[firstSource.target] = true
+				if previouslyDuplicate {
+					continue
+				}
+
+				targetURL, otherURL := target.URL(), firstSource.target.URL()
+				targetURL.RawQuery, otherURL.RawQuery = "", ""
+				m.logger.Warn("Found duplicate target label sets",
+					"labels", publicLabels.String(),
+					"scrape_pool", pool,
+					"other_scrape_pool", firstSource.pool,
+					"target", targetURL.String(),
+					"other_target", otherURL.String(),
+				)
 			}
-			m.logger.Warn("Found duplicate target label sets",
-				"labels", publicLabels.String(),
-				"scrape_pool", pool,
-				"other_scrape_pool", firstSource.pool,
-				"target", target,
-				"other_target", firstSource.target,
-			)
 		}
 	}
 
+	m.previousDuplicateTargets = duplicateTargets
 	return totalTargets - len(firstSourceByLabelSet)
 }
 
