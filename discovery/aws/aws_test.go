@@ -229,6 +229,16 @@ func TestSDConfigUnmarshalYAMLHTTPClientDefaults(t *testing.T) {
 	})
 }
 
+func TestSDConfigUnmarshalYAMLHTTPClientValidation(t *testing.T) {
+	t.Parallel()
+	var cfg SDConfig
+	require.NoError(t, yaml.Unmarshal([]byte("role: ec2\nregion: us-east-1\nauthorization:\n  credentials: example\n"), &cfg))
+	require.Equal(t, "Bearer", cfg.EC2SDConfig.HTTPClientConfig.Authorization.Type)
+
+	err := yaml.Unmarshal([]byte("role: ec2\nregion: us-east-1\nbearer_token: a\nauthorization:\n  credentials: b\n"), &SDConfig{})
+	require.Error(t, err)
+}
+
 // TestMultipleSDConfigsDoNotShareState verifies that multiple AWS SD configs
 // don't share the same underlying configuration object. This was a bug where
 // all configs pointed to the same global default, causing port and other

@@ -118,6 +118,10 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err := unmarshal(&aux); err != nil {
 		return err
 	}
+	// Likewise, Validate is never called on the inline HTTP client config.
+	if err := aux.HTTPClientConfig.Validate(); err != nil {
+		return err
+	}
 	*c = SDConfig(aux)
 
 	switch c.Role {
