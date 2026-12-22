@@ -16,6 +16,7 @@ package remote
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -316,26 +317,69 @@ func TestOTLPWriteHandler(t *testing.T) {
 			require.NoError(t, handler.writeMetrics(t.Context(), request.Metrics()))
 			require.Equal(t, 1.0, testutil.ToFloat64(handler.translationWarnings.WithLabelValues("empty_data_points")))
 		})
+
+		t.Run("invalid temporality", func(t *testing.T) {
+			request := pmetricotlp.NewExportRequest()
+			m := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("test_delta_sum")
+			sum := m.SetEmptySum()
+			sum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+			dp := sum.DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+			dp.SetIntValue(1)
+
+			handler := newHandler()
+			require.Equal(t, 0.0, testutil.ToFloat64(handler.translationWarnings.WithLabelValues("invalid_temporality")))
+			require.NoError(t, handler.writeMetrics(t.Context(), request.Metrics()))
+			require.Equal(t, 1.0, testutil.ToFloat64(handler.translationWarnings.WithLabelValues("invalid_temporality")))
+		})
 	})
 
-	t.Run("empty metric does not reject healthy metrics", func(t *testing.T) {
-		request := pmetricotlp.NewExportRequest()
-		metrics := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+	t.Run("dropped metric does not reject healthy metrics", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			buildDropped func(pmetric.Metric)
+		}{
+			{
+				name: "empty data points",
+				buildDropped: func(m pmetric.Metric) {
+					m.SetEmptyGauge()
+				},
+			},
+			{
+				// Delta temporality is dropped unless native delta ingestion
+				// is enabled.
+				name: "delta temporality",
+				buildDropped: func(m pmetric.Metric) {
+					sum := m.SetEmptySum()
+					sum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+					sum.SetIsMonotonic(true)
+					dp := sum.DataPoints().AppendEmpty()
+					dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+					dp.SetIntValue(1)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				request := pmetricotlp.NewExportRequest()
+				metrics := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
 
-		healthy := metrics.AppendEmpty()
-		healthy.SetName("healthy_metric")
-		dp := healthy.SetEmptyGauge().DataPoints().AppendEmpty()
-		dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
-		dp.SetIntValue(1)
+				healthy := metrics.AppendEmpty()
+				healthy.SetName("healthy_metric")
+				dp := healthy.SetEmptyGauge().DataPoints().AppendEmpty()
+				dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+				dp.SetIntValue(1)
 
-		empty := metrics.AppendEmpty()
-		empty.SetName("empty_metric")
-		empty.SetEmptyGauge()
+				dropped := metrics.AppendEmpty()
+				dropped.SetName("dropped_metric")
+				tc.buildDropped(dropped)
 
-		appendable := handleOTLP(t, request, config.OTLPConfig{}, OTLPOptions{})
-		samples := appendable.ResultSamples()
-		require.Len(t, samples, 1)
-		require.Equal(t, "healthy_metric", samples[0].L.Get(labels.MetricName))
+				appendable := handleOTLP(t, request, config.OTLPConfig{}, OTLPOptions{})
+				samples := appendable.ResultSamples()
+				require.Len(t, samples, 1)
+				require.Equal(t, "healthy_metric", samples[0].L.Get(labels.MetricName))
+			})
+		}
 	})
 
 	t.Run("future exemplar is dropped without failing request", func(t *testing.T) {
@@ -667,6 +711,59 @@ func (discardAppender) Commit() error {
 
 func (discardAppender) Rollback() error {
 	return nil
+}
+
+// commitErrorAppendable returns an appender with a configurable Commit error.
+type commitErrorAppendable struct {
+	err error
+}
+
+func (a commitErrorAppendable) AppenderV2(context.Context) storage.AppenderV2 {
+	return commitErrorAppender{err: a.err}
+}
+
+type commitErrorAppender struct {
+	discardAppender
+	err error
+}
+
+func (a commitErrorAppender) Commit() error { return a.err }
+
+func TestOTLPWriteHandlerPropagatesCommitError(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		commitErr  error
+		statusCode int
+	}{
+		{name: "successful commit", statusCode: http.StatusOK},
+		{name: "failed commit", commitErr: errors.New("commit failed"), statusCode: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := NewOTLPWriteHandler(slog.New(slog.DiscardHandler), prometheus.NewRegistry(), commitErrorAppendable{err: tc.commitErr}, func() config.Config {
+				return config.Config{OTLPConfig: config.DefaultOTLPConfig}
+			}, OTLPOptions{})
+
+			request := pmetricotlp.NewExportRequest()
+			m := request.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("test_gauge")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+			dp.SetIntValue(1)
+
+			require.ErrorIs(t, handler.(*otlpWriteHandler).writeMetrics(t.Context(), request.Metrics()), tc.commitErr)
+
+			payload, err := request.MarshalProto()
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, newOTLPWriteHandlerRequest(payload))
+			require.Equal(t, tc.statusCode, recorder.Code)
+			if tc.commitErr != nil {
+				require.Contains(t, recorder.Body.String(), tc.commitErr.Error())
+			}
+		})
+	}
 }
 
 func BenchmarkOTLP(b *testing.B) {

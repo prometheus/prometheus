@@ -105,7 +105,7 @@ func (h *otlpWriteHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *otlpWriteHandler) writeMetrics(ctx context.Context, md pmetric.Metrics) error {
+func (h *otlpWriteHandler) writeMetrics(ctx context.Context, md pmetric.Metrics) (err error) {
 	otlpCfg := h.configFunc().OTLPConfig
 	app := h.appendable.AppenderV2(ctx)
 	converter := h.converterPool.Get().(*otlptranslator.PrometheusConverter)
