@@ -6743,6 +6743,8 @@ func testScrapeLoopAppendGracefullyIfAmendOrOutOfOrderOrOutOfBounds(t *testing.T
 				return storage.ErrDuplicateSampleForTimestamp
 			case "out_of_bounds":
 				return storage.ErrOutOfBounds
+			case "too_old":
+				return storage.ErrTooOldSample
 			default:
 				return nil
 			}
@@ -6752,7 +6754,7 @@ func testScrapeLoopAppendGracefullyIfAmendOrOutOfOrderOrOutOfBounds(t *testing.T
 
 	now := time.Unix(1, 0)
 	app := sl.appender()
-	total, added, seriesAdded, err := app.append([]byte("out_of_order 1\namend 1\nnormal 1\nout_of_bounds 1\n"), "text/plain", now)
+	total, added, seriesAdded, err := app.append([]byte("out_of_order 1\namend 1\ntoo_old 1\nnormal 1\nout_of_bounds 1\n"), "text/plain", now)
 	require.NoError(t, err)
 	require.NoError(t, app.Commit())
 
@@ -6764,9 +6766,10 @@ func testScrapeLoopAppendGracefullyIfAmendOrOutOfOrderOrOutOfBounds(t *testing.T
 		},
 	}
 	teststorage.RequireEqual(t, want, appTest.ResultSamples(), "Appended samples not as expected:\n%s", appTest)
-	require.Equal(t, 4, total)
-	require.Equal(t, 4, added)
+	require.Equal(t, 5, total)
+	require.Equal(t, 5, added)
 	require.Equal(t, 1, seriesAdded)
+	require.Equal(t, 2.0, prom_testutil.ToFloat64(sl.metrics.targetScrapeSampleOutOfBounds))
 }
 
 func TestScrapeLoopCreatesStaleMarkersOnOOOAppend(t *testing.T) {
