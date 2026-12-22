@@ -155,6 +155,11 @@ func (importer *ruleImporter) importRule(ctx context.Context, ruleExpr, ruleName
 		switch val.Type() {
 		case model.ValMatrix:
 			matrix = val.(model.Matrix)
+			for _, sample := range matrix {
+				if len(sample.Histograms) > 0 {
+					return errors.New("native histograms are not supported")
+				}
+			}
 
 			for _, sample := range matrix {
 				lb := labels.NewBuilder(labels.Labels{})
