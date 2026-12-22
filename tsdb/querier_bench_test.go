@@ -115,7 +115,9 @@ func benchmarkPostingsForMatchers(b *testing.B, ir IndexReader) {
 
 	iStar := labels.MustNewMatcher(labels.MatchRegexp, "i", ".*")
 	i1Star := labels.MustNewMatcher(labels.MatchRegexp, "i", "1.*")
+	iStar1Star := labels.MustNewMatcher(labels.MatchRegexp, "i", ".*1.*")
 	iPlus := labels.MustNewMatcher(labels.MatchRegexp, "i", ".+")
+	i1Plus := labels.MustNewMatcher(labels.MatchRegexp, "i", "1.+")
 	iEmptyRe := labels.MustNewMatcher(labels.MatchRegexp, "i", "")
 	iNotEmpty := labels.MustNewMatcher(labels.MatchNotEqual, "i", "")
 	iNot2 := labels.MustNewMatcher(labels.MatchNotEqual, "i", "2"+postingsBenchSuffix)
@@ -180,6 +182,8 @@ func benchmarkPostingsForMatchers(b *testing.B, ir IndexReader) {
 		// all values of "i" independently. See issue #14619.
 		{`i!~"1.*",i!~"2.*",i!~"3.*",i!~"4.*"`, []*labels.Matcher{iNot1Star, iNot2Star, iNot3Star, iNot4Star}},
 		{`n="1",i!~"1.*",i!~"2.*",i!~"3.*",i!~"4.*"`, []*labels.Matcher{n1, iNot1Star, iNot2Star, iNot3Star, iNot4Star}},
+		{`n="1",i=~".+",i!~"1.*",i!~"3.*",j="foo"`, []*labels.Matcher{n1, iPlus, iNot1Star, iNot3Star, jFoo}},
+		{`i=~"1.+",i=~".*1.*"`, []*labels.Matcher{i1Plus, iStar1Star}},
 		// Cases reproduced from the closed PR #15680 to guard against the
 		// allocation/CPU regression it introduced.
 		{`i!~"1",...,i!~"55"`, manyNotLiteralRegexp},
