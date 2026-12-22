@@ -1340,6 +1340,9 @@ func (c *AlertingConfig) Validate(nameValidationScheme model.ValidationScheme) e
 		}
 	}
 	for _, rc := range c.AlertmanagerConfigs {
+		if rc == nil {
+			return errors.New("empty or null Alertmanager config section")
+		}
 		if err := rc.Validate(nameValidationScheme); err != nil {
 			return err
 		}
