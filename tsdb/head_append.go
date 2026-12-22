@@ -1462,12 +1462,9 @@ type appenderCommitContext struct {
 	wblSamples         []record.RefSample
 	wblHistograms      []record.RefHistogramSample
 	wblFloatHistograms []record.RefFloatHistogramSample
-	// oooMmapMarkers holds m-map markers collected since the last collectOOORecords call.
-	// The backing array is reused across flushes.
-	oooMmapMarkers []record.RefMmapMarker
-	oooRecords     [][]byte
-	oooCapMax      int64
-	oooEnc         record.Encoder
+	oooRecords         [][]byte
+	oooCapMax          int64
+	oooEnc             record.Encoder
 }
 
 // commitExemplars adds all exemplars from the provided batch to the head's exemplar storage.
@@ -1491,16 +1488,11 @@ func (acc *appenderCommitContext) collectOOORecords(a *headAppenderBase) {
 		return
 	}
 
-	// The m-map happens before adding a new sample. So we collect
-	// the m-map markers first, and then samples.
+	// M-map markers are encoded directly into oooRecords by addOOOMmapMarkers,
+	// after the samples that belong to the m-mapped chunk have been flushed here.
 	// WBL Graphically:
 	//	WBL Before this Commit(): [old samples before this commit for chunk 1]
 	//	WBL After this Commit():  [old samples before this commit for chunk 1][new samples in this commit for chunk 1]mmapmarker1[samples for chunk 2]mmapmarker2[samples for chunk 3]
-	if len(acc.oooMmapMarkers) > 0 {
-		r := acc.oooEnc.MmapMarkers(acc.oooMmapMarkers, a.head.getBytesBuffer())
-		acc.oooRecords = append(acc.oooRecords, r)
-	}
-
 	if len(acc.wblSamples) > 0 {
 		r := acc.oooEnc.Samples(acc.wblSamples, a.head.getBytesBuffer())
 		acc.oooRecords = append(acc.oooRecords, r)
@@ -1529,25 +1521,26 @@ func (acc *appenderCommitContext) collectOOORecords(a *headAppenderBase) {
 	acc.wblSamples = acc.wblSamples[:0]
 	acc.wblHistograms = acc.wblHistograms[:0]
 	acc.wblFloatHistograms = acc.wblFloatHistograms[:0]
-	acc.oooMmapMarkers = acc.oooMmapMarkers[:0]
 }
 
 // addOOOMmapMarkers records that a chunk was created for the series, m-mapping the given chunks.
-// The samples and markers collected so far are first flushed to the WBL records, so that
-// the marker lands after the samples that belong to the m-mapped chunk.
+// The samples collected so far are first flushed to the WBL records, so that
+// the marker record lands after the samples that belong to the m-mapped chunk.
 func (acc *appenderCommitContext) addOOOMmapMarkers(a *headAppenderBase, ref chunks.HeadSeriesRef, mmapRefs []chunks.ChunkDiskMapperRef) {
 	if a.head.wbl == nil {
 		return
 	}
 	acc.collectOOORecords(a)
+	markers := make([]record.RefMmapMarker, 0, 4) // Go should use stack for this unless it grows a lot.
 	if len(mmapRefs) == 0 {
 		// No chunk was written to disk, so we need to set an initial marker for this series.
-		acc.oooMmapMarkers = append(acc.oooMmapMarkers, record.RefMmapMarker{Ref: ref})
-		return
+		markers = append(markers, record.RefMmapMarker{Ref: ref})
 	}
 	for _, mmapRef := range mmapRefs {
-		acc.oooMmapMarkers = append(acc.oooMmapMarkers, record.RefMmapMarker{Ref: ref, MmapRef: mmapRef})
+		markers = append(markers, record.RefMmapMarker{Ref: ref, MmapRef: mmapRef})
 	}
+	r := acc.oooEnc.MmapMarkers(markers, a.head.getBytesBuffer())
+	acc.oooRecords = append(acc.oooRecords, r)
 }
 
 // errConflictingSample is storage.ErrDuplicateSampleForTimestamp boxed once into an error
