@@ -207,10 +207,6 @@ filters:
 	}
 }
 
-// TestMultipleSDConfigsDoNotShareState verifies that multiple AWS SD configs
-// don't share the same underlying configuration object. This was a bug where
-// all configs pointed to the same global default, causing port and other
-// settings from one job to overwrite settings in another job.
 func TestSDConfigUnmarshalYAMLHTTPClientDefaults(t *testing.T) {
 	t.Parallel()
 	for _, role := range []string{"ec2", "ecs", "elasticache", "lightsail", "mq", "msk", "rds"} {
@@ -233,6 +229,10 @@ func TestSDConfigUnmarshalYAMLHTTPClientDefaults(t *testing.T) {
 	})
 }
 
+// TestMultipleSDConfigsDoNotShareState verifies that multiple AWS SD configs
+// don't share the same underlying configuration object. This was a bug where
+// all configs pointed to the same global default, causing port and other
+// settings from one job to overwrite settings in another job.
 func TestMultipleSDConfigsDoNotShareState(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
