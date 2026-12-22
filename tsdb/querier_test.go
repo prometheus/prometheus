@@ -2728,7 +2728,7 @@ func BenchmarkQueryIterator(b *testing.B) {
 				var (
 					blocks          []*Block
 					overlapDelta    = int64(overlapPercentage * c.numSamplesPerSeriesPerBlock / 100)
-					prefilledLabels []map[string]string
+					prefilledLabels []labels.Labels
 					generatedSeries []storage.Series
 				)
 				for i := int64(0); i < int64(c.numBlocks); i++ {
@@ -2738,7 +2738,7 @@ func BenchmarkQueryIterator(b *testing.B) {
 					if len(prefilledLabels) == 0 {
 						generatedSeries = genSeries(c.numSeries, 10, mint, maxt)
 						for _, s := range generatedSeries {
-							prefilledLabels = append(prefilledLabels, s.Labels().Map())
+							prefilledLabels = append(prefilledLabels, s.Labels())
 						}
 					} else {
 						generatedSeries = populateSeries(prefilledLabels, mint, maxt)
@@ -2791,7 +2791,7 @@ func BenchmarkQuerySeek(b *testing.B) {
 				var (
 					blocks          []*Block
 					overlapDelta    = int64(overlapPercentage * c.numSamplesPerSeriesPerBlock / 100)
-					prefilledLabels []map[string]string
+					prefilledLabels []labels.Labels
 					generatedSeries []storage.Series
 				)
 				for i := int64(0); i < int64(c.numBlocks); i++ {
@@ -2801,7 +2801,7 @@ func BenchmarkQuerySeek(b *testing.B) {
 					if len(prefilledLabels) == 0 {
 						generatedSeries = genSeries(c.numSeries, 10, mint, maxt)
 						for _, s := range generatedSeries {
-							prefilledLabels = append(prefilledLabels, s.Labels().Map())
+							prefilledLabels = append(prefilledLabels, s.Labels())
 						}
 					} else {
 						generatedSeries = populateSeries(prefilledLabels, mint, maxt)
@@ -2929,7 +2929,7 @@ func BenchmarkSetMatcher(b *testing.B) {
 
 			var (
 				blocks          []*Block
-				prefilledLabels []map[string]string
+				prefilledLabels []labels.Labels
 				generatedSeries []storage.Series
 			)
 			for i := int64(0); i < int64(c.numBlocks); i++ {
@@ -2938,7 +2938,7 @@ func BenchmarkSetMatcher(b *testing.B) {
 				if len(prefilledLabels) == 0 {
 					generatedSeries = genSeries(c.numSeries, 10, mint, maxt)
 					for _, s := range generatedSeries {
-						prefilledLabels = append(prefilledLabels, s.Labels().Map())
+						prefilledLabels = append(prefilledLabels, s.Labels())
 					}
 				} else {
 					generatedSeries = populateSeries(prefilledLabels, mint, maxt)
