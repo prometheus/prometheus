@@ -906,81 +906,61 @@ func TestManagerTargetsUpdates(t *testing.T) {
 }
 
 func TestManagerDuplicateTargetLabelSets(t *testing.T) {
-	const samePoolConfig = `
+	const samePool = `
 scrape_configs:
-  - job_name: api
-    static_configs:
-      - targets: ["test.invalid:8080", "test.invalid:8081"]
-    relabel_configs:
-      - source_labels: [__address__]
-        regex: '([^:]+):[0-9]+'
-        target_label: instance
-        replacement: '$1'
+- job_name: api
+  static_configs: [{targets: ["test.invalid:8080", "test.invalid:8081"]}]
+  relabel_configs:
+  - source_labels: [__address__]
+    regex: '([^:]+):[0-9]+'
+    target_label: instance
+    replacement: '$1'
 `
-	type source struct {
-		pool string
-		url  string
-	}
-	samePoolSources := []source{
-		{"api", "http://test.invalid:8080/metrics"},
-		{"api", "http://test.invalid:8081/metrics"},
-	}
+	type source struct{ pool, url string }
+	api := []source{{"api", "http://test.invalid:8080/metrics"}, {"api", "http://test.invalid:8081/metrics"}}
 	for _, tc := range []struct {
 		name        string
 		config      string
 		disabled    bool
-		wantLabels  string
 		wantSources []source
+		wantLabels  string
 	}{
 		{
-			name:        "different addresses in one pool",
-			config:      samePoolConfig,
-			wantLabels:  `{instance="test.invalid", job="api"}`,
-			wantSources: samePoolSources,
+			name: "different addresses in one pool", config: samePool, wantSources: api,
+			wantLabels: `{instance="test.invalid", job="api"}`,
 		},
+		{name: "disabled", config: samePool, disabled: true, wantSources: api},
 		{
-			name:        "disabled",
-			config:      samePoolConfig,
-			disabled:    true,
-			wantSources: samePoolSources,
-		},
-		{
-			name: "custom public labels distinguish targets",
+			name:        "custom public labels distinguish targets",
+			wantSources: api,
 			config: `
 scrape_configs:
-  - job_name: api
-    static_configs:
-      - targets: ["test.invalid:8080"]
-        labels: {instance: shared, zone: first}
-      - targets: ["test.invalid:8081"]
-        labels: {instance: shared, zone: second}
+- job_name: api
+  static_configs:
+  - {targets: ["test.invalid:8080"], labels: {instance: shared, zone: first}}
+  - {targets: ["test.invalid:8081"], labels: {instance: shared, zone: second}}
 `,
-			wantSources: samePoolSources,
 		},
 		{
-			name: "same address across pools after relabelling",
-			config: `
-scrape_configs:
-  - job_name: first
-    static_configs:
-      - targets: ["test.invalid:8080"]
-        labels: {foo: bar}
-    relabel_configs:
-      - action: labeldrop
-        regex: 'job|foo'
-  - job_name: second
-    static_configs:
-      - targets: ["test.invalid:8080"]
-        labels: {foo: baz}
-    relabel_configs:
-      - action: labeldrop
-        regex: 'job|foo'
-`,
+			name:       "same address across pools after relabelling",
 			wantLabels: `{instance="test.invalid:8080"}`,
 			wantSources: []source{
-				{"first", "http://test.invalid:8080/metrics"},
-				{"second", "http://test.invalid:8080/metrics"},
+				{"first", "http://test.invalid:8080/metrics?token=from_config"},
+				{"second", "http://test.invalid:8080/metrics?token=from_relabeling"},
 			},
+			config: `
+scrape_configs:
+- job_name: first
+  params: {token: [from_config]}
+  static_configs: [{targets: ["test.invalid:8080"], labels: {foo: bar}}]
+  relabel_configs:
+  - {action: labeldrop, regex: 'job|foo'}
+- job_name: second
+  static_configs: [{targets: ["test.invalid:8080"], labels: {foo: baz}}]
+  relabel_configs:
+  - {target_label: __param_token, replacement: from_relabeling}
+  - {action: labeldrop, regex: 'job|foo'}
+`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -990,9 +970,8 @@ scrape_configs:
 				opts := &Options{
 					WarnDuplicateTargets:    !tc.disabled,
 					DiscoveryReloadInterval: model.Duration(time.Second),
-					// Keep scrape loops asleep while checking target discovery and warnings.
-					InitialScrapeOffset: time.Hour,
-					fqdn:                synctestFQDN,
+					InitialScrapeOffset:     time.Hour, // Keep scrape loops asleep during discovery.
+					fqdn:                    synctestFQDN,
 				}
 				reg := prometheus.NewRegistry()
 				m, err := NewManager(opts, logger, nil, nil, teststorage.NewAppendable(), reg)
@@ -1014,24 +993,26 @@ prometheus_target_duplicates %d
 
 				cfg := loadConfiguration(t, tc.config)
 				require.NoError(t, m.ApplyConfig(cfg))
-
-				targetSets := make(map[string][]*targetgroup.Group)
+				type targetSets = map[string][]*targetgroup.Group
+				active, empty := targetSets{}, targetSets{}
 				for _, sc := range cfg.ScrapeConfigs {
-					for _, sd := range sc.ServiceDiscoveryConfigs {
-						targetSets[sc.JobName] = append(targetSets[sc.JobName], sd.(discovery.StaticConfig)...)
-					}
+					active[sc.JobName] = sc.ServiceDiscoveryConfigs[0].(discovery.StaticConfig)
+					empty[sc.JobName] = nil
 				}
-				tsetsCh := make(chan map[string][]*targetgroup.Group)
+				updates := make(chan targetSets)
 				go func() {
-					require.NoError(t, m.Run(tsetsCh))
+					if err := m.Run(updates); err != nil {
+						t.Error(err)
+					}
 				}()
-				updateTargets := func(sets map[string][]*targetgroup.Group) {
-					tsetsCh <- sets
+				update := func(sets targetSets) {
+					output.Reset()
+					updates <- sets
 					synctest.Wait()
 					time.Sleep(time.Second)
 					synctest.Wait()
 				}
-				updateTargets(targetSets)
+				update(active)
 
 				var sources []source
 				for pool, targets := range m.TargetsActive() {
@@ -1047,63 +1028,76 @@ prometheus_target_duplicates %d
 				}
 				checkGauge(1)
 
-				var entry struct {
-					Level           string `json:"level"`
-					Message         string `json:"msg"`
-					Labels          string `json:"labels"`
-					ScrapePool      string `json:"scrape_pool"`
-					OtherScrapePool string `json:"other_scrape_pool"`
-					Target          string `json:"target"`
-					OtherTarget     string `json:"other_target"`
+				var entry map[string]string
+				require.NoError(t, json.Unmarshal(output.Bytes(), &entry))
+				require.Equal(t, "WARN", entry["level"])
+				require.Equal(t, "Found duplicate target label sets", entry["msg"])
+				require.Equal(t, tc.wantLabels, entry["labels"])
+				// Only logged URLs should omit query parameters.
+				for i := range sources {
+					sources[i].url, _, _ = strings.Cut(sources[i].url, "?")
 				}
-				require.NoError(t, json.Unmarshal(output.Bytes(), &entry), "expected one duplicate target warning, got %q", output.String())
-				require.Equal(t, "WARN", entry.Level)
-				require.Equal(t, "Found duplicate target label sets", entry.Message)
-				require.Equal(t, tc.wantLabels, entry.Labels)
-				require.ElementsMatch(t, tc.wantSources, []source{
-					{entry.ScrapePool, entry.Target},
-					{entry.OtherScrapePool, entry.OtherTarget},
+				require.ElementsMatch(t, sources, []source{
+					{entry["scrape_pool"], entry["target"]},
+					{entry["other_scrape_pool"], entry["other_target"]},
 				})
 
-				updateTargets(targetSets)
+				update(active)
 				checkGauge(1)
-
-				emptyTargetSets := make(map[string][]*targetgroup.Group, len(targetSets))
-				for pool := range targetSets {
-					emptyTargetSets[pool] = nil
-				}
-				updateTargets(emptyTargetSets)
+				require.Empty(t, output.String())
+				update(empty)
 				checkGauge(0)
+				require.Empty(t, output.String())
+				update(active)
+				checkGauge(1)
+				require.Contains(t, output.String(), "Found duplicate target label sets")
 			})
 		})
 	}
 }
 
-func BenchmarkManagerDuplicateTargetLabelSets(b *testing.B) {
-	const targetCount = 100_000
-	const poolCount = 4
-	m := &Manager{
-		logger:      promslog.NewNopLogger(),
-		scrapePools: make(map[string]*scrapePool, poolCount),
-	}
-	for i := range poolCount {
-		m.scrapePools[strconv.Itoa(i)] = &scrapePool{
-			activeTargets: make(map[uint64]*Target, targetCount/poolCount),
+func TestManagerDuplicateTargetWarningOrder(t *testing.T) {
+	shared := labels.FromStrings(model.JobLabel, "api", model.InstanceLabel, "shared")
+	a, b := newTestTarget("a", 0, shared), newTestTarget("b", 0, shared)
+	c, d := newTestTarget("c", 0, shared), newTestTarget("d", 0, shared)
+	check := func(targets []*Target, want ...string) {
+		t.Helper()
+		var output bytes.Buffer
+		m := &Manager{logger: slog.New(slog.NewJSONHandler(&output, nil))}
+		m.warnIfDuplicateTargetLabelSets(map[string][]*Target{"api": {a, b}})
+		output.Reset()
+		require.Equal(t, len(targets)-1, m.warnIfDuplicateTargetLabelSets(map[string][]*Target{"api": targets}))
+		var got []string
+		dec := json.NewDecoder(&output)
+		for dec.More() {
+			var entry map[string]string
+			require.NoError(t, dec.Decode(&entry))
+			require.Contains(t, []string{a.String(), b.String()}, entry["other_target"])
+			got = append(got, entry["target"])
 		}
+		require.ElementsMatch(t, want, got)
 	}
-	for i := range targetCount {
-		target := NewTarget(labels.FromStrings(
-			model.AddressLabel, fmt.Sprintf("target-%d.invalid:8080", i),
-			model.SchemeLabel, "http",
-			model.MetricsPathLabel, "/metrics",
-			model.JobLabel, "api",
-			model.InstanceLabel, strconv.Itoa(i),
-		), &config.DefaultScrapeConfig, nil, nil)
-		m.scrapePools[strconv.Itoa(i%poolCount)].activeTargets[target.hash()] = target
+	check([]*Target{a, b, c}, c.String())
+	check([]*Target{c, a, b}, c.String())
+	check([]*Target{c, d, b, a}, c.String(), d.String())
+	check([]*Target{b, a})
+}
+
+func BenchmarkManagerDuplicateTargetLabelSets(b *testing.B) {
+	const targetCount, poolCount = 100_000, 4
+	m := &Manager{logger: promslog.NewNopLogger(), scrapePools: make(map[string]*scrapePool)}
+	for pool := range poolCount {
+		targets := make(map[uint64]*Target, targetCount/poolCount)
+		for i := pool; i < targetCount; i += poolCount {
+			lbls := labels.FromStrings(model.JobLabel, "api", model.InstanceLabel, strconv.Itoa(i))
+			target := newTestTarget(fmt.Sprintf("target-%d.invalid:8080", i), 0, lbls)
+			targets[target.hash()] = target
+		}
+		m.scrapePools[strconv.Itoa(pool)] = &scrapePool{activeTargets: targets}
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		m.warnIfDuplicateTargetLabelSets()
+		m.warnIfDuplicateTargetLabelSets(m.TargetsActive())
 	}
 }
 

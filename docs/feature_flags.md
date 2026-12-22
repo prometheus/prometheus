@@ -41,7 +41,9 @@ When enabled, for each instance scrape, Prometheus stores a sample in the follow
 
 `--enable-feature=warn-duplicate-targets`
 
-When enabled, Prometheus logs a warning for duplicate public target label sets after relabeling.
+When enabled, Prometheus logs a warning when active targets share the same public labels after relabeling.
+The warning includes the public labels, scrape pool names and scrape URLs without query parameters.
+Unchanged targets do not trigger repeated warnings on subsequent discovery syncs.
 After each target discovery sync, the `prometheus_target_duplicates` gauge reports the number of
 active targets beyond the first for each distinct public label set, across all scrape pools.
 For example, two active targets with identical public labels contribute `1` to the gauge.
