@@ -9,6 +9,9 @@ We further require that you _understand_ what you are submitting.
 It is a frustrating waste of time every time we find the submitter
 is operating a chatbot with no understanding.
 
+Our contribution guide is explicit about LLM generated contributions, please read it.
+https://prometheus.io/docs/guides/contributing/#ai-generated-contributions
+
 -->
 <!--
     - Please give your PR a title in the form "area: short description".  For example "tsdb: reduce disk usage by 95%"
