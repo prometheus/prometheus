@@ -211,6 +211,28 @@ filters:
 // don't share the same underlying configuration object. This was a bug where
 // all configs pointed to the same global default, causing port and other
 // settings from one job to overwrite settings in another job.
+func TestSDConfigUnmarshalYAMLHTTPClientDefaults(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{"ec2", "ecs", "elasticache", "lightsail", "mq", "msk", "rds"} {
+		t.Run(role, func(t *testing.T) {
+			t.Parallel()
+			var cfg SDConfig
+			require.NoError(t, yaml.Unmarshal([]byte("role: "+role+"\nregion: us-east-1\n"), &cfg))
+			httpCfg := cfg.HTTPClientConfig
+			require.True(t, httpCfg.FollowRedirects)
+			require.True(t, httpCfg.EnableHTTP2)
+		})
+	}
+
+	t.Run("explicit values win", func(t *testing.T) {
+		t.Parallel()
+		var cfg SDConfig
+		require.NoError(t, yaml.Unmarshal([]byte("role: ec2\nregion: us-east-1\nfollow_redirects: false\nenable_http2: false\n"), &cfg))
+		require.False(t, cfg.EC2SDConfig.HTTPClientConfig.FollowRedirects)
+		require.False(t, cfg.EC2SDConfig.HTTPClientConfig.EnableHTTP2)
+	})
+}
+
 func TestMultipleSDConfigsDoNotShareState(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

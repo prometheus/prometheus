@@ -111,7 +111,9 @@ type SDConfig struct {
 func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	// Alias to avoid recursion
 	type plain SDConfig
-	var aux plain
+	// The inline HTTP client config is not unmarshaled through its own
+	// UnmarshalYAML, so its defaults have to be seeded here.
+	aux := plain{HTTPClientConfig: config.DefaultHTTPClientConfig}
 	// Unmarshal into aux
 	if err := unmarshal(&aux); err != nil {
 		return err
