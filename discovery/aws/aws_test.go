@@ -231,12 +231,19 @@ func TestSDConfigUnmarshalYAMLHTTPClientDefaults(t *testing.T) {
 
 func TestSDConfigUnmarshalYAMLHTTPClientValidation(t *testing.T) {
 	t.Parallel()
-	var cfg SDConfig
-	require.NoError(t, yaml.Unmarshal([]byte("role: ec2\nregion: us-east-1\nauthorization:\n  credentials: example\n"), &cfg))
-	require.Equal(t, "Bearer", cfg.EC2SDConfig.HTTPClientConfig.Authorization.Type)
 
-	err := yaml.Unmarshal([]byte("role: ec2\nregion: us-east-1\nbearer_token: a\nauthorization:\n  credentials: b\n"), &SDConfig{})
-	require.Error(t, err)
+	t.Run("sets auth type", func(t *testing.T) {
+		t.Parallel()
+		var cfg SDConfig
+		require.NoError(t, yaml.Unmarshal([]byte("role: ec2\nregion: us-east-1\nauthorization:\n  credentials: example\n"), &cfg))
+		require.Equal(t, "Bearer", cfg.EC2SDConfig.HTTPClientConfig.Authorization.Type)
+	})
+
+	t.Run("rejects conflicting auth", func(t *testing.T) {
+		t.Parallel()
+		err := yaml.Unmarshal([]byte("role: ec2\nregion: us-east-1\nbearer_token: a\nauthorization:\n  credentials: b\n"), &SDConfig{})
+		require.ErrorContains(t, err, "not compatible with bearer_token")
+	})
 }
 
 // TestMultipleSDConfigsDoNotShareState verifies that multiple AWS SD configs

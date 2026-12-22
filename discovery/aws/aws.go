@@ -118,7 +118,8 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if err := unmarshal(&aux); err != nil {
 		return err
 	}
-	// Likewise, Validate is never called on the inline HTTP client config.
+	// Validate is not called on the inline HTTP client config either, so run it
+	// here to set the auth type and reject conflicting auth settings.
 	if err := aux.HTTPClientConfig.Validate(); err != nil {
 		return err
 	}
