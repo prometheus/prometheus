@@ -979,6 +979,38 @@ var (
 	}
 )
 
+// dropCounts accumulates per-reason drops across a batch so metric label lookups
+// and EWMA updates run once per chunk instead of per sample.
+type dropCounts struct {
+	tooOld           int
+	nhcbNotSupported int
+	dropped          int
+	unintentional    int
+}
+
+func (t *QueueManager) flushDrops(metric *prometheus.CounterVec, c *dropCounts) {
+	if c.tooOld > 0 {
+		metric.WithLabelValues(reasonTooOld).Add(float64(c.tooOld))
+		c.tooOld = 0
+	}
+	if c.nhcbNotSupported > 0 {
+		metric.WithLabelValues(reasonNHCBNotSupported).Add(float64(c.nhcbNotSupported))
+		c.nhcbNotSupported = 0
+	}
+	if droppedTotal := c.dropped + c.unintentional; droppedTotal > 0 {
+		// Track dropped samples, exemplars, and histograms in the same EWMA for sharding calc.
+		t.dataDropped.incr(int64(droppedTotal))
+		if c.dropped > 0 {
+			metric.WithLabelValues(reasonDroppedSeries).Add(float64(c.dropped))
+			c.dropped = 0
+		}
+		if c.unintentional > 0 {
+			metric.WithLabelValues(reasonUnintentionalDroppedSeries).Add(float64(c.unintentional))
+			c.unintentional = 0
+		}
+	}
+}
+
 // Append queues a sample to be sent to the remote storage. Blocks until all samples are
 // enqueued on their shards or a shutdown signal is received.
 func (t *QueueManager) Append(samples []record.RefSample) bool {
@@ -1006,24 +1038,7 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 		shardKeys = shardKeysBuf[:]
 	}
 
-	var nTooOld, nDropped, nUnintentional int
-	flushDrops := func() {
-		if nTooOld > 0 {
-			t.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld).Add(float64(nTooOld))
-			nTooOld = 0
-		}
-		if droppedTotal := nDropped + nUnintentional; droppedTotal > 0 {
-			t.dataDropped.incr(int64(droppedTotal))
-			if nDropped > 0 {
-				t.metrics.droppedSamplesTotal.WithLabelValues(reasonDroppedSeries).Add(float64(nDropped))
-				nDropped = 0
-			}
-			if nUnintentional > 0 {
-				t.metrics.droppedSamplesTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Add(float64(nUnintentional))
-				nUnintentional = 0
-			}
-		}
-	}
+	var drops dropCounts
 
 	for off := 0; off < len(samples); off += lookupChunkSize {
 		chunk := samples[off:min(off+lookupChunkSize, len(samples))]
@@ -1035,16 +1050,16 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 
 		for i, s := range chunk {
 			if checkAge && timestamp.Time(s.T).Before(limitTime) {
-				nTooOld++
+				drops.tooOld++
 				continue
 			}
 			entry := sc.entries[i]
 			if entry.state != seriesStateActive {
 				if entry.state == seriesStateDropped {
-					nDropped++
+					drops.dropped++
 				} else {
 					t.logger.Info("Dropped sample for series that was not explicitly dropped via relabelling", "ref", s.Ref)
-					nUnintentional++
+					drops.unintentional++
 				}
 				continue
 			}
@@ -1062,7 +1077,7 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 				if isTrackedNHCB && len(sc.items) > 0 {
 					t.nhcbMtx.Unlock()
 					// Flush any preceding normal samples first so per-series ordering is preserved.
-					flushDrops()
+					t.flushDrops(t.metrics.droppedSamplesTotal, &drops)
 					if !t.enqueueBatch(sc, tSample, maxTS, 5*time.Millisecond) {
 						return false
 					}
@@ -1072,7 +1087,7 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 					_, isTrackedNHCB = t.nhcbSeriesBounds[s.Ref]
 				}
 				if isTrackedNHCB {
-					flushDrops()
+					t.flushDrops(t.metrics.droppedSamplesTotal, &drops)
 					// A float sample for a converted NHCB series is either its stale marker or
 					// a change of sample type. Both retire the classic series; a type change
 					// also forwards the float, whose start time stays off the retired series.
@@ -1109,7 +1124,7 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 			})
 		}
 
-		flushDrops()
+		t.flushDrops(t.metrics.droppedSamplesTotal, &drops)
 		if len(sc.items) > 0 {
 			if !t.enqueueBatch(sc, tSample, maxTS, 5*time.Millisecond) {
 				return false
@@ -1127,21 +1142,21 @@ func (t *QueueManager) AppendExemplars(exemplars []record.RefExemplar) bool {
 	sc := getAppendScratch()
 	defer sc.release()
 
-	var nTooOld, nDropped, nUnintentional int
+	var drops dropCounts
 	var maxTS int64 = math.MinInt64
 
 	for _, e := range exemplars {
 		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), e.T) {
-			nTooOld++
+			drops.tooOld++
 			continue
 		}
 		entry, shardKey := t.series.lookupWithShardKey(e.Ref, &t.shardKeyMtx, t.seriesShardKeys)
 		if entry.state != seriesStateActive {
 			if entry.state == seriesStateDropped {
-				nDropped++
+				drops.dropped++
 			} else {
 				t.logger.Info("Dropped exemplar for series that was not explicitly dropped via relabelling", "ref", e.Ref)
-				nUnintentional++
+				drops.unintentional++
 			}
 			continue
 		}
@@ -1182,19 +1197,7 @@ func (t *QueueManager) AppendExemplars(exemplars []record.RefExemplar) bool {
 		})
 	}
 
-	if nTooOld > 0 {
-		t.metrics.droppedExemplarsTotal.WithLabelValues(reasonTooOld).Add(float64(nTooOld))
-	}
-	if droppedTotal := nDropped + nUnintentional; droppedTotal > 0 {
-		// Track dropped exemplars in the same EWMA for sharding calc.
-		t.dataDropped.incr(int64(droppedTotal))
-		if nDropped > 0 {
-			t.metrics.droppedExemplarsTotal.WithLabelValues(reasonDroppedSeries).Add(float64(nDropped))
-		}
-		if nUnintentional > 0 {
-			t.metrics.droppedExemplarsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Add(float64(nUnintentional))
-		}
-	}
+	t.flushDrops(t.metrics.droppedExemplarsTotal, &drops)
 	if len(sc.items) > 0 {
 		return t.enqueueBatch(sc, tExemplar, maxTS, time.Duration(t.cfg.MinBackoff))
 	}
@@ -1404,29 +1407,7 @@ func (t *QueueManager) AppendHistograms(histograms []record.RefHistogramSample) 
 	sc := getAppendScratch()
 	defer sc.release()
 
-	var nTooOld, nNHCBNotSupported, nDropped, nUnintentional int
-	flushDrops := func() {
-		if nTooOld > 0 {
-			t.metrics.droppedHistogramsTotal.WithLabelValues(reasonTooOld).Add(float64(nTooOld))
-			nTooOld = 0
-		}
-		if nNHCBNotSupported > 0 {
-			t.metrics.droppedHistogramsTotal.WithLabelValues(reasonNHCBNotSupported).Add(float64(nNHCBNotSupported))
-			nNHCBNotSupported = 0
-		}
-		if droppedTotal := nDropped + nUnintentional; droppedTotal > 0 {
-			t.dataDropped.incr(int64(droppedTotal))
-			if nDropped > 0 {
-				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonDroppedSeries).Add(float64(nDropped))
-				nDropped = 0
-			}
-			if nUnintentional > 0 {
-				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Add(float64(nUnintentional))
-				nUnintentional = 0
-			}
-		}
-	}
-
+	var drops dropCounts
 	var maxTS int64 = math.MinInt64
 
 	for _, h := range histograms {
@@ -1444,29 +1425,29 @@ func (t *QueueManager) AppendHistograms(histograms []record.RefHistogramSample) 
 			continue
 		}
 		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), h.T) {
-			nTooOld++
+			drops.tooOld++
 			continue
 		}
 		if !t.convertNHCBToClassic && t.protoMsg == remoteapi.WriteV1MessageType && isNHCB {
 			// We cannot send native histograms with custom buckets (NHCB) via remote write v1.
-			nNHCBNotSupported++
+			drops.nhcbNotSupported++
 			t.logger.Warn("Dropped native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
 			continue
 		}
 		entry, shardKey := t.series.lookupWithShardKey(h.Ref, &t.shardKeyMtx, t.seriesShardKeys)
 		if entry.state != seriesStateActive {
 			if entry.state == seriesStateDropped {
-				nDropped++
+				drops.dropped++
 			} else {
 				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
-				nUnintentional++
+				drops.unintentional++
 			}
 			continue
 		}
 		lbls := entry.labels
 		meta := entry.metadata
 		if transition || convertNHCB {
-			flushDrops()
+			t.flushDrops(t.metrics.droppedHistogramsTotal, &drops)
 			if len(sc.items) > 0 {
 				if !t.enqueueBatch(sc, tHistogram, maxTS, 5*time.Millisecond) {
 					return false
@@ -1526,7 +1507,7 @@ func (t *QueueManager) AppendHistograms(histograms []record.RefHistogramSample) 
 		})
 	}
 
-	flushDrops()
+	t.flushDrops(t.metrics.droppedHistogramsTotal, &drops)
 	if len(sc.items) > 0 {
 		return t.enqueueBatch(sc, tHistogram, maxTS, 5*time.Millisecond)
 	}
@@ -1541,29 +1522,7 @@ func (t *QueueManager) AppendFloatHistograms(floatHistograms []record.RefFloatHi
 	sc := getAppendScratch()
 	defer sc.release()
 
-	var nTooOld, nNHCBNotSupported, nDropped, nUnintentional int
-	flushDrops := func() {
-		if nTooOld > 0 {
-			t.metrics.droppedHistogramsTotal.WithLabelValues(reasonTooOld).Add(float64(nTooOld))
-			nTooOld = 0
-		}
-		if nNHCBNotSupported > 0 {
-			t.metrics.droppedHistogramsTotal.WithLabelValues(reasonNHCBNotSupported).Add(float64(nNHCBNotSupported))
-			nNHCBNotSupported = 0
-		}
-		if droppedTotal := nDropped + nUnintentional; droppedTotal > 0 {
-			t.dataDropped.incr(int64(droppedTotal))
-			if nDropped > 0 {
-				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonDroppedSeries).Add(float64(nDropped))
-				nDropped = 0
-			}
-			if nUnintentional > 0 {
-				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Add(float64(nUnintentional))
-				nUnintentional = 0
-			}
-		}
-	}
-
+	var drops dropCounts
 	var maxTS int64 = math.MinInt64
 
 	for _, h := range floatHistograms {
@@ -1581,29 +1540,29 @@ func (t *QueueManager) AppendFloatHistograms(floatHistograms []record.RefFloatHi
 			continue
 		}
 		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), h.T) {
-			nTooOld++
+			drops.tooOld++
 			continue
 		}
 		if !t.convertNHCBToClassic && t.protoMsg == remoteapi.WriteV1MessageType && isNHCB {
 			// We cannot send native histograms with custom buckets (NHCB) via remote write v1.
-			nNHCBNotSupported++
+			drops.nhcbNotSupported++
 			t.logger.Warn("Dropped float native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
 			continue
 		}
 		entry, shardKey := t.series.lookupWithShardKey(h.Ref, &t.shardKeyMtx, t.seriesShardKeys)
 		if entry.state != seriesStateActive {
 			if entry.state == seriesStateDropped {
-				nDropped++
+				drops.dropped++
 			} else {
 				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
-				nUnintentional++
+				drops.unintentional++
 			}
 			continue
 		}
 		lbls := entry.labels
 		meta := entry.metadata
 		if transition || convertNHCB {
-			flushDrops()
+			t.flushDrops(t.metrics.droppedHistogramsTotal, &drops)
 			if len(sc.items) > 0 {
 				if !t.enqueueBatch(sc, tFloatHistogram, maxTS, 5*time.Millisecond) {
 					return false
@@ -1663,7 +1622,7 @@ func (t *QueueManager) AppendFloatHistograms(floatHistograms []record.RefFloatHi
 		})
 	}
 
-	flushDrops()
+	t.flushDrops(t.metrics.droppedHistogramsTotal, &drops)
 	if len(sc.items) > 0 {
 		return t.enqueueBatch(sc, tFloatHistogram, maxTS, 5*time.Millisecond)
 	}
