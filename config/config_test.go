@@ -2743,6 +2743,10 @@ var expectedErrors = []struct {
 		errMsg:   "empty or null remote read config section",
 	},
 	{
+		filename: "empty_alertmanager_config.bad.yml",
+		errMsg:   "empty or null alertmanager config section",
+	},
+	{
 		filename: "empty_target_relabel_config.bad.yml",
 		errMsg:   "empty or null target relabeling rule",
 	},
