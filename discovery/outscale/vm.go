@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	osc "github.com/outscale/osc-sdk-go/services/osc/v3"
@@ -47,7 +48,7 @@ type vmDiscovery struct {
 
 func newVMDiscovery(conf *SDConfig) (*vmDiscovery, error) {
 	// Build the RoundTripper once so HTTPClientConfig is validated at
-	// construction (matching the v2 client) and connection pooling is reused
+	// construction and connection pooling is reused
 	// across refreshes. The osc client is still rebuilt on each refresh so a
 	// rotated secret_key_file is picked up.
 	rt, err := config.NewRoundTripperFromConfig(conf.HTTPClientConfig, "outscale_sd")
@@ -81,12 +82,19 @@ func (d *vmDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error)
 		reqCtx := ctx
 		cancel := func() {}
 		if d.cfg.RefreshInterval > 0 {
+			// Bound each request by refresh_interval so a slow or stalled API
+			// call cannot outlive the refresh cycle.
 			reqCtx, cancel = context.WithTimeout(ctx, time.Duration(d.cfg.RefreshInterval))
 		}
 
 		resp, err := client.ReadVms(reqCtx, osc.ReadVmsRequest{NextPageToken: nextPageToken})
 		cancel()
 		if err != nil {
+			// API error responses already describe the failure; network and
+			// timeout errors do not carry the URL, so add the endpoint to them.
+			if osc.AsErrorResponse(err) == nil && !strings.HasPrefix(err.Error(), "unexpected response status") {
+				return nil, fmt.Errorf("outscale ReadVms: %s: %w", strings.TrimRight(d.cfg.Endpoint, "/")+"/ReadVms", err)
+			}
 			return nil, fmt.Errorf("outscale ReadVms: %w", err)
 		}
 		if resp.Vms != nil {

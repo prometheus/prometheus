@@ -206,6 +206,8 @@ func TestRefreshHTTP(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	cfg := testSDConfig(srv.URL+"/api/v1", accessKey, secretKey)
+	// Use a region other than the default to check that the configured region is signed.
+	cfg.Region = "us-east-2"
 	d, err := newVMDiscovery(cfg)
 	require.NoError(t, err)
 
@@ -218,7 +220,7 @@ func TestRefreshHTTP(t *testing.T) {
 	require.True(t, strings.HasPrefix(auth, "AWS4-HMAC-SHA256"))
 	cred := sigv4Credential(auth)
 	require.True(t, strings.HasPrefix(cred, accessKey+"/"), "expected configured access key in Credential, got %q", cred)
-	require.True(t, strings.HasSuffix(cred, "/eu-west-2/api/aws4_request"), "expected v3 SDK scope with service api, got %q", cred)
+	require.True(t, strings.HasSuffix(cred, "/us-east-2/api/aws4_request"), "expected configured region in signing scope with service api, got %q", cred)
 	require.NotContains(t, auth, envAccessKey, "OSC_ACCESS_KEY must not be used for signing")
 	require.Equal(t, int32(2), pages.Load())
 	require.Len(t, tgs, 1)
@@ -228,18 +230,39 @@ func TestRefreshHTTP(t *testing.T) {
 }
 
 func TestRefreshHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "boom", http.StatusInternalServerError)
-	}))
-	t.Cleanup(srv.Close)
+	t.Run("plain 500", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		t.Cleanup(srv.Close)
 
-	cfg := testSDConfig(srv.URL+"/api/v1", "ABCDEFGHIJKLMNOPQRST", "secret")
-	d, err := newVMDiscovery(cfg)
-	require.NoError(t, err)
+		cfg := testSDConfig(srv.URL+"/api/v1", "ABCDEFGHIJKLMNOPQRST", "secret")
+		d, err := newVMDiscovery(cfg)
+		require.NoError(t, err)
 
-	_, err = d.refresh(context.Background())
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "outscale ReadVms")
+		_, err = d.refresh(context.Background())
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "outscale ReadVms")
+		require.Contains(t, err.Error(), "unexpected response status 500 Internal Server Error: boom")
+	})
+
+	t.Run("JSON 400", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, err := w.Write([]byte(`{"Errors":[{"Code":"4224","Type":"InvalidParameterValue","Details":"invalid NextPageToken"}]}`))
+			require.NoError(t, err)
+		}))
+		t.Cleanup(srv.Close)
+
+		cfg := testSDConfig(srv.URL+"/api/v1", "ABCDEFGHIJKLMNOPQRST", "secret")
+		d, err := newVMDiscovery(cfg)
+		require.NoError(t, err)
+
+		_, err = d.refresh(context.Background())
+		require.Error(t, err)
+		require.EqualError(t, err, "outscale ReadVms: HTTP 400: 4224/InvalidParameterValue: invalid NextPageToken")
+	})
 }
 
 func TestRefreshSecretKeyFileReload(t *testing.T) {

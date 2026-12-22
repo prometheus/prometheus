@@ -170,10 +170,8 @@ func loadClient(conf *SDConfig, secretKey string, rt http.RoundTripper) (*osc.Cl
 		middleware.WithBaseTransport(rt),
 		options.WithUseragent(version.PrometheusUserAgent()),
 		options.WithoutLogging(),
-		// Match the v2 client: no SDK retries and no default 5 req/s rate
-		// limiter (v2 had none). A per-request deadline equal to
-		// refresh_interval is applied in refresh() via context.WithTimeout,
-		// equivalent to the former http.Client.Timeout.
+		// Disable the SDK's default retries and 5 req/s rate limiter: service
+		// discovery already retries by refreshing periodically.
 		options.WithoutRetry(),
 		options.WithoutRatelimit(),
 	)
