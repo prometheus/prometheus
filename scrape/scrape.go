@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"log/slog"
 	"math"
@@ -35,7 +36,6 @@ import (
 	"unique"
 	"unsafe"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
 	config_util "github.com/prometheus/common/config"
@@ -1053,16 +1053,21 @@ type scrapeLoop struct {
 type scrapeCache struct {
 	iter uint64 // Current scrape iteration.
 
+	// Random seed for hashMetric. The maps below compare metric hashes only, not
+	// the metric strings, so a fixed hash function would let a target expose
+	// distinct series that are known to collide.
+	seed maphash.Seed
+
 	// How many series and metadata entries there were at the last success.
 	successfulCount int
 
-	// Hash of exposed metric string (xxhash.Sum64) to an entry with information
+	// Hash of exposed metric string (see hashMetric) to an entry with information
 	// about the actual label set and its storage reference. Keyed by hash and
 	// stored by value to avoid retaining a heap-allocated metric string and
 	// *cacheEntry pointer per active series.
 	series map[uint64]cacheEntry
 
-	// Cache of dropped metric string hashes (xxhash.Sum64) and their last seen iteration.
+	// Cache of dropped metric string hashes (see hashMetric) and their last seen iteration.
 	droppedSeries map[uint64]uint64
 
 	// Metric hashes (matching keys in series) seen in the current and previous
@@ -1165,6 +1170,7 @@ func (m *metaEntry) size() int {
 
 func newScrapeCache(metrics *scrapeMetrics) *scrapeCache {
 	return &scrapeCache{
+		seed:          maphash.MakeSeed(),
 		series:        map[uint64]cacheEntry{},
 		droppedSeries: map[uint64]uint64{},
 		metadata:      map[string]*metaEntry{},
@@ -1240,8 +1246,14 @@ func (c *scrapeCache) iterDone(flushCache bool) {
 	c.iter++
 }
 
+// hashMetric returns the hash identifying an exposed metric string in this cache.
+// Hashes are seeded per cache and must not be compared across caches.
+func (c *scrapeCache) hashMetric(met []byte) uint64 {
+	return maphash.Bytes(c.seed, met)
+}
+
 func (c *scrapeCache) get(met []byte) (uint64, cacheEntry, bool, bool) {
-	h := xxhash.Sum64(met)
+	h := c.hashMetric(met)
 	e, ok := c.series[h]
 	if !ok {
 		return h, cacheEntry{}, false, false
