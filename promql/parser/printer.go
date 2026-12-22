@@ -124,6 +124,24 @@ func writeLabels(b *bytes.Buffer, ss []string, unquotedUTF8Names bool) {
 	}
 }
 
+// labelsLen returns the number of bytes writeLabels writes for ss, without
+// building the string. It exists so estimateSize can size a matching clause
+// without allocating a copy of it that writeTo then builds again.
+func labelsLen(ss []string, unquotedUTF8Names bool) int {
+	n := 0
+	for i, s := range ss {
+		if i > 0 {
+			n += 2
+		}
+		if labelNameRequiresQuoting(s, unquotedUTF8Names) {
+			n += len(strconv.Quote(s))
+		} else {
+			n += len(s)
+		}
+	}
+	return n
+}
+
 func labelNameRequiresQuoting(s string, unquotedUTF8Names bool) bool {
 	if !unquotedUTF8Names {
 		return !model.LegacyValidation.IsValidLabelName(s)
@@ -184,7 +202,7 @@ func (node *BinaryExpr) writeTo(b *bytes.Buffer) {
 func estimateSize(e Expr) int {
 	switch node := e.(type) {
 	case *BinaryExpr:
-		return 2 + estimateSize(node.LHS) + estimateSize(node.RHS) + len(node.Op.String()) + len(node.getMatchingStr())
+		return 2 + estimateSize(node.LHS) + estimateSize(node.RHS) + len(node.Op.String()) + node.matchingStrLen()
 	case *ParenExpr:
 		return 2 + estimateSize(node.Expr)
 	case *UnaryExpr:
@@ -288,6 +306,46 @@ func (node *BinaryExpr) getMatchingStr() string {
 		}
 	}
 	return matching
+}
+
+// matchingStrLen returns the length of getMatchingStr's result without
+// building it, so sizing the print buffer does not allocate a matching clause
+// that writeTo then allocates a second time.
+func (node *BinaryExpr) matchingStrLen() int {
+	vm := node.VectorMatching
+	if vm == nil {
+		return 0
+	}
+	n := 0
+	if len(vm.MatchingLabels) > 0 || vm.On || vm.Card == CardManyToOne || vm.Card == CardOneToMany {
+		vmTag := "ignoring"
+		if vm.On {
+			vmTag = "on"
+		}
+		// " " + tag + " (" + labels + ")"
+		n += 1 + len(vmTag) + 2 + labelsLen(vm.MatchingLabels, node.unquotedUTF8Names) + 1
+	}
+	if vm.Card == CardManyToOne || vm.Card == CardOneToMany {
+		vmCard := "right"
+		if vm.Card == CardManyToOne {
+			vmCard = "left"
+		}
+		// " group_" + card + " (" + labels + ")"
+		n += 1 + len("group_") + len(vmCard) + 2 + labelsLen(vm.Include, node.unquotedUTF8Names) + 1
+	}
+	if vm.FillValues.LHS != nil || vm.FillValues.RHS != nil {
+		if vm.FillValues.LHS != nil && vm.FillValues.RHS != nil && *vm.FillValues.LHS == *vm.FillValues.RHS {
+			n += len(fmt.Sprintf(" fill (%v)", *vm.FillValues.LHS))
+		} else {
+			if vm.FillValues.LHS != nil {
+				n += len(fmt.Sprintf(" fill_left (%v)", *vm.FillValues.LHS))
+			}
+			if vm.FillValues.RHS != nil {
+				n += len(fmt.Sprintf(" fill_right (%v)", *vm.FillValues.RHS))
+			}
+		}
+	}
+	return n
 }
 
 func (node *DurationExpr) String() string {
