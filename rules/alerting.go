@@ -477,23 +477,26 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 	r.activeMtx.Lock()
 	defer r.activeMtx.Unlock()
 
-	// Enforce the limit before changing any alert state, so an over-limit
-	// evaluation is discarded as a whole: no new alerts are committed and
-	// existing alerts keep their state, timers and annotations.
+	// Enforce the limit before committing any alert state from this evaluation,
+	// so an over-limit evaluation is discarded as a whole: no new alerts are
+	// committed and existing alerts keep their state and annotations. The
+	// keep_firing_for timer of a firing alert missing from the result still has
+	// to advance, otherwise it would keep counting on every rejected evaluation
+	// and block the new alert forever.
 	if limit > 0 {
 		numActivePending := len(alerts)
 		for h, a := range r.active {
 			if _, ok := alerts[h]; ok {
 				continue
 			}
-			// A firing alert missing from the result still counts when
-			// keep_firing_for will keep it firing.
+			// A firing alert missing from the result still counts while
+			// keep_firing_for keeps it firing. Start the timer here so a
+			// rejected evaluation does not restart it on every attempt.
 			if a.State == StateFiring && r.keepFiringFor > 0 {
-				keepFiringSince := a.KeepFiringSince
-				if keepFiringSince.IsZero() {
-					keepFiringSince = ts
+				if a.KeepFiringSince.IsZero() {
+					a.KeepFiringSince = ts
 				}
-				if ts.Sub(keepFiringSince) < r.keepFiringFor {
+				if ts.Sub(a.KeepFiringSince) < r.keepFiringFor {
 					numActivePending++
 				}
 			}
