@@ -956,6 +956,7 @@ type TestWriteClient struct {
 	expectedFloatHistograms map[string][]writev2.Histogram
 	receivedMetadata        map[string][]prompb.MetricMetadata
 	expectedMetadata        map[string][]prompb.MetricMetadata
+	receivedV1Requests      []*prompb.WriteRequest
 	receivedV2Requests      []*writev2.Request
 	receivedEmptySeries     int
 	writesReceived          int
@@ -1230,6 +1231,9 @@ func (c *TestWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResp
 	case remoteapi.WriteV1MessageType:
 		reqProto = &prompb.WriteRequest{}
 		err = proto.Unmarshal(reqBuf, reqProto)
+		if err == nil {
+			c.receivedV1Requests = append(c.receivedV1Requests, reqProto)
+		}
 	case remoteapi.WriteV2MessageType:
 		// NOTE(bwplotka): v1 msg can be unmarshaled to v2 sometimes, without
 		// errors.
@@ -2195,7 +2199,7 @@ func TestV2DataWithMetadataMetrics(t *testing.T) {
 func TestQueue_FlushAndShutdownDoesNotDeadlock(t *testing.T) {
 	capacity := 100
 	batchSize := 10
-	queue := newQueue(batchSize, capacity)
+	queue := newQueue(batchSize, capacity, false, remoteapi.WriteV1MessageType, remoteapi.WriteModeNone)
 	for i := 0; i < capacity+batchSize; i++ {
 		queue.Append(timeSeries{})
 	}
