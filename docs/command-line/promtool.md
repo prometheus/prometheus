@@ -784,7 +784,7 @@ Service discovery utilities. Requires the `--experimental` flag.
 
 ##### `promtool sd serve`
 
-Run service discovery from a Prometheus config file and expose HTTP-SD compatible endpoints.
+Run service discovery from a Prometheus config file and expose HTTP-SD compatible endpoints. Requires the `--experimental` flag.
 
 
 

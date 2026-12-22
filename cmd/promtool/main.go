@@ -325,7 +325,7 @@ func main() {
 	promQLLabelsDeleteName := promQLLabelsDeleteCmd.Arg("name", "Name of the label to delete.").Required().String()
 
 	sdCmd := app.Command("sd", "Service discovery utilities. Requires the --experimental flag.")
-	sdServeCmd := sdCmd.Command("serve", "Run service discovery from a Prometheus config file and expose HTTP-SD compatible endpoints.")
+	sdServeCmd := sdCmd.Command("serve", "Run service discovery from a Prometheus config file and expose HTTP-SD compatible endpoints. Requires the --experimental flag.")
 	sdServeConfigFile := sdServeCmd.Arg("config-file", "The prometheus config file.").Required().ExistingFile()
 	sdServeListenAddress := sdServeCmd.Flag("web.listen-address", "Address to listen on for HTTP-SD endpoints and telemetry.").Default("127.0.0.1:8080").String()
 	sdServeWebConfigFile := sdServeCmd.Flag("web.config.file", "Path to configuration file that can enable TLS or authentication.").Default("").String()
