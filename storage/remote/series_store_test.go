@@ -608,6 +608,89 @@ func TestShards_TryEnqueueBatchPartialMultiShard(t *testing.T) {
 	blocked, _ = qm.shards.tryEnqueueBatch(sc, tSample, 6000)
 	require.Nil(t, blocked)
 	require.Empty(t, sc.items)
+	require.Equal(t, 4, sc.usedItems)
 	require.Equal(t, 4.0, client_testutil.ToFloat64(qm.metrics.pendingSamples))
 	require.Equal(t, 6.0, qm.metrics.highestTimestamp.Get()) // 6000ms / 1000 = 6s.
+
+	// Reset must clear all 4 high-water slots even though len(sc.items) is already 0.
+	sc.reset()
+	require.Zero(t, sc.usedItems)
+	require.Empty(t, sc.items)
+	for i := range cap(sc.items) {
+		require.Zero(t, sc.items[:cap(sc.items)][i], "slot %d should be cleared", i)
+	}
+}
+
+func TestAppendScratch_ResetBounded(t *testing.T) {
+	t.Parallel()
+
+	sentinelEntry := seriesEntry{state: seriesStateActive, labels: labels.FromStrings("__name__", "sentinel")}
+	sentinelItem := shardedItem{
+		shardKey: 42,
+		ts: timeSeries{
+			seriesLabels: labels.FromStrings("__name__", "sentinel"),
+			timestamp:    1234,
+			sType:        tSample,
+		},
+	}
+
+	t.Run("high_water_after_resetItems", func(t *testing.T) {
+		t.Parallel()
+
+		sc := &appendScratch{items: make([]shardedItem, 0, 8)}
+		// Seed sentinels past the used range to verify reset does not zero untouched capacity.
+		for i := range 6 {
+			sc.entries[i] = sentinelEntry
+		}
+		backing := sc.items[:cap(sc.items)]
+		for i := range backing {
+			backing[i] = sentinelItem
+		}
+
+		sc.usedEntries = 3
+		sc.items = backing[:4]
+		sc.resetItems()
+		// A smaller second batch must not shrink the recorded high-water mark.
+		sc.items = backing[:2]
+		sc.reset()
+
+		require.Zero(t, sc.usedEntries)
+		require.Zero(t, sc.usedItems)
+		require.Empty(t, sc.items)
+		for i := range 3 {
+			require.Zero(t, sc.entries[i], "entry %d should be cleared", i)
+		}
+		for i := 3; i < 6; i++ {
+			require.Equal(t, sentinelEntry, sc.entries[i], "entry %d past usedEntries should stay untouched", i)
+		}
+		for i := range 4 {
+			require.Zero(t, backing[i], "item %d should be cleared", i)
+		}
+		for i := 4; i < len(backing); i++ {
+			require.Equal(t, sentinelItem, backing[i], "item %d past usedItems should stay untouched", i)
+		}
+	})
+
+	t.Run("unflushed_items_on_early_return", func(t *testing.T) {
+		t.Parallel()
+
+		sc := &appendScratch{items: make([]shardedItem, 0, 6)}
+		backing := sc.items[:cap(sc.items)]
+		for i := range backing {
+			backing[i] = sentinelItem
+		}
+
+		// Items appended without resetItems or tryEnqueueBatch must still be cleared up to len(items).
+		sc.items = backing[:3]
+		sc.reset()
+
+		require.Zero(t, sc.usedItems)
+		require.Empty(t, sc.items)
+		for i := range 3 {
+			require.Zero(t, backing[i], "item %d should be cleared", i)
+		}
+		for i := 3; i < len(backing); i++ {
+			require.Equal(t, sentinelItem, backing[i], "item %d past len should stay untouched", i)
+		}
+	})
 }

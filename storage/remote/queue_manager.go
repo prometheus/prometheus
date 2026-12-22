@@ -918,12 +918,46 @@ type shardedItem struct {
 
 type appendScratch struct {
 	entries [lookupChunkSize]seriesEntry
-	items   []shardedItem
-	order   []int
-	counts  []int
-	offsets []int
-	cursors []int
-	timer   *time.Timer
+	// usedEntries and usedItems track high-water marks written into entries and items
+	// during a checkout so reset clears only touched slots before re-pooling.
+	usedEntries int
+	items       []shardedItem
+	usedItems   int
+	order       []int
+	counts      []int
+	offsets     []int
+	cursors     []int
+	timer       *time.Timer
+}
+
+// resetItems resets items to length zero while recording the high-water mark
+// so reset clears every slot written during this checkout.
+func (sc *appendScratch) resetItems() {
+	sc.usedItems = max(sc.usedItems, len(sc.items))
+	sc.items = sc.items[:0]
+}
+
+// reset clears only the entries and items slots written during this checkout.
+func (sc *appendScratch) reset() {
+	if sc.usedEntries > 0 {
+		clear(sc.entries[:sc.usedEntries])
+		sc.usedEntries = 0
+	}
+	if n := max(sc.usedItems, len(sc.items)); n > 0 {
+		clear(sc.items[:n])
+		sc.usedItems = 0
+	}
+	sc.items = sc.items[:0]
+}
+
+// release clears all written scratch slots and returns sc to appendScratchPool.
+func (sc *appendScratch) release() {
+	sc.reset()
+	appendScratchPool.Put(sc)
+}
+
+func getAppendScratch() *appendScratch {
+	return appendScratchPool.Get().(*appendScratch)
 }
 
 var (
@@ -961,14 +995,9 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 		limitTime = time.Now().Add(-ageLimit)
 	}
 
-	sc := appendScratchPool.Get().(*appendScratch)
-	usedEntries := min(len(samples), lookupChunkSize)
-	defer func() {
-		clear(sc.entries[:usedEntries])
-		clear(sc.items[:cap(sc.items)])
-		sc.items = sc.items[:0]
-		appendScratchPool.Put(sc)
-	}()
+	sc := getAppendScratch()
+	sc.usedEntries = min(len(samples), lookupChunkSize)
+	defer sc.release()
 
 	var shardKeys []uint64
 	if t.seriesShardKeys != nil {
@@ -1000,7 +1029,7 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 		chunk := samples[off:min(off+lookupChunkSize, len(samples))]
 		t.series.lookupSamples(chunk, sc.entries[:len(chunk)], shardKeys, &t.shardKeyMtx, t.seriesShardKeys)
 
-		sc.items = sc.items[:0]
+		sc.resetItems()
 		var maxTS int64 = math.MinInt64
 		checkNHCB := t.convertNHCBToClassic && t.activeNHCBSeries.Load() > 0
 
@@ -1037,7 +1066,7 @@ func (t *QueueManager) Append(samples []record.RefSample) bool {
 					if !t.enqueueBatch(sc, tSample, maxTS, 5*time.Millisecond) {
 						return false
 					}
-					sc.items = sc.items[:0]
+					sc.resetItems()
 					maxTS = math.MinInt64
 					t.nhcbMtx.Lock()
 					_, isTrackedNHCB = t.nhcbSeriesBounds[s.Ref]
@@ -1095,14 +1124,10 @@ func (t *QueueManager) AppendExemplars(exemplars []record.RefExemplar) bool {
 		return true
 	}
 	currentTime := time.Now()
-	sc := appendScratchPool.Get().(*appendScratch)
-	defer func() {
-		sc.items = sc.items[:0]
-		appendScratchPool.Put(sc)
-	}()
+	sc := getAppendScratch()
+	defer sc.release()
 
 	var nTooOld, nDropped, nUnintentional int
-	sc.items = sc.items[:0]
 	var maxTS int64 = math.MinInt64
 
 	for _, e := range exemplars {
@@ -1241,15 +1266,10 @@ func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, shardKey 
 	if replacement != nil {
 		capacity++
 	}
-	sc := appendScratchPool.Get().(*appendScratch)
-	defer func() {
-		sc.items = sc.items[:0]
-		appendScratchPool.Put(sc)
-	}()
+	sc := getAppendScratch()
+	defer sc.release()
 	if cap(sc.items) < capacity {
 		sc.items = make([]shardedItem, 0, capacity)
-	} else {
-		sc.items = sc.items[:0]
 	}
 
 	emit := func(bucketLabels labels.Labels, value float64) {
@@ -1367,7 +1387,8 @@ func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, shardKey 
 		}
 	}
 	if replacementItem != nil {
-		sc.items = append(sc.items[:0], *replacementItem)
+		sc.resetItems()
+		sc.items = append(sc.items, *replacementItem)
 		if !t.enqueueBatch(sc, replacementItem.ts.sType, replacementItem.ts.timestamp, 5*time.Millisecond) {
 			return false
 		}
@@ -1380,11 +1401,8 @@ func (t *QueueManager) AppendHistograms(histograms []record.RefHistogramSample) 
 		return true
 	}
 	currentTime := time.Now()
-	sc := appendScratchPool.Get().(*appendScratch)
-	defer func() {
-		sc.items = sc.items[:0]
-		appendScratchPool.Put(sc)
-	}()
+	sc := getAppendScratch()
+	defer sc.release()
 
 	var nTooOld, nNHCBNotSupported, nDropped, nUnintentional int
 	flushDrops := func() {
@@ -1409,7 +1427,6 @@ func (t *QueueManager) AppendHistograms(histograms []record.RefHistogramSample) 
 		}
 	}
 
-	sc.items = sc.items[:0]
 	var maxTS int64 = math.MinInt64
 
 	for _, h := range histograms {
@@ -1454,7 +1471,7 @@ func (t *QueueManager) AppendHistograms(histograms []record.RefHistogramSample) 
 				if !t.enqueueBatch(sc, tHistogram, maxTS, 5*time.Millisecond) {
 					return false
 				}
-				sc.items = sc.items[:0]
+				sc.resetItems()
 				maxTS = math.MinInt64
 			}
 			t.nhcbMtx.Lock()
@@ -1521,11 +1538,8 @@ func (t *QueueManager) AppendFloatHistograms(floatHistograms []record.RefFloatHi
 		return true
 	}
 	currentTime := time.Now()
-	sc := appendScratchPool.Get().(*appendScratch)
-	defer func() {
-		sc.items = sc.items[:0]
-		appendScratchPool.Put(sc)
-	}()
+	sc := getAppendScratch()
+	defer sc.release()
 
 	var nTooOld, nNHCBNotSupported, nDropped, nUnintentional int
 	flushDrops := func() {
@@ -1550,7 +1564,6 @@ func (t *QueueManager) AppendFloatHistograms(floatHistograms []record.RefFloatHi
 		}
 	}
 
-	sc.items = sc.items[:0]
 	var maxTS int64 = math.MinInt64
 
 	for _, h := range floatHistograms {
@@ -1595,7 +1608,7 @@ func (t *QueueManager) AppendFloatHistograms(floatHistograms []record.RefFloatHi
 				if !t.enqueueBatch(sc, tFloatHistogram, maxTS, 5*time.Millisecond) {
 					return false
 				}
-				sc.items = sc.items[:0]
+				sc.resetItems()
 				maxTS = math.MinInt64
 			}
 			t.nhcbMtx.Lock()
@@ -2215,6 +2228,7 @@ func (s *shards) tryEnqueueBatch(sc *appendScratch, sType seriesType, maxTS int6
 
 	nQueues := len(s.queues)
 	items := sc.items
+	sc.usedItems = max(sc.usedItems, len(items))
 
 	var (
 		totalAccepted int
