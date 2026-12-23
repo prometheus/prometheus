@@ -109,8 +109,8 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 	)
 
 	defer func() {
-		// For CorruptionErr ensure to terminate all workers before exiting.
-		_, ok := err.(*wlog.CorruptionErr)
+		// For WLCorruptionErr ensure to terminate all workers before exiting.
+		_, ok := err.(*wlog.WLCorruptionErr)
 		if ok || seriesCreationErr != nil {
 			// The exemplar worker forwards deletions to the processors, so it must exit first.
 			close(exemplarsInput)
@@ -178,7 +178,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				series := h.wlReplaySeriesPool.Get()[:0]
 				series, err = dec.Series(r.Record(), series)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode series: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -190,7 +190,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				samples := h.wlReplaySamplesPool.Get()[:0]
 				samples, err = dec.Samples(r.Record(), samples)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -202,7 +202,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				tstones := h.wlReplaytStonesPool.Get()[:0]
 				tstones, err = dec.Tombstones(r.Record(), tstones)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode tombstones: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -214,7 +214,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				exemplars := h.wlReplayExemplarsPool.Get()[:0]
 				exemplars, err = dec.Exemplars(r.Record(), exemplars)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode exemplars: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -226,7 +226,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayHistogramsPool.Get()[:0]
 				hists, err = dec.HistogramSamples(r.Record(), hists)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode histograms: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -238,7 +238,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayFloatHistogramsPool.Get()[:0]
 				hists, err = dec.FloatHistogramSamples(r.Record(), hists)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode float histograms: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -250,7 +250,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				meta := h.wlReplayMetadataPool.Get()[:0]
 				meta, err := dec.Metadata(r.Record(), meta)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode metadata: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -956,7 +956,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 	defer func() {
 		// For CorruptionErr ensure to terminate all workers before exiting.
 		// We also wrap it to identify OOO WBL corruption.
-		_, ok := err.(*wlog.CorruptionErr)
+		_, ok := err.(*wlog.WLCorruptionErr)
 		if ok {
 			err = &errLoadWbl{err: err}
 			for i := range concurrency {
@@ -990,7 +990,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				samples := h.wlReplaySamplesPool.Get()[:0]
 				samples, err = dec.Samples(rec, samples)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -1002,7 +1002,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				markers := h.wlReplayMmapMarkersPool.Get()[:0]
 				markers, err = dec.MmapMarkers(rec, markers)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode mmap markers: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -1014,7 +1014,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayHistogramsPool.Get()[:0]
 				hists, err = dec.HistogramSamples(rec, hists)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode histograms: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -1026,7 +1026,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayFloatHistogramsPool.Get()[:0]
 				hists, err = dec.FloatHistogramSamples(rec, hists)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode float histograms: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),

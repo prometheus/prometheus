@@ -16,9 +16,11 @@ package index
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -510,14 +512,20 @@ func TestSymbols(t *testing.T) {
 	}
 	_, err = s.Lookup(100)
 	require.Error(t, err)
+	_, err = s.Lookup(1 << 31)
+	require.EqualError(t, err, fmt.Sprintf("unknown symbol offset %d", uint32(1<<31)))
 
 	for i := 99; i >= 0; i-- {
 		r, err := s.ReverseLookup(string(rune(i)))
 		require.NoError(t, err)
 		require.Equal(t, uint32(i), r)
 	}
-	_, err = s.ReverseLookup(string(rune(100)))
-	require.Error(t, err)
+	// Missing keys before the first symbol, between symbols (within and across blocks),
+	// and after the last symbol must all report unknown symbol rather than reading past the payload.
+	for _, missing := range []string{"", string(rune(31)) + "a", string(rune(50)) + "a", string(rune(100))} {
+		_, err = s.ReverseLookup(missing)
+		require.EqualError(t, err, fmt.Sprintf("unknown symbol %q", missing))
+	}
 
 	iter := s.Iter()
 	i := 0
@@ -526,6 +534,184 @@ func TestSymbols(t *testing.T) {
 		i++
 	}
 	require.NoError(t, iter.Err())
+}
+
+func TestSymbols_CorruptHeader(t *testing.T) {
+	withCount := func(cnt uint32) []byte {
+		buf := encoding.Encbuf{}
+		buf.PutBE32int(6) // 4-byte count + 1-byte length + 1-byte symbol.
+		buf.PutBE32(cnt)
+		buf.PutUvarintStr("a")
+		buf.PutBE32(crc32.Checksum(buf.Get()[4:], castagnoliTable))
+		return buf.Get()
+	}
+
+	valid := withCount(1)
+	corruptCRC := slices.Clone(valid)
+	corruptCRC[len(corruptCRC)-1] ^= 1
+
+	// Valid CRC over a 2-byte payload passes NewDecbufAt and fails inside d.Be32().
+	truncatedCountBuf := encoding.Encbuf{}
+	truncatedCountBuf.PutBE32int(2)
+	truncatedCountBuf.PutBytes([]byte{0, 0})
+	truncatedCountBuf.PutBE32(crc32.Checksum(truncatedCountBuf.Get()[4:], castagnoliTable))
+
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		wantErr error
+	}{
+		{name: "bad checksum", data: corruptCRC, wantErr: encoding.ErrInvalidChecksum},
+		{name: "truncated header", data: valid[:3], wantErr: encoding.ErrInvalidSize},
+		{name: "truncated count", data: truncatedCountBuf.Get(), wantErr: encoding.ErrInvalidSize},
+		// Valid-CRC payloads include symbol "a" (2 bytes) so Iter().Next() would yield
+		// a symbol before hitting EOF if the upfront count bound were missing.
+		{name: "count exceeds payload", data: withCount(3), wantErr: encoding.ErrInvalidSize},
+		// Wraps Be32int negative on 32-bit platforms (makeslice panic in NewSymbols without guard).
+		{name: "high bit count", data: withCount(1 << 31), wantErr: encoding.ErrInvalidSize},
+		// Wraps Be32int to -1 on 32-bit (silent empty Symbols) and drives 1 GiB alloc on 64-bit.
+		{name: "max uint32 count", data: withCount(math.MaxUint32), wantErr: encoding.ErrInvalidSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			require.NotPanics(t, func() {
+				_, err = NewSymbols(realByteSlice(tc.data), FormatV2, 0)
+			})
+			require.ErrorIs(t, err, tc.wantErr)
+
+			it := (Symbols{bs: realByteSlice(tc.data), version: FormatV2, off: 0}).Iter()
+			// Error must be populated eagerly by Iter(), before Next() is called.
+			require.ErrorIs(t, it.Err(), tc.wantErr)
+			require.False(t, it.Next())
+			require.ErrorIs(t, it.Err(), tc.wantErr)
+		})
+	}
+}
+
+func TestReader_Series_And_LabelNamesFor_OverflowRef(t *testing.T) {
+	ctx := t.Context()
+
+	assertRejected := func(t *testing.T, r *Reader, ref storage.SeriesRef) {
+		t.Helper()
+		var (
+			sb  labels.ScratchBuilder
+			err error
+		)
+		require.NotPanics(t, func() {
+			err = r.Series(ref, &sb, nil)
+		})
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+
+		require.NotPanics(t, func() {
+			_, err = r.LabelNamesFor(ctx, NewListPostings([]storage.SeriesRef{ref}))
+		})
+		require.ErrorIs(t, err, encoding.ErrInvalidSize)
+	}
+
+	t.Run("v2", func(t *testing.T) {
+		fn := filepath.Join(t.TempDir(), indexFilename)
+		w, err := NewWriter(ctx, fn)
+		require.NoError(t, err)
+		require.NoError(t, w.AddSymbol("a"))
+		require.NoError(t, w.AddSymbol("b"))
+		require.NoError(t, w.AddSeries(1, labels.FromStrings("a", "b")))
+		require.NoError(t, w.Close())
+
+		r, err := NewFileReader(fn, DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+		p, err := r.Postings(ctx, "a", "b")
+		require.NoError(t, err)
+		require.True(t, p.Next())
+		validRef := p.At()
+		require.False(t, p.Next())
+		require.NoError(t, p.Err())
+
+		// Confirm validRef decodes the written series so an unguarded wrap back to
+		// validRef would silently succeed instead of returning an error.
+		var sb labels.ScratchBuilder
+		require.NoError(t, r.Series(validRef, &sb, nil))
+		testutil.RequireEqual(t, labels.FromStrings("a", "b"), sb.Labels())
+
+		for _, tc := range []struct {
+			name string
+			ref  storage.SeriesRef
+		}{
+			// Wraps int64(ref * 16) negative on 64-bit platforms.
+			{name: "signed int64 wrap", ref: storage.SeriesRef(1 << 59)},
+			// Overflows uint64(ref * 16) back to validRef * 16 if unchecked, aliasing the readable series.
+			{name: "uint64 multiplication wrap aliasing valid series", ref: storage.SeriesRef(1<<60) | validRef},
+			// Does not overflow uint64(ref * 16), but truncates int(ref * 16) to validRef * 16 on 32-bit platforms.
+			{name: "32-bit int truncation aliasing valid series", ref: storage.SeriesRef(1<<28) | validRef},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assertRejected(t, r, tc.ref)
+			})
+		}
+
+		t.Run("ReadPostingsOffsetTable overflow offset", func(t *testing.T) {
+			validOff := r.toc.PostingsTable
+			entries := 0
+			require.NoError(t, ReadPostingsOffsetTable(r.b, validOff, func(_, _ []byte, _ uint64, _ int) error {
+				entries++
+				return nil
+			}))
+			require.Positive(t, entries)
+
+			for _, tc := range []struct {
+				name string
+				off  uint64
+			}{
+				// Truncates int(off) to validOff on 32-bit platforms if unchecked.
+				{name: "32-bit int truncation aliasing valid table", off: (uint64(1) << 32) | validOff},
+				// Wraps int(off) negative on 64-bit and truncates to validOff on 32-bit.
+				{name: "signed int64 wrap aliasing valid table", off: (uint64(1) << 63) | validOff},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					called := false
+					err := ReadPostingsOffsetTable(r.b, tc.off, func(_, _ []byte, _ uint64, _ int) error {
+						called = true
+						return nil
+					})
+					require.ErrorIs(t, err, encoding.ErrInvalidSize)
+					require.False(t, called)
+				})
+			}
+		})
+	})
+
+	t.Run("v1", func(t *testing.T) {
+		r, err := NewFileReader(filepath.Join("..", "testdata", "index_format_v1", "index"), DecodePostingsRaw)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, r.Close()) })
+		require.Equal(t, FormatV1, r.Version())
+
+		p, err := r.Postings(ctx, "foo", "bar")
+		require.NoError(t, err)
+		require.True(t, p.Next())
+		validRef := p.At()
+		require.False(t, p.Next())
+		require.NoError(t, p.Err())
+
+		var sb labels.ScratchBuilder
+		require.NoError(t, r.Series(validRef, &sb, nil))
+		testutil.RequireEqual(t, labels.FromStrings("foo", "bar"), sb.Labels())
+
+		for _, tc := range []struct {
+			name string
+			ref  storage.SeriesRef
+		}{
+			// Truncates int(ref) to validRef on 32-bit platforms if unchecked.
+			{name: "32-bit int truncation aliasing valid series", ref: storage.SeriesRef(1<<32) | validRef},
+			// Wraps int(ref) negative on 64-bit and truncates to validRef on 32-bit.
+			{name: "signed int64 wrap aliasing valid series", ref: storage.SeriesRef(1<<63) | validRef},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assertRejected(t, r, tc.ref)
+			})
+		}
+	})
 }
 
 func BenchmarkReader_ShardedPostings(b *testing.B) {
@@ -552,9 +738,171 @@ func BenchmarkReader_ShardedPostings(b *testing.B) {
 }
 
 func TestDecoder_Postings_WrongInput(t *testing.T) {
-	d := encoding.Decbuf{B: []byte("the cake is a lie")}
-	_, _, err := (&Decoder{DecodePostings: DecodePostingsRaw}).DecodePostings(d)
-	require.Error(t, err)
+	withCount := func(n uint32, payloadLen int) []byte {
+		b := make([]byte, 4+payloadLen)
+		binary.BigEndian.PutUint32(b, n)
+		return b
+	}
+
+	dec := &Decoder{DecodePostings: DecodePostingsRaw}
+	for _, tc := range []struct {
+		name       string
+		input      []byte
+		wantCount  uint32
+		payloadLen int
+	}{
+		{
+			name:       "arbitrary bytes",
+			input:      []byte("the cake is a lie"),
+			wantCount:  binary.BigEndian.Uint32([]byte("the ")),
+			payloadLen: len("cake is a lie"),
+		},
+		// On 32-bit platforms, 4*n wrapped to 0, 4, and 0 respectively, bypassing len(l) != 4*n.
+		{name: "32-bit 4*n wrap to zero", input: withCount(1<<30, 0), wantCount: 1 << 30, payloadLen: 0},
+		{name: "32-bit 4*n wrap to four", input: withCount((1<<30)+1, 4), wantCount: (1 << 30) + 1, payloadLen: 4},
+		{name: "32-bit negative Be32int count", input: withCount(1<<31, 0), wantCount: 1 << 31, payloadLen: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := dec.DecodePostings(encoding.Decbuf{B: tc.input})
+			wantErr := fmt.Sprintf(
+				"unexpected postings length, should be %d bytes for %d postings, got %d bytes",
+				4*uint64(tc.wantCount), tc.wantCount, tc.payloadLen,
+			)
+			require.EqualError(t, err, wantErr)
+		})
+	}
+}
+
+func TestDecoder_Series_And_LabelNamesOffsetsFor_Overflow(t *testing.T) {
+	dec := &Decoder{
+		LookupSymbol: func(context.Context, uint32) (string, error) { return "s", nil },
+	}
+
+	t.Run("LabelNamesOffsetsFor count", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			count uint64
+		}{
+			{name: "exceeds remaining bytes", count: 2},
+			// Negative int on 32-bit (makeslice panic).
+			{name: "signed int32 wrap", count: 1 << 31},
+			// Truncates to 0 on 32-bit (silent empty slice).
+			{name: "32-bit zero wrap", count: 1 << 32},
+			// Huge positive count on 64-bit (OOM / makeslice panic).
+			{name: "huge positive count", count: 1 << 60},
+			// Negative int on 64-bit (makeslice panic).
+			{name: "signed int64 wrap", count: 1 << 63},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := binary.AppendUvarint(nil, tc.count)
+				b = append(b, 0, 0) // Enough bytes for 1 label pair (2 bytes).
+				var err error
+				require.NotPanics(t, func() {
+					_, err = dec.LabelNamesOffsetsFor(b)
+				})
+				require.ErrorIs(t, err, encoding.ErrInvalidSize)
+			})
+		}
+	})
+
+	t.Run("Series label count", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			count uint64
+		}{
+			{name: "exceeds remaining bytes", count: 2},
+			// Negative int on 32-bit (skipped loop, silent nil error when chks == nil).
+			{name: "signed int32 wrap", count: 1 << 31},
+			// Truncates to 0 on 32-bit (skipped loop, silent nil error when chks == nil).
+			{name: "32-bit zero wrap", count: 1 << 32},
+			// Negative int on 64-bit (skipped loop, silent nil error when chks == nil).
+			{name: "signed int64 wrap", count: 1 << 63},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := binary.AppendUvarint(nil, tc.count)
+				b = append(b, 0, 0)
+				var (
+					sb  labels.ScratchBuilder
+					err error
+				)
+				require.NotPanics(t, func() {
+					err = dec.Series(b, &sb, nil)
+				})
+				require.ErrorIs(t, err, encoding.ErrInvalidSize)
+			})
+		}
+	})
+
+	t.Run("Series chunk count", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			count uint64
+		}{
+			{name: "exceeds remaining bytes", count: 2},
+			// Negative int on 32-bit (reads chunk 0, skips loop, silent nil error).
+			{name: "signed int32 wrap", count: 1 << 31},
+			// Truncates to 0 on 32-bit (returns early with silent nil error).
+			{name: "32-bit zero wrap", count: 1 << 32},
+			// Negative int on 64-bit (reads chunk 0, skips loop, silent nil error).
+			{name: "signed int64 wrap", count: 1 << 63},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// 0 labels, followed by uvarint chunk count and 3 zero bytes for chunk 0
+				// so unchecked negative counts would decode chunk 0 and return nil.
+				b := []byte{0}
+				b = binary.AppendUvarint(b, tc.count)
+				b = append(b, 0, 0, 0)
+				var (
+					sb   labels.ScratchBuilder
+					chks []chunks.Meta
+					err  error
+				)
+				require.NotPanics(t, func() {
+					err = dec.Series(b, &sb, &chks)
+				})
+				require.ErrorIs(t, err, encoding.ErrInvalidSize)
+			})
+		}
+	})
+
+	t.Run("symbol offset exceeds uint32", func(t *testing.T) {
+		encodeSingleLabel := func(nameOff, valueOff uint64) []byte {
+			b := binary.AppendUvarint(nil, 1)
+			b = binary.AppendUvarint(b, nameOff)
+			b = binary.AppendUvarint(b, valueOff)
+			return b
+		}
+
+		// Confirm valid symbol offset 0 decodes cleanly so an unchecked uint32 truncation
+		// of (1<<32) would silently alias symbol 0 instead of returning an error.
+		valid := encodeSingleLabel(0, 0)
+		offs, err := dec.LabelNamesOffsetsFor(valid)
+		require.NoError(t, err)
+		require.Equal(t, []uint32{0}, offs)
+		sb := labels.NewScratchBuilder(1)
+		require.NoError(t, dec.Series(valid, &sb, nil))
+		testutil.RequireEqual(t, labels.FromStrings("s", "s"), sb.Labels())
+
+		for _, tc := range []struct {
+			name     string
+			nameOff  uint64
+			valueOff uint64
+		}{
+			// Truncates to 0 if Uvarint32 does not reject values above MaxUint32.
+			{name: "label name offset", nameOff: 1 << 32, valueOff: 0},
+			{name: "label value offset", nameOff: 0, valueOff: 1 << 32},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := encodeSingleLabel(tc.nameOff, tc.valueOff)
+				_, err := dec.LabelNamesOffsetsFor(b)
+				require.ErrorIs(t, err, encoding.ErrInvalidSize)
+
+				sb := labels.NewScratchBuilder(1)
+				err = dec.Series(b, &sb, nil)
+				require.ErrorIs(t, err, encoding.ErrInvalidSize)
+			})
+		}
+	})
 }
 
 func TestChunksRefOrdering(t *testing.T) {

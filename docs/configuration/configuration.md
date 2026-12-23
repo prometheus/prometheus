@@ -2690,6 +2690,22 @@ Available meta labels:
 * `__meta_kubernetes_pod_cronjob_name`: Name of the cronjob the pod belongs to. Requires `attach_metadata: {cronjob: true}`.
 * `__meta_kubernetes_pod_job_name`: Name of the job the pod belongs to. Requires `attach_metadata: {job: true}`.
 
+Completed Job pods can remain in discovery while Kubernetes retains their pod
+objects. If a retained target still points to an IP that Kubernetes has
+reassigned, Prometheus can scrape the new pod with the old pod's labels.
+The following scrape job relabeling rule drops targets for pods in a terminal
+phase.
+
+```yaml
+relabel_configs:
+  - source_labels: [__meta_kubernetes_pod_phase]
+    regex: Succeeded|Failed
+    action: drop
+```
+
+Prometheus drops the target once it processes the pod phase update, so a
+brief window remains if Kubernetes reassigns the IP before then.
+
 #### `endpoints`
 
 The `endpoints` role discovers targets from listed endpoints of a service. For each endpoint
@@ -3768,7 +3784,12 @@ The `__param_<name>`
 label is set to the value of the first passed URL parameter called `<name>`, as defined in `scrape_config`.
 
 The `__scrape_interval__` and `__scrape_timeout__` labels are set to the target's
-interval and timeout, as specified in `scrape_config`.
+interval and timeout, as specified in `scrape_config`. Service discovery integrations
+that override `__scrape_interval__` should also override `__scrape_timeout__` to keep
+the settings consistent. If a scrape config has no `scrape_timeout` and service discovery
+has not set `__scrape_timeout__`, the global timeout is capped by an interval supplied
+by service discovery, before relabeling. Relabeling `__scrape_interval__` does not
+recalculate `__scrape_timeout__`.
 
 The `__convert_classic_histograms_to_nhcb__` label is set to the target's
 `convert_classic_histograms_to_nhcb` value, as specified in `scrape_config`
@@ -4148,7 +4169,7 @@ url: <string>
 # Read more on https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
 [ mode: <none | stateless | stateless-st> | default = none ]
 
-# Timeout for requests to the remote write endpoint.
+# Timeout for requests to the remote write endpoint. Must be greater than 0s.
 [ remote_timeout: <duration> | default = 30s ]
 
 # Custom HTTP headers to be sent along with each remote write request.
@@ -4382,7 +4403,7 @@ url: <string>
 required_matchers:
   [ <labelname>: <labelvalue> ... ]
 
-# Timeout for requests to the remote read endpoint.
+# Timeout for requests to the remote read endpoint. Must be greater than 0s.
 [ remote_timeout: <duration> | default = 1m ]
 
 # Custom HTTP headers to be sent along with each remote read request.

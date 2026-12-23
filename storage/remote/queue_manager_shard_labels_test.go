@@ -21,7 +21,6 @@ import (
 
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/common/model"
-	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/config"
@@ -69,6 +68,8 @@ func newTestShardLabelsQueueManager(
 		record.NewBuffersPool(),
 		false,
 		convertNHCBToClassic,
+		-1,
+		false,
 	)
 	return m
 }
@@ -329,6 +330,10 @@ func TestQueueManagerShardByLabelsRelabelAndExternalLabels(t *testing.T) {
 	require.NotEqual(t, m.seriesShardKeys[10], m.seriesShardKeys[30])
 	_, exists := m.seriesShardKeys[40]
 	require.False(t, exists, "dropped series must not retain a shard key")
+
+	m.SeriesReset(1)
+	require.Empty(t, m.seriesShardKeys)
+	require.Empty(t, m.shardGroups)
 }
 
 func TestQueueManagerShardByLabelsSeriesReset(t *testing.T) {
@@ -370,7 +375,7 @@ func TestQueueManagerShardByLabelsSeriesReset(t *testing.T) {
 		require.Len(t, m.shardGroups, 50)
 
 		m.SeriesReset(2)
-		require.Len(t, m.seriesLabels, 40)
+		require.Equal(t, 40, m.series.activeLen())
 		require.Len(t, m.seriesShardKeys, 40)
 		// Only the 10 surviving jobs + 20 surviving ephemeral groups from segments 2 and 3 remain.
 		require.Len(t, m.shardGroups, 30)
@@ -704,7 +709,7 @@ func TestQueueManagerShardByLabelsNHCBConversion(t *testing.T) {
 func TestWriteStorageApplyConfigShardByLabelsReload(t *testing.T) {
 	t.Parallel()
 
-	s := NewWriteStorage(nil, nil, t.TempDir(), defaultFlushDeadline, nil, false, false, false)
+	s := NewWriteStorage(nil, nil, t.TempDir(), defaultFlushDeadline, nil, false, false, false, false)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 
 	rw := baseRemoteWriteConfig("http://test-storage.com")
@@ -848,7 +853,7 @@ func BenchmarkStoreSeriesShardByLabels(b *testing.B) {
 					defaultFlushDeadline, newPool(), newHighestTimestampMetric(),
 					nil, false, false, false,
 					remoteapi.WriteV2MessageType, remoteapi.WriteModeNone,
-					record.NewBuffersPool(), false, false,
+					record.NewBuffersPool(), false, false, -1, false,
 				)
 				b.StartTimer()
 				m.StoreSeries(series, 0)
@@ -899,8 +904,6 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 		}
 	}
 
-	noopLogger := promslog.NewNopLogger()
-
 	for _, batchSize := range []int{200, 2000} {
 		for _, tc := range []struct {
 			name          string
@@ -924,10 +927,8 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 				// then slice each shard into MaxSamplesPerSend batches.
 				shardBuckets := make([][]timeSeries, numShards)
 				for _, s := range series {
-					m.seriesMtx.Lock()
 					sk := m.shardKey(s.Ref)
-					lbls := m.seriesLabels[s.Ref]
-					m.seriesMtx.Unlock()
+					lbls := m.series.lookup(s.Ref).labels
 					idx := sk % numShards
 					shardBuckets[idx] = append(shardBuckets[idx], timeSeries{
 						seriesLabels: lbls,
@@ -967,7 +968,7 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 
 				// Warm reusable buffers.
 				nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batches[0], seriesBuff, nil, false, false, false, remoteapi.WriteModeNone)
-				if _, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, compression.Snappy); err != nil {
+				if _, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, compression.Snappy); err != nil {
 					b.Fatal(err)
 				}
 
@@ -980,7 +981,7 @@ func BenchmarkRemoteWriteV2ShardingLocality(b *testing.B) {
 					for _, batch := range batches {
 						symbolTable.Reset()
 						nSeries, _, _, _, _, _ := populateV2TimeSeries(&symbolTable, batch, seriesBuff, nil, false, false, false, remoteapi.WriteModeNone)
-						req, _, _, _, err := buildV2WriteRequest(noopLogger, seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, nil, cEnc, compression.Snappy)
+						req, _, _, _, err := buildV2WriteRequest(seriesBuff[:nSeries], symbolTable.Symbols(), &pBuf, cEnc, compression.Snappy)
 						if err != nil {
 							b.Fatal(err)
 						}

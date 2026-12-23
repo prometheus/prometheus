@@ -111,6 +111,10 @@ func appendV2FloatOrHistogramWithExemplars(b *testing.B, h *Head, ts int64, seri
 type appendCase struct {
 	name       string
 	appendFunc benchAppendFunc
+	// If nonzero, enables out-of-order ingestion (with a WBL) and is the timestamp of an
+	// initial in-order sample for each series, so the head max time is far ahead of
+	// everything appended in the benchmark loop, making all those samples out-of-order.
+	ooo int64
 }
 
 func appendCases() []appendCase {
@@ -122,6 +126,12 @@ func appendCases() []appendCase {
 		{
 			name:       "appender=v2/case=floatsHistogramsExemplars",
 			appendFunc: appendV2FloatOrHistogramWithExemplars,
+		},
+		{
+			name:       "appender=v2/case=floatsOOO",
+			appendFunc: appendV2Float,
+			// This is far past any timestamp the benchmark appends.
+			ooo: int64(1) << 40,
 		},
 	}
 }
@@ -150,7 +160,18 @@ func BenchmarkHeadAppender_AppendCommit(b *testing.B) {
 				b.Run(fmt.Sprintf("%s/series=%d/samples_per_append=%d", appendCase.name, seriesCount, samplesPerAppend), func(b *testing.B) {
 					opts := newTestHeadDefaultOptions(10000, false)
 					opts.EnableExemplarStorage = true // We benchmark with exemplars, benchmark with them.
+					// The window must cover the distance from the head max time down to the loop's timestamps.
+					opts.OutOfOrderTimeWindow.Store(appendCase.ooo)
 					h, _ := newTestHeadWithOptions(b, compression.None, opts)
+					if appendCase.ooo != 0 {
+						// Move the head max time ahead, so all appends in the benchmark loop are out-of-order.
+						app := h.AppenderV2(b.Context())
+						for _, s := range series[:seriesCount] {
+							_, err := app.Append(0, s.Labels(), 0, appendCase.ooo, 0, nil, nil, storage.AOptions{})
+							require.NoError(b, err)
+						}
+						require.NoError(b, app.Commit())
+					}
 
 					ts := int64(1000)
 
@@ -309,5 +330,49 @@ func BenchmarkMmapHeadChunks(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// BenchmarkHeadAppenderV2_Append_OldST appends to long-running counters, whose start timestamp is
+// older than the head's min valid time, so they get no zero sample.
+func BenchmarkHeadAppenderV2_Append_OldST(b *testing.B) {
+	series := genSeries(1000, 10, 0, 0) // Only using the generated labels.
+	for _, zeroIngestion := range []bool{false, true} {
+		b.Run(fmt.Sprintf("EnableSTAsZeroSample=%t", zeroIngestion), func(b *testing.B) {
+			opts := newTestHeadDefaultOptions(DefaultBlockDuration, false)
+			opts.ChunkDirRoot = b.TempDir()
+			opts.EnableSTAsZeroSample = zeroIngestion
+			// No WAL, so that the appender dominates the measurement.
+			h, err := NewHead(nil, nil, nil, nil, opts, nil)
+			require.NoError(b, err)
+			b.Cleanup(func() {
+				require.NoError(b, h.Close())
+			})
+
+			const st = 1
+			ts := 10 * DefaultBlockDuration
+			refs := make([]storage.SeriesRef, len(series))
+			appendAll := func() {
+				app := h.AppenderV2(b.Context())
+				for i, s := range series {
+					var err error
+					refs[i], err = app.Append(refs[i], s.Labels(), st, ts, 1, nil, nil, storage.AOptions{})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := app.Commit(); err != nil {
+					b.Fatal(err)
+				}
+				ts += 15_000
+			}
+			appendAll() // Moves the head's min valid time past st.
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				appendAll()
+			}
+		})
 	}
 }

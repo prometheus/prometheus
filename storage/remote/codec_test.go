@@ -27,7 +27,6 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/prometheus/common/model"
-	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
@@ -552,6 +551,41 @@ func TestConcreteSeriesIterator_FloatAndHistogramSamples(t *testing.T) {
 	require.Equal(t, chunkenc.ValNone, it.Seek(1))
 }
 
+func TestConcreteSeriesIterator_NoopSeekBeforeTypeChange(t *testing.T) {
+	h := tsdbutil.GenerateTestHistograms(1)[0]
+	fh := h.ToFloat(nil)
+	for _, tc := range []struct {
+		floatTS       int64
+		histogram     prompb.Histogram
+		first, second chunkenc.ValueType
+	}{
+		{1, prompb.FromIntHistogram(2, h), chunkenc.ValFloat, chunkenc.ValHistogram},
+		{2, prompb.FromIntHistogram(1, h), chunkenc.ValHistogram, chunkenc.ValFloat},
+		{1, prompb.FromFloatHistogram(2, fh), chunkenc.ValFloat, chunkenc.ValFloatHistogram},
+		{2, prompb.FromFloatHistogram(1, fh), chunkenc.ValFloatHistogram, chunkenc.ValFloat},
+	} {
+		t.Run(fmt.Sprintf("%s to %s", tc.first, tc.second), func(t *testing.T) {
+			series := concreteSeries{
+				floats:     []prompb.Sample{{Timestamp: tc.floatTS, Value: 1}},
+				histograms: []prompb.Histogram{tc.histogram},
+			}
+			it := series.Iterator(nil)
+			require.Equal(t, tc.first, it.Next())
+			require.Equal(t, tc.first, it.Seek(1))
+			require.Equal(t, int64(1), it.AtT())
+			require.Equal(t, tc.first, it.Seek(1))
+			require.Equal(t, tc.second, it.Next())
+			require.Equal(t, int64(2), it.AtT())
+
+			it = series.Iterator(nil)
+			require.Equal(t, tc.first, it.Seek(1))
+			require.Equal(t, int64(1), it.AtT())
+			require.Equal(t, tc.second, it.Next())
+			require.Equal(t, int64(2), it.AtT())
+		})
+	}
+}
+
 func TestConcreteSeriesIterator_HistogramSamplesWithInvalidSchema(t *testing.T) {
 	for _, schema := range []int32{-100, 100} {
 		t.Run(fmt.Sprintf("schema=%d", schema), func(t *testing.T) {
@@ -817,7 +851,7 @@ func TestDecodeReadRequestTooLarge(t *testing.T) {
 }
 
 func TestDecodeWriteRequest(t *testing.T) {
-	buf, _, _, err := buildWriteRequest(nil, writeRequestFixture.Timeseries, nil, nil, nil, nil, "snappy")
+	buf, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	actual, err := DecodeWriteRequest(bytes.NewReader(buf))
@@ -826,7 +860,7 @@ func TestDecodeWriteRequest(t *testing.T) {
 }
 
 func TestDecodeWriteV2Request(t *testing.T) {
-	buf, _, _, _, err := buildV2WriteRequest(promslog.NewNopLogger(), writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, nil, "snappy")
+	buf, _, _, _, err := buildV2WriteRequest(writeV2RequestFixture.Timeseries, writeV2RequestFixture.Symbols, nil, nil, "snappy")
 	require.NoError(t, err)
 
 	actual, err := DecodeWriteV2Request(bytes.NewReader(buf))

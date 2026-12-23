@@ -457,8 +457,8 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		r.Set(features.API, "query_cost", o.EnableQueryCost)
 		r.Set(features.API, "search", o.EnableSearch)
 		r.Set(features.API, "metadata_default_time_range", o.MetadataDefaultTimeRange > 0)
-		for _, alg := range api_v1.FuzzAlgorithms() {
-			r.Enable(features.API, "search_fuzz_alg_"+alg)
+		for _, alg := range api_v1.SearchAlgorithms() {
+			r.Enable(features.API, "search_algorithm_"+alg)
 		}
 		r.Set(features.OTLPReceiver, "delta_conversion", o.ConvertOTLPDelta)
 		r.Set(features.OTLPReceiver, "native_delta_ingestion", o.NativeOTLPDeltaIngestion)
@@ -743,10 +743,19 @@ func (h *Handler) Listeners() ([]net.Listener, error) {
 func (h *Handler) Listener(address string, sem chan struct{}) (net.Listener, error) {
 	h.logger.Info("Start listening for connections", "address", address)
 
-	listener, err := net.Listen("tcp", address)
+	var listener net.Listener
+	var err error
+
+	if path, ok := strings.CutPrefix(address, "unix://"); ok {
+		listener, err = net.Listen("unix", path)
+	} else {
+		listener, err = net.Listen("tcp", address)
+	}
+
 	if err != nil {
 		return listener, err
 	}
+
 	listener = netconnlimit.SharedLimitListener(listener, sem)
 
 	// Monitor incoming connections with conntrack.
