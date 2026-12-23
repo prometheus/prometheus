@@ -2523,11 +2523,13 @@ type TSDBStat struct {
 
 // HeadStats has information about the TSDB head.
 type HeadStats struct {
-	NumSeries     uint64 `json:"numSeries"`
-	NumLabelPairs int    `json:"numLabelPairs"`
-	ChunkCount    int64  `json:"chunkCount"`
-	MinTime       int64  `json:"minTime"`
-	MaxTime       int64  `json:"maxTime"`
+	NumSeries              uint64 `json:"numSeries"`
+	NumLabelPairs          int    `json:"numLabelPairs"`
+	ChunkCount             int64  `json:"chunkCount"`
+	MinTime                int64  `json:"minTime"`
+	MaxTime                int64  `json:"maxTime"`
+	NumExemplars           uint64 `json:"numExemplars"`
+	NumSeriesWithExemplars uint64 `json:"numSeriesWithExemplars"`
 }
 
 // TSDBStatus has information of cardinality statistics from postings.
@@ -2537,6 +2539,9 @@ type TSDBStatus struct {
 	LabelValueCountByLabelName  []TSDBStat `json:"labelValueCountByLabelName"`
 	MemoryInBytesByLabelName    []TSDBStat `json:"memoryInBytesByLabelName"`
 	SeriesCountByLabelValuePair []TSDBStat `json:"seriesCountByLabelValuePair"`
+	// The exemplar statistics cover the exemplars in the head's exemplar storage.
+	ExemplarCountByMetricName            []TSDBStat `json:"exemplarCountByMetricName"`
+	SeriesWithExemplarsCountByMetricName []TSDBStat `json:"seriesWithExemplarsCountByMetricName"`
 }
 
 // TSDBStatsFromIndexStats converts a index.Stat slice to a TSDBStat slice.
@@ -2624,18 +2629,27 @@ func (api *API) serveTSDBStatus(r *http.Request) apiFuncResult {
 			}
 		}
 	}
+	// Storages without exemplar statistics report no exemplars.
+	exemplarStats := tsdb.ExemplarStats{}
+	if s.ExemplarStats != nil {
+		exemplarStats = *s.ExemplarStats
+	}
 	return apiFuncResult{TSDBStatus{
 		HeadStats: HeadStats{
-			NumSeries:     s.NumSeries,
-			ChunkCount:    chunkCount,
-			MinTime:       s.MinTime,
-			MaxTime:       s.MaxTime,
-			NumLabelPairs: s.IndexPostingStats.NumLabelPairs,
+			NumSeries:              s.NumSeries,
+			ChunkCount:             chunkCount,
+			MinTime:                s.MinTime,
+			MaxTime:                s.MaxTime,
+			NumLabelPairs:          s.IndexPostingStats.NumLabelPairs,
+			NumExemplars:           exemplarStats.NumExemplars,
+			NumSeriesWithExemplars: exemplarStats.NumSeriesWithExemplars,
 		},
-		SeriesCountByMetricName:     TSDBStatsFromIndexStats(s.IndexPostingStats.CardinalityMetricsStats),
-		LabelValueCountByLabelName:  TSDBStatsFromIndexStats(s.IndexPostingStats.CardinalityLabelStats),
-		MemoryInBytesByLabelName:    TSDBStatsFromIndexStats(s.IndexPostingStats.LabelValueStats),
-		SeriesCountByLabelValuePair: TSDBStatsFromIndexStats(s.IndexPostingStats.LabelValuePairsStats),
+		SeriesCountByMetricName:              TSDBStatsFromIndexStats(s.IndexPostingStats.CardinalityMetricsStats),
+		LabelValueCountByLabelName:           TSDBStatsFromIndexStats(s.IndexPostingStats.CardinalityLabelStats),
+		MemoryInBytesByLabelName:             TSDBStatsFromIndexStats(s.IndexPostingStats.LabelValueStats),
+		SeriesCountByLabelValuePair:          TSDBStatsFromIndexStats(s.IndexPostingStats.LabelValuePairsStats),
+		ExemplarCountByMetricName:            TSDBStatsFromIndexStats(exemplarStats.ExemplarCountByMetricName),
+		SeriesWithExemplarsCountByMetricName: TSDBStatsFromIndexStats(exemplarStats.SeriesCountByMetricName),
 	}, nil, nil, nil}
 }
 
