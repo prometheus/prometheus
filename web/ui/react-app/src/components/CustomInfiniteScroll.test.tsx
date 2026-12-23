@@ -95,6 +95,7 @@ describe('CustomInfiniteScroll', () => {
 
     rerender(<CustomInfiniteScroll allItems={dataset('new', count)} child={Items} />);
     expect(screen.queryAllByRole('listitem')).toHaveLength(Math.min(count, 50));
+    expect(screen.queryByText('loading...') !== null).toBe(count > 50);
 
     scrollToEnd();
     expect(screen.queryAllByRole('listitem')).toHaveLength(count);
