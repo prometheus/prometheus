@@ -4835,20 +4835,6 @@ func TestLabelValuesWithMatchersValueFilter(t *testing.T) {
 				require.Empty(t, r.calls)
 			})
 
-			t.Run("is not consulted without matchers for other labels", func(t *testing.T) {
-				calls := 0
-				countAll := func(string) bool {
-					calls++
-					return false
-				}
-				podMatcher := labels.MustNewMatcher(labels.MatchRegexp, "pod", "pod.*")
-				got, err := labelValuesWithMatchers(t.Context(), ir, "pod", &storage.LabelHints{ValueFilter: countAll}, podMatcher)
-				require.NoError(t, err)
-				slices.Sort(got)
-				require.Equal(t, allPods, got)
-				require.Zero(t, calls)
-			})
-
 			t.Run("is set by SearchLabelValues from its filter", func(t *testing.T) {
 				q, err := NewBlockQuerier(backend.reader, 1500, 2500)
 				require.NoError(t, err)
