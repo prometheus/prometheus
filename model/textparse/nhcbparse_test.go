@@ -15,6 +15,7 @@ package textparse
 
 import (
 	"bytes"
+	"io"
 	"strconv"
 	"testing"
 
@@ -1638,4 +1639,230 @@ onlyempty_bucket{empty="",le="+Inf"} 1
 			requireEntries(t, exp, got)
 		})
 	}
+}
+
+// stubParser emits a fixed sequence of entries, for exercising NHCBParser
+// state transitions that the text parsers do not produce (classic series
+// followed directly by a native histogram entry).
+type stubEntry struct {
+	entry Entry
+	lset  labels.Labels
+	value float64
+	ts    int64
+	st    int64
+	h     *histogram.Histogram
+	ex    *exemplar.Exemplar
+}
+
+type stubParser struct {
+	entries []stubEntry
+	idx     int
+	exGiven bool
+}
+
+func (s *stubParser) Next() (Entry, error) {
+	s.idx++
+	s.exGiven = false
+	if s.idx > len(s.entries) {
+		return EntryInvalid, io.EOF
+	}
+	return s.entries[s.idx-1].entry, nil
+}
+
+func (s *stubParser) cur() stubEntry { return s.entries[s.idx-1] }
+
+func (s *stubParser) Series() ([]byte, *int64, float64) {
+	e := s.cur()
+	return []byte(e.lset.String()), &e.ts, e.value
+}
+
+func (s *stubParser) Histogram() ([]byte, *int64, *histogram.Histogram, *histogram.FloatHistogram) {
+	e := s.cur()
+	return []byte(e.lset.String()), &e.ts, e.h, nil
+}
+
+func (*stubParser) Help() ([]byte, []byte) { return nil, nil }
+func (s *stubParser) Type() ([]byte, model.MetricType) {
+	return []byte(s.cur().lset.Get(labels.MetricName)), model.MetricTypeHistogram
+}
+func (*stubParser) Unit() ([]byte, []byte)    { return nil, nil }
+func (*stubParser) Comment() []byte           { return nil }
+func (s *stubParser) Labels(l *labels.Labels) { *l = s.cur().lset }
+func (s *stubParser) StartTimestamp() int64   { return s.cur().st }
+func (s *stubParser) Exemplar(ex *exemplar.Exemplar) bool {
+	if s.cur().ex == nil || s.exGiven {
+		return false
+	}
+	s.exGiven = true
+	*ex = *s.cur().ex
+	return true
+}
+
+// TestNHCBParserFlushesClassicBeforeExponential is a regression test for
+// https://github.com/prometheus/prometheus/issues/21010: a buffered classic
+// histogram must not be dropped or leak into a later classic histogram when
+// a native histogram entry follows it.
+func TestNHCBParserFlushesClassicBeforeExponential(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		bazBucket float64
+		bazCount  float64
+	}{
+		{name: "leaked bucket", bazBucket: 2, bazCount: 3},
+		{name: "cumulative error", bazBucket: 5, bazCount: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			series := func(lset labels.Labels, v float64, ts int64) stubEntry {
+				return stubEntry{entry: EntrySeries, lset: lset, value: v, ts: ts}
+			}
+			fooBucket := series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "1"), 2, 1000)
+			fooBucket.st = 1000
+			fooBucket.ex = &exemplar.Exemplar{
+				Labels: labels.FromStrings("id", "foo-exemplar"),
+				Value:  0.5,
+				Ts:     1000,
+				HasTs:  true,
+			}
+			stub := &stubParser{entries: []stubEntry{
+				{entry: EntryType, lset: labels.FromStrings("__name__", "foo")},
+				fooBucket,
+				series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "+Inf"), 3, 1000),
+				series(labels.FromStrings("__name__", "foo_count", "env", "a"), 3, 1000),
+				series(labels.FromStrings("__name__", "foo_sum", "env", "a"), 4, 1000),
+				{
+					entry: EntryHistogram,
+					lset:  labels.FromStrings("__name__", "foo", "env", "exp"),
+					ts:    1500,
+					h: &histogram.Histogram{
+						Schema:          0,
+						Count:           1,
+						Sum:             0.5,
+						PositiveSpans:   []histogram.Span{{Length: 1}},
+						PositiveBuckets: []int64{1},
+					},
+				},
+				{entry: EntryType, lset: labels.FromStrings("__name__", "baz")},
+				series(labels.FromStrings("__name__", "baz_bucket", "le", "10"), tc.bazBucket, 2000),
+				series(labels.FromStrings("__name__", "baz_bucket", "le", "+Inf"), tc.bazCount, 2000),
+				series(labels.FromStrings("__name__", "baz_count"), tc.bazCount, 2000),
+				series(labels.FromStrings("__name__", "baz_sum"), 4, 2000),
+			}}
+			p := NewNHCBParser(stub, labels.NewSymbolTable(), false, true)
+			got := testParse(t, p)
+			bazSpans := []histogram.Span{{Length: 2}}
+			bazBuckets := []int64{int64(tc.bazBucket), int64(tc.bazCount - 2*tc.bazBucket)} // Delta-encoded.
+			if tc.bazCount == tc.bazBucket {
+				// The empty +Inf bucket is trimmed by the conversion.
+				bazSpans = []histogram.Span{{Length: 1}}
+				bazBuckets = []int64{int64(tc.bazBucket)}
+			}
+			exp := []parsedEntry{
+				{m: "foo", typ: model.MetricTypeHistogram},
+				{
+					m: `foo{env="a"}`,
+					shs: &histogram.Histogram{
+						Schema:          histogram.CustomBucketsSchema,
+						Count:           3,
+						Sum:             4,
+						PositiveSpans:   []histogram.Span{{Length: 2}},
+						PositiveBuckets: []int64{2, -1},
+						CustomValues:    []float64{1},
+					},
+					lset: labels.FromStrings("__name__", "foo", "env", "a"),
+					t:    int64p(1000),
+					st:   1000,
+					es: []exemplar.Exemplar{{
+						Labels: labels.FromStrings("id", "foo-exemplar"),
+						Value:  0.5,
+						Ts:     1000,
+						HasTs:  true,
+					}},
+				},
+				{
+					m:    `{__name__="foo", env="exp"}`,
+					shs:  stub.entries[5].h,
+					lset: labels.FromStrings("__name__", "foo", "env", "exp"),
+					t:    int64p(1500),
+				},
+				{m: "baz", typ: model.MetricTypeHistogram},
+				{
+					m: "baz",
+					shs: &histogram.Histogram{
+						Schema:          histogram.CustomBucketsSchema,
+						Count:           uint64(tc.bazCount),
+						Sum:             4,
+						PositiveSpans:   bazSpans,
+						PositiveBuckets: bazBuckets,
+						CustomValues:    []float64{10},
+					},
+					lset: labels.FromStrings("__name__", "baz"),
+					t:    int64p(2000),
+				},
+			}
+			requireEntries(t, exp, got)
+		})
+	}
+}
+
+// TestNHCBParserDropsClassicSupersededByNative covers the same-labels case
+// of issue #21010: the native histogram supersedes the buffered classic
+// histogram, which must be dropped rather than converted or leaked.
+func TestNHCBParserDropsClassicSupersededByNative(t *testing.T) {
+	series := func(lset labels.Labels, v float64, ts int64) stubEntry {
+		return stubEntry{entry: EntrySeries, lset: lset, value: v, ts: ts}
+	}
+	native := &histogram.Histogram{
+		Schema:          0,
+		Count:           3,
+		Sum:             4,
+		PositiveSpans:   []histogram.Span{{Length: 1}},
+		PositiveBuckets: []int64{3},
+	}
+	stub := &stubParser{entries: []stubEntry{
+		{entry: EntryType, lset: labels.FromStrings("__name__", "foo")},
+		series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "1"), 2, 1000),
+		series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "+Inf"), 3, 1000),
+		series(labels.FromStrings("__name__", "foo_count", "env", "a"), 3, 1000),
+		series(labels.FromStrings("__name__", "foo_sum", "env", "a"), 4, 1000),
+		{entry: EntryHistogram, lset: labels.FromStrings("__name__", "foo", "env", "a"), ts: 1500, h: native},
+		// Classic series after the native histogram stay unconverted.
+		series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "1"), 2, 2000),
+		{entry: EntryType, lset: labels.FromStrings("__name__", "baz")},
+		series(labels.FromStrings("__name__", "baz_bucket", "le", "10"), 2, 2000),
+		series(labels.FromStrings("__name__", "baz_bucket", "le", "+Inf"), 3, 2000),
+		series(labels.FromStrings("__name__", "baz_count"), 3, 2000),
+		series(labels.FromStrings("__name__", "baz_sum"), 4, 2000),
+	}}
+	p := NewNHCBParser(stub, labels.NewSymbolTable(), false, true)
+	got := testParse(t, p)
+	exp := []parsedEntry{
+		{m: "foo", typ: model.MetricTypeHistogram},
+		{
+			m:    `{__name__="foo", env="a"}`,
+			shs:  native,
+			lset: labels.FromStrings("__name__", "foo", "env", "a"),
+			t:    int64p(1500),
+		},
+		{
+			m:    `{__name__="foo_bucket", env="a", le="1"}`,
+			v:    2,
+			lset: labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "1"),
+			t:    int64p(2000),
+		},
+		{m: "baz", typ: model.MetricTypeHistogram},
+		{
+			m: "baz",
+			shs: &histogram.Histogram{
+				Schema:          histogram.CustomBucketsSchema,
+				Count:           3,
+				Sum:             4,
+				PositiveSpans:   []histogram.Span{{Length: 2}},
+				PositiveBuckets: []int64{2, -1},
+				CustomValues:    []float64{10},
+			},
+			lset: labels.FromStrings("__name__", "baz"),
+			t:    int64p(2000),
+		},
+	}
+	requireEntries(t, exp, got)
 }
