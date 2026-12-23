@@ -5542,8 +5542,7 @@ func foldQueryContextFunctions(expr parser.Expr, start, end time.Time, step time
 
 // setErrorQuery sets the query string on a positioned error from PreprocessExpr.
 func setErrorQuery(err error, qs string) {
-	var perr *parser.ParseErr
-	if errors.As(err, &perr) {
+	if perr, ok := errors.AsType[*parser.ParseErr](err); ok {
 		perr.Query = qs
 	}
 }

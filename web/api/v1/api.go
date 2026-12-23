@@ -1158,8 +1158,7 @@ func (api *API) estimateCostResult(ctx context.Context, qs string, start, end ti
 		return invalidParamError(fmt.Errorf("invalid expression type %q for range query, must be Scalar or instant Vector", parser.DocumentedType(expr.Type())), "query")
 	}
 	if _, err := promql.PreprocessExpr(expr, start, end, step); err != nil {
-		var perr *parser.ParseErr
-		if errors.As(err, &perr) {
+		if perr, ok := errors.AsType[*parser.ParseErr](err); ok {
 			perr.Query = qs
 		}
 		return invalidParamError(err, "query")
