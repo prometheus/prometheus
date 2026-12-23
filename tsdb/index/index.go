@@ -1850,7 +1850,7 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 			if earlyLimit && hints.StartAfter != "" && k <= hints.StartAfter {
 				continue
 			}
-			if hints != nil && hints.ValueFilter != nil && hints.ValueFilter(k) == false {
+			if hints != nil && hints.ValueFilter != nil && !hints.ValueFilter(k) {
 				continue
 			}
 			values = append(values, k)
