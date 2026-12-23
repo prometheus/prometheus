@@ -106,6 +106,11 @@ type OpenMetricsParser struct {
 	stHashSet uint64
 	// stBuf is reused across StartTimestamp calls when hashing series labels.
 	stBuf []byte
+	// peekLexer and peekOffsets are reused as the lexer and offsets of the
+	// parser copy that peeks ahead for _created series during the execution
+	// of the StartTimestamp method.
+	peekLexer   openMetricsLexer
+	peekOffsets []int
 	// ignoreExemplar instructs the parser to not overwrite exemplars (to keep them while peeking ahead).
 	ignoreExemplar bool
 	// visitedMFName is the metric family name of the last visited metric when peeking ahead
@@ -309,22 +314,22 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		return p.st
 	}
 
-	// Save lexer and other core state details to reset the parser once this function is done executing.
-	savedLexer := *p.l
-	resetStart := p.start
-	resetMType := p.mtype
-
-	p.skipSTSeries = false
-	p.ignoreExemplar = true
+	// Peek ahead on a copy of the parser, so that the state of p is not modified.
+	// The copy needs its own lexer and offsets, as Next modifies them in place.
+	// Exemplars are not parsed while peeking, so their buffers are not modified.
+	peek := *p
+	p.peekLexer = *p.l
+	peek.l = &p.peekLexer
+	peek.offsets = p.peekOffsets[:0]
+	peek.skipSTSeries = false
+	peek.ignoreExemplar = true
 	defer func() {
-		*p.l = savedLexer
-		p.start = resetStart
-		p.mtype = resetMType
-		p.ignoreExemplar = false
+		// Reuse the offsets in the next peek.
+		p.peekOffsets = peek.offsets
 	}()
 
 	for {
-		eType, err := p.Next()
+		eType, err := peek.Next()
 		if err != nil {
 			// This means p.Next() will give error too later on, so def no ST line found.
 			// This might result in partial scrape with wrong/missing ST, but only
@@ -339,14 +344,14 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 			return 0
 		}
 
-		peekedName := p.series[p.offsets[0]-p.start : p.offsets[1]-p.start]
+		peekedName := peek.series[peek.offsets[0]-peek.start : peek.offsets[1]-peek.start]
 		if len(peekedName) < 8 || string(peekedName[len(peekedName)-8:]) != "_created" {
 			// Not a ST line, search more.
 			continue
 		}
 
 		// Remove _created suffix.
-		peekedHash := p.seriesHash(&p.stBuf, peekedName[:len(peekedName)-8])
+		peekedHash := peek.seriesHash(&p.stBuf, peekedName[:len(peekedName)-8])
 		if peekedHash != currHash {
 			// Found ST line for a different series, for our series no ST.
 			p.resetSTParseValues()
@@ -355,7 +360,7 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 
 		// All timestamps in OpenMetrics are Unix Epoch in seconds. Convert to milliseconds.
 		// https://github.com/prometheus/OpenMetrics/blob/v1.0.0/specification/OpenMetrics.md#timestamps
-		st := int64(p.val * 1000.0)
+		st := int64(peek.val * 1000.0)
 		p.setSTParseValues(st, currHash, currName, true)
 		return st
 	}
