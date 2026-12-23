@@ -1600,7 +1600,9 @@ func TestHead_Truncate(t *testing.T) {
 			ss = map[string]struct{}{}
 			values[name] = ss
 		}
-		for _, value := range h.postings.LabelValues(ctx, name, nil) {
+		vals, err := h.postings.LabelValues(ctx, name, nil)
+		require.NoError(t, err)
+		for _, value := range vals {
 			ss[value] = struct{}{}
 		}
 	}

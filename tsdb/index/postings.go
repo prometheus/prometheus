@@ -168,7 +168,7 @@ func (p *MemPostings) LabelNames() []string {
 }
 
 // LabelValues returns label values for the given name.
-func (p *MemPostings) LabelValues(_ context.Context, name string, hints *storage.LabelHints) []string {
+func (p *MemPostings) LabelValues(ctx context.Context, name string, hints *storage.LabelHints) ([]string, error) {
 	p.mtx.RLock()
 	values := p.lvs[name]
 	p.mtx.RUnlock()
@@ -180,14 +180,14 @@ func (p *MemPostings) LabelValues(_ context.Context, name string, hints *storage
 	if allocated {
 		// The result no longer aliases p.lvs[name], so the copy below would be
 		// a second copy of the same values.
-		return values
+		return values, nil
 	}
 
 	// The slice from p.lvs[name] is shared between all readers, and it is append-only.
 	// Since it's shared, we need to make a copy of it before returning it to make
 	// sure that no caller modifies the original one by sorting it or filtering it.
 	// Since it's append-only, we can do this while not holding the mutex anymore.
-	return slices.Clone(values)
+	return slices.Clone(values), nil
 }
 
 // PostingsStats contains cardinality based statistics for postings.
