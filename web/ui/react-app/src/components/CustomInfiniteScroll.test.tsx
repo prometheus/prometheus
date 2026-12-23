@@ -50,7 +50,7 @@ afterEach(() => {
 });
 
 function showSentinel() {
-  for (const callback of [...observers]) {
+  for (const callback of Array.from(observers)) {
     callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
   }
 }
