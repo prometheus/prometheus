@@ -5579,3 +5579,70 @@ func TestCompactionSurvivesLateAppendWithErasedWatermarkEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrentCommitsSurviveRestart(t *testing.T) {
+	const trials = 100
+	dir := t.TempDir()
+	db, err := Open(dir, nil, nil, DefaultOptions(), nil)
+	require.NoError(t, err)
+	db.DisableCompactions()
+	ctx := t.Context()
+
+	querySeries := func(trial int) (out []string) {
+		q, err := db.Querier(0, 1<<62)
+		require.NoError(t, err)
+		defer q.Close()
+		ss := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, "trial", fmt.Sprint(trial)))
+		for ss.Next() {
+			it := ss.At().Iterator(nil)
+			for it.Next() != chunkenc.ValNone {
+				ts, v := it.At()
+				out = append(out, fmt.Sprintf("%v@%d", v, ts))
+			}
+			require.NoError(t, it.Err())
+		}
+		require.NoError(t, ss.Err())
+		return out
+	}
+
+	var before [trials][]string
+	for i := range trials {
+		series := labels.FromStrings("__name__", "m", "trial", fmt.Sprint(i))
+		app := db.Appender(ctx)
+		_, err := app.Append(0, series, 500, 0)
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+
+		// Both appenders accept their sample before either one commits.
+		big, small := db.Appender(ctx), db.Appender(ctx)
+		for j := range 2000 {
+			_, err := big.Append(0, labels.FromStrings("__name__", "other", "j", fmt.Sprint(j)), int64(1000+i), 1)
+			require.NoError(t, err)
+		}
+		_, err = big.Append(0, series, 1000, 1)
+		require.NoError(t, err)
+		_, err = small.Append(0, series, 2000, 2)
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		wg.Go(func() { require.NoError(t, big.Commit()) })
+		time.Sleep(time.Duration(i) * 10 * time.Microsecond)
+		require.NoError(t, small.Commit())
+		wg.Wait()
+		before[i] = querySeries(i)
+	}
+
+	require.NoError(t, db.Close())
+	db, err = Open(dir, nil, nil, DefaultOptions(), nil)
+	require.NoError(t, err)
+	defer db.Close()
+
+	changed, example := 0, ""
+	for i := range trials {
+		if after := querySeries(i); fmt.Sprint(after) != fmt.Sprint(before[i]) {
+			changed++
+			example = fmt.Sprintf("before restart %v, after restart %v", before[i], after)
+		}
+	}
+	require.Zero(t, changed, "%d of %d series changed after a restart, e.g. %s", changed, trials, example)
+}

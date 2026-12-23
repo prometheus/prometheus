@@ -432,7 +432,8 @@ type headAppenderBase struct {
 	series                 []*memSeries   // Series created by this appender, with a creation reservation to release.
 	batches                []*appendBatch // Holds all the other data to append. (In regular cases, there should be only one of these.)
 
-	typesInBatch map[chunks.HeadSeriesRef]sampleType // Which (one) sample type each series holds in the most recent batch.
+	typesInBatch  map[chunks.HeadSeriesRef]sampleType // Which (one) sample type each series holds in the most recent batch.
+	commitTickets map[*memSeries]seriesCommitTicket   // Per-series WAL commit order tickets for the active Commit().
 
 	appendID, cleanupAppendIDsBelow uint64
 	closed                          bool
@@ -1592,6 +1593,43 @@ func handleAppendableError(err error, appended, oooRejected, oobRejected, tooOld
 // and maximum timestamps for in-order samples.
 //
 // The function also increments the chunk metrics if a new chunk is created and performs cleanup
+func (a *headAppenderBase) assignCommitTickets() map[*memSeries]seriesCommitTicket {
+	tickets := a.head.getCommitTicketMap()
+	assign := func(series []*memSeries) {
+		for _, s := range series {
+			entry := tickets[s]
+			if entry.ticket == 0 {
+				entry.ticket = s.commitTicketHead.Add(1)
+			}
+			entry.remaining++
+			tickets[s] = entry
+		}
+	}
+	for _, b := range a.batches {
+		assign(b.floatSeries)
+		assign(b.histogramSeries)
+		assign(b.floatHistogramSeries)
+		assign(b.metadataSeries)
+	}
+	return tickets
+}
+
+func (a *headAppenderBase) beginSeriesCommitOp(s *memSeries) {
+	if entry, ok := a.commitTickets[s]; ok {
+		a.head.waitForCommitTurn(s, entry.ticket)
+	}
+}
+
+func (a *headAppenderBase) finishSeriesCommitOp(s *memSeries) {
+	if entry, ok := a.commitTickets[s]; ok {
+		entry.remaining--
+		a.commitTickets[s] = entry
+		if entry.remaining == 0 {
+			a.head.releaseCommitTicket(s, entry.ticket)
+		}
+	}
+}
+
 // operations on the series after appending the samples.
 //
 // There are also specific functions to commit histograms and float histograms.
@@ -1601,6 +1639,7 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 
 	for i, s := range b.floats {
 		series = b.floatSeries[i]
+		a.beginSeriesCommitOp(series)
 		series.Lock()
 
 		if value.IsStaleNaN(s.V) {
@@ -1750,6 +1789,7 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		a.finishSeriesCommitOp(series)
 	}
 }
 
@@ -1760,6 +1800,7 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 
 	for i, s := range b.histograms {
 		series = b.histogramSeries[i]
+		a.beginSeriesCommitOp(series)
 		series.Lock()
 
 		// At this point, we could encounter a histogram staleness
@@ -1855,6 +1896,7 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		a.finishSeriesCommitOp(series)
 	}
 }
 
@@ -1865,6 +1907,7 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 
 	for i, s := range b.floatHistograms {
 		series = b.floatHistogramSeries[i]
+		a.beginSeriesCommitOp(series)
 		series.Lock()
 
 		// At this point, we could encounter a float histogram staleness
@@ -1960,6 +2003,7 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		a.finishSeriesCommitOp(series)
 	}
 }
 
@@ -1971,10 +2015,12 @@ func (a *headAppenderBase) commitMetadata(b *appendBatch) {
 	var series *memSeries
 	for i, m := range b.metadata {
 		series = b.metadataSeries[i]
+		a.beginSeriesCommitOp(series)
 		series.Lock()
 		series.meta = unique.Make(metadata.Metadata{Type: record.ToMetricType(m.Type), Unit: m.Unit, Help: m.Help})
 		a.releasePendingCommit(series)
 		series.Unlock()
+		a.finishSeriesCommitOp(series)
 	}
 }
 
@@ -2020,10 +2066,24 @@ func (a *headAppenderBase) Commit() (err error) {
 		a.closed = true
 	}()
 
+	h.walCommitOrderMtx.Lock()
 	if err := a.log(); err != nil {
+		h.walCommitOrderMtx.Unlock()
 		_ = a.Rollback()
 		return fmt.Errorf("write to WAL: %w", err)
 	}
+	a.commitTickets = a.assignCommitTickets()
+	h.walCommitOrderMtx.Unlock()
+
+	defer func() {
+		for s, entry := range a.commitTickets {
+			if entry.remaining > 0 {
+				h.releaseCommitTicket(s, entry.ticket)
+			}
+		}
+		h.putCommitTicketMap(a.commitTickets)
+		a.commitTickets = nil
+	}()
 
 	if h.writeNotified != nil {
 		h.writeNotified.Notify()
