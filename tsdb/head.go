@@ -79,7 +79,10 @@ type Head struct {
 	numNativeHistogramSeries  atomic.Uint64
 	numNativeHistogramBuckets atomic.Uint64
 
-	minOOOTime, maxOOOTime   atomic.Int64 // TODO(jesusvazquez) These should be updated after garbage collection.
+	// minOOOTime and maxOOOTime are min and max timestamps of ingested out-of-order samples.
+	// maxOOOTime must not decrease: Head.gc uses it to retain WAL series records after
+	// out-of-order chunks have been removed from the head.
+	minOOOTime, maxOOOTime   atomic.Int64 // TODO(jesusvazquez) minOOOTime should be updated after garbage collection.
 	minTime, maxTime         atomic.Int64 // Current min and max of the samples included in the head. minTime != math.MaxInt64 is used to determine whether the head has been initialized, so care must be taken that the initialized state only changes after maxTime is already updated.
 	minValidTime             atomic.Int64 // Mint allowed to be added to the head. It shouldn't be lower than the maxt of the last persisted block.
 	lastWALTruncationTime    atomic.Int64
@@ -174,6 +177,10 @@ type Head struct {
 	// testAfterSeriesLookup is invoked after a series lookup in appenders, before the
 	// series is locked. Tests use it to race GC against a resolved pointer.
 	testAfterSeriesLookup func(*memSeries)
+	// TODO: find a better solution than this test hook in production code.
+	// testAfterSeriesCommit runs after processing a sample and unlocking its series,
+	// before Commit's final timestamp update.
+	testAfterSeriesCommit func(*memSeries)
 	// TODO: find a better solution than this test hook in production code.
 	// testAfterWaitingForReadersToEvictSeries is invoked by truncateSeries after it has waited for
 	// the open readers, and before it removes the series. Tests use it to open a reader at the point
@@ -1165,6 +1172,7 @@ func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) 
 			if ms.ooo == nil {
 				ms.ooo = &memSeriesOOOFields{}
 			}
+			ms.hadOOO = true
 
 			ms.ooo.oooMmappedChunks = append(ms.ooo.oooMmappedChunks, &mmappedChunk{
 				ref:        chunkRef,
@@ -2213,7 +2221,7 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 
 	// Drop old chunks and remember series IDs and hashes if they can be
 	// deleted entirely.
-	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef)
+	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile, deletedWithOOO := h.series.gc(mint, minOOOMmapRef)
 	seriesRemoved := len(deleted)
 
 	h.metrics.seriesRemoved.Add(float64(seriesRemoved))
@@ -2232,13 +2240,26 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 	h.tombstones.TruncateBefore(mint)
 
 	if h.wal != nil {
+		// Keep deleted series records while the WAL may still contain their samples.
+		// mint bounds their in-order timestamps. Include actualInOrderMint to preserve the existing retention.
+		keepUntil := max(actualInOrderMint, mint)
+		// The series that ever had out-of-order samples may also have samples in the WAL whose chunks were
+		// removed by earlier compactions, so their timestamps are bounded by MaxOOOTime. The other series don't
+		// need the longer retention.
+		keepUntilWithOOO := max(keepUntil, h.MaxOOOTime())
 		h.walExpiriesMtx.Lock()
-		// Samples for deleted series are likely still in the WAL, so flag that the deleted series records should be kept during
-		// WAL checkpointing while the WAL contains data through actualInOrderMint.
-		// If we didn't keep these series records then on start up when we replay the WAL, or any other code that reads the WAL,
-		// wouldn't be able to use those samples since we would have no labels for that ref ID.
 		for ref := range deleted {
-			h.walExpiries[chunks.HeadSeriesRef(ref)] = actualInOrderMint
+			hRef := chunks.HeadSeriesRef(ref)
+			expiry := keepUntil
+			if _, ok := deletedWithOOO[hRef]; ok {
+				expiry = keepUntilWithOOO
+			}
+			// Preserve any later expiry without treating a missing entry as zero.
+			if existing, ok := h.walExpiries[hRef]; ok {
+				h.walExpiries[hRef] = max(expiry, existing)
+			} else {
+				h.walExpiries[hRef] = expiry
+			}
 		}
 		h.walExpiriesMtx.Unlock()
 	}
@@ -2703,7 +2724,7 @@ func newStripeSeries(stripeSize int, seriesCallback SeriesLifecycleCallback) *st
 // but the returned map goes into postings.Delete() which expects a map[storage.SeriesRef]struct
 // and there's no easy way to cast maps.
 // minMmapFile is the min mmap file number seen in the series (in-order and out-of-order) after gc'ing the series.
-func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int) {
+func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int, deletedWithOOO map[chunks.HeadSeriesRef]struct{}) {
 	var (
 		deleted                       = map[storage.SeriesRef]struct{}{}
 		affected                      = map[labels.Label]struct{}{}
@@ -2787,6 +2808,12 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		}
 
 		deleted[storage.SeriesRef(series.ref)] = struct{}{}
+		if series.hadOOO {
+			if deletedWithOOO == nil {
+				deletedWithOOO = map[chunks.HeadSeriesRef]struct{}{}
+			}
+			deletedWithOOO[series.ref] = struct{}{}
+		}
 		series.setGCed()
 		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 		s.hashes[hashShard].del(hash, series.ref)
@@ -2800,7 +2827,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		actualMint = mint
 	}
 
-	return deleted, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile
+	return deleted, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile, deletedWithOOO
 }
 
 // gcSeries removes eligible series from the head index and updates head metrics,
@@ -3217,6 +3244,10 @@ type memSeries struct {
 	lastExemplarTs int64
 	// Whether an exemplar timestamp has been recorded, including zero or negative timestamps.
 	hasExemplar bool
+	// Whether the series ever received an out-of-order sample. It stays set when an out-of-order compaction
+	// removes the series' out-of-order chunks, because the WAL still holds their samples. Head.gc uses it to decide
+	// whether the series record has to be kept for them. It needs the series lock.
+	hadOOO bool
 	// Tracks the WAL series record's status before other records reference this series.
 	// seriesWALUnlogged: The series record still needs to be logged.
 	// seriesWALWriting: The WAL batch containing the series record is being prepared or written.
