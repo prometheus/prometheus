@@ -2762,7 +2762,7 @@ func (ev *evaluator) evalSubquery(ctx context.Context, subq *parser.SubqueryExpr
 }
 
 // eval evaluates the given expression as the given AST expression node requires.
-func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Value, _ annotations.Annotations) {
 	// This is the top-level evaluation method.
 	// Thus, we check for timeout/cancellation here.
 	if err := contextDone(ctx, "expression evaluation"); err != nil {
@@ -2784,6 +2784,12 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 
 	switch e := expr.(type) {
 	case *parser.AggregateExpr:
+		defer func() {
+			if mat, ok := val.(Matrix); ok {
+				span.SetAttributes(attribute.Int("num_series_output", len(mat)))
+			}
+		}()
+
 		// Grouping labels must be sorted (expected both by generateGroupingKey() and aggregation()).
 		sortedGrouping := e.Grouping
 		if e.Without {
@@ -3234,6 +3240,12 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		return mat, ws
 
 	case *parser.BinaryExpr:
+		defer func() {
+			if mat, ok := val.(Matrix); ok {
+				span.SetAttributes(attribute.Int("num_series_output", len(mat)))
+			}
+		}()
+
 		switch lt, rt := e.LHS.Type(), e.RHS.Type(); {
 		case lt == parser.ValueTypeScalar && rt == parser.ValueTypeScalar:
 			return ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
