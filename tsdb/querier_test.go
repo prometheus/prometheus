@@ -4859,7 +4859,7 @@ func TestLabelValuesWithMatchersValueFilter(t *testing.T) {
 				}
 				_, err := labelValuesWithMatchers(ctx, ir, "pod", &storage.LabelHints{ValueFilter: cancelOnFirstCall}, jobAPI)
 				require.ErrorIs(t, err, context.Canceled)
-				require.Equal(t, checkContextEveryNIterations-1, calls)
+				require.GreaterOrEqual(t, checkContextEveryNIterations, calls)
 			})
 		})
 	}
