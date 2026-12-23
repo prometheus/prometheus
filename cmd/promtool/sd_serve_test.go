@@ -788,7 +788,7 @@ func TestSDServerEndpointsAndResponses(t *testing.T) {
 		}, gotAM)
 	})
 
-	t.Run("DNS empty refresh requires a group per configured name before becoming ready", func(t *testing.T) {
+	t.Run("DNS refresh requires a group per configured name before becoming ready", func(t *testing.T) {
 		t.Parallel()
 
 		reg := prometheus.NewRegistry()
@@ -814,7 +814,7 @@ func TestSDServerEndpointsAndResponses(t *testing.T) {
 		require.NoError(t, err)
 		td, ok := disc.(*trackingDiscoverer)
 		require.True(t, ok)
-		require.Equal(t, 2, td.minEmptyGroups)
+		require.Equal(t, 2, td.minGroups)
 
 		ch := make(chan []*targetgroup.Group, 4)
 		up := make(chan []*targetgroup.Group, 4)
@@ -823,10 +823,10 @@ func TestSDServerEndpointsAndResponses(t *testing.T) {
 		go func() {
 			defer close(done)
 			(&trackingDiscoverer{
-				Discoverer:     &channelDiscoverer{ch: ch},
-				tracker:        tracker,
-				groupID:        0,
-				minEmptyGroups: td.minEmptyGroups,
+				Discoverer: &channelDiscoverer{ch: ch},
+				tracker:    tracker,
+				groupID:    0,
+				minGroups:  td.minGroups,
 			}).Run(ctx, up)
 		}()
 		defer func() {
@@ -842,6 +842,13 @@ func TestSDServerEndpointsAndResponses(t *testing.T) {
 
 		// Partial DNS failure (only 1 of 2 names resolved as NXDOMAIN) -> must stay fail-closed.
 		ch <- []*targetgroup.Group{{Source: "a.example.com"}}
+		<-up
+		require.False(t, tracker.hasReported(0))
+		require.False(t, tracker.isReportedEmpty(0))
+
+		// Partial DNS failure where the resolved name has targets -> must stay fail-closed,
+		// otherwise consumers would drop the targets of the failed name.
+		ch <- []*targetgroup.Group{{Source: "a.example.com", Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.1:9100"}}}}
 		<-up
 		require.False(t, tracker.hasReported(0))
 		require.False(t, tracker.isReportedEmpty(0))

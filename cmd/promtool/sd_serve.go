@@ -249,19 +249,20 @@ func (c *trackingConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discov
 		c.tracker.markIncremental(c.groupID)
 		return d, nil
 	}
-	var minEmptyGroups int
+	var minGroups int
 	if dnsCfg, ok := c.Config.(*dns.SDConfig); ok {
-		// dns.Discovery.refresh swallows lookup errors and returns an empty
-		// slice on total DNS failure, while emitting one group per resolved
-		// name even on NXDOMAIN. Require at least one group per configured
-		// name before marking an empty DNS refresh ready.
-		minEmptyGroups = len(dnsCfg.Names)
+		// dns.Discovery.refresh swallows lookup errors: it returns one group per
+		// name that resolved, even on NXDOMAIN, and none for the names that
+		// failed. Require one group per configured name before marking the
+		// provider ready, so that consumers do not drop the targets of a name
+		// that failed. A name that never resolves keeps the endpoint at 503.
+		minGroups = len(dnsCfg.Names)
 	}
 	return &trackingDiscoverer{
-		Discoverer:     d,
-		tracker:        c.tracker,
-		groupID:        c.groupID,
-		minEmptyGroups: minEmptyGroups,
+		Discoverer: d,
+		tracker:    c.tracker,
+		groupID:    c.groupID,
+		minGroups:  minGroups,
 	}, nil
 }
 
@@ -279,9 +280,9 @@ func sdRefreshMechanism(cfg discovery.Config) string {
 
 type trackingDiscoverer struct {
 	discovery.Discoverer
-	tracker        *sdReadinessTracker
-	groupID        int
-	minEmptyGroups int
+	tracker   *sdReadinessTracker
+	groupID   int
+	minGroups int
 }
 
 // UpdateSetName forwards refresh metric set-name updates to the underlying discoverer.
@@ -309,9 +310,12 @@ func (d *trackingDiscoverer) Run(ctx context.Context, up chan<- []*targetgroup.G
 				<-ctx.Done()
 				return
 			}
-			if hasAnyTargets(tgs) {
+			switch {
+			case len(tgs) < d.minGroups:
+				// Incomplete refresh.
+			case hasAnyTargets(tgs):
 				d.tracker.markReported(d.groupID)
-			} else if len(tgs) >= d.minEmptyGroups {
+			default:
 				d.tracker.markReportedEmpty(d.groupID)
 			}
 			select {
