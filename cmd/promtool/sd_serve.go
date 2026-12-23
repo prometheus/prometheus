@@ -43,6 +43,7 @@ import (
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/discovery"
+	"github.com/prometheus/prometheus/discovery/dns"
 	"github.com/prometheus/prometheus/discovery/targetgroup"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/relabel"
@@ -94,14 +95,17 @@ type wrappedSDConfig struct {
 	wrapped  *trackingConfig
 }
 
-// sdReadinessTracker tracks full-snapshot providers that completed a refresh
-// with zero targets and bounded initial-sync grace deadlines for incremental
-// providers (such as file, kubernetes, consul, and zookeeper).
+// sdReadinessTracker tracks full-snapshot providers that have completed an
+// initial refresh, bounded initial-sync grace deadlines for incremental
+// providers (such as file, kubernetes, consul, and zookeeper), and
+// NewDiscoverer errors from ApplyConfig.
 type sdReadinessTracker struct {
 	mu            sync.RWMutex
 	grace         time.Duration
+	reported      map[int]bool
 	reportedEmpty map[int]bool
 	incremental   map[int]time.Time
+	discoverErrs  []error
 }
 
 func newSDReadinessTracker(grace time.Duration) *sdReadinessTracker {
@@ -110,13 +114,27 @@ func newSDReadinessTracker(grace time.Duration) *sdReadinessTracker {
 	}
 	return &sdReadinessTracker{
 		grace:         grace,
+		reported:      make(map[int]bool),
 		reportedEmpty: make(map[int]bool),
 		incremental:   make(map[int]time.Time),
 	}
 }
 
+func (t *sdReadinessTracker) markReported(groupID int) {
+	t.mu.Lock()
+	t.reported[groupID] = true
+	t.mu.Unlock()
+}
+
+func (t *sdReadinessTracker) hasReported(groupID int) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.reported[groupID]
+}
+
 func (t *sdReadinessTracker) markReportedEmpty(groupID int) {
 	t.mu.Lock()
+	t.reported[groupID] = true
 	t.reportedEmpty[groupID] = true
 	t.mu.Unlock()
 }
@@ -127,11 +145,16 @@ func (t *sdReadinessTracker) isReportedEmpty(groupID int) bool {
 	return t.reportedEmpty[groupID]
 }
 
+func (t *sdReadinessTracker) resetReported(groupID int) {
+	t.mu.Lock()
+	delete(t.reported, groupID)
+	delete(t.reportedEmpty, groupID)
+	t.mu.Unlock()
+}
+
 func (t *sdReadinessTracker) markIncremental(groupID int) {
 	t.mu.Lock()
-	if _, exists := t.incremental[groupID]; !exists {
-		t.incremental[groupID] = time.Now().Add(t.grace)
-	}
+	t.incremental[groupID] = time.Now().Add(t.grace)
 	t.mu.Unlock()
 }
 
@@ -142,8 +165,33 @@ func (t *sdReadinessTracker) incrementalDeadline(groupID int) (time.Time, bool) 
 	return deadline, ok
 }
 
+func (t *sdReadinessTracker) recordDiscovererError(mechanism, setName string, err error) {
+	t.mu.Lock()
+	t.discoverErrs = append(t.discoverErrs, fmt.Errorf("%s (%s): %w", mechanism, setName, err))
+	t.mu.Unlock()
+}
+
+func (t *sdReadinessTracker) clearDiscovererErrors() {
+	t.mu.Lock()
+	t.discoverErrs = nil
+	t.mu.Unlock()
+}
+
+func (t *sdReadinessTracker) takeDiscovererErrors() error {
+	t.mu.Lock()
+	errs := t.discoverErrs
+	t.discoverErrs = nil
+	t.mu.Unlock()
+	return errors.Join(errs...)
+}
+
 func (t *sdReadinessTracker) prune(activeGroupIDs map[int]struct{}) {
 	t.mu.Lock()
+	for id := range t.reported {
+		if _, ok := activeGroupIDs[id]; !ok {
+			delete(t.reported, id)
+		}
+	}
 	for id := range t.reportedEmpty {
 		if _, ok := activeGroupIDs[id]; !ok {
 			delete(t.reportedEmpty, id)
@@ -183,16 +231,27 @@ type trackingConfig struct {
 func (c *trackingConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discovery.Discoverer, error) {
 	d, err := c.Config.NewDiscoverer(opts)
 	if err != nil {
+		c.tracker.recordDiscovererError(c.Name(), opts.SetName, err)
 		return nil, err
 	}
 	if !isFullSnapshotDiscoverer(c.Config, d) {
 		c.tracker.markIncremental(c.groupID)
 		return d, nil
 	}
+	c.tracker.resetReported(c.groupID)
+	var minEmptyGroups int
+	if dnsCfg, ok := c.Config.(*dns.SDConfig); ok {
+		// dns.Discovery.refresh swallows lookup errors and returns an empty
+		// slice on total DNS failure, while emitting one group per resolved
+		// name even on NXDOMAIN. Require at least one group per configured
+		// name before marking an empty DNS refresh ready.
+		minEmptyGroups = len(dnsCfg.Names)
+	}
 	return &trackingDiscoverer{
-		Discoverer: d,
-		tracker:    c.tracker,
-		groupID:    c.groupID,
+		Discoverer:     d,
+		tracker:        c.tracker,
+		groupID:        c.groupID,
+		minEmptyGroups: minEmptyGroups,
 	}, nil
 }
 
@@ -205,8 +264,9 @@ func (c *trackingConfig) RefreshMechanism() string {
 
 type trackingDiscoverer struct {
 	discovery.Discoverer
-	tracker *sdReadinessTracker
-	groupID int
+	tracker        *sdReadinessTracker
+	groupID        int
+	minEmptyGroups int
 }
 
 // UpdateSetName forwards refresh metric set-name updates to the underlying discoverer.
@@ -234,14 +294,9 @@ func (d *trackingDiscoverer) Run(ctx context.Context, up chan<- []*targetgroup.G
 				<-ctx.Done()
 				return
 			}
-			hasTargets := false
-			for _, tg := range tgs {
-				if tg != nil && len(tg.Targets) > 0 {
-					hasTargets = true
-					break
-				}
-			}
-			if !hasTargets {
+			if hasAnyTargets(tgs) {
+				d.tracker.markReported(d.groupID)
+			} else if len(tgs) >= d.minEmptyGroups {
 				d.tracker.markReportedEmpty(d.groupID)
 			}
 			select {
@@ -267,6 +322,7 @@ type sdServer struct {
 	initialSyncGrace time.Duration
 	tracker          *sdReadinessTracker
 	prevWrapped      []wrappedSDConfig
+	currentMgrCfg    map[string]discovery.Configs
 	nextGroupID      int
 	metricsHandler   http.Handler
 	lifecycle        *sdLifecycle
@@ -594,7 +650,15 @@ func (s *sdServer) endpointPaths() []string {
 	return paths
 }
 
-func (s *sdServer) buildManagerConfig(endpoints []sdEndpoint) (map[string]discovery.Configs, map[int]struct{}) {
+type sdStagedReload struct {
+	endpoints      []sdEndpoint
+	views          []sdView
+	wrapped        []wrappedSDConfig
+	mgrCfg         map[string]discovery.Configs
+	activeGroupIDs map[int]struct{}
+}
+
+func (s *sdServer) buildManagerConfigLocked(endpoints []sdEndpoint) (map[string]discovery.Configs, []wrappedSDConfig, map[int]struct{}) {
 	if s.tracker == nil {
 		s.tracker = newSDReadinessTracker(s.initialSyncGrace)
 	}
@@ -638,24 +702,48 @@ func (s *sdServer) buildManagerConfig(endpoints []sdEndpoint) (map[string]discov
 		cfg[endpoints[i].key] = discovery.Configs{wrapped}
 	}
 
-	s.prevWrapped = newGroups
-	s.tracker.prune(activeGroupIDs)
-	return cfg, activeGroupIDs
+	return cfg, newGroups, activeGroupIDs
 }
 
 func (s *sdServer) managerConfig() map[string]discovery.Configs {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cfg, _ := s.buildManagerConfig(s.endpoints)
+	cfg, wrapped, activeGroupIDs := s.buildManagerConfigLocked(s.endpoints)
+	s.prevWrapped = wrapped
+	s.currentMgrCfg = cfg
+	s.tracker.prune(activeGroupIDs)
 	return cfg
 }
 
-// reload swaps the active endpoints and views for a new configuration while
-// preserving trackingConfig instances and rebuilding ready views immediately
-// from cached target groups before releasing s.mu.
-func (s *sdServer) reload(snap sdConfigSnapshot) map[string]discovery.Configs {
+func (s *sdServer) currentManagerConfig() map[string]discovery.Configs {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.currentMgrCfg
+}
+
+// prepareReload constructs endpoints, views, and discovery manager config for
+// snap without mutating active server state so a failed ApplyConfig can be
+// rolled back cleanly.
+func (s *sdServer) prepareReload(snap sdConfigSnapshot) sdStagedReload {
 	newEndpoints, newViews := buildEndpointsAndViews(snap)
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	mgrCfg, wrapped, activeGroupIDs := s.buildManagerConfigLocked(newEndpoints)
+	return sdStagedReload{
+		endpoints:      newEndpoints,
+		views:          newViews,
+		wrapped:        wrapped,
+		mgrCfg:         mgrCfg,
+		activeGroupIDs: activeGroupIDs,
+	}
+}
+
+// commitReload swaps the active endpoints and views for a staged reload while
+// preserving trackingConfig instances and rebuilding ready views immediately
+// from cached target groups before releasing s.mu.
+func (s *sdServer) commitReload(staged sdStagedReload) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -666,35 +754,52 @@ func (s *sdServer) reload(snap sdConfigSnapshot) map[string]discovery.Configs {
 		}
 	}
 
-	mgrCfg, activeGroupIDs := s.buildManagerConfig(newEndpoints)
-
 	for id := range s.groupTargets {
-		if _, ok := activeGroupIDs[id]; !ok {
+		if _, ok := staged.activeGroupIDs[id]; !ok {
 			delete(s.groupTargets, id)
 		}
 	}
 
-	newEndpointReady := make([]bool, len(newEndpoints))
-	for i, ep := range newEndpoints {
+	newEndpointReady := make([]bool, len(staged.endpoints))
+	for i, ep := range staged.endpoints {
 		if prevReadyByGroup[ep.groupID] {
 			newEndpointReady[i] = true
 		}
 	}
 
-	newPayloads, newViewReady := s.buildViews(newEndpoints, newViews, newEndpointReady, func(_ int, ep sdEndpoint) []*targetgroup.Group {
+	newPayloads, newViewReady := s.buildViews(staged.endpoints, staged.views, newEndpointReady, func(_ int, ep sdEndpoint) []*targetgroup.Group {
 		return s.groupTargets[ep.groupID]
 	})
 
-	s.endpoints = newEndpoints
-	s.views = newViews
+	s.endpoints = staged.endpoints
+	s.views = staged.views
 	s.endpointReady = newEndpointReady
 	s.payloads = newPayloads
 	s.viewReady = newViewReady
+	s.prevWrapped = staged.wrapped
+	s.currentMgrCfg = staged.mgrCfg
 	if s.viewReady[sdJobsPath] && s.viewReady[sdAlertmanagersPath] {
 		s.startupReady = true
 	}
+	if s.tracker != nil {
+		s.tracker.prune(staged.activeGroupIDs)
+	}
+}
 
-	return mgrCfg
+// abortReload prunes tracker state allocated for an uncommitted reload.
+func (s *sdServer) abortReload() {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.tracker == nil {
+		return
+	}
+	activeGroupIDs := make(map[int]struct{}, len(s.endpoints))
+	for _, ep := range s.endpoints {
+		if ep.groupID >= 0 {
+			activeGroupIDs[ep.groupID] = struct{}{}
+		}
+	}
+	s.tracker.prune(activeGroupIDs)
 }
 
 func (s *sdServer) update(allGroups map[string][]*targetgroup.Group) {
@@ -746,13 +851,36 @@ func (s *sdServer) reconcile(allGroups map[string][]*targetgroup.Group, now time
 	endpointTgs := make([][]*targetgroup.Group, len(endpoints))
 	for i, ep := range endpoints {
 		var (
-			tgs     []*targetgroup.Group
-			present bool
+			tgs      []*targetgroup.Group
+			present  bool
+			deadline time.Time
+			isInc    bool
 		)
+		if s.tracker != nil && ep.groupID >= 0 {
+			deadline, isInc = s.tracker.incrementalDeadline(ep.groupID)
+		}
+
 		if allGroups != nil {
 			tgs, present = allGroups[ep.key]
-			if ep.groupID >= 0 && present {
-				groupTargets[ep.groupID] = tgs
+			switch {
+			case !present:
+				// An in-flight pre-reload snapshot may not contain a renamed endpoint's new key;
+				// preserve cached targets for its groupID rather than wiping the view to [].
+				if ep.groupID >= 0 {
+					tgs = groupTargets[ep.groupID]
+				}
+			case s.tracker != nil && ep.groupID >= 0 && !isInc && !s.tracker.hasReported(ep.groupID):
+				// Ignore pre-reload targets under a reused positional key (or empty post-rollback
+				// frames) until this full-snapshot provider sends its own update.
+				tgs = groupTargets[ep.groupID]
+			case s.tracker != nil && ep.groupID >= 0 && isInc && nextEndpointReady[i] && now.Before(deadline) && !hasAnyTargets(tgs):
+				// Preserve cached targets if an incremental provider was restarted by a failed-reload
+				// rollback and has not yet re-synced before its grace deadline.
+				tgs = groupTargets[ep.groupID]
+			default:
+				if ep.groupID >= 0 {
+					groupTargets[ep.groupID] = tgs
+				}
 			}
 		} else if ep.groupID >= 0 {
 			tgs = groupTargets[ep.groupID]
@@ -761,14 +889,14 @@ func (s *sdServer) reconcile(allGroups map[string][]*targetgroup.Group, now time
 
 		if !nextEndpointReady[i] {
 			if s.tracker != nil {
-				if deadline, isInc := s.tracker.incrementalDeadline(ep.groupID); isInc {
+				if isInc {
 					if !now.Before(deadline) {
 						nextEndpointReady[i] = true
 						if !hasAnyTargets(tgs) {
 							s.logger.Warn("Incremental service discovery initial sync grace period elapsed with no targets", "endpoint", ep.path, "provider", ep.sdConfig.Name())
 						}
 					}
-				} else if hasAnyTargets(tgs) || s.tracker.isReportedEmpty(ep.groupID) {
+				} else if s.tracker.hasReported(ep.groupID) && (hasAnyTargets(tgs) || s.tracker.isReportedEmpty(ep.groupID)) {
 					nextEndpointReady[i] = true
 				}
 			} else if hasAnyTargets(tgs) || present {
@@ -993,6 +1121,9 @@ func (s *sdServer) collectRelabeledAlertmanagers(ep sdEndpoint, tgs []*targetgro
 
 			res := lb.Labels()
 			if err := res.Validate(func(l labels.Label) error {
+				if strings.HasPrefix(l.Name, model.MetaLabelPrefix) {
+					return nil
+				}
 				if !model.LabelValue(l.Value).IsValid() {
 					return fmt.Errorf("invalid label value for %q: %q", l.Name, l.Value)
 				}
@@ -1241,7 +1372,9 @@ func runSDServer(
 		return errors.New("failed to create service discovery manager")
 	}
 
-	if err := mgr.ApplyConfig(srv.managerConfig()); err != nil {
+	mgrCfg := srv.managerConfig()
+	srv.tracker.clearDiscovererErrors()
+	if err := errors.Join(mgr.ApplyConfig(mgrCfg), srv.tracker.takeDiscovererErrors()); err != nil {
 		return fmt.Errorf("applying service discovery config: %w", err)
 	}
 
@@ -1260,11 +1393,20 @@ func runSDServer(
 			log.Error("Failed to reload configuration; keeping previous config", "err", err)
 			return err
 		}
-		nextMgrCfg := srv.reload(nextSnap)
-		if err := mgr.ApplyConfig(nextMgrCfg); err != nil {
-			log.Error("Failed to apply reloaded service discovery configuration", "err", err)
+		staged := srv.prepareReload(nextSnap)
+		srv.tracker.clearDiscovererErrors()
+		applyErr := mgr.ApplyConfig(staged.mgrCfg)
+		discErr := srv.tracker.takeDiscovererErrors()
+		if err := errors.Join(applyErr, discErr); err != nil {
+			log.Error("Failed to apply reloaded service discovery configuration; keeping previous config", "err", err)
+			srv.tracker.clearDiscovererErrors()
+			if rbErr := errors.Join(mgr.ApplyConfig(srv.currentManagerConfig()), srv.tracker.takeDiscovererErrors()); rbErr != nil {
+				log.Error("Failed to restore previous service discovery configuration after reload error", "err", rbErr)
+			}
+			srv.abortReload()
 			return err
 		}
+		srv.commitReload(staged)
 		log.Info("Reloaded HTTP-SD endpoints", "endpoints", srv.endpointPaths())
 		return nil
 	}
@@ -1368,10 +1510,15 @@ func runSDServer(
 	}
 
 	mgrCancel()
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Exceed net/http's 5-6s StateNew idle-connection threshold (Go #22682) so
+	// unopened/speculative keep-alive connections do not cause false timeouts.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil && serveErr == nil {
-		serveErr = fmt.Errorf("shutting down HTTP server: %w", err)
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		_ = httpServer.Close()
+		if serveErr == nil {
+			serveErr = fmt.Errorf("shutting down HTTP server: %w", err)
+		}
 	}
 
 	wg.Wait()
