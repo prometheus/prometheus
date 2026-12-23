@@ -2706,6 +2706,26 @@ relabel_configs:
 Prometheus drops the target once it processes the pod phase update, so a
 brief window remains if Kubernetes reassigns the IP before then.
 
+Init containers are also discovered as targets. When a pod uses a pod-level
+annotation (e.g. `prometheus.io/port`) to set the scrape port, both init
+containers and regular containers produce targets with the same `__address__`.
+Since both targets have the same final labels after relabeling, this creates
+duplicate targets — only one will actually be scraped, and the discovered labels
+shown in the UI or API may come from either container.
+
+The following relabeling rule drops init container targets:
+
+```yaml
+relabel_configs:
+  - source_labels: [__meta_kubernetes_pod_container_init]
+    regex: "true"
+    action: drop
+```
+
+If you need to scrape both init containers and regular containers, add a
+distinguishing label (for example, by keeping the container name) to avoid
+duplicate target collisions.
+
 #### `endpoints`
 
 The `endpoints` role discovers targets from listed endpoints of a service. For each endpoint
