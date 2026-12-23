@@ -34,7 +34,7 @@ import (
 )
 
 // checkContextEveryNIterations is used in some tight loops to check if the context is done.
-const checkContextEveryNIterations = 100
+const checkContextEveryNIterations = 128
 
 type blockBaseQuerier struct {
 	blockID    ulid.ULID
