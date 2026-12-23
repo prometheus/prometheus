@@ -96,16 +96,14 @@ type wrappedSDConfig struct {
 }
 
 // sdReadinessTracker tracks full-snapshot providers that have completed an
-// initial refresh, bounded initial-sync grace deadlines for incremental
-// providers (such as file, kubernetes, consul, and zookeeper), and
-// NewDiscoverer errors from ApplyConfig.
+// initial refresh, and bounded initial-sync grace deadlines for incremental
+// providers (such as file, kubernetes, consul, and zookeeper).
 type sdReadinessTracker struct {
 	mu            sync.RWMutex
 	grace         time.Duration
 	reported      map[int]bool
 	reportedEmpty map[int]bool
 	incremental   map[int]time.Time
-	discoverErrs  []error
 }
 
 func newSDReadinessTracker(grace time.Duration) *sdReadinessTracker {
@@ -145,13 +143,6 @@ func (t *sdReadinessTracker) isReportedEmpty(groupID int) bool {
 	return t.reportedEmpty[groupID]
 }
 
-func (t *sdReadinessTracker) resetReported(groupID int) {
-	t.mu.Lock()
-	delete(t.reported, groupID)
-	delete(t.reportedEmpty, groupID)
-	t.mu.Unlock()
-}
-
 func (t *sdReadinessTracker) markIncremental(groupID int) {
 	t.mu.Lock()
 	t.incremental[groupID] = time.Now().Add(t.grace)
@@ -163,26 +154,6 @@ func (t *sdReadinessTracker) incrementalDeadline(groupID int) (time.Time, bool) 
 	defer t.mu.RUnlock()
 	deadline, ok := t.incremental[groupID]
 	return deadline, ok
-}
-
-func (t *sdReadinessTracker) recordDiscovererError(mechanism, setName string, err error) {
-	t.mu.Lock()
-	t.discoverErrs = append(t.discoverErrs, fmt.Errorf("%s (%s): %w", mechanism, setName, err))
-	t.mu.Unlock()
-}
-
-func (t *sdReadinessTracker) clearDiscovererErrors() {
-	t.mu.Lock()
-	t.discoverErrs = nil
-	t.mu.Unlock()
-}
-
-func (t *sdReadinessTracker) takeDiscovererErrors() error {
-	t.mu.Lock()
-	errs := t.discoverErrs
-	t.discoverErrs = nil
-	t.mu.Unlock()
-	return errors.Join(errs...)
 }
 
 func (t *sdReadinessTracker) prune(activeGroupIDs map[int]struct{}) {
@@ -226,19 +197,58 @@ type trackingConfig struct {
 	discovery.Config
 	tracker *sdReadinessTracker
 	groupID int
+
+	// Started is true once a discoverer was handed over to the manager.
+	started bool
+	// Built is a discoverer created by build that the manager did not take yet.
+	built        discovery.Discoverer
+	builtSetName string
+}
+
+// build creates the discoverer that the next NewDiscoverer call returns, so
+// that errors surface before the manager stops any running provider.
+func (c *trackingConfig) build(opts discovery.DiscovererOptions) error {
+	d, err := c.Config.NewDiscoverer(opts)
+	if err != nil {
+		return err
+	}
+	c.built = d
+	c.builtSetName = opts.SetName
+	return nil
+}
+
+// discard releases a built discoverer that the manager will not take. Some
+// incremental providers acquire resources in NewDiscoverer and only release
+// them when Run returns (e.g. the zookeeper connection), so run them with a
+// canceled context.
+func (c *trackingConfig) discard() {
+	d := c.built
+	c.built = nil
+	if d == nil || isFullSnapshotDiscoverer(c.Config, d) {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	go d.Run(ctx, make(chan []*targetgroup.Group))
 }
 
 func (c *trackingConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discovery.Discoverer, error) {
-	d, err := c.Config.NewDiscoverer(opts)
-	if err != nil {
-		c.tracker.recordDiscovererError(c.Name(), opts.SetName, err)
-		return nil, err
+	if c.built == nil {
+		if err := c.build(opts); err != nil {
+			return nil, err
+		}
+	}
+	d := c.built
+	c.built = nil
+	c.started = true
+	if u, ok := d.(interface{ UpdateSetName(string) }); ok && c.builtSetName != opts.SetName {
+		// The manager picks any of the set names sharing this config.
+		u.UpdateSetName(opts.SetName)
 	}
 	if !isFullSnapshotDiscoverer(c.Config, d) {
 		c.tracker.markIncremental(c.groupID)
 		return d, nil
 	}
-	c.tracker.resetReported(c.groupID)
 	var minEmptyGroups int
 	if dnsCfg, ok := c.Config.(*dns.SDConfig); ok {
 		// dns.Discovery.refresh swallows lookup errors and returns an empty
@@ -256,10 +266,15 @@ func (c *trackingConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discov
 }
 
 func (c *trackingConfig) RefreshMechanism() string {
-	if rm, ok := c.Config.(interface{ RefreshMechanism() string }); ok {
+	return sdRefreshMechanism(c.Config)
+}
+
+// sdRefreshMechanism returns the mechanism label of the refresh metrics of cfg.
+func sdRefreshMechanism(cfg discovery.Config) string {
+	if rm, ok := cfg.(interface{ RefreshMechanism() string }); ok {
 		return rm.RefreshMechanism()
 	}
-	return c.Name()
+	return cfg.Name()
 }
 
 type trackingDiscoverer struct {
@@ -322,7 +337,6 @@ type sdServer struct {
 	initialSyncGrace time.Duration
 	tracker          *sdReadinessTracker
 	prevWrapped      []wrappedSDConfig
-	currentMgrCfg    map[string]discovery.Configs
 	nextGroupID      int
 	metricsHandler   http.Handler
 	lifecycle        *sdLifecycle
@@ -710,20 +724,58 @@ func (s *sdServer) managerConfig() map[string]discovery.Configs {
 	defer s.mu.Unlock()
 	cfg, wrapped, activeGroupIDs := s.buildManagerConfigLocked(s.endpoints)
 	s.prevWrapped = wrapped
-	s.currentMgrCfg = cfg
 	s.tracker.prune(activeGroupIDs)
 	return cfg
 }
 
-func (s *sdServer) currentManagerConfig() map[string]discovery.Configs {
+// buildDiscoverers creates the discoverers of all groups that are not running
+// yet. If any of them fails, it releases the others and returns the errors, and
+// the groups must not be passed to the manager.
+func (s *sdServer) buildDiscoverers(endpoints []sdEndpoint, groups []wrappedSDConfig, sdMetrics *discovery.SDMetrics) error {
+	var (
+		errs  []error
+		built []*trackingConfig
+	)
+	for _, g := range groups {
+		c := g.wrapped
+		if c.started {
+			continue
+		}
+		epIdx := slices.IndexFunc(endpoints, func(ep sdEndpoint) bool { return ep.groupID == c.groupID })
+		setName := endpoints[epIdx].key
+		if err := c.build(discovery.DiscovererOptions{
+			Logger:  s.logger.With("discovery", c.Name(), "config", setName),
+			Metrics: sdMetrics.MechanismMetrics[c.Name()],
+			SetName: setName,
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("%s (%s): %w", c.Name(), setName, err))
+			continue
+		}
+		built = append(built, c)
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.currentMgrCfg
+	for _, c := range built {
+		mechanism := c.RefreshMechanism()
+		// Creating a discoverer also creates its refresh metrics. Delete them
+		// unless they are shared with an active endpoint.
+		if !slices.ContainsFunc(s.endpoints, func(ep sdEndpoint) bool {
+			return ep.key == c.builtSetName && sdRefreshMechanism(ep.sdConfig) == mechanism
+		}) {
+			sdMetrics.RefreshManager.DeleteLabelValues(mechanism, c.builtSetName)
+		}
+		c.discard()
+	}
+	return errors.Join(errs...)
 }
 
 // prepareReload constructs endpoints, views, and discovery manager config for
-// snap without mutating active server state so a failed ApplyConfig can be
-// rolled back cleanly.
+// snap without mutating active server state, so the reload can be abandoned if
+// buildDiscoverers fails.
 func (s *sdServer) prepareReload(snap sdConfigSnapshot) sdStagedReload {
 	newEndpoints, newViews := buildEndpointsAndViews(snap)
 
@@ -777,29 +829,12 @@ func (s *sdServer) commitReload(staged sdStagedReload) {
 	s.payloads = newPayloads
 	s.viewReady = newViewReady
 	s.prevWrapped = staged.wrapped
-	s.currentMgrCfg = staged.mgrCfg
 	if s.viewReady[sdJobsPath] && s.viewReady[sdAlertmanagersPath] {
 		s.startupReady = true
 	}
 	if s.tracker != nil {
 		s.tracker.prune(staged.activeGroupIDs)
 	}
-}
-
-// abortReload prunes tracker state allocated for an uncommitted reload.
-func (s *sdServer) abortReload() {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.tracker == nil {
-		return
-	}
-	activeGroupIDs := make(map[int]struct{}, len(s.endpoints))
-	for _, ep := range s.endpoints {
-		if ep.groupID >= 0 {
-			activeGroupIDs[ep.groupID] = struct{}{}
-		}
-	}
-	s.tracker.prune(activeGroupIDs)
 }
 
 func (s *sdServer) update(allGroups map[string][]*targetgroup.Group) {
@@ -870,12 +905,8 @@ func (s *sdServer) reconcile(allGroups map[string][]*targetgroup.Group, now time
 					tgs = groupTargets[ep.groupID]
 				}
 			case s.tracker != nil && ep.groupID >= 0 && !isInc && !s.tracker.hasReported(ep.groupID):
-				// Ignore pre-reload targets under a reused positional key (or empty post-rollback
-				// frames) until this full-snapshot provider sends its own update.
-				tgs = groupTargets[ep.groupID]
-			case s.tracker != nil && ep.groupID >= 0 && isInc && nextEndpointReady[i] && now.Before(deadline) && !hasAnyTargets(tgs):
-				// Preserve cached targets if an incremental provider was restarted by a failed-reload
-				// rollback and has not yet re-synced before its grace deadline.
+				// Ignore pre-reload targets under a reused positional key until this
+				// full-snapshot provider sends its own update.
 				tgs = groupTargets[ep.groupID]
 			default:
 				if ep.groupID >= 0 {
@@ -1373,8 +1404,10 @@ func runSDServer(
 	}
 
 	mgrCfg := srv.managerConfig()
-	srv.tracker.clearDiscovererErrors()
-	if err := errors.Join(mgr.ApplyConfig(mgrCfg), srv.tracker.takeDiscovererErrors()); err != nil {
+	if err := srv.buildDiscoverers(srv.endpoints, srv.prevWrapped, sdMetrics); err != nil {
+		return fmt.Errorf("creating service discovery providers: %w", err)
+	}
+	if err := mgr.ApplyConfig(mgrCfg); err != nil {
 		return fmt.Errorf("applying service discovery config: %w", err)
 	}
 
@@ -1394,16 +1427,13 @@ func runSDServer(
 			return err
 		}
 		staged := srv.prepareReload(nextSnap)
-		srv.tracker.clearDiscovererErrors()
-		applyErr := mgr.ApplyConfig(staged.mgrCfg)
-		discErr := srv.tracker.takeDiscovererErrors()
-		if err := errors.Join(applyErr, discErr); err != nil {
-			log.Error("Failed to apply reloaded service discovery configuration; keeping previous config", "err", err)
-			srv.tracker.clearDiscovererErrors()
-			if rbErr := errors.Join(mgr.ApplyConfig(srv.currentManagerConfig()), srv.tracker.takeDiscovererErrors()); rbErr != nil {
-				log.Error("Failed to restore previous service discovery configuration after reload error", "err", rbErr)
-			}
-			srv.abortReload()
+		if err := srv.buildDiscoverers(staged.endpoints, staged.wrapped, sdMetrics); err != nil {
+			log.Error("Failed to create reloaded service discovery providers; keeping previous config", "err", err)
+			return err
+		}
+		// ApplyConfig cannot fail to create a provider at this point.
+		if err := mgr.ApplyConfig(staged.mgrCfg); err != nil {
+			log.Error("Failed to apply reloaded service discovery configuration", "err", err)
 			return err
 		}
 		srv.commitReload(staged)

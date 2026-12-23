@@ -16,6 +16,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -85,6 +86,32 @@ func (c *failingSDConfig) NewDiscoverer(discovery.DiscovererOptions) (discovery.
 
 func (*failingSDConfig) NewDiscovererMetrics(prometheus.Registerer, discovery.RefreshMetricsInstantiator) discovery.DiscovererMetrics {
 	return &discovery.NoopDiscovererMetrics{}
+}
+
+// runRecordingSDConfig is an incremental provider that signals when its
+// discoverer returns from Run, which is where some providers release resources
+// acquired by NewDiscoverer.
+type runRecordingSDConfig struct {
+	stopped chan struct{}
+}
+
+func (*runRecordingSDConfig) Name() string { return "run-recording-sd" }
+
+func (c *runRecordingSDConfig) NewDiscoverer(discovery.DiscovererOptions) (discovery.Discoverer, error) {
+	return &runRecordingDiscoverer{stopped: c.stopped}, nil
+}
+
+func (*runRecordingSDConfig) NewDiscovererMetrics(prometheus.Registerer, discovery.RefreshMetricsInstantiator) discovery.DiscovererMetrics {
+	return &discovery.NoopDiscovererMetrics{}
+}
+
+type runRecordingDiscoverer struct {
+	stopped chan struct{}
+}
+
+func (d *runRecordingDiscoverer) Run(ctx context.Context, _ chan<- []*targetgroup.Group) {
+	<-ctx.Done()
+	close(d.stopped)
 }
 
 type setNameDiscoverer struct {
@@ -1898,7 +1925,7 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 		}
 	})
 
-	t.Run("NewDiscoverer error fails startup and rolls back reload without wiping targets", func(t *testing.T) {
+	t.Run("NewDiscoverer error fails startup and reload without wiping targets", func(t *testing.T) {
 		t.Parallel()
 
 		// Startup fails fast if NewDiscoverer returns an error.
@@ -1919,7 +1946,7 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 		err = runSDServer(context.Background(), failLn, failSnap, nil, nil, sdRunConfig{}, promslog.NewNopLogger())
 		require.ErrorContains(t, err, "startup discoverer boom")
 
-		// Reload returns 500 on NewDiscoverer failure, keeps previous targets intact, and restores the previous provider.
+		// Reload returns 500 on NewDiscoverer failure, and keeps the previous provider and its targets.
 		chV1 := make(chan []*targetgroup.Group, 2)
 		initialSnap := sdConfigSnapshot{
 			scrapeConfigs: []*config.ScrapeConfig{
@@ -1980,14 +2007,11 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 		require.Equal(t, http.StatusInternalServerError, code)
 		require.Contains(t, body, "reload discoverer boom")
 
-		// Wait deterministically for Manager.sender() to flush the post-rollback empty
-		// frame, then verify cached targets were not wiped to [].
-		require.Eventually(t, func() bool {
-			c, metricsBody, err := doReq(http.MethodGet, baseURL+"/metrics")
-			return err == nil && c == http.StatusOK &&
-				strings.Contains(metricsBody, `prometheus_sd_last_update_timestamp_seconds{config="job/job-v1/0",name="promtool_sd_serve"}`) &&
-				strings.Contains(metricsBody, `prometheus_sd_discovered_targets{config="job/job-v1/0",name="promtool_sd_serve"} 0`)
-		}, 3*time.Second, 10*time.Millisecond)
+		// The running provider was not restarted, so the manager still has its targets.
+		code, body, err = doReq(http.MethodGet, baseURL+"/metrics")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, code)
+		require.Contains(t, body, `prometheus_sd_discovered_targets{config="job/job-v1/0",name="promtool_sd_serve"} 1`)
 		code, body, err = doReq(http.MethodGet, baseURL+"/jobs/job-v1/targets.json")
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, code)
@@ -1997,7 +2021,7 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 		require.Equal(t, http.StatusOK, code)
 		require.JSONEq(t, `[{"targets":["10.0.0.1:9100"]}]`, body)
 
-		// The restored provider continues delivering live updates.
+		// The previous provider continues delivering live updates.
 		chV1 <- []*targetgroup.Group{{
 			Source:  "0",
 			Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.2:9100"}},
@@ -2006,6 +2030,163 @@ func TestRunSDServerLifecycleAndHealth(t *testing.T) {
 			c, b, err := doReq(http.MethodGet, baseURL+"/jobs/job-v1/targets.json")
 			return err == nil && c == http.StatusOK && b == `[{"targets":["10.0.0.2:9100"]}]`
 		}, 3*time.Second, 20*time.Millisecond)
+	})
+}
+
+func TestRunSDServerFailedReload(t *testing.T) {
+	t.Parallel()
+
+	job := func(name string, sdCfg discovery.Config) *config.ScrapeConfig {
+		return &config.ScrapeConfig{
+			JobName:                 name,
+			ScrapeInterval:          model.Duration(time.Minute),
+			ScrapeTimeout:           model.Duration(10 * time.Second),
+			ServiceDiscoveryConfigs: discovery.Configs{sdCfg},
+		}
+	}
+	snapshot := func(jobs ...*config.ScrapeConfig) sdConfigSnapshot {
+		return sdConfigSnapshot{scrapeConfigs: jobs}
+	}
+	get := func(t *testing.T, u string) (int, string) {
+		resp, err := http.Get(u)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(b)
+	}
+	waitForBody := func(t *testing.T, u, expected string) {
+		require.Eventually(t, func() bool {
+			code, body := get(t, u)
+			return code == http.StatusOK && body == expected
+		}, 5*time.Second, 20*time.Millisecond)
+	}
+	failReload := func(t *testing.T, baseURL string) {
+		resp, err := http.Post(baseURL+"/-/reload", "", http.NoBody)
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	}
+	// start runs a server for initial whose reloads load next, and returns its base URL.
+	start := func(t *testing.T, initial, next sdConfigSnapshot) string {
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runSDServer(ctx, ln, initial, nil, func() (sdConfigSnapshot, error) {
+				return next, nil
+			}, sdRunConfig{
+				enableLifecycle:  true,
+				initialSyncGrace: 500 * time.Millisecond,
+				mgrOpts:          []func(*discovery.Manager){discovery.Updatert(10 * time.Millisecond)},
+			}, promslog.NewNopLogger())
+		}()
+		t.Cleanup(func() {
+			cancel()
+			require.NoError(t, <-errCh)
+		})
+		return "http://" + ln.Addr().String()
+	}
+
+	t.Run("targets are kept when the running config can no longer be instantiated", func(t *testing.T) {
+		t.Parallel()
+
+		sdSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `[{"targets":["10.0.0.1:9100"]}]`)
+		}))
+		t.Cleanup(sdSrv.Close)
+		caFile := filepath.Join(t.TempDir(), "ca.pem")
+		require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: sdSrv.Certificate().Raw}), 0o600))
+
+		httpSD := func(u string) *discoveryhttp.SDConfig {
+			cfg := discoveryhttp.DefaultSDConfig
+			cfg.URL = u
+			cfg.HTTPClientConfig.TLSConfig.CAFile = caFile
+			return &cfg
+		}
+		baseURL := start(t,
+			snapshot(job("j", httpSD(sdSrv.URL))),
+			snapshot(job("j", httpSD(sdSrv.URL+"/new")), job("extra", &channelSDConfig{name: "extra-sd"})),
+		)
+		require.Eventually(t, func() bool {
+			code, _ := get(t, baseURL+"/jobs/j/targets.json")
+			return code == http.StatusOK
+		}, 5*time.Second, 20*time.Millisecond)
+		_, before := get(t, baseURL+"/jobs/j/targets.json")
+		require.Contains(t, before, "10.0.0.1:9100")
+
+		// Both the running and the reloaded configs need the CA file.
+		require.NoError(t, os.Remove(caFile))
+		failReload(t, baseURL)
+
+		// Let the manager send several updates.
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			code, body := get(t, baseURL+"/jobs/j/targets.json")
+			require.Equal(t, http.StatusOK, code)
+			require.Equal(t, before, body)
+		}
+	})
+
+	t.Run("incremental providers keep all their sources", func(t *testing.T) {
+		t.Parallel()
+
+		group := func(source, addr string) *targetgroup.Group {
+			return &targetgroup.Group{Source: source, Targets: []model.LabelSet{{model.AddressLabel: model.LabelValue(addr)}}}
+		}
+		ch := make(chan []*targetgroup.Group, 2)
+		baseURL := start(t,
+			snapshot(job("j", &channelSDConfig{name: "inc-sd", ch: ch, incremental: true})),
+			snapshot(job("j", &failingSDConfig{name: "bad-sd", err: errors.New("boom")})),
+		)
+		ch <- []*targetgroup.Group{group("a", "10.0.0.1:9100"), group("b", "10.0.0.2:9100")}
+		waitForBody(t, baseURL+"/jobs/j/targets.json", `[{"targets":["10.0.0.1:9100","10.0.0.2:9100"]}]`)
+
+		failReload(t, baseURL)
+
+		// Only source a is updated: source b must still be served.
+		ch <- []*targetgroup.Group{group("a", "10.0.0.3:9100")}
+		waitForBody(t, baseURL+"/jobs/j/targets.json", `[{"targets":["10.0.0.2:9100","10.0.0.3:9100"]}]`)
+	})
+
+	t.Run("discoverers created for the failed config are released", func(t *testing.T) {
+		t.Parallel()
+
+		httpSD := func(u string) *discoveryhttp.SDConfig {
+			cfg := discoveryhttp.DefaultSDConfig
+			cfg.URL = u
+			return &cfg
+		}
+		stopped := make(chan struct{})
+		ch := make(chan []*targetgroup.Group, 1)
+		baseURL := start(t,
+			snapshot(
+				job("j", &channelSDConfig{name: "sd", ch: ch}),
+				job("changed-http", httpSD("http://127.0.0.1:1/old")),
+			),
+			snapshot(
+				job("changed-http", httpSD("http://127.0.0.1:1/new")),
+				job("unused", &runRecordingSDConfig{stopped: stopped}),
+				job("unused-http", httpSD("http://127.0.0.1:1/unused")),
+				job("bad", &failingSDConfig{name: "bad-sd", err: errors.New("boom")}),
+			),
+		)
+		ch <- []*targetgroup.Group{{Source: "0", Targets: []model.LabelSet{{model.AddressLabel: "10.0.0.1:9100"}}}}
+		waitForBody(t, baseURL+"/jobs/j/targets.json", `[{"targets":["10.0.0.1:9100"]}]`)
+
+		failReload(t, baseURL)
+
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("discarded discoverer was not released")
+		}
+		// The discarded providers leave no refresh metrics, and the running one keeps its own.
+		_, metrics := get(t, baseURL+"/metrics")
+		require.NotContains(t, metrics, "job/unused-http/0")
+		require.Contains(t, metrics, `prometheus_sd_refresh_failures_total{config="job/changed-http/0",mechanism="http"}`)
 	})
 }
 
