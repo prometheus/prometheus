@@ -99,6 +99,7 @@ func NewManager(
 		r.Set(features.Scrape, "start_timestamp_zero_ingestion", o.EnableStartTimestampZeroIngestion)
 		r.Set(features.Scrape, "type_and_unit_labels", o.EnableTypeAndUnitLabels)
 		r.Set(features.Scrape, "openmetrics2", o.EnableOpenMetrics2)
+		r.Set(features.Scrape, "warn_duplicate_targets", o.WarnDuplicateTargets)
 	}
 
 	return m, nil
