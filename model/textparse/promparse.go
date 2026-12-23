@@ -610,10 +610,7 @@ func parseTimestampMilliseconds(s string) int64 {
 		case c >= '0' && c <= '9':
 			if expSeen {
 				if exp < expCap {
-					exp = exp*10 + int(c-'0')
-					if exp > expCap {
-						exp = expCap
-					}
+					exp = min(exp*10+int(c-'0'), expCap)
 				}
 				continue
 			}
