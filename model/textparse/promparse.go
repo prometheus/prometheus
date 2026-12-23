@@ -597,29 +597,30 @@ func parseTimestampMilliseconds(s string) int64 {
 		neg = s[i] == '-'
 		i++
 	}
-	var value uint64
-	var overflow bool
+	// Cap the exponent far beyond any fractional digit count we can see in s.
+	expCap := len(s) + 64
 	fracDigits := 0
+	digitCount := 0
 	dotSeen := false
 	expSeen := false
 	expNeg := false
 	exp := 0
-	for ; i < len(s); i++ {
-		switch c := s[i]; {
+	for j := i; j < len(s); j++ {
+		switch c := s[j]; {
 		case c >= '0' && c <= '9':
 			if expSeen {
-				exp = min(exp*10+int(c-'0'), 1000)
+				if exp < expCap {
+					exp = exp*10 + int(c-'0')
+					if exp > expCap {
+						exp = expCap
+					}
+				}
 				continue
 			}
+			digitCount++
 			if dotSeen {
 				fracDigits++
 			}
-			digit := uint64(c - '0')
-			if value > (math.MaxUint64-digit)/10 {
-				overflow = true
-				continue
-			}
-			value = value*10 + digit
 		case c == '.':
 			if !dotSeen && !expSeen {
 				dotSeen = true
@@ -627,9 +628,9 @@ func parseTimestampMilliseconds(s string) int64 {
 		case c == 'e' || c == 'E':
 			if !expSeen {
 				expSeen = true
-				if i+1 < len(s) && (s[i+1] == '-' || s[i+1] == '+') {
-					expNeg = s[i+1] == '-'
-					i++
+				if j+1 < len(s) && (s[j+1] == '-' || s[j+1] == '+') {
+					expNeg = s[j+1] == '-'
+					j++
 				}
 			}
 		}
@@ -638,37 +639,74 @@ func parseTimestampMilliseconds(s string) int64 {
 		exp = -exp
 	}
 	shift := exp - fracDigits + 3
+	maxMag := uint64(math.MaxInt64)
+	var magnitude uint64
+	overflow := false
 	if shift >= 0 {
-		for range shift {
-			if overflow || value > math.MaxUint64/10 {
-				overflow = true
+		for j := i; j < len(s); j++ {
+			c := s[j]
+			if c == 'e' || c == 'E' {
 				break
 			}
-			value *= 10
+			if c < '0' || c > '9' {
+				continue
+			}
+			if overflow {
+				break
+			}
+			digit := uint64(c - '0')
+			if magnitude > (maxMag-digit)/10 {
+				overflow = true
+				continue
+			}
+			magnitude = magnitude*10 + digit
+		}
+		if !overflow && magnitude != 0 {
+			if shift > 19 {
+				overflow = true
+			} else {
+				for range shift {
+					if magnitude > maxMag/10 {
+						overflow = true
+						break
+					}
+					magnitude *= 10
+				}
+			}
 		}
 	} else {
-		if overflow {
-			// A value too large for uint64 stays saturated after scaling down.
-			if neg {
-				return math.MinInt64
+		keep := digitCount + shift
+		if keep > 0 {
+			seen := 0
+			for j := i; j < len(s) && seen < keep; j++ {
+				c := s[j]
+				if c == 'e' || c == 'E' {
+					break
+				}
+				if c < '0' || c > '9' {
+					continue
+				}
+				seen++
+				if overflow {
+					break
+				}
+				digit := uint64(c - '0')
+				if magnitude > (maxMag-digit)/10 {
+					overflow = true
+					continue
+				}
+				magnitude = magnitude*10 + digit
 			}
-			return math.MaxInt64
-		}
-		for range -shift {
-			if value == 0 {
-				break
-			}
-			value /= 10
 		}
 	}
-	if overflow || value > math.MaxInt64 {
+	if overflow || magnitude > maxMag {
 		if neg {
 			return math.MinInt64
 		}
 		return math.MaxInt64
 	}
 	if neg {
-		return -int64(value)
+		return -int64(magnitude)
 	}
-	return int64(value)
+	return int64(magnitude)
 }

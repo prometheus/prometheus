@@ -83,10 +83,11 @@ type OpenMetricsParser struct {
 	mtype     model.MetricType
 	unit      string
 
-	val   float64
-	ts    int64
-	hasTS bool
-	start int
+	val     float64
+	valText []byte
+	ts      int64
+	hasTS   bool
+	start   int
 	// offsets is a list of offsets into series that describe the positions
 	// of the metric name and label names and values for this series.
 	// p.offsets[0] is the start character of the metric name.
@@ -355,8 +356,7 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 
 		// All timestamps in OpenMetrics are Unix Epoch in seconds. Convert to milliseconds.
 		// https://github.com/prometheus/OpenMetrics/blob/v1.0.0/specification/OpenMetrics.md#timestamps
-		var tsBuf [64]byte
-		st := parseTimestampMilliseconds(string(strconv.AppendFloat(tsBuf[:0], p.val, 'f', -1, 64)))
+		st := parseTimestampMilliseconds(yoloString(p.valText))
 		p.setSTParseValues(st, currHash, currName, true)
 		return st
 	}
@@ -714,6 +714,7 @@ func (p *OpenMetricsParser) parseSeriesEndOfLine(t token) error {
 	if err != nil {
 		return err
 	}
+	p.valText = p.l.buf()[1:]
 
 	p.hasTS = false
 	switch t2 := p.nextToken(); t2 {

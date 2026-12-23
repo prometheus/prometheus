@@ -137,10 +137,13 @@ foo_total 17.0 1520879607.789 # {id="counter-test"} 5 1520879600.789
 func TestOpenMetrics2ParseTimestampRounding(t *testing.T) {
 	input := `# TYPE metric_a gauge
 metric_a 1 1.001
+metric_a 1 1700000000.12345678901
 # TYPE requests_total counter
 requests_total 42.0 st@1.001
+requests_total 42.0 st@1700000000.12345678901
 # TYPE foo_total counter
 foo_total 17.0 # {id="a"} 1 1.001
+foo_total 17.0 # {id="a"} 1 1700000000.12345678901
 # EOF
 `
 	exp := []parsedEntry{
@@ -151,11 +154,23 @@ foo_total 17.0 # {id="a"} 1 1.001
 			t:    int64p(1001),
 			lset: labels.FromStrings("__name__", "metric_a"),
 		},
+		{
+			m:    "metric_a",
+			v:    1,
+			t:    int64p(1700000000123),
+			lset: labels.FromStrings("__name__", "metric_a"),
+		},
 		{m: "requests_total", typ: model.MetricTypeCounter},
 		{
 			m:    "requests_total",
 			v:    42,
 			st:   1001,
+			lset: labels.FromStrings("__name__", "requests_total"),
+		},
+		{
+			m:    "requests_total",
+			v:    42,
+			st:   1700000000123,
 			lset: labels.FromStrings("__name__", "requests_total"),
 		},
 		{m: "foo_total", typ: model.MetricTypeCounter},
@@ -165,6 +180,14 @@ foo_total 17.0 # {id="a"} 1 1.001
 			lset: labels.FromStrings("__name__", "foo_total"),
 			es: []exemplar.Exemplar{
 				{Labels: labels.FromStrings("id", "a"), Value: 1, HasTs: true, Ts: 1001},
+			},
+		},
+		{
+			m:    "foo_total",
+			v:    17,
+			lset: labels.FromStrings("__name__", "foo_total"),
+			es: []exemplar.Exemplar{
+				{Labels: labels.FromStrings("id", "a"), Value: 1, HasTs: true, Ts: 1700000000123},
 			},
 		},
 	}

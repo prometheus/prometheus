@@ -749,6 +749,9 @@ func TestOpenMetricsParseStartTimestampRounding(t *testing.T) {
 	input := `# TYPE foo counter
 foo_total 42
 foo_created 1.001
+# TYPE bar counter
+bar_total 42
+bar_created 1.0009999999999999999
 # EOF
 `
 	exp := []parsedEntry{
@@ -758,6 +761,13 @@ foo_created 1.001
 			v:    42,
 			st:   1001,
 			lset: labels.FromStrings("__name__", "foo_total"),
+		},
+		{m: "bar", typ: model.MetricTypeCounter},
+		{
+			m:    "bar_total",
+			v:    42,
+			st:   1000,
+			lset: labels.FromStrings("__name__", "bar_total"),
 		},
 	}
 	p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
