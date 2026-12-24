@@ -1778,6 +1778,12 @@ func TestHistogramValidation(t *testing.T) {
 			},
 			errMsg: "custom buckets: histogram custom bounds must not be NaN",
 		},
+		"reject exponential histogram with NaN zero threshold": {
+			h: &Histogram{
+				ZeroThreshold: math.NaN(),
+			},
+			errMsg: "histogram zero threshold must not be NaN",
+		},
 		"schema too high": {
 			h: &Histogram{
 				Schema: 10,
