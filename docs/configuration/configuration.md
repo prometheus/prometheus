@@ -126,7 +126,7 @@ global:
   # Reloading the configuration will reopen the file.
   [ scrape_failure_log_file: <string> ]
 
-  # An uncompressed response body larger than this many bytes will cause the
+  # An uncompressed response body of this many bytes or larger will cause the
   # scrape to fail. 0 means no limit. Example: 100MB.
   # This is an experimental feature, this behaviour could
   # change or be removed in the future.
@@ -583,7 +583,7 @@ relabel_configs:
 metric_relabel_configs:
   [ - <relabel_config> ... ]
 
-# An uncompressed response body larger than this many bytes will cause the
+# An uncompressed response body of this many bytes or larger will cause the
 # scrape to fail. 0 means no limit. Example: 100MB.
 # This is an experimental feature, this behaviour could
 # change or be removed in the future.

@@ -514,7 +514,7 @@ type GlobalConfig struct {
 	ScrapeFailureLogFile string `yaml:"scrape_failure_log_file,omitempty"`
 	// The labels to add to any timeseries that this Prometheus instance scrapes.
 	ExternalLabels labels.Labels `yaml:"external_labels,omitempty"`
-	// An uncompressed response body larger than this many bytes will cause the
+	// An uncompressed response body of this many bytes or larger will cause the
 	// scrape to fail. 0 means no limit.
 	BodySizeLimit units.Base2Bytes `yaml:"body_size_limit,omitempty"`
 	// More than this many samples post metric-relabeling will cause the scrape to
@@ -842,7 +842,7 @@ type ScrapeConfig struct {
 	Scheme string `yaml:"scheme,omitempty"`
 	// Indicator whether to request compressed response from the target.
 	EnableCompression bool `yaml:"enable_compression"`
-	// An uncompressed response body larger than this many bytes will cause the
+	// An uncompressed response body of this many bytes or larger will cause the
 	// scrape to fail. 0 means no limit.
 	BodySizeLimit units.Base2Bytes `yaml:"body_size_limit,omitempty"`
 	// More than this many samples post metric-relabeling will cause the scrape to
