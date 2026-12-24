@@ -93,10 +93,18 @@ var _ scrapeLoopAppendAdapter = &scrapeLoopAppenderV2{}
 
 func (sl *scrapeLoopAppenderV2) append(b []byte, contentType string, ts time.Time) (total, added, seriesAdded int, err error) {
 	defTime := timestamp.FromTime(ts)
+	timings := newScrapeAppendTimings(sl.l)
+	defer func() {
+		if timings.enabled {
+			sl.debugAppendParseDuration, sl.debugAppendIngestDuration = timings.result()
+		}
+	}()
 
 	if len(b) == 0 {
 		// Empty scrape. Just update the stale makers and swap the cache (but don't flush it).
+		ingestStart := timings.beginIngest()
 		err = sl.updateStaleMarkersV2(sl.AppenderV2, defTime)
+		timings.endIngest(ingestStart)
 		sl.cache.iterDone(false)
 		return total, added, seriesAdded, err
 	}
@@ -496,7 +504,9 @@ loop:
 			// Note that even if append is skipped, we may still add to the cache to make sure we save stCache.
 			if !skipAppend {
 				// Append sample to the storage.
+				ingestStart := timings.beginIngest()
 				ref, err = app.Append(ref, lset, st, t, val, h, fh, appOpts)
+				timings.endIngest(ingestStart)
 				if err == nil && seriesCached && ref != 0 {
 					sl.cache.updateRef(metHash, &ce, ref)
 				}
@@ -588,7 +598,9 @@ loop:
 		sl.l.Warn("Error on ingesting out-of-order exemplars", "num_dropped", appErrs.numExemplarOutOfOrder)
 	}
 	if err == nil {
+		ingestStart := timings.beginIngest()
 		err = sl.updateStaleMarkersV2(app, defTime)
+		timings.endIngest(ingestStart)
 	}
 	return total, added, seriesAdded, err
 }
