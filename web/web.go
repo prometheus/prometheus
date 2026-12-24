@@ -290,35 +290,36 @@ type Options struct {
 	NotificationsSub      func() (<-chan notifications.Notification, func(), bool)
 	Flags                 map[string]string
 
-	ListenAddresses            []string
-	CORSOrigin                 *regexp.Regexp
-	ReadTimeout                time.Duration
-	MaxConnections             int
-	ExternalURL                *url.URL
-	RoutePrefix                string
-	UseLocalAssets             bool
-	UserAssetsPath             string
-	ConsoleTemplatesPath       string
-	ConsoleLibrariesPath       string
-	UseOldUI                   bool
-	EnableLifecycle            bool
-	EnableAdminAPI             bool
-	EnableSearch               bool
-	EnableQueryCost            bool
-	MaxSearchLimit             int
-	MetadataDefaultTimeRange   time.Duration // Zero disables the default time range.
-	PageTitle                  string
-	RemoteReadSampleLimit      int
-	RemoteReadConcurrencyLimit int
-	RemoteReadBytesInFrame     int
-	EnableRemoteWriteReceiver  bool
-	EnableOTLPWriteReceiver    bool
-	ConvertOTLPDelta           bool
-	NativeOTLPDeltaIngestion   bool
-	IsAgent                    bool
-	EnableTypeAndUnitLabels    bool
-	AppendMetadata             bool
-	AppName                    string
+	ListenAddresses                  []string
+	CORSOrigin                       *regexp.Regexp
+	ReadTimeout                      time.Duration
+	MaxConnections                   int
+	ExternalURL                      *url.URL
+	RoutePrefix                      string
+	UseLocalAssets                   bool
+	UserAssetsPath                   string
+	ConsoleTemplatesPath             string
+	ConsoleLibrariesPath             string
+	UseOldUI                         bool
+	EnableLifecycle                  bool
+	EnableAdminAPI                   bool
+	EnableSearch                     bool
+	EnableQueryCost                  bool
+	MaxSearchLimit                   int
+	MetadataDefaultTimeRange         time.Duration // Zero disables the default time range.
+	PageTitle                        string
+	RemoteReadSampleLimit            int
+	RemoteReadConcurrencyLimit       int
+	RemoteReadBytesInFrame           int
+	EnableRemoteWriteReceiver        bool
+	EnableOTLPWriteReceiver          bool
+	ConvertOTLPDelta                 bool
+	NativeOTLPDeltaIngestion         bool
+	EnableOTLPOpenMetricsFloatLabels bool
+	IsAgent                          bool
+	EnableTypeAndUnitLabels          bool
+	AppendMetadata                   bool
+	AppName                          string
 
 	AcceptRemoteWriteProtoMsgs remoteapi.MessageTypes
 
@@ -430,6 +431,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		o.EnableOTLPWriteReceiver,
 		o.ConvertOTLPDelta,
 		o.NativeOTLPDeltaIngestion,
+		o.EnableOTLPOpenMetricsFloatLabels,
 		o.LookbackDelta,
 		o.EnableTypeAndUnitLabels,
 		o.AppendMetadata,
@@ -455,11 +457,12 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		r.Set(features.API, "query_cost", o.EnableQueryCost)
 		r.Set(features.API, "search", o.EnableSearch)
 		r.Set(features.API, "metadata_default_time_range", o.MetadataDefaultTimeRange > 0)
-		for _, alg := range api_v1.FuzzAlgorithms() {
-			r.Enable(features.API, "search_fuzz_alg_"+alg)
+		for _, alg := range api_v1.SearchAlgorithms() {
+			r.Enable(features.API, "search_algorithm_"+alg)
 		}
 		r.Set(features.OTLPReceiver, "delta_conversion", o.ConvertOTLPDelta)
 		r.Set(features.OTLPReceiver, "native_delta_ingestion", o.NativeOTLPDeltaIngestion)
+		r.Set(features.OTLPReceiver, "openmetrics_float_labels", o.EnableOTLPOpenMetricsFloatLabels)
 		r.Enable(features.API, "label_values_match") // match[] parameter for label values endpoint.
 		r.Enable(features.API, "query_warnings")     // warnings in query responses.
 		r.Enable(features.API, "query_stats")        // stats parameter for query endpoints.
@@ -740,10 +743,19 @@ func (h *Handler) Listeners() ([]net.Listener, error) {
 func (h *Handler) Listener(address string, sem chan struct{}) (net.Listener, error) {
 	h.logger.Info("Start listening for connections", "address", address)
 
-	listener, err := net.Listen("tcp", address)
+	var listener net.Listener
+	var err error
+
+	if path, ok := strings.CutPrefix(address, "unix://"); ok {
+		listener, err = net.Listen("unix", path)
+	} else {
+		listener, err = net.Listen("tcp", address)
+	}
+
 	if err != nil {
 		return listener, err
 	}
+
 	listener = netconnlimit.SharedLimitListener(listener, sem)
 
 	// Monitor incoming connections with conntrack.

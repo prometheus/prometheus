@@ -332,7 +332,7 @@ func main() {
 	sdServeEnableLifecycle := sdServeCmd.Flag("web.enable-lifecycle", "Enable shutdown and reload via HTTP request.").Default("false").Bool()
 	sdServeRelabel := sdServeCmd.Flag("relabel", "Apply relabel_configs to discovered targets before serving, without forwarding unmodified config defaults.").Default("false").Bool()
 
-	featureList := app.Flag("enable-feature", "Comma separated feature names to enable. Valid options: promql-experimental-functions, promql-delayed-name-removal, promql-unquoted-utf8-names. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details").Default("").Strings()
+	featureList := app.Flag("enable-feature", "Comma separated feature names to enable. Valid options: promql-experimental-functions, promql-delayed-name-removal, promql-unquoted-utf8-names, promql-binop-fill-modifiers. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details").Default("").Strings()
 
 	documentationCmd := app.Command("write-documentation", "Generate command line documentation. Internal use.").Hidden()
 
@@ -785,8 +785,20 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 
 	alertConfig := cfg.AlertingConfig
 	for _, amcfg := range alertConfig.AlertmanagerConfigs {
+		if !checkSyntaxOnly && amcfg.HTTPClientConfig.Authorization != nil {
+			if err := checkFileExists(amcfg.HTTPClientConfig.Authorization.CredentialsFile); err != nil {
+				return nil, nil, fmt.Errorf("checking alertmanager authorization credentials file %q: %w", amcfg.HTTPClientConfig.Authorization.CredentialsFile, err)
+			}
+		}
+		if err := checkTLSConfig(amcfg.HTTPClientConfig.TLSConfig, checkSyntaxOnly); err != nil {
+			return nil, nil, fmt.Errorf("checking alertmanager TLS config: %w", err)
+		}
 		for _, c := range amcfg.ServiceDiscoveryConfigs {
 			switch c := c.(type) {
+			case *kubernetes.SDConfig:
+				if err := checkTLSConfig(c.HTTPClientConfig.TLSConfig, checkSyntaxOnly); err != nil {
+					return nil, nil, fmt.Errorf("checking alertmanager Kubernetes SD TLS config: %w", err)
+				}
 			case *file.SDConfig:
 				if checkSyntaxOnly {
 					break
@@ -823,13 +835,6 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 }
 
 func checkTLSConfig(tlsConfig promconfig.TLSConfig, checkSyntaxOnly bool) error {
-	if tlsConfig.CertFile != "" && tlsConfig.KeyFile == "" {
-		return fmt.Errorf("client cert file %q specified without client key file", tlsConfig.CertFile)
-	}
-	if tlsConfig.KeyFile != "" && tlsConfig.CertFile == "" {
-		return fmt.Errorf("client key file %q specified without client cert file", tlsConfig.KeyFile)
-	}
-
 	if checkSyntaxOnly {
 		return nil
 	}

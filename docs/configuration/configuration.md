@@ -2690,6 +2690,22 @@ Available meta labels:
 * `__meta_kubernetes_pod_cronjob_name`: Name of the cronjob the pod belongs to. Requires `attach_metadata: {cronjob: true}`.
 * `__meta_kubernetes_pod_job_name`: Name of the job the pod belongs to. Requires `attach_metadata: {job: true}`.
 
+Completed Job pods can remain in discovery while Kubernetes retains their pod
+objects. If a retained target still points to an IP that Kubernetes has
+reassigned, Prometheus can scrape the new pod with the old pod's labels.
+The following scrape job relabeling rule drops targets for pods in a terminal
+phase.
+
+```yaml
+relabel_configs:
+  - source_labels: [__meta_kubernetes_pod_phase]
+    regex: Succeeded|Failed
+    action: drop
+```
+
+Prometheus drops the target once it processes the pod phase update, so a
+brief window remains if Kubernetes reassigns the IP before then.
+
 #### `endpoints`
 
 The `endpoints` role discovers targets from listed endpoints of a service. For each endpoint
@@ -2890,7 +2906,7 @@ server: <string>
 [ client_id: <string> ]
 
 # The time to wait between polling update requests.
-[ refresh_interval: <duration> | default = 30s ]
+[ refresh_interval: <duration> | default = 15s ]
 
 # The time after which the monitoring assignments are refreshed.
 [ fetch_timeout: <duration> | default = 2m ]
@@ -3768,7 +3784,12 @@ The `__param_<name>`
 label is set to the value of the first passed URL parameter called `<name>`, as defined in `scrape_config`.
 
 The `__scrape_interval__` and `__scrape_timeout__` labels are set to the target's
-interval and timeout, as specified in `scrape_config`.
+interval and timeout, as specified in `scrape_config`. Service discovery integrations
+that override `__scrape_interval__` should also override `__scrape_timeout__` to keep
+the settings consistent. If a scrape config has no `scrape_timeout` and service discovery
+has not set `__scrape_timeout__`, the global timeout is capped by an interval supplied
+by service discovery, before relabeling. Relabeling `__scrape_interval__` does not
+recalculate `__scrape_timeout__`.
 
 The `__convert_classic_histograms_to_nhcb__` label is set to the target's
 `convert_classic_histograms_to_nhcb` value, as specified in `scrape_config`
@@ -4148,7 +4169,7 @@ url: <string>
 # Read more on https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
 [ mode: <none | stateless | stateless-st> | default = none ]
 
-# Timeout for requests to the remote write endpoint.
+# Timeout for requests to the remote write endpoint. Must be greater than 0s.
 [ remote_timeout: <duration> | default = 30s ]
 
 # Custom HTTP headers to be sent along with each remote write request.
@@ -4316,6 +4337,16 @@ queue_config:
   # will not be sent to the remote storage. The default value is 0s,
   # which means that all samples are sent.
   [ sample_age_limit: <duration> | default = 0s ]
+  # EXPERIMENTAL: Optional list of label names used to assign series to shards
+  # instead of hashing by internal series reference ID. Evaluated after
+  # external_labels and write_relabel_configs are applied. Series sharing the
+  # same values for these labels are grouped into buckets of up to
+  # max_samples_per_send series, which improves batch locality and Remote Write
+  # 2.0 symbol-table deduplication while striping large targets or groups across
+  # shards. Series with only a subset of the specified labels are grouped by
+  # whichever specified labels are present; series with none of them fall back
+  # to sharding by series reference ID.
+  [ shard_by_labels: [ <labelname>, ... ] ]
 
 # Configures the sending of series metadata to remote storage
 # if the `prometheus.WriteRequest` message was chosen. When
@@ -4372,7 +4403,7 @@ url: <string>
 required_matchers:
   [ <labelname>: <labelvalue> ... ]
 
-# Timeout for requests to the remote read endpoint.
+# Timeout for requests to the remote read endpoint. Must be greater than 0s.
 [ remote_timeout: <duration> | default = 1m ]
 
 # Custom HTTP headers to be sent along with each remote read request.

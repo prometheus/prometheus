@@ -411,7 +411,7 @@ func (c *PrometheusConverter) addHistogramDataPoints(
 			if pt.Flags().NoRecordedValue() {
 				val = math.Float64frombits(value.StaleNaN)
 			}
-			boundStr := strconv.FormatFloat(bound, 'f', -1, 64)
+			boundStr := formatFloatLabel(bound, settings.EnableOpenMetricsFloatLabels)
 			bucketLabels := c.addLabels(bucketMetricName, baseLabels, leStr, boundStr)
 			if _, err := c.appender.Append(0, bucketLabels, startTimestamp, timestamp, val, nil, nil, appOpts); err != nil {
 				return err
@@ -603,7 +603,7 @@ func (c *PrometheusConverter) addSummaryDataPoints(
 			if pt.Flags().NoRecordedValue() {
 				val = math.Float64frombits(value.StaleNaN)
 			}
-			percentileStr := strconv.FormatFloat(qt.Quantile(), 'f', -1, 64)
+			percentileStr := formatFloatLabel(qt.Quantile(), settings.EnableOpenMetricsFloatLabels)
 			qtlabels := c.addLabels(appOpts.MetricFamilyName, baseLabels, quantileStr, percentileStr)
 			if _, err := c.appender.Append(0, qtlabels, startTimestamp, timestamp, val, nil, nil, appOpts); err != nil {
 				return err
@@ -612,6 +612,14 @@ func (c *PrometheusConverter) addSummaryDataPoints(
 	}
 
 	return nil
+}
+
+// formatFloatLabel formats a classic histogram le or summary quantile label value.
+func formatFloatLabel(v float64, openMetricsFloat bool) string {
+	if openMetricsFloat {
+		return labels.FormatOpenMetricsFloat(v)
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 // addLabels returns a copy of baseLabels, adding to it the pair model.MetricNameLabel=name.

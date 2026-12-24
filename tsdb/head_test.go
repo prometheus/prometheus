@@ -76,15 +76,22 @@ func newTestHead(t testing.TB, chunkRange int64, compressWAL compression.Type, o
 	return newTestHeadWithOptions(t, compressWAL, newTestHeadDefaultOptions(chunkRange, oooEnabled))
 }
 
+// newTestHeadWithOptions creates a Head with a WAL. When out-of-order ingestion is
+// enabled in opts it also creates a write-behind log.
 func newTestHeadWithOptions(t testing.TB, compressWAL compression.Type, opts *HeadOptions) (*Head, *wlog.WL) {
 	dir := t.TempDir()
 	wal, err := wlog.NewSize(nil, nil, filepath.Join(dir, "wal"), 32768, compressWAL)
 	require.NoError(t, err)
+	var wbl *wlog.WL
+	if opts.OutOfOrderTimeWindow.Load() > 0 {
+		wbl, err = wlog.NewSize(nil, nil, filepath.Join(dir, "wbl"), 32768, compressWAL)
+		require.NoError(t, err)
+	}
 
 	// Override the chunks dir with the testing one.
 	opts.ChunkDirRoot = dir
 
-	h, err := NewHead(nil, nil, wal, nil, opts, nil)
+	h, err := NewHead(nil, nil, wal, wbl, opts, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		// Use _ = h.Close() instead of require.NoError because some tests
@@ -2598,7 +2605,7 @@ func TestWalRepair_DecodingError(t *testing.T) {
 						require.Equal(t, 0.0, prom_testutil.ToFloat64(h.metrics.walCorruptionsTotal))
 						initErr := h.Init(math.MinInt64)
 
-						var cerr *wlog.CorruptionErr
+						var cerr *wlog.WLCorruptionErr
 						require.ErrorAs(t, initErr, &cerr, "reading the wal didn't return corruption error")
 						require.NoError(t, h.Close()) // Head will close the wal as well.
 					}
@@ -2676,7 +2683,7 @@ func TestWblRepair_DecodingError(t *testing.T) {
 				var elb *errLoadWbl
 				require.ErrorAs(t, initErr, &elb) // Wbl errors are wrapped into errLoadWbl, make sure we can unwrap it.
 
-				var cerr *wlog.CorruptionErr
+				var cerr *wlog.WLCorruptionErr
 				require.ErrorAs(t, initErr, &cerr, "reading the wal didn't return corruption error")
 				require.NoError(t, h.Close()) // Head will close the wal as well.
 			}
@@ -2744,7 +2751,7 @@ func TestHead_TruncateWAL_IncrementsCorruptionMetricOnCorruptedSegment(t *testin
 	h.lastWALTruncationTime.Store(0)
 	err = h.truncateWAL(100)
 	require.Error(t, err)
-	var cerr *wlog.CorruptionErr
+	var cerr *wlog.WLCorruptionErr
 	require.ErrorAs(t, err, &cerr, "checkpoint creation should report a WAL corruption error")
 	require.Equal(t, 1.0, prom_testutil.ToFloat64(h.metrics.walCorruptionsTotal))
 }

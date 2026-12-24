@@ -127,6 +127,9 @@ func (c *EC2SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 
 	for _, f := range c.Filters {
+		if f == nil {
+			return errors.New("empty or null EC2 SD configuration filter")
+		}
 		if len(f.Values) == 0 {
 			return errors.New("EC2 SD configuration filter values cannot be empty")
 		}

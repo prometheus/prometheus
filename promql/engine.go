@@ -1461,6 +1461,11 @@ func FindMinMaxTime(s *parser.EvalStmt) (int64, int64) {
 				maxTimestamp = end
 			}
 		case *parser.VectorSelector:
+			if isInfoDataLabelSelector(n, path) {
+				// The data-label-selector of the info() function isn't a real vector selector.
+				// See https://prometheus.io/docs/prometheus/latest/querying/functions/#info
+				break
+			}
 			start, end := getTimeRangesForSelector(s, n, path, evalRange)
 			if start < minTimestamp {
 				minTimestamp = start
@@ -1561,6 +1566,11 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 	parser.Inspect(s.Expr, func(node parser.Node, path []parser.Node) error {
 		switch n := node.(type) {
 		case *parser.VectorSelector:
+			if isInfoDataLabelSelector(n, path) {
+				// The data-label-selector of the info() function isn't a real vector selector.
+				// See https://prometheus.io/docs/prometheus/latest/querying/functions/#info
+				break
+			}
 			start, end := getTimeRangesForSelector(s, n, path, evalRange)
 			interval := ng.getLastSubqueryInterval(path)
 			if interval == 0 {
@@ -1587,6 +1597,16 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 		}
 		return nil
 	})
+}
+
+// isInfoDataLabelSelector reports whether vs, reached by path, is the data label selector of an info call: its
+// matchers filter the info series, and it's never evaluated.
+func isInfoDataLabelSelector(vs *parser.VectorSelector, path []parser.Node) bool {
+	if len(path) == 0 {
+		return false
+	}
+	call, ok := path[len(path)-1].(*parser.Call)
+	return ok && call.Func.Name == "info" && len(call.Args) > 1 && call.Args[1] == vs
 }
 
 // extractFuncFromPath walks up the path and searches for the first instance of
@@ -2742,7 +2762,7 @@ func (ev *evaluator) evalSubquery(ctx context.Context, subq *parser.SubqueryExpr
 }
 
 // eval evaluates the given expression as the given AST expression node requires.
-func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Value, _ annotations.Annotations) {
 	// This is the top-level evaluation method.
 	// Thus, we check for timeout/cancellation here.
 	if err := contextDone(ctx, "expression evaluation"); err != nil {
@@ -2764,6 +2784,12 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 
 	switch e := expr.(type) {
 	case *parser.AggregateExpr:
+		defer func() {
+			if mat, ok := val.(Matrix); ok {
+				span.SetAttributes(attribute.Int("num_series_output", len(mat)))
+			}
+		}()
+
 		// Grouping labels must be sorted (expected both by generateGroupingKey() and aggregation()).
 		sortedGrouping := e.Grouping
 		if e.Without {
@@ -3214,6 +3240,12 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		return mat, ws
 
 	case *parser.BinaryExpr:
+		defer func() {
+			if mat, ok := val.(Matrix); ok {
+				span.SetAttributes(attribute.Int("num_series_output", len(mat)))
+			}
+		}()
+
 		switch lt, rt := e.LHS.Type(), e.RHS.Type(); {
 		case lt == parser.ValueTypeScalar && rt == parser.ValueTypeScalar:
 			return ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {

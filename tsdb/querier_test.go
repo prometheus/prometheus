@@ -2728,7 +2728,7 @@ func BenchmarkQueryIterator(b *testing.B) {
 				var (
 					blocks          []*Block
 					overlapDelta    = int64(overlapPercentage * c.numSamplesPerSeriesPerBlock / 100)
-					prefilledLabels []map[string]string
+					prefilledLabels []labels.Labels
 					generatedSeries []storage.Series
 				)
 				for i := int64(0); i < int64(c.numBlocks); i++ {
@@ -2738,7 +2738,7 @@ func BenchmarkQueryIterator(b *testing.B) {
 					if len(prefilledLabels) == 0 {
 						generatedSeries = genSeries(c.numSeries, 10, mint, maxt)
 						for _, s := range generatedSeries {
-							prefilledLabels = append(prefilledLabels, s.Labels().Map())
+							prefilledLabels = append(prefilledLabels, s.Labels())
 						}
 					} else {
 						generatedSeries = populateSeries(prefilledLabels, mint, maxt)
@@ -2791,7 +2791,7 @@ func BenchmarkQuerySeek(b *testing.B) {
 				var (
 					blocks          []*Block
 					overlapDelta    = int64(overlapPercentage * c.numSamplesPerSeriesPerBlock / 100)
-					prefilledLabels []map[string]string
+					prefilledLabels []labels.Labels
 					generatedSeries []storage.Series
 				)
 				for i := int64(0); i < int64(c.numBlocks); i++ {
@@ -2801,7 +2801,7 @@ func BenchmarkQuerySeek(b *testing.B) {
 					if len(prefilledLabels) == 0 {
 						generatedSeries = genSeries(c.numSeries, 10, mint, maxt)
 						for _, s := range generatedSeries {
-							prefilledLabels = append(prefilledLabels, s.Labels().Map())
+							prefilledLabels = append(prefilledLabels, s.Labels())
 						}
 					} else {
 						generatedSeries = populateSeries(prefilledLabels, mint, maxt)
@@ -2929,7 +2929,7 @@ func BenchmarkSetMatcher(b *testing.B) {
 
 			var (
 				blocks          []*Block
-				prefilledLabels []map[string]string
+				prefilledLabels []labels.Labels
 				generatedSeries []storage.Series
 			)
 			for i := int64(0); i < int64(c.numBlocks); i++ {
@@ -2938,7 +2938,7 @@ func BenchmarkSetMatcher(b *testing.B) {
 				if len(prefilledLabels) == 0 {
 					generatedSeries = genSeries(c.numSeries, 10, mint, maxt)
 					for _, s := range generatedSeries {
-						prefilledLabels = append(prefilledLabels, s.Labels().Map())
+						prefilledLabels = append(prefilledLabels, s.Labels())
 					}
 				} else {
 					generatedSeries = populateSeries(prefilledLabels, mint, maxt)
@@ -3316,6 +3316,34 @@ func TestPostingsForMatchers(t *testing.T) {
 				labels.FromStrings("n", "2.5"),
 			},
 		},
+		// Multiple subtracting regexp matchers on the same label name are
+		// combined into a single scan; the result must subtract the union.
+		{
+			matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "n", "1"), labels.MustNewMatcher(labels.MatchNotRegexp, "i", "a.*"), labels.MustNewMatcher(labels.MatchNotRegexp, "i", "b.*")},
+			exp: []labels.Labels{
+				labels.FromStrings("n", "1"),
+				labels.FromStrings("n", "1", "i", "\n"),
+			},
+		},
+		// Same as above but without a non-subtracting matcher, so the base is
+		// all postings.
+		{
+			matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchNotRegexp, "i", "a.*"), labels.MustNewMatcher(labels.MatchNotRegexp, "i", "b.*")},
+			exp: []labels.Labels{
+				labels.FromStrings("n", "1"),
+				labels.FromStrings("n", "1", "i", "\n"),
+				labels.FromStrings("n", "2"),
+				labels.FromStrings("n", "2.5"),
+			},
+		},
+		// Multiple intersecting regexp matchers on the same label name are
+		// combined into a single scan; the result must intersect them.
+		{
+			matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "i", "a.*"), labels.MustNewMatcher(labels.MatchRegexp, "i", ".*a")},
+			exp: []labels.Labels{
+				labels.FromStrings("n", "1", "i", "a"),
+			},
+		},
 	}
 
 	ir, err := h.Index()
@@ -3351,6 +3379,76 @@ func TestPostingsForMatchers(t *testing.T) {
 			require.Empty(t, exp, "Evaluating %v", c.matchers)
 		})
 	}
+}
+
+// TestPostingsForMatchersLookupsFirst checks that a lookup which matches
+// nothing ends the call before a matcher reads the postings of all values of a
+// label, whatever the order the matchers are given in.
+func TestPostingsForMatchersLookupsFirst(t *testing.T) {
+	ctx := context.Background()
+
+	opts := DefaultHeadOptions()
+	opts.ChunkDirRoot = t.TempDir()
+	h, err := NewHead(nil, nil, nil, nil, opts, nil)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, h.Close())
+	}()
+
+	app := h.Appender(ctx)
+	app.Append(0, labels.FromStrings("n", "1", "i", "a"), 0, 0)
+	app.Append(0, labels.FromStrings("n", "1", "i", "b"), 0, 0)
+	require.NoError(t, app.Commit())
+
+	ir, err := h.Index()
+	require.NoError(t, err)
+
+	for _, c := range []struct {
+		name     string
+		matchers []*labels.Matcher
+	}{
+		{
+			name:     `i!="",n="X"`,
+			matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchNotEqual, "i", ""), labels.MustNewMatcher(labels.MatchEqual, "n", "X")},
+		},
+		{
+			name:     `i!~"",n="X"`,
+			matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchNotRegexp, "i", ""), labels.MustNewMatcher(labels.MatchEqual, "n", "X")},
+		},
+		{
+			name:     `i=~".+",n="X"`,
+			matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "i", ".+"), labels.MustNewMatcher(labels.MatchEqual, "n", "X")},
+		},
+		{
+			name:     `i=~"a.*",n=~"X|Y"`,
+			matchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "i", "a.*"), labels.MustNewMatcher(labels.MatchRegexp, "n", "X|Y")},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			counting := &valuesReadCountingIndexReader{IndexReader: ir}
+			p, err := PostingsForMatchers(ctx, counting, c.matchers...)
+			require.NoError(t, err)
+			require.False(t, p.Next())
+			require.Zero(t, counting.valuesReads)
+		})
+	}
+}
+
+// valuesReadCountingIndexReader counts the calls that read the postings of
+// many values of a label.
+type valuesReadCountingIndexReader struct {
+	IndexReader
+	valuesReads int
+}
+
+func (r *valuesReadCountingIndexReader) PostingsForLabelMatching(ctx context.Context, name string, match func(string) bool) index.Postings {
+	r.valuesReads++
+	return r.IndexReader.PostingsForLabelMatching(ctx, name, match)
+}
+
+func (r *valuesReadCountingIndexReader) PostingsForAllLabelValues(ctx context.Context, name string) index.Postings {
+	r.valuesReads++
+	return r.IndexReader.PostingsForAllLabelValues(ctx, name)
 }
 
 // TestQuerierIndexQueriesRace tests the index queries with racing appends.
@@ -3485,6 +3583,7 @@ func BenchmarkQueries(b *testing.B) {
 		for _, nSeries := range []int{10} {
 			for _, nSamples := range []int64{1000, 10000, 100000} {
 				dir := b.TempDir()
+				firstQuery := len(queryTypes)
 
 				series := genSeries(nSeries, 5, 1, nSamples)
 
@@ -3536,6 +3635,7 @@ func BenchmarkQueries(b *testing.B) {
 					totalOOOSamples := oooPercentage * int(nSamples) / 100
 					oooSampleFrequency := int(nSamples) / totalOOOSamples
 					head := createHeadWithOOOSamples(b, nil, series, chunkDir, oooSampleFrequency)
+					b.Cleanup(func() { require.NoError(b, head.Close()) })
 
 					qHead, err := NewBlockQuerier(NewRangeHead(head, 1, nSamples), 1, nSamples)
 					require.NoError(b, err)
@@ -3547,7 +3647,7 @@ func BenchmarkQueries(b *testing.B) {
 					})
 				}
 
-				for _, q := range queryTypes {
+				for _, q := range queryTypes[firstQuery:] {
 					b.Run(title+q.typ+"_nSeries:"+strconv.Itoa(nSeries)+"_nSamples:"+strconv.Itoa(int(nSamples)), func(b *testing.B) {
 						expExpansions, err := strconv.Atoi(string(title[len(title)-1]))
 						require.NoError(b, err)
@@ -3782,13 +3882,10 @@ func BenchmarkHeadChunkQuerier(b *testing.B) {
 	for i := range 120 * 6 {
 		for j := range numTimeseries {
 			lbls := labels.FromStrings("foo", fmt.Sprintf("bar%d", j))
-			if i%10 == 0 {
-				require.NoError(b, app.Commit())
-				app = db.AppenderV2(context.Background())
-			}
 			_, err := app.Append(0, lbls, 0, int64(i*15)*time.Second.Milliseconds(), float64(i*100), nil, nil, storage.AOptions{})
 			require.NoError(b, err)
 		}
+		app = commitIfBatchIsFull(b, db, app, int64(i)+1, 10)
 	}
 	require.NoError(b, app.Commit())
 
@@ -3824,13 +3921,10 @@ func BenchmarkHeadQuerier(b *testing.B) {
 	for i := range 120 * 6 {
 		for j := range numTimeseries {
 			lbls := labels.FromStrings("foo", fmt.Sprintf("bar%d", j))
-			if i%10 == 0 {
-				require.NoError(b, app.Commit())
-				app = db.AppenderV2(context.Background())
-			}
 			_, err := app.Append(0, lbls, 0, int64(i*15)*time.Second.Milliseconds(), float64(i*100), nil, nil, storage.AOptions{})
 			require.NoError(b, err)
 		}
+		app = commitIfBatchIsFull(b, db, app, int64(i)+1, 10)
 	}
 	require.NoError(b, app.Commit())
 

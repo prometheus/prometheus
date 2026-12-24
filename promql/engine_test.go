@@ -60,85 +60,99 @@ func TestMain(m *testing.M) {
 	testutil.TolerantVerifyLeak(m)
 }
 
+// TestQueryConcurrency verifies that the engine runs at most maxConcurrency
+// queries at once and starts a waiting query when a running one finishes.
+//
+// The test runs inside a synctest bubble: its timers use a fake clock and
+// synctest.Wait returns once every query goroutine is blocked, so a slow
+// runner can no longer change the outcome.
 func TestQueryConcurrency(t *testing.T) {
-	maxConcurrency := 10
+	synctest.Test(t, func(t *testing.T) {
+		maxConcurrency := 10
 
-	queryTracker, err := promql.NewActiveQueryTracker(t.TempDir(), maxConcurrency, nil)
-	require.NoError(t, err)
-	opts := promql.EngineOpts{
-		Logger:             nil,
-		Reg:                nil,
-		MaxSamples:         10,
-		Timeout:            100 * time.Second,
-		ActiveQueryTracker: queryTracker,
-	}
-	engine := promqltest.NewTestEngineWithOpts(t, opts)
+		queryTracker, err := promql.NewActiveQueryTracker(t.TempDir(), maxConcurrency, nil)
+		require.NoError(t, err)
+		opts := promql.EngineOpts{
+			Logger:             nil,
+			Reg:                nil,
+			MaxSamples:         10,
+			Timeout:            100 * time.Second,
+			ActiveQueryTracker: queryTracker,
+		}
+		engine := promqltest.NewTestEngineWithOpts(t, opts)
 
-	ctx, cancelCtx := context.WithCancel(context.Background())
-	t.Cleanup(cancelCtx)
+		ctx, cancelCtx := context.WithCancel(context.Background())
+		t.Cleanup(cancelCtx)
 
-	block := make(chan struct{})
-	processing := make(chan struct{})
-	done := make(chan int)
-	t.Cleanup(func() {
-		close(done)
-	})
+		block := make(chan struct{})
+		processing := make(chan struct{})
+		done := make(chan int)
+		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			// Release the queries and wait for them before the engine closes,
+			// so a failure reports its message rather than a crash.
+			close(done)
+			wg.Wait()
+		})
 
-	f := func(context.Context) error {
-		select {
-		case processing <- struct{}{}:
-		case <-done:
+		f := func(context.Context) error {
+			select {
+			case processing <- struct{}{}:
+			case <-done:
+			}
+
+			select {
+			case <-block:
+			case <-done:
+			}
+			return nil
 		}
 
-		select {
-		case <-block:
-		case <-done:
+		for range maxConcurrency {
+			q := engine.NewTestQuery(f)
+			wg.Go(func() {
+				q.Exec(ctx)
+			})
+			synctest.Wait()
+			select {
+			case <-processing:
+				// Expected.
+			default:
+				require.Fail(t, "Query within concurrency threshold not being executed")
+			}
 		}
-		return nil
-	}
 
-	var wg sync.WaitGroup
-	for range maxConcurrency {
 		q := engine.NewTestQuery(f)
 		wg.Go(func() {
 			q.Exec(ctx)
 		})
+
+		synctest.Wait()
+		select {
+		case <-processing:
+			require.Fail(t, "Query above concurrency threshold being executed")
+		default:
+			// Expected.
+		}
+
+		// Terminate a running query.
+		block <- struct{}{}
+
+		synctest.Wait()
 		select {
 		case <-processing:
 			// Expected.
-		case <-time.After(20 * time.Millisecond):
+		default:
 			require.Fail(t, "Query within concurrency threshold not being executed")
 		}
-	}
 
-	q := engine.NewTestQuery(f)
-	wg.Go(func() {
-		q.Exec(ctx)
+		// Terminate remaining queries.
+		for range maxConcurrency {
+			block <- struct{}{}
+		}
+
+		wg.Wait()
 	})
-
-	select {
-	case <-processing:
-		require.Fail(t, "Query above concurrency threshold being executed")
-	case <-time.After(20 * time.Millisecond):
-		// Expected.
-	}
-
-	// Terminate a running query.
-	block <- struct{}{}
-
-	select {
-	case <-processing:
-		// Expected.
-	case <-time.After(20 * time.Millisecond):
-		require.Fail(t, "Query within concurrency threshold not being executed")
-	}
-
-	// Terminate remaining queries.
-	for range maxConcurrency {
-		block <- struct{}{}
-	}
-
-	wg.Wait()
 }
 
 // contextDone returns an error if the context was canceled or timed out.
@@ -735,6 +749,32 @@ func TestFindMinMaxTimeForInfo(t *testing.T) {
 			wantMin: 355001,
 			wantMax: 420000,
 		},
+		// The data label selector isn't selected, so its window, at the evaluation time, mustn't widen the range: here
+		// that would raise the max to 540000, or to 1000000 for its own @.
+		{
+			name:    "data label selector does not widen an offset first argument's range",
+			query:   `info(metric offset 2m, {node="n1"})`,
+			start:   time.Unix(480, 0),
+			end:     time.Unix(540, 0),
+			wantMin: 355001,
+			wantMax: 420000,
+		},
+		{
+			name:    "data label selector does not widen an @ first argument's range",
+			query:   `info(metric @ 120, {node="n1"})`,
+			start:   time.Unix(480, 0),
+			end:     time.Unix(540, 0),
+			wantMin: 115001,
+			wantMax: 120000,
+		},
+		{
+			name:    "data label selector's own @ does not widen the range",
+			query:   `info(metric, {node="n1"} @ 1000)`,
+			start:   time.Unix(480, 0),
+			end:     time.Unix(540, 0),
+			wantMin: 475001,
+			wantMax: 540000,
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -776,6 +816,42 @@ func TestInfoIncludesMetadataLookbackInQuerierBounds(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, vector, 1)
 	testutil.RequireEqual(t, labels.FromStrings("__name__", "metric", "instance", "a", "job", "1", "version", "v1"), vector[0].Metric)
+}
+
+// TestEngine_InfoDataLabelSelectorNotSelected checks that info()'s data label selector, whose matchers only filter the
+// info series, isn't selected from storage: selected, it matches every series with its labels, here other_metric, and
+// nothing reads them.
+func TestEngine_InfoDataLabelSelectorNotSelected(t *testing.T) {
+	testStorage := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{instance="a", job="1"} 1
+			other_metric{node="n1"} 1
+			target_info{instance="a", job="1", node="n1"} 1
+	`)
+	queryable := &selectRecordingQueryable{q: testStorage}
+	engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples: 1000,
+		Timeout:    10 * time.Second,
+		Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+	})
+
+	query, err := engine.NewInstantQuery(t.Context(), queryable, nil, `info(metric, {node="n1"})`, time.Unix(0, 0))
+	require.NoError(t, err)
+	t.Cleanup(query.Close)
+	result := query.Exec(t.Context())
+	require.NoError(t, result.Err)
+
+	// Every select names a metric, the first argument's or the info series', which the data label selector doesn't.
+	require.True(t, slices.ContainsFunc(queryable.matchers, func(ms []*labels.Matcher) bool {
+		return slices.ContainsFunc(ms, func(m *labels.Matcher) bool {
+			return m.Name == labels.MetricName && m.Type == labels.MatchEqual && m.Value == "metric"
+		})
+	}), "the first argument's select in %v", queryable.matchers)
+	for _, ms := range queryable.matchers {
+		require.True(t, slices.ContainsFunc(ms, func(m *labels.Matcher) bool {
+			return m.Name == labels.MetricName
+		}), "select %v without a metric name matcher", ms)
+	}
 }
 
 func TestEngineShutdown(t *testing.T) {
@@ -7010,6 +7086,45 @@ func TestQueryStartTimestampsOverride(t *testing.T) {
 			require.Equal(t, tc.expected, res.Value.String())
 		})
 	}
+}
+
+func TestEngine_InfoWithSecondaryStorage(t *testing.T) {
+	// Secondary storage stands in for a remote-read endpoint behind the fanout, which is how cmd/prometheus wires local
+	// and remote storage. info() selects its info series once it has read its first argument, and that Select used to
+	// panic in the fanout's goroutine, crashing the process. Each series' info series is in its own storage.
+	primary := promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="a", job="1"} 1 2 3
+	target_info{instance="a", job="1", node="n1"} 1 1 1
+`)
+	secondary := promqltest.LoadedStorage(t, `
+load 1m
+	metric{instance="b", job="1"} 1 2 3
+	target_info{instance="b", job="1", node="n2"} 1 1 1
+`)
+	fanout := storage.NewFanout(promslog.NewNopLogger(), primary, secondary)
+	ng := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+		MaxSamples: 1000,
+		Timeout:    10 * time.Second,
+		Parser:     parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+	})
+
+	q, err := ng.NewInstantQuery(t.Context(), fanout, nil, `info(metric, {node=~".+"})`, time.Unix(120, 0))
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+	res := q.Exec(t.Context())
+	require.NoError(t, res.Err)
+	vec, err := res.Vector()
+	require.NoError(t, err)
+
+	got := make([]string, 0, len(vec))
+	for _, s := range vec {
+		got = append(got, s.Metric.String())
+	}
+	require.ElementsMatch(t, []string{
+		`{__name__="metric", instance="a", job="1", node="n1"}`,
+		`{__name__="metric", instance="b", job="1", node="n2"}`,
+	}, got)
 }
 
 func TestEngine_NativeHistogramsAsClassic(t *testing.T) {
