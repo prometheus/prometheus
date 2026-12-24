@@ -17,19 +17,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
+	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	config_util "github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/labels"
@@ -1152,4 +1156,224 @@ func TestClientWriteModeContentType(t *testing.T) {
 			require.Equal(t, tc.expectedContentType, gotContentType)
 		})
 	}
+}
+
+// bodyCloseTrackingTransport wraps an http.RoundTripper to count Close calls on
+// each response body returned by it (e.g. otelhttp's wrappedBody) and run
+// optional read/close hooks for deterministic concurrency tests.
+type bodyCloseTrackingTransport struct {
+	http.RoundTripper
+	closes    *atomic.Int32
+	onRead    func()
+	onReadErr func()
+	onClose   func()
+}
+
+func (t *bodyCloseTrackingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	resp.Body = &closeTrackingBody{
+		ReadCloser: resp.Body,
+		closes:     t.closes,
+		onRead:     t.onRead,
+		onReadErr:  t.onReadErr,
+		onClose:    t.onClose,
+	}
+	return resp, nil
+}
+
+type closeTrackingBody struct {
+	io.ReadCloser
+	closes    *atomic.Int32
+	onRead    func()
+	onReadErr func()
+	onClose   func()
+}
+
+func (b *closeTrackingBody) Read(p []byte) (int, error) {
+	if b.onRead != nil {
+		b.onRead()
+	}
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.onReadErr != nil {
+		b.onReadErr()
+	}
+	return n, err
+}
+
+func (b *closeTrackingBody) Close() error {
+	b.closes.Inc()
+	if b.onClose != nil {
+		b.onClose()
+	}
+	return b.ReadCloser.Close()
+}
+
+func TestReadClient_ChunkedCancelRecordsMetrics(t *testing.T) {
+	chunk := buildTestChunks(t)[0]
+	streamServer := func(t *testing.T, numSeries int, waitOnCancel bool) *httptest.Server {
+		t.Helper()
+		stopServer := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponse")
+			flusher, ok := w.(http.Flusher)
+			require.True(t, ok)
+			cw := NewChunkedWriter(w, flusher)
+			for i := range numSeries {
+				if r.Context().Err() != nil {
+					return
+				}
+				resp := prompb.ChunkedReadResponse{
+					ChunkedSeries: []*prompb.ChunkedSeries{{
+						Labels: []prompb.Label{
+							{Name: "__name__", Value: "target_info"},
+							{Name: "instance", Value: fmt.Sprintf("pod-%d", i)},
+						},
+						Chunks: []prompb.Chunk{chunk},
+					}},
+				}
+				b, err := proto.Marshal(&resp)
+				if err != nil {
+					return
+				}
+				if _, err := cw.Write(b); err != nil {
+					return
+				}
+			}
+			// ChunkedWriter.Write does not flush; flush explicitly so headers and written
+			// series reach the client before stalling.
+			flusher.Flush()
+			if waitOnCancel {
+				select {
+				case <-r.Context().Done():
+				case <-stopServer:
+				}
+			}
+		}))
+		// Register close(stopServer) after srv.Close so LIFO cleanup unblocks any stalled
+		// handler before srv.Close waits for active requests.
+		t.Cleanup(srv.Close)
+		t.Cleanup(func() { close(stopServer) })
+		return srv
+	}
+
+	newClient := func(t *testing.T, srv *httptest.Server, onRead, onReadErr, onClose func()) (*Client, *atomic.Int32) {
+		t.Helper()
+		u, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		rc, err := NewReadClient("test-chunked-cancel", &ClientConfig{
+			URL:              &config_util.URL{URL: u},
+			Timeout:          model.Duration(5 * time.Second),
+			ChunkedReadLimit: config.DefaultChunkedReadLimit,
+		})
+		require.NoError(t, err)
+		c := rc.(*Client)
+		var closes atomic.Int32
+		c.Client.Transport = &bodyCloseTrackingTransport{
+			RoundTripper: c.Client.Transport,
+			closes:       &closes,
+			onRead:       onRead,
+			onReadErr:    onReadErr,
+			onClose:      onClose,
+		}
+		return c, &closes
+	}
+
+	t.Run("early cancel without exhausting Next records aborted_stream", func(t *testing.T) {
+		srv := streamServer(t, 200, false)
+		client, bodyCloses := newClient(t, srv, nil, nil, nil)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		set, err := client.Read(ctx, &prompb.Query{StartTimestampMs: 0, EndTimestampMs: 1000}, false)
+		require.NoError(t, err)
+		// Read one series, then stop and cancel ctx without calling Next again.
+		require.True(t, set.Next())
+		cancel()
+
+		require.Eventually(t, func() bool {
+			return prom_testutil.ToFloat64(client.readQueriesTotal.WithLabelValues("chunked", "aborted_stream")) == 1 &&
+				bodyCloses.Load() == 1
+		}, 2*time.Second, 5*time.Millisecond)
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(client.readQueriesTotal.WithLabelValues("chunked", "200")))
+	})
+
+	t.Run("cancel during Next closes body once and records aborted_stream", func(t *testing.T) {
+		// Stall after sending the first series so the second Next blocks in Read.
+		// Once Read fails from cancellation, hold the iterator briefly until AfterFunc
+		// closes the body so both close paths reliably overlap and must share one Close.
+		srv := streamServer(t, 1, true)
+		var (
+			armed      atomic.Bool
+			inRead     = make(chan struct{})
+			readOnce   sync.Once
+			firstClose = make(chan struct{})
+			closeOnce  sync.Once
+		)
+		client, bodyCloses := newClient(
+			t,
+			srv,
+			func() {
+				if armed.Load() {
+					readOnce.Do(func() { close(inRead) })
+				}
+			},
+			func() {
+				if armed.Load() {
+					select {
+					case <-firstClose:
+					case <-time.After(2 * time.Second):
+					}
+				}
+			},
+			func() {
+				closeOnce.Do(func() { close(firstClose) })
+			},
+		)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		set, err := client.Read(ctx, &prompb.Query{StartTimestampMs: 0, EndTimestampMs: 1000}, false)
+		require.NoError(t, err)
+		require.True(t, set.Next())
+
+		armed.Store(true)
+		nextDone := make(chan bool, 1)
+		go func() {
+			nextDone <- set.Next()
+		}()
+
+		<-inRead
+		cancel()
+
+		require.False(t, <-nextDone)
+		require.Error(t, set.Err())
+		require.Equal(t, int32(1), bodyCloses.Load())
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(client.readQueriesTotal.WithLabelValues("chunked", "aborted_stream")))
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(client.readQueriesTotal.WithLabelValues("chunked", "200")))
+	})
+
+	t.Run("normal EOF records 200 once even if ctx is canceled afterwards", func(t *testing.T) {
+		srv := streamServer(t, 2, false)
+		client, bodyCloses := newClient(t, srv, nil, nil, nil)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		set, err := client.Read(ctx, &prompb.Query{StartTimestampMs: 0, EndTimestampMs: 1000}, false)
+		require.NoError(t, err)
+		count := 0
+		for set.Next() {
+			count++
+		}
+		require.NoError(t, set.Err())
+		require.Equal(t, 2, count)
+		require.Equal(t, int32(1), bodyCloses.Load())
+
+		// Canceling after EOF must not double-count, double-close, or record aborted_stream.
+		cancel()
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(client.readQueriesTotal.WithLabelValues("chunked", "200")))
+		require.Equal(t, float64(0), prom_testutil.ToFloat64(client.readQueriesTotal.WithLabelValues("chunked", "aborted_stream")))
+		require.Equal(t, int32(1), bodyCloses.Load())
+	})
 }
