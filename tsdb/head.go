@@ -130,9 +130,15 @@ type Head struct {
 
 	// walCommitOrderMtx orders WAL logging and per-series commit ticket assignment so
 	// concurrent commits apply samples to each memSeries in the same order as the WAL.
-	walCommitOrderMtx sync.Mutex
-	commitTicketsPool zeropool.Pool[map[*memSeries]seriesCommitTicket]
-	commitStripes     [256]commitStripe
+	walCommitOrderMtx    sync.Mutex
+	commitOrderMtx       sync.Mutex
+	commitOrderCondOnce  sync.Once
+	commitOrderCond      sync.Cond
+	activeFastCommits    int
+	activeTrackedCommits int
+	waitingForFast       int
+	commitTicketsPool    zeropool.Pool[map[*memSeries]seriesCommitTicket]
+	commitStripes        [256]commitStripe
 
 	wblPinnedSeriesRefsMtx sync.Mutex
 	// Series references that the WBL uses. WAL replay maps each one onto a
@@ -222,6 +228,58 @@ func (h *Head) getCommitTicketMap() map[*memSeries]seriesCommitTicket {
 func (h *Head) putCommitTicketMap(b map[*memSeries]seriesCommitTicket) {
 	clear(b)
 	h.commitTicketsPool.Put(b)
+}
+
+// beginWALCommitOrder registers an in-memory commit after WAL logging while
+// walCommitOrderMtx is held. Uncontended commits run on a fast path without
+// per-series ticket tracking; overlapping commits fall back to per-series tickets
+// and wait for any preceding fast commits before mutating memSeries.
+func (h *Head) beginWALCommitOrder(a *headAppenderBase) (tracked, waitFast bool) {
+	h.commitOrderMtx.Lock()
+	if h.activeFastCommits == 0 && h.activeTrackedCommits == 0 {
+		h.activeFastCommits++
+		h.commitOrderMtx.Unlock()
+		return false, false
+	}
+	waitFast = h.activeFastCommits > 0
+	h.activeTrackedCommits++
+	h.commitOrderMtx.Unlock()
+
+	a.commitTickets = a.assignCommitTickets()
+	return true, waitFast
+}
+
+func (h *Head) waitForFastCommits() {
+	h.commitOrderCondOnce.Do(func() { h.commitOrderCond.L = &h.commitOrderMtx })
+	h.commitOrderMtx.Lock()
+	h.waitingForFast++
+	for h.activeFastCommits > 0 {
+		h.commitOrderCond.Wait()
+	}
+	h.waitingForFast--
+	h.commitOrderMtx.Unlock()
+}
+
+func (h *Head) endWALCommitOrder(a *headAppenderBase, tracked bool) {
+	if tracked {
+		for s, entry := range a.commitTickets {
+			if entry.remaining > 0 {
+				h.releaseCommitTicket(s, entry.ticket)
+			}
+		}
+		h.putCommitTicketMap(a.commitTickets)
+		a.commitTickets = nil
+		h.commitOrderMtx.Lock()
+		h.activeTrackedCommits--
+		h.commitOrderMtx.Unlock()
+		return
+	}
+	h.commitOrderMtx.Lock()
+	h.activeFastCommits--
+	if h.activeFastCommits == 0 && h.waitingForFast > 0 {
+		h.commitOrderCond.Broadcast()
+	}
+	h.commitOrderMtx.Unlock()
 }
 
 func (h *Head) waitForCommitTurn(s *memSeries, ticket uint64) {
@@ -3283,7 +3341,7 @@ type memSeries struct {
 	walState stdatomic.Uint32
 
 	// Per-series ticket pair serializing in-memory commit application in WAL order.
-	// Assigned atomically under walCommitOrderMtx; never wait while holding s.Lock().
+	// Assigned under walCommitOrderMtx; never wait while holding s.Lock().
 	commitTicketHead stdatomic.Uint64
 	commitTicketTail stdatomic.Uint64
 

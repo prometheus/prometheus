@@ -1596,14 +1596,31 @@ func handleAppendableError(err error, appended, oooRejected, oobRejected, tooOld
 func (a *headAppenderBase) assignCommitTickets() map[*memSeries]seriesCommitTicket {
 	tickets := a.head.getCommitTicketMap()
 	assign := func(series []*memSeries) {
-		for _, s := range series {
-			entry := tickets[s]
-			if entry.ticket == 0 {
-				entry.ticket = s.commitTicketHead.Add(1)
+		var prev *memSeries
+		var prevCount int
+		flushPrev := func() {
+			if prev == nil {
+				return
 			}
-			entry.remaining++
-			tickets[s] = entry
+			entry := tickets[prev]
+			if entry.ticket == 0 {
+				ticket := prev.commitTicketHead.Load() + 1
+				prev.commitTicketHead.Store(ticket)
+				entry.ticket = ticket
+			}
+			entry.remaining += prevCount
+			tickets[prev] = entry
 		}
+		for _, s := range series {
+			if s == prev {
+				prevCount++
+				continue
+			}
+			flushPrev()
+			prev = s
+			prevCount = 1
+		}
+		flushPrev()
 	}
 	for _, b := range a.batches {
 		assign(b.floatSeries)
@@ -1615,12 +1632,18 @@ func (a *headAppenderBase) assignCommitTickets() map[*memSeries]seriesCommitTick
 }
 
 func (a *headAppenderBase) beginSeriesCommitOp(s *memSeries) {
+	if a.commitTickets == nil {
+		return
+	}
 	if entry, ok := a.commitTickets[s]; ok {
 		a.head.waitForCommitTurn(s, entry.ticket)
 	}
 }
 
 func (a *headAppenderBase) finishSeriesCommitOp(s *memSeries) {
+	if a.commitTickets == nil {
+		return
+	}
 	if entry, ok := a.commitTickets[s]; ok {
 		entry.remaining--
 		a.commitTickets[s] = entry
@@ -2072,18 +2095,12 @@ func (a *headAppenderBase) Commit() (err error) {
 		_ = a.Rollback()
 		return fmt.Errorf("write to WAL: %w", err)
 	}
-	a.commitTickets = a.assignCommitTickets()
+	tracked, waitFast := h.beginWALCommitOrder(a)
 	h.walCommitOrderMtx.Unlock()
-
-	defer func() {
-		for s, entry := range a.commitTickets {
-			if entry.remaining > 0 {
-				h.releaseCommitTicket(s, entry.ticket)
-			}
-		}
-		h.putCommitTicketMap(a.commitTickets)
-		a.commitTickets = nil
-	}()
+	defer h.endWALCommitOrder(a, tracked)
+	if waitFast {
+		h.waitForFastCommits()
+	}
 
 	if h.writeNotified != nil {
 		h.writeNotified.Notify()
