@@ -1088,9 +1088,12 @@ func BenchmarkManagerDuplicateTargetLabelSets(b *testing.B) {
 	m := &Manager{logger: promslog.NewNopLogger(), scrapePools: make(map[string]*scrapePool)}
 	for pool := range poolCount {
 		targets := make(map[uint64]*Target, targetCount/poolCount)
+		// Share a symbol table across targets in the same pool, as scrapePool.Sync does.
+		lb := labels.NewBuilder(labels.EmptyLabels())
+		lb.Set(model.JobLabel, "api")
 		for i := pool; i < targetCount; i += poolCount {
-			lbls := labels.FromStrings(model.JobLabel, "api", model.InstanceLabel, strconv.Itoa(i))
-			target := newTestTarget(fmt.Sprintf("target-%d.invalid:8080", i), 0, lbls)
+			lb.Set(model.InstanceLabel, strconv.Itoa(i))
+			target := newTestTarget(fmt.Sprintf("target-%d.invalid:8080", i), 0, lb.Labels())
 			targets[target.hash()] = target
 		}
 		m.scrapePools[strconv.Itoa(pool)] = &scrapePool{activeTargets: targets}

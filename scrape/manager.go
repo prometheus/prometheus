@@ -343,9 +343,7 @@ func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Tar
 		target *Target
 	}
 	firstSourceByLabelSet := make(map[string]targetSource, totalTargets)
-	// Reuse the builder and encoding buffer across targets.
-	labelBuilder := labels.NewScratchBuilder(8)
-	var publicLabels labels.Labels
+	var logBuilder labels.Builder
 	var labelBytes []byte
 	duplicateTargets := make(map[*Target]bool)
 
@@ -359,13 +357,14 @@ func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Tar
 				if m.previousDuplicateTargets[target] != previouslyDuplicate {
 					continue
 				}
-				labelBuilder.Reset()
+				// SeparatorByte cannot occur in valid UTF-8, so the full key is unambiguous.
+				labelBytes = labelBytes[:0]
 				target.LabelsRange(func(l labels.Label) {
-					labelBuilder.Add(l.Name, l.Value)
+					labelBytes = append(labelBytes, l.Name...)
+					labelBytes = append(labelBytes, model.SeparatorByte)
+					labelBytes = append(labelBytes, l.Value...)
+					labelBytes = append(labelBytes, model.SeparatorByte)
 				})
-				labelBuilder.Overwrite(&publicLabels)
-				// Use the complete public label encoding as the key for exact matches.
-				labelBytes = publicLabels.Bytes(labelBytes)
 				labelKey := string(labelBytes)
 
 				firstSource, seen := firstSourceByLabelSet[labelKey]
@@ -383,7 +382,7 @@ func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Tar
 				targetURL, otherURL := target.URL(), firstSource.target.URL()
 				targetURL.RawQuery, otherURL.RawQuery = "", ""
 				m.logger.Warn("Found duplicate target label sets",
-					"labels", publicLabels.String(),
+					"labels", target.Labels(&logBuilder).String(),
 					"scrape_pool", pool,
 					"other_scrape_pool", firstSource.pool,
 					"target", targetURL.String(),
