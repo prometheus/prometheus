@@ -137,6 +137,7 @@ func (rw *rwExporter) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) (e
 		AllowUTF8:                            !otlpCfg.TranslationStrategy.ShouldEscape(),
 		PromoteResourceAttributes:            otlptranslator.NewPromoteResourceAttributes(otlpCfg),
 		KeepIdentifyingResourceAttributes:    otlpCfg.KeepIdentifyingResourceAttributes,
+		AllResourceAttributesIdentifying:     otlpCfg.AllResourceAttributesIdentifying,
 		ConvertHistogramsToNHCB:              otlpCfg.ConvertHistogramsToNHCB,
 		PromoteScopeMetadata:                 otlpCfg.PromoteScopeMetadata,
 		AllowDeltaTemporality:                rw.allowDeltaTemporality,

@@ -160,16 +160,17 @@ func (c *PrometheusConverter) addLabelOps(settings Settings, logOnOverwrite bool
 			c.addLabelOp(l.Name, l.Value, labelOpSetIfAbsent)
 		})
 	}
-	// Merge cached job/instance labels.
-	if c.resourceLabels.jobLabel != "" {
+	// Merge cached external labels.
+	for key, value := range c.resourceLabels.externalLabels {
+		c.addLabelOp(key, value, labelOpSetIfAbsent)
+	}
+	// Merge cached job/instance labels, which take precedence. A synthesized
+	// instance comes with an empty job, which labelOpOverwrite deletes.
+	if c.resourceLabels.jobLabel != "" || c.resourceLabels.instanceSynthesized {
 		c.addLabelOp(model.JobLabel, c.resourceLabels.jobLabel, labelOpOverwrite)
 	}
 	if c.resourceLabels.instanceLabel != "" {
 		c.addLabelOp(model.InstanceLabel, c.resourceLabels.instanceLabel, labelOpOverwrite)
-	}
-	// Merge cached external labels.
-	for key, value := range c.resourceLabels.externalLabels {
-		c.addLabelOp(key, value, labelOpSetIfAbsent)
 	}
 
 	if c.scopeLabels != nil {
@@ -651,6 +652,10 @@ func (c *PrometheusConverter) addResourceTargetInfo(resource pcommon.Resource, s
 		string(semconv.ServiceNamespaceKey),
 		string(semconv.ServiceNameKey),
 		string(semconv.ServiceInstanceIDKey),
+	}
+	if c.resourceLabels.instanceSynthesized {
+		// Neither job nor instance encodes a service attribute, so keep them.
+		identifyingAttrs = nil
 	}
 	nonIdentifyingAttrsCount := attributes.Len()
 	for _, a := range identifyingAttrs {
