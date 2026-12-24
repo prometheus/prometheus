@@ -145,10 +145,18 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		return errors.New("Uyuni SD configuration requires server host")
 	}
 
-	_, err = url.Parse(c.Server)
+	parsedURL, err := url.Parse(c.Server)
 	if err != nil {
 		//nolint:staticcheck // Capitalized first word.
 		return fmt.Errorf("Uyuni Server URL is not valid: %w", err)
+	}
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		//nolint:staticcheck // Capitalized first word.
+		return errors.New("Uyuni Server URL scheme must be http or https")
+	}
+	if parsedURL.Hostname() == "" {
+		//nolint:staticcheck // Capitalized first word.
+		return errors.New("Uyuni Server URL host is missing")
 	}
 
 	if c.Username == "" {

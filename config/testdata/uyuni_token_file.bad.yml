@@ -1,7 +1,7 @@
 scrape_configs:
   - job_name: uyuni
     uyuni_sd_configs:
-      - server: "server"
+      - server: "https://localhost:1234"
         username: "username"
         password: "password"
         bearer_token: foo
