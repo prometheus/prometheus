@@ -7425,8 +7425,8 @@ func TestTargetScraperBodySizeLimit(t *testing.T) {
 			resp, err = ts.scrape(context.Background())
 			require.NoError(t, err)
 			_, err = ts.readResponse(context.Background(), resp, &buf)
-			require.NoError(t, err)
-			require.Equal(t, responseBody, buf.String())
+			require.ErrorIs(t, err, errBodySizeLimit)
+			require.Len(t, buf.String(), len(responseBody))
 
 			buf.Reset()
 			ts.bodySizeLimit = 0

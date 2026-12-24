@@ -931,15 +931,8 @@ func (s *targetScraper) readResponse(_ context.Context, resp *http.Response, w i
 		return "", err
 	}
 	if n >= s.bodySizeLimit {
-		// The body may fit exactly, so only fail if there is at least one more byte.
-		extra, err := io.CopyN(io.Discard, reader, 1)
-		if extra > 0 {
-			s.metrics.targetScrapeExceededBodySizeLimit.Inc()
-			return "", errBodySizeLimit
-		}
-		if !errors.Is(err, io.EOF) {
-			return "", err
-		}
+		s.metrics.targetScrapeExceededBodySizeLimit.Inc()
+		return "", errBodySizeLimit
 	}
 	return resp.Header.Get("Content-Type"), nil
 }
