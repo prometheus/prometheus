@@ -362,6 +362,7 @@ func (e *Endpoints) buildEndpoints(eps *apiv1.Endpoints) *targetgroup.Group {
 	type podEntry struct {
 		pod          *apiv1.Pod
 		servicePorts []apiv1.EndpointPort
+		nodeLabels   model.LabelSet
 	}
 	seenPods := map[string]*podEntry{}
 
@@ -406,6 +407,11 @@ func (e *Endpoints) buildEndpoints(eps *apiv1.Endpoints) *targetgroup.Group {
 		sp, ok := seenPods[s]
 		if !ok {
 			sp = &podEntry{pod: pod}
+			if e.withNodeMetadata {
+				// Extra targets for undeclared container ports below must carry the
+				// same node metadata as targets created from the endpoint address.
+				sp.nodeLabels = addNodeLabels(model.LabelSet{}, e.nodeInf, e.logger, &pod.Spec.NodeName)
+			}
 			seenPods[s] = sp
 		}
 
@@ -495,7 +501,7 @@ func (e *Endpoints) buildEndpoints(eps *apiv1.Endpoints) *targetgroup.Group {
 					podContainerPortProtocolLabel: lv(string(cport.Protocol)),
 					podContainerIsInit:            lv(strconv.FormatBool(isInit)),
 				}
-				tg.Targets = append(tg.Targets, target.Merge(podLabels(pe.pod, e.replicaSetInf, e.jobInf, e.withDeploymentMetadata, e.withJobMetadata, e.withCronJobMetadata)))
+				tg.Targets = append(tg.Targets, target.Merge(podLabels(pe.pod, e.replicaSetInf, e.jobInf, e.withDeploymentMetadata, e.withJobMetadata, e.withCronJobMetadata)).Merge(pe.nodeLabels))
 			}
 		}
 	}
