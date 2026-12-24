@@ -272,7 +272,7 @@ For example, take a Resource with the attributes `service.name="checkout"`,
 references `{type: "service", id_keys: ["service.name", "service.namespace", "service.instance.id"]}`
 and `{type: "host", id_keys: ["host.id"], description_keys: ["host.name"]}`.
 Its entity types are `host` and `service`, and its identifying attributes are all
-but `host.name`. Its `instance` is `af75bdb7-d4ad-5522-a93c-61e00148c979`.
+but `host.name`. Its `instance` is `947b1e4d-25b4-5450-84df-9e1f1fad0ad2`.
 
 The version 1 encoding of its entity types and identifying attributes, with the
 encoded bytes on the left and their decoded meaning on the right, is:
@@ -351,8 +351,8 @@ Resource attribute is ignored. Both cases are logged as warnings and counted by
 ### Identity encoding
 
 The synthesized `instance` and its encoding are experimental and may change. The
-UUIDv5 namespace is `590a306a-6a3b-5d60-ba93-38bef3715a7b`, the UUIDv5 of the URL
-`https://prometheus.io/otlp/entities/resource-identity/v1`. The UUIDv5 name is
+UUIDv5 namespace is `68d201b8-5255-5a13-8c1c-bd8c66a9c5c7`, the UUIDv5 of the URL
+`https://prometheus.io/otlp/resource-identity/v1`. The UUIDv5 name is
 this encoding (version 1) of the entity types and identifying attributes:
 
 * Counts and lengths are unsigned LEB128 varints, as in protobuf. Sorting is

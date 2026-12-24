@@ -29,7 +29,7 @@ import (
 // synthesized from the identifying attributes of a Resource with entity
 // references. Its name is versioned together with the canonical identity
 // encoding.
-var resourceIdentityNamespace = uuid.NewSHA1(uuid.NameSpaceURL, []byte("https://prometheus.io/otlp/entities/resource-identity/v1"))
+var resourceIdentityNamespace = uuid.NewSHA1(uuid.NameSpaceURL, []byte("https://prometheus.io/otlp/resource-identity/v1"))
 
 // Type tags of the canonical identity encoding. They are the field numbers of
 // the OTLP AnyValue oneof, with 0 for an empty value.

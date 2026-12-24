@@ -355,7 +355,7 @@ func TestOTLPWriteHandler(t *testing.T) {
 		dp.SetIntValue(1)
 
 		appendable := handleOTLP(t, request, config.OTLPConfig{}, OTLPOptions{EnableEntities: true})
-		const instance = "4e834c45-9c3b-5f51-b348-711b0bd10f67"
+		const instance = "d070a040-3e23-5a18-a2d2-31638061b6f2"
 		teststorage.RequireEqual(t, []sample{
 			{
 				MF: "test_gauge",

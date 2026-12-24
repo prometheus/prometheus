@@ -1063,15 +1063,15 @@ func TestFromMetrics(t *testing.T) {
 		// goldenInstance is the instance of base, which is the test vector in
 		// the OTLP Entities section of docs/feature_flags.md. It pins the
 		// identity encoding.
-		const goldenInstance = "af75bdb7-d4ad-5522-a93c-61e00148c979"
+		const goldenInstance = "947b1e4d-25b4-5450-84df-9e1f1fad0ad2"
 		serviceOnly := resource{
 			attrs: []any{"service.name", "checkout", "service.instance.id", "id-1"},
 			refs:  []entityRef{{typ: "service", idKeys: []string{"service.name", "service.instance.id"}}},
 		}
 		const (
-			serviceOnlyInstance = "a364b7ed-d270-5ac0-a6af-3d495713680d"
+			serviceOnlyInstance = "80ab97a8-4354-52db-a34c-2e28fcba3a56"
 			// resourceJobInstance is the instance of serviceOnly with a job attribute.
-			resourceJobInstance = "febdb6ef-f823-57f1-a248-447aca602593"
+			resourceJobInstance = "fc8597e7-ae61-5362-8ce4-77a93ff9df7b"
 		)
 
 		t.Run("labels", func(t *testing.T) {
@@ -1351,7 +1351,7 @@ func TestFromMetrics(t *testing.T) {
 					},
 					refs: []entityRef{{typ: "host", idKeys: []string{"host.id"}}},
 				})
-				require.Equal(t, "3a143973-f26e-55eb-83e8-7b8f4d31f556", instance(t, md))
+				require.Equal(t, "5b0c4a28-f3bd-5d0c-aaa3-ad16dfcb302f", instance(t, md))
 			})
 		})
 
