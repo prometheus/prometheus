@@ -6553,6 +6553,51 @@ func TestInvalidHistogramBucketLayoutFailsQuery(t *testing.T) {
 	}
 }
 
+// TestNaNZeroThresholdFailsQuery checks that a query over stored histograms with
+// a NaN zero threshold fails with an error, rather than never returning. The
+// histograms are served by a mock querier, because the TSDB rejects them when
+// they are appended.
+func TestNaNZeroThresholdFailsQuery(t *testing.T) {
+	h := &histogram.FloatHistogram{
+		ZeroThreshold:   math.NaN(),
+		ZeroCount:       1,
+		Count:           3,
+		Sum:             10,
+		PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+		PositiveBuckets: []float64{2},
+	}
+	querier := storage.MockQuerier{
+		SelectMockFunction: func(bool, *storage.SelectHints, ...*labels.Matcher) storage.SeriesSet {
+			return &singleSeriesSet{series: storage.NewListSeries(
+				labels.FromStrings("__name__", "h"),
+				[]chunks.Sample{fhSample{t: 0, fh: h}, fhSample{t: 30000, fh: h}, fhSample{t: 60000, fh: h}},
+			)}
+		},
+	}
+	queryable := storage.MockQueryable{MockQuerier: &querier}
+	engine := promqltest.NewTestEngine(t, false, 0, promqltest.DefaultMaxSamplesPerQuery)
+
+	for _, expr := range []string{
+		"h + h",
+		"h - h",
+		"rate(h[2m])",
+		"idelta(h[2m])",
+		"sum_over_time(h[2m])",
+		"avg_over_time(h[2m])",
+		`sum(h or label_replace(h, "a", "b", "", ""))`,
+		`avg(h or label_replace(h, "a", "b", "", ""))`,
+	} {
+		t.Run(expr, func(t *testing.T) {
+			q, err := engine.NewInstantQuery(context.Background(), &queryable, nil, expr, timestamp.Time(60000))
+			require.NoError(t, err)
+			defer q.Close()
+
+			res := q.Exec(context.Background())
+			require.ErrorIs(t, res.Err, histogram.ErrHistogramZeroThresholdNaN)
+		})
+	}
+}
+
 // fhSample is a float histogram sample for storage.NewListSeries.
 type fhSample struct {
 	t  int64
