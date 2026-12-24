@@ -787,30 +787,53 @@ func TestOTLPDelta(t *testing.T) {
 func BenchmarkOTLPWriteHandler(b *testing.B) {
 	handler, payload := newOTLPWriteHandlerFixture(b)
 
-	b.Run("serial", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			recorder := httptest.NewRecorder()
-			handler.ServeHTTP(recorder, newOTLPWriteHandlerRequest(payload))
-			if recorder.Code != http.StatusOK {
-				b.Fatalf("unexpected status code %d", recorder.Code)
-			}
-		}
-	})
+	cases := []struct {
+		name     string
+		encoding string
+		payload  []byte
+	}{
+		{name: "uncompressed", payload: payload},
+		{name: "gzip", encoding: "gzip", payload: compressGzip(b, payload)},
+	}
 
-	b.Run("parallel", func(b *testing.B) {
-		b.ReportAllocs()
-		b.RunParallel(func(pb *testing.PB) {
-			for pb.Next() {
-				recorder := httptest.NewRecorder()
-				handler.ServeHTTP(recorder, newOTLPWriteHandlerRequest(payload))
-				if recorder.Code != http.StatusOK {
-					b.Errorf("unexpected status code %d", recorder.Code)
-					return
-				}
+	for _, tc := range cases {
+		newRequest := func() *http.Request {
+			req := newOTLPWriteHandlerRequest(tc.payload)
+			if tc.encoding != "" {
+				req.Header.Set("Content-Encoding", tc.encoding)
 			}
+			return req
+		}
+
+		b.Run(tc.name, func(b *testing.B) {
+			b.Run("serial", func(b *testing.B) {
+				b.SetBytes(int64(len(payload)))
+				b.ReportAllocs()
+				for b.Loop() {
+					recorder := httptest.NewRecorder()
+					handler.ServeHTTP(recorder, newRequest())
+					if recorder.Code != http.StatusOK {
+						b.Fatalf("unexpected status code %d", recorder.Code)
+					}
+				}
+			})
+
+			b.Run("parallel", func(b *testing.B) {
+				b.SetBytes(int64(len(payload)))
+				b.ReportAllocs()
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						recorder := httptest.NewRecorder()
+						handler.ServeHTTP(recorder, newRequest())
+						if recorder.Code != http.StatusOK {
+							b.Errorf("unexpected status code %d", recorder.Code)
+							return
+						}
+					}
+				})
+			})
 		})
-	})
+	}
 }
 
 func newOTLPWriteHandlerFixture(tb testing.TB) (http.Handler, []byte) {

@@ -19,15 +19,19 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/klauspost/compress/gzip"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 
@@ -1365,4 +1369,240 @@ func buildTestChunks(t *testing.T) []prompb.Chunk {
 	}
 
 	return chks
+}
+
+// nopCloser wraps an io.Reader as an io.ReadCloser without forwarding optional
+// interfaces such as io.ByteReader. Real net/http request bodies do not
+// implement io.ByteReader, so hiding it keeps gzip.NewReader on the same
+// internal bufio.Reader path used in production.
+type nopCloser struct {
+	io.Reader
+}
+
+func (nopCloser) Close() error { return nil }
+
+func compressGzip(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	_, err := gw.Write(data)
+	require.NoError(tb, err)
+	require.NoError(tb, gw.Close())
+	return buf.Bytes()
+}
+
+// generateOTLPBenchmarkRequest builds a deterministic OTLP ExportRequest with
+// realistic metric types, label cardinality, and value entropy so gzip
+// compression ratios resemble production telemetry rather than repetitive data.
+func generateOTLPBenchmarkRequest(metricsCount, datapointsPerMetric int) pmetricotlp.ExportRequest {
+	rng := rand.New(rand.NewPCG(1, 2))
+	baseTS := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	methods := [...]string{"GET", "POST", "PUT", "DELETE"}
+	statuses := [...]string{"200", "201", "400", "404", "500"}
+	routes := [...]string{"/api/v1/query", "/api/v1/query_range", "/api/v1/write", "/api/v1/otlp/v1/metrics", "/api/v1/series", "/api/v1/labels"}
+	bounds := [...]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0}
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	resAttrs := rm.Resource().Attributes()
+	resAttrs.PutStr("service.name", "example-service")
+	resAttrs.PutStr("service.instance.id", "instance-1")
+	resAttrs.PutStr("host.name", "host-1")
+	resAttrs.PutStr("k8s.namespace.name", "default")
+	resAttrs.PutStr("k8s.pod.name", "pod-1")
+
+	ms := rm.ScopeMetrics().AppendEmpty().Metrics()
+	for i := range metricsCount {
+		m := ms.AppendEmpty()
+		suffix := strconv.Itoa(i)
+		switch i % 3 {
+		case 0:
+			m.SetName("http_server_requests_" + suffix + "_total")
+			m.SetDescription("Total HTTP requests handled by the service.")
+			m.SetUnit("1")
+			sum := m.SetEmptySum()
+			sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+			sum.SetIsMonotonic(true)
+			dps := sum.DataPoints()
+			for j := range datapointsPerMetric {
+				dp := dps.AppendEmpty()
+				ts := baseTS.Add(time.Duration(j) * time.Second)
+				dp.SetStartTimestamp(pcommon.NewTimestampFromTime(baseTS))
+				dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+				dp.SetDoubleValue(rng.Float64() * 10000)
+				attrs := dp.Attributes()
+				attrs.PutStr("http.method", methods[j%len(methods)])
+				attrs.PutStr("http.status_code", statuses[(i+j)%len(statuses)])
+				attrs.PutStr("http.route", routes[(i+j)%len(routes)])
+				attrs.PutStr("worker.id", "worker-"+strconv.Itoa(j%32))
+			}
+		case 1:
+			m.SetName("process_runtime_memory_" + suffix + "_bytes")
+			m.SetDescription("Current memory usage in bytes.")
+			m.SetUnit("By")
+			dps := m.SetEmptyGauge().DataPoints()
+			for j := range datapointsPerMetric {
+				dp := dps.AppendEmpty()
+				ts := baseTS.Add(time.Duration(j) * time.Second)
+				dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+				dp.SetDoubleValue(rng.Float64() * 1e9)
+				attrs := dp.Attributes()
+				attrs.PutStr("http.route", routes[(i+j)%len(routes)])
+				attrs.PutStr("pool.name", "pool-"+strconv.Itoa(j%16))
+				attrs.PutStr("worker.id", "worker-"+strconv.Itoa(j%32))
+			}
+		case 2:
+			m.SetName("http_server_request_duration_" + suffix + "_seconds")
+			m.SetDescription("HTTP request latency distribution.")
+			m.SetUnit("s")
+			hist := m.SetEmptyHistogram()
+			hist.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+			dps := hist.DataPoints()
+			var counts [len(bounds) + 1]uint64
+			for j := range datapointsPerMetric {
+				dp := dps.AppendEmpty()
+				ts := baseTS.Add(time.Duration(j) * time.Second)
+				dp.SetStartTimestamp(pcommon.NewTimestampFromTime(baseTS))
+				dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+				dp.ExplicitBounds().FromRaw(bounds[:])
+				var total uint64
+				for k := range counts {
+					c := rng.Uint64N(500)
+					counts[k] = c
+					total += c
+				}
+				dp.BucketCounts().FromRaw(counts[:])
+				dp.SetCount(total)
+				dp.SetSum(rng.Float64() * 1000)
+				attrs := dp.Attributes()
+				attrs.PutStr("http.method", methods[j%len(methods)])
+				attrs.PutStr("http.route", routes[(i+j)%len(routes)])
+				attrs.PutStr("worker.id", "worker-"+strconv.Itoa(j%32))
+			}
+		}
+	}
+
+	return pmetricotlp.NewExportRequestFromMetrics(md)
+}
+
+// BenchmarkDecodeOTLPWriteRequest measures gzip decompression and OTLP decoding
+// across payload sizes, wire formats, and concurrency modes.
+func BenchmarkDecodeOTLPWriteRequest(b *testing.B) {
+	smallReq := generateOTLPWriteRequest(time.Unix(0, 0), time.Unix(0, 0))
+	mediumReq := generateOTLPBenchmarkRequest(10, 50)
+	largeReq := generateOTLPBenchmarkRequest(50, 200)
+
+	marshalProto := func(req pmetricotlp.ExportRequest) []byte {
+		data, err := req.MarshalProto()
+		require.NoError(b, err)
+		return data
+	}
+	marshalJSON := func(req pmetricotlp.ExportRequest) []byte {
+		data, err := req.MarshalJSON()
+		require.NoError(b, err)
+		return data
+	}
+
+	cases := []struct {
+		name        string
+		contentType string
+		payload     []byte
+		wantPoints  int
+		parallel    bool
+	}{
+		{
+			name:        "protobuf/small",
+			contentType: pbContentType,
+			payload:     marshalProto(smallReq),
+			wantPoints:  smallReq.Metrics().DataPointCount(),
+			parallel:    true,
+		},
+		{
+			name:        "protobuf/medium",
+			contentType: pbContentType,
+			payload:     marshalProto(mediumReq),
+			wantPoints:  mediumReq.Metrics().DataPointCount(),
+			parallel:    true,
+		},
+		{
+			name:        "protobuf/large",
+			contentType: pbContentType,
+			payload:     marshalProto(largeReq),
+			wantPoints:  largeReq.Metrics().DataPointCount(),
+			parallel:    true,
+		},
+		{
+			name:        "json/medium",
+			contentType: jsonContentType,
+			payload:     marshalJSON(mediumReq),
+			wantPoints:  mediumReq.Metrics().DataPointCount(),
+			parallel:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		require.Less(b, len(tc.payload), decodeReadLimit, "benchmark payload must fit within decodeReadLimit")
+		compressed := compressGzip(b, tc.payload)
+
+		newWorkerRequest := func() (*bytes.Reader, *http.Request) {
+			var br bytes.Reader
+			req := &http.Request{
+				Header: make(http.Header, 2),
+				Body:   &nopCloser{Reader: &br},
+			}
+			req.Header.Set("Content-Type", tc.contentType)
+			req.Header.Set("Content-Encoding", "gzip")
+			return &br, req
+		}
+
+		// Sanity-check once outside the timed loop that decompression and
+		// unmarshaling produce every expected data point.
+		br, req := newWorkerRequest()
+		br.Reset(compressed)
+		got, err := DecodeOTLPWriteRequest(req)
+		require.NoError(b, err)
+		require.Equal(b, tc.wantPoints, got.Metrics().DataPointCount())
+
+		b.Run(tc.name, func(b *testing.B) {
+			b.Run("serial", func(b *testing.B) {
+				br, req := newWorkerRequest()
+				b.SetBytes(int64(len(tc.payload)))
+				b.ReportAllocs()
+				for b.Loop() {
+					br.Reset(compressed)
+					got, err := DecodeOTLPWriteRequest(req)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if got.Metrics().ResourceMetrics().Len() == 0 {
+						b.Fatal("decoded empty request")
+					}
+				}
+			})
+
+			if tc.parallel {
+				b.Run("parallel", func(b *testing.B) {
+					b.SetBytes(int64(len(tc.payload)))
+					b.ReportAllocs()
+					b.ResetTimer()
+					b.RunParallel(func(pb *testing.PB) {
+						br, req := newWorkerRequest()
+						for pb.Next() {
+							br.Reset(compressed)
+							got, err := DecodeOTLPWriteRequest(req)
+							if err != nil {
+								b.Error(err)
+								return
+							}
+							if got.Metrics().ResourceMetrics().Len() == 0 {
+								b.Error("decoded empty request")
+								return
+							}
+						}
+					})
+				})
+			}
+		})
+	}
 }
