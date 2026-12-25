@@ -34,7 +34,7 @@ import (
 type sdCheckResult struct {
 	DiscoveredLabels labels.Labels `json:"discoveredLabels"`
 	Labels           labels.Labels `json:"labels"`
-	Error            error         `json:"error,omitempty"`
+	Error            string        `json:"error,omitempty"`
 }
 
 // CheckSD performs service discovery for the given job name and reports the results.
@@ -147,10 +147,14 @@ func getSDCheckResult(targetGroups []*targetgroup.Group, scrapeConfig *config.Sc
 			scrape.PopulateDiscoveredLabels(lb, scrapeConfig, target, targetGroup.Labels)
 			orig := lb.Labels()
 			res, err := scrape.PopulateLabels(lb, scrapeConfig, target, targetGroup.Labels)
+			var errMsg string
+			if err != nil {
+				errMsg = err.Error()
+			}
 			result := sdCheckResult{
 				DiscoveredLabels: orig,
 				Labels:           res,
-				Error:            err,
+				Error:            errMsg,
 			}
 
 			duplicateRes := false
