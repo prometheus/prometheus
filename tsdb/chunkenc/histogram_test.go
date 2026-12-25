@@ -15,6 +15,7 @@ package chunkenc
 
 import (
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -1884,4 +1885,67 @@ func TestHistogramIteratorReduceSchema(t *testing.T) {
 
 func TestHistogramChunkOverFlowPanics(t *testing.T) {
 	testChunkOverFlowPanics(t, EncHistogram, ValHistogram)
+}
+
+func TestHistogramUntrustedSpanLength(t *testing.T) {
+	buildCraftedChunk := func(posSpans, negSpans []histogram.Span, trailingBytes int) []byte {
+		var bs bstream
+		bs.writeByte(0x00)
+		bs.writeByte(0x01)
+		bs.writeByte(0x00)
+		writeHistogramChunkLayout(&bs, 0, 0, posSpans, negSpans, nil)
+		for range trailingBytes {
+			bs.writeByte(0x00)
+		}
+		return bs.bytes()
+	}
+
+	allEncodings := []Encoding{EncHistogram, EncFloatHistogram, EncHistogramST, EncFloatHistogramST}
+	floatEncodings := []Encoding{EncFloatHistogram, EncFloatHistogramST}
+
+	cases := []struct {
+		name      string
+		encodings []Encoding
+		data      []byte
+	}{
+		{
+			name:      "positive span with zero remaining bits",
+			encodings: allEncodings,
+			data:      []byte{0x00, 0x01, 0x00, 0x00, 0x47, 0xf8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00},
+		},
+		{
+			name:      "negative span exceeding non-zero remaining bits",
+			encodings: allEncodings,
+			data:      buildCraftedChunk(nil, []histogram.Span{{Offset: 0, Length: 100}}, 4),
+		},
+		{
+			name:      "combined positive and negative spans exceeding non-zero remaining bits",
+			encodings: allEncodings,
+			data:      buildCraftedChunk([]histogram.Span{{Offset: 0, Length: 20}}, []histogram.Span{{Offset: 0, Length: 20}}, 4),
+		},
+		{
+			name:      "countSpans overflow with two 1<<31 spans",
+			encodings: allEncodings,
+			data:      buildCraftedChunk([]histogram.Span{{Offset: 0, Length: 1 << 31}, {Offset: 0, Length: 1 << 31}}, nil, 4),
+		},
+		{
+			name:      "float histogram 64-bit per bucket bound",
+			encodings: floatEncodings,
+			// 8 trailing bytes = 64 bits: allows at most 1 float bucket, so 2 buckets must fail.
+			data: buildCraftedChunk([]histogram.Span{{Offset: 0, Length: 2}}, nil, 8),
+		},
+	}
+
+	for _, tc := range cases {
+		for _, enc := range tc.encodings {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, enc), func(t *testing.T) {
+				c, err := FromData(enc, tc.data)
+				require.NoError(t, err)
+
+				it := c.Iterator(nil)
+				require.Equal(t, ValNone, it.Next())
+				require.ErrorIs(t, it.Err(), io.ErrUnexpectedEOF)
+			})
+		}
+	}
 }
