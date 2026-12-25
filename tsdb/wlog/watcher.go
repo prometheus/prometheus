@@ -108,6 +108,12 @@ type Watcher struct {
 	startTime      time.Time
 	startTimestamp int64 // the start time as a Prometheus timestamp
 	sendSamples    bool
+	// tailing is true once the watcher has replayed the records that were
+	// already in the live segment and reached its end. Records appended after
+	// that are always sent, even when their timestamps are not newer than
+	// startTimestamp, as happens after a backward wall-clock step or for
+	// out-of-order samples.
+	tailing bool
 
 	recordsReadMetric       *prometheus.CounterVec
 	recordDecodeFailsMetric prometheus.Counter
@@ -332,9 +338,10 @@ func (w *Watcher) Run() error {
 		w.segment.Store(int64(lastSegment))
 	}
 
-	// We want to ensure this is false across iterations since
+	// We want to ensure these are false across iterations since
 	// Run will be called again if there was a failure to read the WAL.
 	w.sendSamples = false
+	w.tailing = false
 
 	w.logger.Info("Replaying WAL", "queue", w.name)
 
@@ -428,6 +435,13 @@ func (w *Watcher) readAndHandleError(r *LiveReader, segmentNum int, onlySeries b
 	// Otherwise, when we are tailing, non-EOFs are fatal.
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
+	}
+	// All records that were already in the live segment have been replayed.
+	// Anything appended from now on is new data, so send it unconditionally.
+	// Only the live segment marks the watcher as tailing; replaying older
+	// segments for their series must not.
+	if !onlySeries {
+		w.tailing = true
 	}
 	return nil
 }
@@ -565,6 +579,10 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, onlySeries, isCheck
 	// data to deliver. The checkpoint index shares the WAL segment number space, so
 	// a start segment at or behind it would otherwise resend the whole compacted range.
 	fromStartSegment := !isCheckpoint && w.startSegment >= 0 && segmentNum >= w.startSegment
+	// Records appended after the watcher caught up are new data even when their
+	// timestamps are not newer than the start time, for example after a backward
+	// wall-clock step or for out-of-order samples.
+	forwardAll := fromStartSegment || (!isCheckpoint && w.tailing)
 	series := w.recordBuf.GetRefSeries(512)
 	samples := w.recordBuf.GetSamples(512)
 	exemplars := w.recordBuf.GetExemplars(512)
@@ -610,7 +628,7 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, onlySeries, isCheck
 			// It's valid to do, because we override elements that we no longer need to read when filtering.
 			samplesToSend := samples[:0]
 			for _, s := range samples {
-				if fromStartSegment || s.T > w.startTimestamp {
+				if forwardAll || s.T > w.startTimestamp {
 					if !w.sendSamples && !onlySeries {
 						w.sendSamples = true
 						duration := time.Since(w.startTime)
@@ -660,7 +678,7 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, onlySeries, isCheck
 			// It's valid to do, because we override elements that we no longer need to read when filtering.
 			histogramsToSend := histograms[:0]
 			for _, h := range histograms {
-				if fromStartSegment || h.T > w.startTimestamp {
+				if forwardAll || h.T > w.startTimestamp {
 					if !w.sendSamples && !onlySeries {
 						w.sendSamples = true
 						duration := time.Since(w.startTime)
@@ -693,7 +711,7 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, onlySeries, isCheck
 			// It's valid to do, because we override elements that we no longer need to read when filtering.
 			floatHistogramsToSend := floatHistograms[:0]
 			for _, fh := range floatHistograms {
-				if fromStartSegment || fh.T > w.startTimestamp {
+				if forwardAll || fh.T > w.startTimestamp {
 					if !w.sendSamples && !onlySeries {
 						w.sendSamples = true
 						duration := time.Since(w.startTime)
