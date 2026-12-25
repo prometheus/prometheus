@@ -766,3 +766,71 @@ func BenchmarkHeadAppender_ConcurrentNewSeries(b *testing.B) {
 		}
 	}
 }
+
+// TestHeadAppender_ExactDuplicateHistogramAfterBackwardInsert checks that
+// resending an identical native histogram at the last timestamp is accepted
+// as an exact duplicate even when appending it forced the chunk appender to
+// insert buckets backwards (which rewrites the histogram's layout).
+func TestHeadAppender_ExactDuplicateHistogramAfterBackwardInsert(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		first  func() *histogram.Histogram
+		second func() *histogram.Histogram
+	}{
+		{
+			name: "gauge",
+			first: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					CounterResetHint: histogram.GaugeType, Count: 2, Sum: 2,
+					PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{1, 0},
+				}
+			},
+			second: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					CounterResetHint: histogram.GaugeType, Count: 1, Sum: 1,
+					PositiveSpans: []histogram.Span{{Offset: 1, Length: 1}}, PositiveBuckets: []int64{1},
+				}
+			},
+		},
+		{
+			name: "counter",
+			first: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count: 1, Sum: 1,
+					PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{1, -1},
+				}
+			},
+			second: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count: 2, Sum: 2,
+					PositiveSpans: []histogram.Span{{Offset: 0, Length: 1}}, PositiveBuckets: []int64{2},
+				}
+			},
+		},
+	} {
+		for _, float := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/float=%t", tc.name, float), func(t *testing.T) {
+				h, _ := newTestHead(t, 1000, compression.None, false)
+				t.Cleanup(func() { require.NoError(t, h.Close()) })
+				lbls := labels.FromStrings("a", "b")
+				appendOne := func(ts int64, hist *histogram.Histogram) error {
+					app := h.Appender(t.Context())
+					var err error
+					if float {
+						_, err = app.AppendHistogram(0, lbls, ts, nil, hist.ToFloat(nil))
+					} else {
+						_, err = app.AppendHistogram(0, lbls, ts, hist, nil)
+					}
+					if err != nil {
+						require.NoError(t, app.Rollback())
+						return err
+					}
+					return app.Commit()
+				}
+				require.NoError(t, appendOne(100, tc.first()))
+				require.NoError(t, appendOne(200, tc.second()))
+				require.NoError(t, appendOne(200, tc.second()))
+			})
+		}
+	}
+}
