@@ -79,3 +79,104 @@ func TestSDCheckResult(t *testing.T) {
 
 	testutil.RequireEqual(t, expectedSDCheckResult, getSDCheckResult(targetGroups, scrapeConfig))
 }
+
+func TestSDCheckResultsInSourceOrder(t *testing.T) {
+	t.Parallel()
+
+	scrapeConfig := &config.ScrapeConfig{
+		ScrapeInterval: model.Duration(1 * time.Minute),
+		ScrapeTimeout:  model.Duration(10 * time.Second),
+	}
+
+	groups := map[string][]*targetgroup.Group{
+		"z-source": {{Source: "z-source", Targets: []model.LabelSet{{"__address__": "z:9090"}}}},
+		"a-source": {{Source: "a-source", Targets: []model.LabelSet{{"__address__": "a:9090"}}}},
+		"m-source": {{Source: "m-source", Targets: []model.LabelSet{{"__address__": "m:9090"}}}},
+	}
+
+	want := []string{"a:9090", "m:9090", "z:9090"}
+	for range 20 {
+		results := sdCheckResultsInSourceOrder(groups, scrapeConfig)
+		got := make([]string, 0, len(results))
+		for _, r := range results {
+			got = append(got, r.Labels.Get("__address__"))
+		}
+		require.Equal(t, want, got)
+	}
+}
+
+func TestSDCheckResultsWithinSourceOrder(t *testing.T) {
+	t.Parallel()
+
+	scrapeConfig := &config.ScrapeConfig{
+		ScrapeInterval: model.Duration(1 * time.Minute),
+		ScrapeTimeout:  model.Duration(10 * time.Second),
+	}
+
+	groupA := &targetgroup.Group{
+		Source:  "same-source",
+		Targets: []model.LabelSet{{"__address__": "host-a:9100"}},
+	}
+	groupB := &targetgroup.Group{
+		Source:  "same-source",
+		Targets: []model.LabelSet{{"__address__": "host-b:9200"}},
+	}
+
+	addresses := func(groups []*targetgroup.Group) []string {
+		results := sdCheckResultsInSourceOrder(map[string][]*targetgroup.Group{"same-source": groups}, scrapeConfig)
+		got := make([]string, 0, len(results))
+		for _, r := range results {
+			got = append(got, r.Labels.Get("__address__"))
+		}
+		return got
+	}
+
+	forward := addresses([]*targetgroup.Group{groupA, groupB})
+	reversed := addresses([]*targetgroup.Group{groupB, groupA})
+
+	require.Equal(t, []string{"host-a:9100", "host-b:9200"}, forward)
+	require.Equal(t, forward, reversed)
+}
+
+func TestSDCheckResultsEqualLabelsOrder(t *testing.T) {
+	t.Parallel()
+
+	dropAll, err := relabel.NewRegexp("(.+)")
+	require.NoError(t, err)
+
+	scrapeConfig := &config.ScrapeConfig{
+		ScrapeInterval: model.Duration(1 * time.Minute),
+		ScrapeTimeout:  model.Duration(10 * time.Second),
+		RelabelConfigs: []*relabel.Config{{
+			SourceLabels:         model.LabelNames{"__address__"},
+			Action:               relabel.Drop,
+			Regex:                dropAll,
+			NameValidationScheme: model.UTF8Validation,
+		}},
+	}
+
+	groupA := &targetgroup.Group{
+		Source:  "same-source",
+		Targets: []model.LabelSet{{"__address__": "host-a:9100"}},
+	}
+	groupB := &targetgroup.Group{
+		Source:  "same-source",
+		Targets: []model.LabelSet{{"__address__": "host-b:9200"}},
+	}
+
+	discoveredAddresses := func(groups []*targetgroup.Group) []string {
+		results := sdCheckResultsInSourceOrder(map[string][]*targetgroup.Group{"same-source": groups}, scrapeConfig)
+		got := make([]string, 0, len(results))
+		for _, r := range results {
+			require.Empty(t, r.Labels)
+			got = append(got, r.DiscoveredLabels.Get("__address__"))
+		}
+		return got
+	}
+
+	forward := discoveredAddresses([]*targetgroup.Group{groupA, groupB})
+	reversed := discoveredAddresses([]*targetgroup.Group{groupB, groupA})
+
+	require.Equal(t, []string{"host-a:9100", "host-b:9200"}, forward)
+	require.Equal(t, forward, reversed)
+}
