@@ -16,6 +16,7 @@ package rules
 import (
 	"context"
 	"errors"
+	"maps"
 	"runtime"
 	"testing"
 	"time"
@@ -1246,4 +1247,63 @@ func TestFiringAlertResetToPendingOnHoldDurationIncrease(t *testing.T) {
 			require.Equal(t, "firing", smpl.Metric.Get("alertstate"))
 		}
 	}
+}
+
+func TestAlertingRuleKeepFiringForSurvivesLongerFor(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1m
+			test_metric 1 1 0
+	`)
+	expr, err := testParser.ParseExpr(`test_metric > 0`)
+	require.NoError(t, err)
+	ng := testEngine(t)
+
+	// newRule is the same rule with a different for duration, so the only
+	// thing that changes across the reload is the hold duration.
+	newRule := func(hold time.Duration) *AlertingRule {
+		return NewAlertingRule("TestAlert", expr, hold, 10*time.Minute,
+			labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil)
+	}
+	// stateAt evaluates r at the given minute and returns the ALERTS state.
+	stateAt := func(r *AlertingRule, minute int) string {
+		res, err := r.Eval(context.TODO(), 0, time.Unix(0, 0).Add(time.Duration(minute)*time.Minute), EngineQueryFunc(ng, storage), nil, 0)
+		require.NoError(t, err)
+		for _, smpl := range res {
+			if smpl.Metric.Get("__name__") == "ALERTS" {
+				return smpl.Metric.Get("alertstate")
+			}
+		}
+		return ""
+	}
+
+	rule := newRule(time.Minute)
+	require.Equal(t, []string{"pending", "firing", "firing"},
+		[]string{stateAt(rule, 0), stateAt(rule, 1), stateAt(rule, 2)})
+
+	// A reload raises the for duration. RuleGroup.Update copies the active
+	// alerts of the old rule onto the new one.
+	reloaded := newRule(time.Hour)
+	maps.Copy(reloaded.active, rule.active)
+
+	// The series is gone from minute 2 on, so the alert is only alive because
+	// keepFiringFor holds it. A longer for must not demote it to pending,
+	// which would drop it without ever sending a resolution.
+	require.Equal(t, []string{"firing", "firing"},
+		[]string{stateAt(reloaded, 3), stateAt(reloaded, 4)})
+
+	// The hold lasts ten minutes from the last firing evaluation, so the alert
+	// is still reported as firing at minute 11 and is gone at minute 12.
+	require.Equal(t, []string{"firing", ""},
+		[]string{stateAt(reloaded, 11), stateAt(reloaded, 12)})
+
+	// Disappearing is not enough: the alert has to reach the notifier as
+	// resolved, or the resolution is never sent.
+	var notified []*Alert
+	notifyFunc := func(_ context.Context, _ string, alerts ...*Alert) {
+		notified = append(notified, alerts...)
+	}
+	resolvedAt := time.Unix(0, 0).Add(12 * time.Minute)
+	reloaded.sendAlerts(context.Background(), resolvedAt, 0, 0, notifyFunc)
+	require.Len(t, notified, 1)
+	require.Equal(t, resolvedAt, notified[0].ResolvedAt)
 }
