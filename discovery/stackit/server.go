@@ -16,18 +16,21 @@ package stackit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"time"
 
 	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 	"github.com/stackitcloud/stackit-sdk-go/core/auth"
+	"github.com/stackitcloud/stackit-sdk-go/core/clients"
 	stackitconfig "github.com/stackitcloud/stackit-sdk-go/core/config"
 
 	"github.com/prometheus/prometheus/discovery/refresh"
@@ -88,13 +91,18 @@ func newServerDiscovery(conf *SDConfig, logger *slog.Logger) (*iaasDiscovery, er
 		UserAgent:  userAgent,
 		HTTPClient: d.httpClient,
 		Servers:    servers,
-		NoAuth:     conf.ServiceAccountKey == "" && conf.ServiceAccountKeyPath == "",
+		NoAuth:     conf.ServiceAccountKey == "" && conf.ServiceAccountKeyPath == "" && conf.CredentialsFilePath == "",
 
 		ServiceAccountKey:     string(conf.ServiceAccountKey),
 		PrivateKey:            string(conf.PrivateKey),
 		ServiceAccountKeyPath: conf.ServiceAccountKeyPath,
 		PrivateKeyPath:        conf.PrivateKeyPath,
-		CredentialsFilePath:   conf.CredentialsFilePath,
+	}
+
+	if conf.CredentialsFilePath != "" {
+		if err := setCredentialsFromFile(stackitConfiguration, conf.CredentialsFilePath); err != nil {
+			return nil, fmt.Errorf("reading credentials file %q: %w", conf.CredentialsFilePath, err)
+		}
 	}
 
 	if conf.tokenURL != "" {
@@ -109,6 +117,87 @@ func newServerDiscovery(conf *SDConfig, logger *slog.Logger) (*iaasDiscovery, er
 	d.httpClient.Transport = authRoundTripper
 
 	return d, nil
+}
+
+// setCredentialsFromFile reads the STACKIT credentials file at path and sets
+// the service account key and private key, or else the token, on cfg. Values
+// that are already set in cfg take precedence over values from the file.
+//
+// The credentials are set explicitly, so that auth.SetupAuth uses the key flow
+// or the token flow directly. Without them, it uses the default flow of the
+// STACKIT SDK, which checks workload identity federation and the STACKIT_*
+// environment variables before the credentials file.
+func setCredentialsFromFile(cfg *stackitconfig.Configuration, path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var creds auth.Credentials
+	if err := json.Unmarshal(raw, &creds); err != nil {
+		return fmt.Errorf("parsing credentials: %w", err)
+	}
+
+	serviceAccountKey, err := firstCredential(
+		cfg.ServiceAccountKey, cfg.ServiceAccountKeyPath,
+		creds.STACKIT_SERVICE_ACCOUNT_KEY, creds.STACKIT_SERVICE_ACCOUNT_KEY_PATH,
+	)
+	if err != nil {
+		return fmt.Errorf("reading service account key: %w", err)
+	}
+	if serviceAccountKey == "" {
+		if creds.STACKIT_SERVICE_ACCOUNT_TOKEN == "" {
+			return errors.New("no service account key or token found")
+		}
+		cfg.Token = creds.STACKIT_SERVICE_ACCOUNT_TOKEN
+		return nil
+	}
+
+	privateKey, err := firstCredential(
+		cfg.PrivateKey, cfg.PrivateKeyPath,
+		creds.STACKIT_PRIVATE_KEY, creds.STACKIT_PRIVATE_KEY_PATH,
+	)
+	if err != nil {
+		return fmt.Errorf("reading private key: %w", err)
+	}
+	if privateKey == "" {
+		// A service account key created by STACKIT can contain its private key.
+		var key clients.ServiceAccountKeyResponse
+		if err := json.Unmarshal([]byte(serviceAccountKey), &key); err != nil {
+			return fmt.Errorf("parsing service account key: %w", err)
+		}
+		if key.Credentials == nil || key.Credentials.PrivateKey == nil || *key.Credentials.PrivateKey == "" {
+			return errors.New("no private key found")
+		}
+		privateKey = *key.Credentials.PrivateKey
+	}
+
+	cfg.ServiceAccountKey = serviceAccountKey
+	cfg.ServiceAccountKeyPath = ""
+	cfg.PrivateKey = privateKey
+	cfg.PrivateKeyPath = ""
+	return nil
+}
+
+// firstCredential returns the first credential that is set, in this order: a
+// value, a path to a file with the value, a value from the credentials file, a
+// path from the credentials file. It returns an empty string if none is set.
+func firstCredential(value, path, fileValue, filePath string) (string, error) {
+	for _, c := range []struct{ value, path string }{{value, path}, {fileValue, filePath}} {
+		if c.value != "" {
+			return c.value, nil
+		}
+		if c.path != "" {
+			b, err := os.ReadFile(c.path)
+			if err != nil {
+				return "", err
+			}
+			if len(b) == 0 {
+				return "", fmt.Errorf("file %q is empty", c.path)
+			}
+			return string(b), nil
+		}
+	}
+	return "", nil
 }
 
 func (i *iaasDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error) {
