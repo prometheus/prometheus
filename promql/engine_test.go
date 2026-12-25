@@ -7492,3 +7492,21 @@ load 1m
 		})
 	}
 }
+
+func TestEngineEvalDoesNotMutateAST(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 5m
+			http_requests_total{job="api"} 0+1x10
+	`)
+	engine := promqltest.NewTestEngine(t, false, 0, 50000000)
+
+	q, err := engine.NewInstantQuery(t.Context(), storage, nil, `sum by (job) (rate(http_requests_total[5m]))`, time.Unix(600, 0))
+	require.NoError(t, err)
+	defer q.Close()
+
+	before := q.Statement().String()
+	res := q.Exec(t.Context())
+	require.NoError(t, res.Err)
+	after := q.Statement().String()
+	require.Equal(t, before, after)
+}
