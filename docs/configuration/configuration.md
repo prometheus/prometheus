@@ -3132,6 +3132,11 @@ The following meta labels are available on targets during [relabeling](#relabel_
 [ server: <string> | default = http://localhost:4646 ]
 [ tag_separator: <string> | default = , ]
 
+# An optional list of tags used to filter instances of a service. Only instances
+# that have all tags in the list are discovered. If omitted, all instances are discovered.
+tags:
+  [ - <string> ]
+
 # HTTP client settings, including authentication methods (such as basic auth and
 # authorization), proxy configurations, TLS options, custom HTTP headers, etc.
 [ <http_config> ]
