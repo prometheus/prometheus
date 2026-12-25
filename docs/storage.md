@@ -206,6 +206,17 @@ have some scalability limit, since all necessary data needs to be loaded into th
 querying Prometheus server first and then processed there. However, supporting
 fully distributed evaluation of PromQL was deemed infeasible for the time being.
 
+Remote read endpoints are queried on a best-effort basis. If a remote read
+request fails, for example because the endpoint is unreachable, returns an
+error, or does not respond within `remote_timeout`, the query does not fail.
+Prometheus discards the data from that endpoint for the query, evaluates the
+query with the data from local storage and the other remote read endpoints, and
+returns the error as a warning. The HTTP API returns these warnings in the
+`warnings` field of the [response](querying/api.md#format-overview), and the
+web UI shows them above the query result. Rule evaluation does not report these
+warnings, so a recording or alerting rule can be evaluated against incomplete
+data without an error.
+
 Prometheus also serves both protocols. The built-in remote write receiver can be enabled
 by setting the `--web.enable-remote-write-receiver` command line flag. When enabled,
 the remote write receiver endpoint is `/api/v1/write`. The remote read endpoint is
