@@ -48,6 +48,15 @@ message ReadRequest {
     // Content-Type: "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponse"
     // Content-Encoding: ""
     STREAMED_XOR_CHUNKS = 1;
+    // Server will stream delimited ChunkedReadResponseV2 messages containing
+    // batched series with chunks and a bounded streaming symbol table for labels.
+    // Each message is following varint size and fixed size bigendian
+    // uint32 for CRC32 Castagnoli checksum.
+    //
+    // Response headers:
+    // Content-Type: "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponseV2"
+    // Content-Encoding: ""
+    STREAMED_CHUNKS_V2 = 2;
   }
 
   // accepted_response_types allows negotiating the content type of the response.
@@ -85,4 +94,31 @@ message ChunkedReadResponse {
 
   // query_index represents an index of the query from ReadRequest.queries these chunks relates to.
   int64 query_index = 2;
+}
+
+// ChunkedSeriesV2 represents a single encoded time series in STREAMED_CHUNKS_V2.
+message ChunkedSeriesV2 {
+  // Symbol references into the stream's symbol table: alternating
+  // [name_id, value_id, ...] pairs ordered by label name. Must have even length.
+  repeated uint32 label_refs = 1;
+  // Chunks will be in start time order and may overlap.
+  repeated prometheus.Chunk chunks = 2 [(gogoproto.nullable) = false];
+}
+
+// ChunkedReadResponseV2 is a response when response_type equals STREAMED_CHUNKS_V2.
+// Multiple series may be batched in each frame up to the configured frame byte limit
+// while maintaining sorted series order per query_index. Each frame may also update
+// the stream's bounded symbol table before resolving label_refs in chunked_series.
+message ChunkedReadResponseV2 {
+  repeated ChunkedSeriesV2 chunked_series = 1 [(gogoproto.nullable) = false];
+
+  // query_index represents an index of the query from ReadRequest.queries these chunks relate to.
+  int64 query_index = 2;
+
+  // Symbol table entries to apply before decoding label_refs in chunked_series.
+  // When symbol_ids is empty, entries append sequentially to the table; otherwise
+  // len(symbol_ids) must equal len(symbols) and each symbol_ids[i] writes to
+  // slot symbol_ids[i] (appending at table length or updating an existing slot).
+  repeated string symbols = 3;
+  repeated uint32 symbol_ids = 4;
 }

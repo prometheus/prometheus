@@ -64,6 +64,7 @@ var (
 	}
 
 	AcceptedResponseTypes = []prompb.ReadRequest_ResponseType{
+		prompb.ReadRequest_STREAMED_CHUNKS_V2,
 		prompb.ReadRequest_STREAMED_XOR_CHUNKS,
 		prompb.ReadRequest_SAMPLES,
 	}
@@ -438,11 +439,23 @@ func (c *Client) handleReadResponse(httpResp *http.Response, req *prompb.ReadReq
 		ss, err := c.handleSampledResponse(req, httpResp, sortSeries)
 		cancel()
 		return ss, err
+	case strings.HasPrefix(contentType, chunkedReadV2ContentType):
+		c.readQueriesDuration.WithLabelValues("chunked_v2").Observe(time.Since(start).Seconds())
+
+		s := NewChunkedReader(httpResp.Body, c.chunkedReadLimit, nil)
+		return c.handleChunkedResponseImpl(s, httpResp, queries, NewChunkedV2SeriesSet, func(err error) {
+			code := strconv.Itoa(httpResp.StatusCode)
+			if !errors.Is(err, io.EOF) {
+				code = "aborted_stream"
+			}
+			c.readQueriesTotal.WithLabelValues("chunked_v2", code).Inc()
+			cancel()
+		}), nil
 	case strings.HasPrefix(contentType, "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponse"):
 		c.readQueriesDuration.WithLabelValues("chunked").Observe(time.Since(start).Seconds())
 
 		s := NewChunkedReader(httpResp.Body, c.chunkedReadLimit, nil)
-		return c.handleChunkedResponseImpl(s, httpResp, queries, func(err error) {
+		return c.handleChunkedResponseImpl(s, httpResp, queries, NewChunkedSeriesSet, func(err error) {
 			code := strconv.Itoa(httpResp.StatusCode)
 			if !errors.Is(err, io.EOF) {
 				code = "aborted_stream"
@@ -527,10 +540,16 @@ func combineQueryResults(results []*prompb.QueryResult, sortSeries bool) (storag
 	return &concreteSeriesSet{series: allSeries, cur: 0}, nil
 }
 
-// handleChunkedResponseImpl handles chunked responses for both single and multiple queries.
-func (*Client) handleChunkedResponseImpl(s *ChunkedReader, httpResp *http.Response, queries []*prompb.Query, onClose func(error)) storage.SeriesSet {
+// handleChunkedResponseImpl handles streamed responses for both single and multiple queries.
+func (*Client) handleChunkedResponseImpl(
+	s *ChunkedReader,
+	httpResp *http.Response,
+	queries []*prompb.Query,
+	newSeriesSet func(*ChunkedReader, io.ReadCloser, int64, int64, func(error)) storage.SeriesSet,
+	onClose func(error),
+) storage.SeriesSet {
 	// For multiple queries in chunked response, we'll still use the existing infrastructure
-	// but we need to provide the timestamp range that covers all queries
+	// but we need to provide the timestamp range that covers all queries.
 	var minStartTs, maxEndTs int64 = math.MaxInt64, math.MinInt64
 
 	for _, query := range queries {
@@ -538,5 +557,5 @@ func (*Client) handleChunkedResponseImpl(s *ChunkedReader, httpResp *http.Respon
 		maxEndTs = max(maxEndTs, query.EndTimestampMs)
 	}
 
-	return NewChunkedSeriesSet(s, httpResp.Body, minStartTs, maxEndTs, onClose)
+	return newSeriesSet(s, httpResp.Body, minStartTs, maxEndTs, onClose)
 }
