@@ -6,6 +6,11 @@
   color: light-dark(#008080, #14bfad);
 }
 
+.promql-operator {
+  /* Keep symbolic operators neutral while giving them a dedicated styling hook. */
+  color: inherit;
+}
+
 .promql-metric-name {
   /* Should already inherit the right color from the theme. */
 }
