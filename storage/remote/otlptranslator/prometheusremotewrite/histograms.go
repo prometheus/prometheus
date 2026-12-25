@@ -154,14 +154,21 @@ func exponentialToNativeHistogram(p pmetric.ExponentialHistogramDataPoint, tempo
 	}
 
 	if p.Flags().NoRecordedValue() {
+		// A stale marker says nothing about the buckets: only the marker itself is
+		// kept. Buckets taken from an unrecorded point would be stored, forwarded
+		// over remote write and validated as if they had been recorded.
+		// https://prometheus.io/docs/specs/native_histograms/#staleness-markers
 		h.Sum = math.Float64frombits(value.StaleNaN)
-		h.Count = value.StaleNaN
-	} else {
-		h.Sum = p.Sum()
-		h.Count = p.Count()
-		if p.Count() == 0 && h.Sum != 0 {
-			annots.Add(newCategorizedWarningf(WarningCategoryHistogramZeroCountNonZeroSum, "exponential histogram data point has zero count, but non-zero sum: %f", h.Sum))
-		}
+		h.Count = 0
+		h.ZeroCount = 0
+		h.PositiveSpans, h.PositiveBuckets = nil, nil
+		h.NegativeSpans, h.NegativeBuckets = nil, nil
+		return h, annots, nil
+	}
+	h.Sum = p.Sum()
+	h.Count = p.Count()
+	if p.Count() == 0 && h.Sum != 0 {
+		annots.Add(newCategorizedWarningf(WarningCategoryHistogramZeroCountNonZeroSum, "exponential histogram data point has zero count, but non-zero sum: %f", h.Sum))
 	}
 	return h, annots, nil
 }
@@ -370,14 +377,21 @@ func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, tem
 	}
 
 	if p.Flags().NoRecordedValue() {
+		// A stale marker keeps nothing the point would have recorded, the bucket
+		// layout included: Histogram.Validate() still checks CustomValues on a
+		// stale sample, so invalid explicit bounds of an unrecorded point would
+		// otherwise fail ingestion.
 		h.Sum = math.Float64frombits(value.StaleNaN)
-		h.Count = value.StaleNaN
-	} else {
-		h.Sum = p.Sum()
-		h.Count = p.Count()
-		if p.Count() == 0 && h.Sum != 0 {
-			annots.Add(newCategorizedWarningf(WarningCategoryHistogramZeroCountNonZeroSum, "histogram data point has zero count, but non-zero sum: %f", h.Sum))
-		}
+		h.Count = 0
+		h.ZeroCount = 0
+		h.PositiveSpans, h.PositiveBuckets = nil, nil
+		h.CustomValues = nil
+		return h, annots, nil
+	}
+	h.Sum = p.Sum()
+	h.Count = p.Count()
+	if p.Count() == 0 && h.Sum != 0 {
+		annots.Add(newCategorizedWarningf(WarningCategoryHistogramZeroCountNonZeroSum, "histogram data point has zero count, but non-zero sum: %f", h.Sum))
 	}
 	return h, annots, nil
 }
