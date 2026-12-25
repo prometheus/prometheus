@@ -2434,40 +2434,16 @@ func (h *Head) getOrCreateWithOptionalID(id chunks.HeadSeriesRef, hash uint64, l
 
 	assignID := id == 0
 	for {
-		if assignID {
-			// Assigning the ID and adding to the postings under one lock keeps new IDs
-			// in order in the postings, so MemPostings.Add does not have to repair the
-			// order of lists that already hold every concurrently assigned higher ID.
-			h.seriesCreationMtx.Lock()
-			// Note this id is wasted in the case where a concurrent operation creates the same series first.
-			id = chunks.HeadSeriesRef(h.lastSeriesID.Inc())
-			optimisticallyCreatedSeries.ref = id
-		}
-
-		s, created, pending := h.series.setUnlessAlreadySet(hash, lset, optimisticallyCreatedSeries)
+		s, created, pending := h.indexSeries(hash, lset, optimisticallyCreatedSeries, assignID)
 		if pending != nil {
 			// A series with these labels was evicted, and its tombstone is not in the WAL yet. The WAL series record
 			// of this replacement series must follow the tombstone in the WAL, which is written when the series is
 			// committed. Waiting without the series creation lock does not block the creation of other series.
-			if assignID {
-				h.seriesCreationMtx.Unlock()
-			}
 			<-pending
 			continue
 		}
 		if !created {
-			if assignID {
-				h.seriesCreationMtx.Unlock()
-			}
 			return s, false, nil
-		}
-
-		h.metrics.seriesCreated.Inc()
-		h.numSeries.Inc()
-
-		h.postings.Add(storage.SeriesRef(id), lset)
-		if assignID {
-			h.seriesCreationMtx.Unlock()
 		}
 
 		// Adding the series in the postings marks the creation of series
@@ -2476,6 +2452,39 @@ func (h *Head) getOrCreateWithOptionalID(id chunks.HeadSeriesRef, hash uint64, l
 
 		return s, true, nil
 	}
+}
+
+// indexSeries adds s to the series and postings indexes unless a series with
+// lset already exists or has a pending eviction tombstone. When pending is
+// non-nil, nothing was added and the caller must wait on pending before
+// retrying. Otherwise it returns s and true if s was added, or the existing
+// series and false. When assignID is true, a new ID is assigned to s under
+// seriesCreationMtx.
+func (h *Head) indexSeries(hash uint64, lset labels.Labels, s *memSeries, assignID bool) (*memSeries, bool, <-chan struct{}) {
+	if assignID {
+		// MemPostings.Add rejects decreasing IDs once ordered, so serialize ID
+		// assignment with postings insertion. Deferring the unlock keeps series
+		// creation available if a caller, such as net/http, recovers a panic.
+		h.seriesCreationMtx.Lock()
+		defer h.seriesCreationMtx.Unlock()
+		// Note this id is wasted in the case where a concurrent operation creates the same series first
+		// or a pending eviction tombstone forces a retry.
+		s.ref = chunks.HeadSeriesRef(h.lastSeriesID.Inc())
+	}
+
+	actual, created, pending := h.series.setUnlessAlreadySet(hash, lset, s)
+	if pending != nil {
+		return nil, false, pending
+	}
+	if !created {
+		return actual, false, nil
+	}
+
+	h.metrics.seriesCreated.Inc()
+	h.numSeries.Inc()
+
+	h.postings.Add(storage.SeriesRef(s.ref), lset)
+	return actual, true, nil
 }
 
 // onChunkCreated bumps the head chunk metrics for any newly created chunk, in-order or OOO.
