@@ -2230,6 +2230,70 @@ The previous `--enable-feature=otlp-deltatocumulative` flag, which converts delt
 
 To format classic histogram `le` and summary `quantile` labels as OpenMetrics canonical floats (matching Prometheus scrape normalization), pass `--enable-feature=otlp-openmetrics-float-labels`. See [OTLP OpenMetrics float label formatting](../feature_flags.md#otlp-openmetrics-float-label-formatting) for details.
 
+### OTLP Resource Identity
+
+By default, the OTLP receiver derives `job` from `service.namespace` and `service.name`, and `instance` from `service.instance.id`. Setting `otlp.all_resource_attributes_identifying: true` in the [configuration file](../configuration/configuration.md#configuration-file) instead treats all attributes of every non-empty OTel Resource as identifying, matching the [OpenTelemetry Resource data model](https://opentelemetry.io/docs/specs/otel/resource/data-model/#identity) for Resources without entity references.
+
+> NOTE: This is an experimental configuration option and its behavior or identity encoding may change.
+
+For every Resource with at least one attribute, `instance` is synthesized as a UUIDv5 of its attributes, and `job` is empty. Ordinary series and `target_info` receive the same `instance` and empty `job`. Resources with no attributes keep empty `job` and `instance` and emit no `target_info`.
+
+#### Identity example
+
+Take a Resource with the attributes `service.name="checkout"`, `service.namespace="shop"`, `service.instance.id="id-1"`, `host.id="h-1"`, `host.name="node-1"` and `telemetry.sdk.version="1.2.3"`. All 6 attributes are identifying, and its synthesized `instance` is `763bb236-6401-5b7d-af15-0ac382e26493`.
+
+The version 1 encoding of its identity, with the encoded bytes on the left and their decoded meaning on the right, is:
+
+```
+00                                               0 entity types
+06                                               6 identifying attributes
+  07 686f73742e6964                              "host.id"
+    01 03 682d31                                 string "h-1"
+  09 686f73742e6e616d65                          "host.name"
+    01 06 6e6f64652d31                           string "node-1"
+  13 736572766963652e696e7374616e63652e6964      "service.instance.id"
+    01 04 69642d31                               string "id-1"
+  0c 736572766963652e6e616d65                    "service.name"
+    01 08 636865636b6f7574                       string "checkout"
+  11 736572766963652e6e616d657370616365          "service.namespace"
+    01 04 73686f70                               string "shop"
+  15 74656c656d657472792e73646b2e76657273696f6e  "telemetry.sdk.version"
+    01 05 312e322e33                             string "1.2.3"
+```
+
+#### Identity behavior
+
+`job` and `instance` still correlate ordinary series with `target_info`, but `job` is empty so the service-attribute mapping is not mixed with the all-attributes identity mapping. Because neither label encodes a service attribute, `target_info` keeps `service.namespace`, `service.name`, and `service.instance.id` (which are dropped by default), and `keep_identifying_resource_attributes` has no additional effect.
+
+Consequences and details:
+
+* Enabling or disabling `otlp.all_resource_attributes_identifying` (including via runtime configuration reload) replaces a Resource's series with series carrying the new `instance` and empty `job` (or switches back to service-derived labels).
+* Any addition, removal, or value change of any Resource attribute changes `instance` and creates new time series.
+* Because identity is computed from raw OTLP attribute keys and typed values before label sanitization, `instance` does not depend on `otlp.translation_strategy`.
+* `otlp.ignore_resource_attributes` only excludes attributes from promotion to metric labels; ignored attributes remain on `target_info` and still participate in `instance`.
+* Any raw Resource attribute literally named `job` or `instance` participates in the `instance` hash, but `job` is removed and `instance` is overwritten with the synthesized UUID on both ordinary series and `target_info` so both sides keep the same join key. Empty-valued Resource attributes also participate in the hash, while Prometheus label emission omits empty values as usual.
+
+To prepare queries before enabling `otlp.all_resource_attributes_identifying`, first set `otlp.keep_identifying_resource_attributes: true` so `target_info` carries the service attributes, and select services by them rather than by `job` and `instance`, for example:
+
+```promql
+http_requests_total
+  * on (job, instance) group_left (service_name)
+  target_info{service_name="checkout"}
+```
+
+Queries using the experimental `info()` function (for example `info(http_requests_total, {service_name="checkout"})`) or promoted service attributes (`otlp.promote_resource_attributes`) keep working across the transition as well.
+
+#### Identity encoding
+
+The synthesized `instance` and its encoding are experimental and may change. The UUIDv5 namespace is `68d201b8-5255-5a13-8c1c-bd8c66a9c5c7`, the UUIDv5 of the URL `https://prometheus.io/otlp/resource-identity/v1`. The UUIDv5 name is this encoding (version 1):
+
+* Counts and lengths are unsigned LEB128 varints, as in protobuf. Sorting is bytewise. A string is its byte length followed by its bytes.
+* A leading `0x00` varint encodes 0 entity types, keeping the wire format aligned with entity-aware Resource identity encoding.
+* The Resource attributes follow, encoded as an attribute map: the number of distinct keys, followed by each key and value, sorted bytewise by key. Of duplicate keys, the first one counts.
+* A value is a type tag followed by a payload. The tag is the field number of the OTLP `AnyValue` type: string 1, bool 2, int 3, double 4, array 5, kvlist 6, bytes 7, or 0 for an empty value. The payload is the raw bytes for strings and bytes; `0x00` or `0x01` for bools; 8 bytes, big-endian, for ints (two's complement) and doubles (IEEE 754, with `-0` encoded as `0` and every NaN as `0x7ff8000000000001`); the number of elements followed by the elements, in order and including duplicates, for arrays; an attribute map for kvlists; and nothing for empty values.
+
+See the [identity example](#identity-example) for a worked example.
+
 ## Notifications
 
 The following endpoints provide information about active status notifications concerning the Prometheus server itself.

@@ -267,6 +267,28 @@ func TestOTLPWriteHandler(t *testing.T) {
 				{MF: "target_info", L: labels.FromStrings(model.MetricNameLabel, "target_info", "host.name", "test-host", "instance", "test-instance", "job", "test-service")},
 			},
 		},
+		{
+			name: "NoTranslation/AllResourceAttributesIdentifying",
+			otlpCfg: config.OTLPConfig{
+				TranslationStrategy:              otlptranslator.NoTranslation,
+				AllResourceAttributesIdentifying: true,
+			},
+			expectedLabelsAndMFs: []sample{
+				{MF: "test.counter", L: labels.FromStrings(model.MetricNameLabel, "test.counter", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4")},
+				{MF: "test.gauge", L: labels.FromStrings(model.MetricNameLabel, "test.gauge", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_sum", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_count", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4", "le", "0")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4", "le", "1")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4", "le", "2")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4", "le", "3")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4", "le", "4")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4", "le", "5")},
+				{MF: "test.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.histogram_bucket", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4", "le", "+Inf")},
+				{MF: "test.exponential.histogram", L: labels.FromStrings(model.MetricNameLabel, "test.exponential.histogram", "foo.bar", "baz", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4")},
+				{MF: "target_info", L: labels.FromStrings(model.MetricNameLabel, "target_info", "host.name", "test-host", "instance", "fa521921-1d81-539c-85c4-c5a0105158c4", "service.instance.id", "test-instance", "service.name", "test-service")},
+			},
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			otlpOpts := OTLPOptions{

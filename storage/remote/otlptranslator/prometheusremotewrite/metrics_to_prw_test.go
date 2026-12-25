@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
 	"github.com/stretchr/testify/require"
@@ -1376,6 +1378,374 @@ func TestFromMetrics(t *testing.T) {
 				testutil.RequireEqual(t, tc.expectedTargetInfo, targetInfoSamples[0].L)
 			})
 		}
+	})
+
+	t.Run("all resource attributes identifying", func(t *testing.T) {
+		// resource describes an OTLP Resource, with attrs alternating keys and raw values.
+		type resource struct {
+			attrs []any
+		}
+		ts := pcommon.NewTimestampFromTime(time.Now())
+		// addResource appends a ResourceMetrics for r with one test_gauge sample.
+		addResource := func(t *testing.T, md pmetric.Metrics, r resource) {
+			t.Helper()
+			rm := md.ResourceMetrics().AppendEmpty()
+			attrs := rm.Resource().Attributes()
+			for i := 0; i < len(r.attrs); i += 2 {
+				require.NoError(t, attrs.PutEmpty(r.attrs[i].(string)).FromRaw(r.attrs[i+1]))
+			}
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("test_gauge")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetDoubleValue(1)
+		}
+		convert := func(t *testing.T, md pmetric.Metrics, settings Settings) ([]sample, annotations.Annotations) {
+			t.Helper()
+			appTest := teststorage.NewAppendable()
+			app := appTest.AppenderV2(t.Context())
+			annots, err := NewPrometheusConverter(app).FromMetrics(t.Context(), md, settings)
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+			return appTest.ResultSamples(), annots
+		}
+		gaugeInstances := func(samples []sample) []string {
+			var instances []string
+			for _, s := range samples {
+				if s.MF == "test_gauge" {
+					instances = append(instances, s.L.Get(model.InstanceLabel))
+				}
+			}
+			return instances
+		}
+		// with returns a copy of r with attribute key set to value.
+		with := func(r resource, key string, value any) resource {
+			attrs := slices.Clone(r.attrs)
+			for i := 0; i < len(attrs); i += 2 {
+				if attrs[i] == key {
+					attrs[i+1] = value
+					return resource{attrs: attrs}
+				}
+			}
+			return resource{attrs: append(attrs, key, value)}
+		}
+		gauge := func(ls ...string) sample {
+			return sample{
+				MF: "test_gauge",
+				M:  metadata.Metadata{Type: model.MetricTypeGauge},
+				L:  labels.FromStrings(append([]string{model.MetricNameLabel, "test_gauge"}, ls...)...),
+				T:  ts.AsTime().UnixMilli(),
+				V:  1,
+			}
+		}
+		targetInfo := func(ls ...string) sample {
+			return sample{
+				MF: "target_info",
+				M:  metadata.Metadata{Type: model.MetricTypeGauge, Help: "Target metadata"},
+				L:  labels.FromStrings(append([]string{model.MetricNameLabel, "target_info"}, ls...)...),
+				T:  ts.AsTime().UnixMilli(),
+				V:  1,
+			}
+		}
+
+		base := resource{
+			attrs: []any{
+				"service.name", "checkout",
+				"service.namespace", "shop",
+				"service.instance.id", "id-1",
+				"host.id", "h-1",
+				"host.name", "node-1",
+				"telemetry.sdk.version", "1.2.3",
+			},
+		}
+		// goldenInstance is the instance of base, which is the test vector in
+		// the OTLP Resource Identity section of docs/querying/api.md. It pins
+		// the v1 identity encoding.
+		const (
+			goldenInstance                 = "763bb236-6401-5b7d-af15-0ac382e26493"
+			baseHost2Instance              = "2a595c9a-5c3e-51f7-ba48-4c35e2255b78"
+			serviceOnlyInstance            = "b622dd94-39ec-50ff-8e95-98fa49b48ed2"
+			nonServiceOnlyInstance         = "0b9d5563-7e83-5c95-b028-848ab4aedf3e"
+			resourceJobAndInstanceInstance = "23051c1e-9ad7-5a93-8948-dbd24a9b73b6"
+		)
+		serviceOnly := resource{
+			attrs: []any{"service.name", "checkout", "service.instance.id", "id-1"},
+		}
+		nonServiceOnly := resource{
+			attrs: []any{"k8s.pod.uid", "uid-1", "k8s.node.name", "node-1"},
+		}
+
+		t.Run("labels", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				settings   Settings
+				resources  []resource
+				pointAttrs map[string]any
+				want       []sample
+			}{
+				{
+					name:      "legacy mapping when disabled",
+					resources: []resource{base},
+					want: []sample{
+						gauge("job", "shop/checkout", "instance", "id-1"),
+						targetInfo("job", "shop/checkout", "instance", "id-1", "host_id", "h-1", "host_name", "node-1", "telemetry_sdk_version", "1.2.3"),
+					},
+				},
+				{
+					name:      "instance is synthesized from all attributes with empty job",
+					settings:  Settings{AllResourceAttributesIdentifying: true},
+					resources: []resource{base},
+					want: []sample{
+						gauge("instance", goldenInstance),
+						targetInfo("instance", goldenInstance, "host_id", "h-1", "host_name", "node-1", "service_instance_id", "id-1", "service_name", "checkout", "service_namespace", "shop", "telemetry_sdk_version", "1.2.3"),
+					},
+				},
+				{
+					name:      "synthesized instance is independent of AllowUTF8",
+					settings:  Settings{AllResourceAttributesIdentifying: true, AllowUTF8: true},
+					resources: []resource{base},
+					want: []sample{
+						gauge("instance", goldenInstance),
+						targetInfo("instance", goldenInstance, "host.id", "h-1", "host.name", "node-1", "service.instance.id", "id-1", "service.name", "checkout", "service.namespace", "shop", "telemetry.sdk.version", "1.2.3"),
+					},
+				},
+				{
+					name:      "target_info is emitted for service-only resource without KeepIdentifyingResourceAttributes",
+					settings:  Settings{AllResourceAttributesIdentifying: true},
+					resources: []resource{serviceOnly},
+					want: []sample{
+						gauge("instance", serviceOnlyInstance),
+						targetInfo("instance", serviceOnlyInstance, "service_instance_id", "id-1", "service_name", "checkout"),
+					},
+				},
+				{
+					name:      "instance and target_info are emitted for resource without service attributes",
+					settings:  Settings{AllResourceAttributesIdentifying: true},
+					resources: []resource{nonServiceOnly},
+					want: []sample{
+						gauge("instance", nonServiceOnlyInstance),
+						targetInfo("instance", nonServiceOnlyInstance, "k8s_node_name", "node-1", "k8s_pod_uid", "uid-1"),
+					},
+				},
+				{
+					name:      "empty resource does not synthesize instance or emit target_info",
+					settings:  Settings{AllResourceAttributesIdentifying: true},
+					resources: []resource{{}},
+					want: []sample{
+						gauge(),
+					},
+				},
+				{
+					name:       "data point job and instance do not override synthesized identity",
+					settings:   Settings{AllResourceAttributesIdentifying: true},
+					resources:  []resource{serviceOnly},
+					pointAttrs: map[string]any{"job": "point-job", "instance": "point-instance"},
+					want: []sample{
+						gauge("instance", serviceOnlyInstance),
+						targetInfo("instance", serviceOnlyInstance, "service_instance_id", "id-1", "service_name", "checkout"),
+					},
+				},
+				{
+					name: "raw job and instance resource attributes enter the hash without overriding identity labels",
+					settings: Settings{
+						AllResourceAttributesIdentifying: true,
+						PromoteResourceAttributes: NewPromoteResourceAttributes(config.OTLPConfig{
+							PromoteResourceAttributes: []string{"job", "instance", "service.name"},
+						}),
+					},
+					resources: []resource{with(with(serviceOnly, "job", "resource-job"), "instance", "resource-instance")},
+					want: []sample{
+						gauge("instance", resourceJobAndInstanceInstance, "service_name", "checkout"),
+						targetInfo("instance", resourceJobAndInstanceInstance, "service_instance_id", "id-1", "service_name", "checkout"),
+					},
+				},
+				{
+					name: "external job and instance labels do not override synthesized identity",
+					settings: Settings{
+						AllResourceAttributesIdentifying: true,
+						ExternalLabels: map[string]string{
+							"cluster":  "external-cluster",
+							"job":      "external-job",
+							"instance": "external-instance",
+						},
+					},
+					resources: []resource{base},
+					want: []sample{
+						gauge("instance", goldenInstance, "cluster", "external-cluster"),
+						targetInfo("instance", goldenInstance, "cluster", "external-cluster", "host_id", "h-1", "host_name", "node-1", "service_instance_id", "id-1", "service_name", "checkout", "service_namespace", "shop", "telemetry_sdk_version", "1.2.3"),
+					},
+				},
+				{
+					name:      "DisableTargetInfo suppresses target_info while keeping synthesized instance",
+					settings:  Settings{AllResourceAttributesIdentifying: true, DisableTargetInfo: true},
+					resources: []resource{serviceOnly},
+					want: []sample{
+						gauge("instance", serviceOnlyInstance),
+					},
+				},
+				{
+					name: "KeepIdentifyingResourceAttributes alongside AllResourceAttributesIdentifying produces identical labels",
+					settings: Settings{
+						AllResourceAttributesIdentifying:  true,
+						KeepIdentifyingResourceAttributes: true,
+					},
+					resources: []resource{serviceOnly},
+					want: []sample{
+						gauge("instance", serviceOnlyInstance),
+						targetInfo("instance", serviceOnlyInstance, "service_instance_id", "id-1", "service_name", "checkout"),
+					},
+				},
+				{
+					name: "IgnoreResourceAttributes only filters promotion and keeps attribute in identity and target_info",
+					settings: Settings{
+						AllResourceAttributesIdentifying: true,
+						PromoteResourceAttributes: NewPromoteResourceAttributes(config.OTLPConfig{
+							PromoteAllResourceAttributes: true,
+							IgnoreResourceAttributes:     []string{"telemetry.sdk.version"},
+						}),
+					},
+					resources: []resource{base},
+					want: []sample{
+						gauge("instance", goldenInstance, "host_id", "h-1", "host_name", "node-1", "service_instance_id", "id-1", "service_name", "checkout", "service_namespace", "shop"),
+						targetInfo("instance", goldenInstance, "host_id", "h-1", "host_name", "node-1", "service_instance_id", "id-1", "service_name", "checkout", "service_namespace", "shop", "telemetry_sdk_version", "1.2.3"),
+					},
+				},
+				{
+					name:     "multi-resource batch separates shared service attributes and isolates empty resource",
+					settings: Settings{AllResourceAttributesIdentifying: true},
+					// Exercises scratch buffer reuse across resources and verifies
+					// instanceSynthesized does not leak into a trailing empty Resource.
+					resources: []resource{base, with(base, "host.name", "node-2"), {}},
+					want: []sample{
+						gauge("instance", goldenInstance),
+						targetInfo("instance", goldenInstance, "host_id", "h-1", "host_name", "node-1", "service_instance_id", "id-1", "service_name", "checkout", "service_namespace", "shop", "telemetry_sdk_version", "1.2.3"),
+						gauge("instance", baseHost2Instance),
+						targetInfo("instance", baseHost2Instance, "host_id", "h-1", "host_name", "node-2", "service_instance_id", "id-1", "service_name", "checkout", "service_namespace", "shop", "telemetry_sdk_version", "1.2.3"),
+						gauge(),
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					md := pmetric.NewMetrics()
+					for _, r := range tc.resources {
+						addResource(t, md, r)
+					}
+					if len(tc.pointAttrs) > 0 {
+						dp := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0)
+						require.NoError(t, dp.Attributes().FromRaw(tc.pointAttrs))
+					}
+					got, annots := convert(t, md, tc.settings)
+					require.Empty(t, annots)
+					teststorage.RequireEqual(t, tc.want, got)
+				})
+			}
+		})
+
+		t.Run("identity", func(t *testing.T) {
+			// instance returns the synthesized instance of md. Target info is
+			// disabled since its labels can differ for equal identities (e.g.
+			// duplicate keys or canonicalized floats).
+			instance := func(t *testing.T, md pmetric.Metrics) string {
+				t.Helper()
+				samples, annots := convert(t, md, Settings{AllResourceAttributesIdentifying: true, DisableTargetInfo: true})
+				require.Empty(t, annots)
+				instances := gaugeInstances(samples)
+				require.Len(t, instances, 1)
+				_, err := uuid.Parse(instances[0])
+				require.NoError(t, err)
+				return instances[0]
+			}
+			for _, tc := range []struct {
+				name string
+				a, b resource
+				same bool
+			}{
+				{name: "attribute value change", a: base, b: with(base, "host.name", "node-2")},
+				{name: "attribute added", a: base, b: with(base, "cloud.region", "eu-west-1")},
+				{
+					name: "attribute insertion order",
+					a:    base,
+					b: resource{
+						attrs: []any{
+							"telemetry.sdk.version", "1.2.3",
+							"host.name", "node-1",
+							"host.id", "h-1",
+							"service.instance.id", "id-1",
+							"service.namespace", "shop",
+							"service.name", "checkout",
+						},
+					},
+					same: true,
+				},
+				{name: "int and string values", a: with(base, "process.pid", int64(1)), b: with(base, "process.pid", "1")},
+				{name: "bytes and string values", a: with(base, "x.bytes", []byte("a")), b: with(base, "x.bytes", "a")},
+				{name: "empty string and empty value", a: with(base, "x.empty", ""), b: with(base, "x.empty", nil)},
+				{name: "array order", a: with(base, "x.array", []any{"a", "b"}), b: with(base, "x.array", []any{"b", "a"})},
+				{
+					name: "nested kvlist key order",
+					a:    with(base, "x.kvlist", map[string]any{"b": int64(1), "a": int64(2)}),
+					b:    with(base, "x.kvlist", map[string]any{"a": int64(2), "b": int64(1)}),
+					same: true,
+				},
+				{name: "finite double values", a: with(base, "x.ratio", 0.5), b: with(base, "x.ratio", 1.5)},
+				{name: "negative zero", a: with(base, "x.ratio", math.Copysign(0, -1)), b: with(base, "x.ratio", 0.0), same: true},
+				{name: "NaN payload", a: with(base, "x.ratio", math.NaN()), b: with(base, "x.ratio", math.Float64frombits(0x7FF8000000000002)), same: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					a, b := pmetric.NewMetrics(), pmetric.NewMetrics()
+					addResource(t, a, tc.a)
+					addResource(t, b, tc.b)
+					if tc.same {
+						require.Equal(t, instance(t, a), instance(t, b))
+					} else {
+						require.NotEqual(t, instance(t, a), instance(t, b))
+					}
+				})
+			}
+
+			t.Run("duplicate attribute keys", func(t *testing.T) {
+				// Map.Put* overwrites existing keys, so build the Resources from
+				// JSON. The first occurrence of duplicate keys wins at both
+				// top-level and inside nested kvlists.
+				fromJSON := func(t *testing.T, attrs string) pmetric.Metrics {
+					t.Helper()
+					md, err := (&pmetric.JSONUnmarshaler{}).UnmarshalMetrics([]byte(`{"resourceMetrics":[{` +
+						`"resource":{"attributes":[` + attrs + `]},` +
+						`"scopeMetrics":[{"metrics":[{"name":"test_gauge","gauge":{"dataPoints":[{"timeUnixNano":"1000000","asDouble":1}]}}]}]}]}`))
+					require.NoError(t, err)
+					return md
+				}
+				unique := `{"key":"host.id","value":{"stringValue":"h-1"}},{"key":"os.type","value":{"stringValue":"linux"}},{"key":"x.kv","value":{"kvlistValue":{"values":[{"key":"a","value":{"intValue":"1"}}]}}}`
+				duplicated := `{"key":"host.id","value":{"stringValue":"h-1"}},{"key":"os.type","value":{"stringValue":"linux"}},{"key":"x.kv","value":{"kvlistValue":{"values":[{"key":"a","value":{"intValue":"1"}},{"key":"a","value":{"intValue":"2"}}]}}},{"key":"os.type","value":{"stringValue":"windows"}},{"key":"host.id","value":{"stringValue":"h-2"}}`
+				require.Equal(t, instance(t, fromJSON(t, unique)), instance(t, fromJSON(t, duplicated)))
+			})
+
+			t.Run("every value type", func(t *testing.T) {
+				// Pins the encoding of every OTLP AnyValue type, including empty
+				// kvlist, which the string-only goldenInstance does not cover.
+				md := pmetric.NewMetrics()
+				addResource(t, md, resource{
+					attrs: []any{
+						"host.id", "h-1",
+						"x.bool", true,
+						"x.int", int64(-2),
+						"x.double", 0.5,
+						"x.neg_zero", math.Copysign(0, -1),
+						"x.nan", math.NaN(),
+						"x.array",
+						[]any{"a", "a", int64(1)},
+						"x.kvlist",
+						map[string]any{"k": false, "a": int64(7)},
+						"x.empty_kvlist",
+						map[string]any{},
+						"x.bytes",
+						[]byte{0, 1},
+						"x.empty", nil,
+					},
+				})
+				require.Equal(t, "1045f8cd-442c-561c-b137-6d82b8e2d4a5", instance(t, md))
+			})
+		})
 	})
 }
 
