@@ -891,6 +891,59 @@ func TestCopyState(t *testing.T) {
 	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v3")}}, newGroup.staleSeries)
 }
 
+func TestCopyState_DuplicateRules(t *testing.T) {
+	t.Run("partial removal of duplicate rules only marks removed rule series stale", func(t *testing.T) {
+		oldGroup := &Group{
+			rules: []Rule{
+				NewRecordingRule("rule1", nil, labels.EmptyLabels()),
+				NewRecordingRule("rule1", nil, labels.EmptyLabels()),
+			},
+			seriesInPreviousEval: []map[string]trackedSeries{
+				{"r1_first": {labels: labels.FromStrings("series", "first")}},
+				{"r1_second": {labels: labels.FromStrings("series", "second")}},
+			},
+		}
+		newGroup := &Group{
+			rules: []Rule{
+				NewRecordingRule("rule1", nil, labels.EmptyLabels()),
+			},
+			seriesInPreviousEval: make([]map[string]trackedSeries, 1),
+		}
+		newGroup.CopyState(oldGroup)
+
+		require.Equal(t, map[string]trackedSeries{"r1_first": {labels: labels.FromStrings("series", "first")}}, newGroup.seriesInPreviousEval[0])
+		require.Equal(t, []trackedSeries{{labels: labels.FromStrings("series", "second")}}, newGroup.staleSeries)
+	})
+
+	t.Run("three duplicates reduced to one marks only the two unmatched rules stale", func(t *testing.T) {
+		oldGroup := &Group{
+			rules: []Rule{
+				NewRecordingRule("rule1", nil, labels.EmptyLabels()),
+				NewRecordingRule("rule1", nil, labels.EmptyLabels()),
+				NewRecordingRule("rule1", nil, labels.EmptyLabels()),
+			},
+			seriesInPreviousEval: []map[string]trackedSeries{
+				{"r1_a": {labels: labels.FromStrings("series", "a")}},
+				{"r1_b": {labels: labels.FromStrings("series", "b")}},
+				{"r1_c": {labels: labels.FromStrings("series", "c")}},
+			},
+		}
+		newGroup := &Group{
+			rules: []Rule{
+				NewRecordingRule("rule1", nil, labels.EmptyLabels()),
+			},
+			seriesInPreviousEval: make([]map[string]trackedSeries, 1),
+		}
+		newGroup.CopyState(oldGroup)
+
+		require.Equal(t, map[string]trackedSeries{"r1_a": {labels: labels.FromStrings("series", "a")}}, newGroup.seriesInPreviousEval[0])
+		require.ElementsMatch(t, []trackedSeries{
+			{labels: labels.FromStrings("series", "b")},
+			{labels: labels.FromStrings("series", "c")},
+		}, newGroup.staleSeries)
+	})
+}
+
 func TestDeletedRuleMarkedStale(t *testing.T) {
 	st := teststorage.New(t)
 	app := teststorage.NewAppendable().Then(st)
