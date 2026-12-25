@@ -818,7 +818,7 @@ func (s *memSeries) appendableHistogram(t int64, h *histogram.Histogram, headMax
 				// like federation and erroring out at that time would be extremely noisy.
 				// This only checks against the latest in-order sample.
 				// The OOO headchunk has its own method to detect these duplicates.
-				if !h.Equals(lastHistogramValue) {
+				if !sameHistogramIgnoringEmptyBuckets(h, lastHistogramValue) {
 					return false, 0, storage.ErrDuplicateSampleForTimestamp
 				}
 				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.
@@ -844,6 +844,33 @@ func (s *memSeries) appendableHistogram(t int64, h *histogram.Histogram, headMax
 	return false, headMaxt - t, storage.ErrOutOfOrderSample
 }
 
+// sameHistogramIgnoringEmptyBuckets reports whether h equals last, treating
+// empty buckets as absent. The chunk appender may pad an appended histogram
+// with the chunk's empty buckets (backward inserts), so the cached or
+// read-back last sample can carry extra empty buckets compared to a resend
+// of the very same sample.
+func sameHistogramIgnoringEmptyBuckets(h, last *histogram.Histogram) bool {
+	if h.Equals(last) {
+		return true
+	}
+	if last == nil {
+		return false
+	}
+	return h.Copy().Compact(0).Equals(last.Copy().Compact(0))
+}
+
+// sameFloatHistogramIgnoringEmptyBuckets is the float histogram version of
+// sameHistogramIgnoringEmptyBuckets.
+func sameFloatHistogramIgnoringEmptyBuckets(fh, last *histogram.FloatHistogram) bool {
+	if fh.Equals(last) {
+		return true
+	}
+	if last == nil {
+		return false
+	}
+	return fh.Copy().Compact(0).Equals(last.Copy().Compact(0))
+}
+
 // appendableFloatHistogram checks whether the given float histogram sample is valid for appending to the series. (if we return false and no error)
 // The sample belongs to the out of order chunk if we return true and no error.
 // An error signifies the sample cannot be handled.
@@ -865,7 +892,7 @@ func (s *memSeries) appendableFloatHistogram(t int64, fh *histogram.FloatHistogr
 				// like federation and erroring out at that time would be extremely noisy.
 				// This only checks against the latest in-order sample.
 				// The OOO headchunk has its own method to detect these duplicates.
-				if !fh.Equals(lastFloatHistogramValue) {
+				if !sameFloatHistogramIgnoringEmptyBuckets(fh, lastFloatHistogramValue) {
 					return false, 0, storage.ErrDuplicateSampleForTimestamp
 				}
 				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.
