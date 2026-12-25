@@ -550,7 +550,7 @@ type GlobalConfig struct {
 	AlwaysScrapeClassicHistograms bool `yaml:"always_scrape_classic_histograms,omitempty"`
 	// Whether to enable additional scrape metrics.
 	// When enabled, Prometheus stores samples for scrape_timeout_seconds,
-	// scrape_sample_limit, and scrape_body_size_bytes.
+	// scrape_sample_limit, scrape_body_size_bytes, and scrapes_failed (when a scrape fails).
 	ExtraScrapeMetrics *bool `yaml:"extra_scrape_metrics,omitempty"`
 }
 
@@ -878,7 +878,7 @@ type ScrapeConfig struct {
 	MetricNameEscapingScheme string `yaml:"metric_name_escaping_scheme,omitempty"`
 	// Whether to enable additional scrape metrics.
 	// When enabled, Prometheus stores samples for scrape_timeout_seconds,
-	// scrape_sample_limit, and scrape_body_size_bytes.
+	// scrape_sample_limit, scrape_body_size_bytes, and scrapes_failed (when a scrape fails).
 	// If not set (nil), inherits the value from the global configuration.
 	ExtraScrapeMetrics *bool `yaml:"extra_scrape_metrics,omitempty"`
 
