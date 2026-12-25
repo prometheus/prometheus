@@ -588,3 +588,71 @@ host: %s
 		})
 	}
 }
+
+// TestDockerSDRefreshSharedHostNetwork checks that a container joining the network
+// of a container in host networking mode is itself treated as host networking.
+func TestDockerSDRefreshSharedHostNetwork(t *testing.T) {
+	t.Parallel()
+	sdmock := NewSDMock(t, "dockersharedhostnetwork")
+	sdmock.Setup()
+
+	e := sdmock.Endpoint()
+	url := e[:len(e)-1]
+	cfgString := fmt.Sprintf(`
+---
+host: %s
+host_networking_host: "127.0.0.1"
+`, url)
+	var cfg DockerSDConfig
+	require.NoError(t, yaml.Unmarshal([]byte(cfgString), &cfg))
+
+	reg := prometheus.NewRegistry()
+	refreshMetrics := discovery.NewRefreshMetrics(reg)
+	metrics := cfg.NewDiscovererMetrics(reg, refreshMetrics)
+	require.NoError(t, metrics.Register())
+	defer metrics.Unregister()
+	defer refreshMetrics.Unregister()
+
+	d, err := NewDockerDiscovery(&cfg, discovery.DiscovererOptions{
+		Logger:  promslog.NewNopLogger(),
+		Metrics: metrics,
+		SetName: "docker_sd",
+	})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	tgs, err := d.refresh(ctx)
+	require.NoError(t, err)
+
+	require.Len(t, tgs, 1)
+
+	tg := tgs[0]
+	require.NotNil(t, tg)
+	require.NotNil(t, tg.Targets)
+	require.ElementsMatch(t, []model.LabelSet{
+		{
+			"__address__":                          "127.0.0.1",
+			"__meta_docker_container_id":           "54ed6cc5c0988260436cb0e739b7b6c9cad6c439a93b4c4fdbe9753e1c94b189",
+			"__meta_docker_container_name":         "/app",
+			"__meta_docker_container_network_mode": "host",
+			"__meta_docker_network_id":             "80c4459fa193c5c8b57e90e117d2f899d1a86708e548738149d62e03df0ec35c",
+			"__meta_docker_network_ingress":        "false",
+			"__meta_docker_network_internal":       "false",
+			"__meta_docker_network_ip":             "",
+			"__meta_docker_network_name":           "host",
+			"__meta_docker_network_scope":          "local",
+		},
+		{
+			"__address__":                          "127.0.0.1",
+			"__meta_docker_container_id":           "1c6b2a3c0f7d4e1fb1a5c7f3f3f5d9f0a3a4b6cf0c1d2e3f405162738495a6b7",
+			"__meta_docker_container_name":         "/exporter",
+			"__meta_docker_container_network_mode": "container:54ed6cc5c0988260436cb0e739b7b6c9cad6c439a93b4c4fdbe9753e1c94b189",
+			"__meta_docker_network_id":             "80c4459fa193c5c8b57e90e117d2f899d1a86708e548738149d62e03df0ec35c",
+			"__meta_docker_network_ingress":        "false",
+			"__meta_docker_network_internal":       "false",
+			"__meta_docker_network_ip":             "",
+			"__meta_docker_network_name":           "host",
+			"__meta_docker_network_scope":          "local",
+		},
+	}, tg.Targets)
+}
