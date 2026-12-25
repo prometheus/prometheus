@@ -98,6 +98,7 @@ Check if the config files are valid or not.
 
 | Flag | Description | Default |
 | --- | --- | --- |
+| <code class="text-nowrap">--output</code> | Validation output format: text or json. | `text` |
 | <code class="text-nowrap">--syntax-only</code> | Only check the config file syntax, ignoring file and content validation referenced in the config |  |
 | <code class="text-nowrap">--lint</code> | Linting checks to apply to the rules/scrape configs specified in the config. Available options are: all, duplicate-rules, none, too-long-scrape-interval. Use --lint=none to disable linting | `duplicate-rules` |
 | <code class="text-nowrap">--lint-fatal</code> | Make lint errors exit with exit code 3. | `false` |
@@ -173,6 +174,7 @@ Check if the rule files are valid or not.
 
 | Flag | Description | Default |
 | --- | --- | --- |
+| <code class="text-nowrap">--output</code> | Validation output format: text or json. | `text` |
 | <code class="text-nowrap">--lint</code> | Linting checks to apply. Available options are: all, duplicate-rules, none. Use --lint=none to disable linting | `duplicate-rules` |
 | <code class="text-nowrap">--lint-fatal</code> | Make lint errors exit with exit code 3. | `false` |
 | <code class="text-nowrap">--ignore-unknown-fields</code> | Ignore unknown fields in the rule files. This is useful when you want to extend rule files with custom metadata. Ensure that those fields are removed before loading them into the Prometheus server as it performs strict checks by default. | `false` |

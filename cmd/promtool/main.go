@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -124,6 +123,7 @@ func main() {
 	sdTimeout := sdCheckCmd.Flag("timeout", "The time to wait for discovery results.").Default("30s").Duration()
 
 	checkConfigCmd := checkCmd.Command("config", "Check if the config files are valid or not.")
+	checkConfigOutput := checkConfigCmd.Flag("output", checkOutputHelp).Default("text").Enum("text", "json")
 	configFiles := checkConfigCmd.Arg(
 		"config-files",
 		"The config files to check.",
@@ -154,6 +154,7 @@ func main() {
 	checkServerReadyCmd.Flag("url", "The URL for the Prometheus server.").Default("http://localhost:9090").URLVar(&serverURL)
 
 	checkRulesCmd := checkCmd.Command("rules", "Check if the rule files are valid or not.")
+	checkRulesOutput := checkRulesCmd.Flag("output", checkOutputHelp).Default("text").Enum("text", "json")
 	ruleFiles := checkRulesCmd.Arg(
 		"rule-files",
 		"The rule files to check, default is read from standard input.",
@@ -329,6 +330,11 @@ func main() {
 	documentationCmd := app.Command("write-documentation", "Generate command line documentation. Internal use.").Hidden()
 
 	parsedCmd := kingpin.MustParse(app.Parse(os.Args[1:]))
+	notices := io.Writer(os.Stdout)
+	if (parsedCmd == checkConfigCmd.FullCommand() && *checkConfigOutput == "json") ||
+		(parsedCmd == checkRulesCmd.FullCommand() && *checkRulesOutput == "json") {
+		notices = os.Stderr
+	}
 
 	var p printer
 	switch *queryCmdFmt {
@@ -381,7 +387,7 @@ func main() {
 			case "":
 				continue
 			default:
-				fmt.Printf("  WARNING: Unknown feature passed to --enable-feature: %s", o)
+				fmt.Fprintf(notices, "  WARNING: Unknown feature passed to --enable-feature: %s", o)
 			}
 		}
 	}
@@ -392,7 +398,9 @@ func main() {
 		os.Exit(CheckSD(*sdConfigFile, *sdJobName, *sdTimeout, prometheus.DefaultRegisterer))
 
 	case checkConfigCmd.FullCommand():
-		os.Exit(CheckConfig(*agentMode, *checkConfigSyntaxOnly, newConfigLintConfig(*checkConfigLint, *checkConfigLintFatal, *checkConfigIgnoreUnknownFields, model.UTF8Validation, model.Duration(*checkLookbackDelta)), promtoolParser, *configFiles...))
+		out := newCheckOutput(*checkConfigOutput)
+		lint := newConfigLintConfig(notices, *checkConfigLint, *checkConfigLintFatal, *checkConfigIgnoreUnknownFields, model.UTF8Validation, model.Duration(*checkLookbackDelta))
+		os.Exit(out.finish(out.checkConfigs(*agentMode, *checkConfigSyntaxOnly, lint, promtoolParser, *configFiles...)))
 
 	case checkServerHealthCmd.FullCommand():
 		os.Exit(checkErr(CheckServerStatus(serverURL, checkHealth, httpRoundTripper)))
@@ -404,7 +412,9 @@ func main() {
 		os.Exit(CheckWebConfig(*webConfigFiles...))
 
 	case checkRulesCmd.FullCommand():
-		os.Exit(CheckRules(newRulesLintConfig(*checkRulesLint, *checkRulesLintFatal, *checkRulesIgnoreUnknownFields, model.UTF8Validation), promtoolParser, *ruleFiles...))
+		out := newCheckOutput(*checkRulesOutput)
+		lint := newRulesLintConfig(notices, *checkRulesLint, *checkRulesLintFatal, *checkRulesIgnoreUnknownFields, model.UTF8Validation)
+		os.Exit(out.finish(out.checkRuleInputs(lint, promtoolParser, *ruleFiles...)))
 
 	case checkMetricsCmd.FullCommand():
 		os.Exit(CheckMetrics(*checkMetricsExtended, *checkMetricsLint))
@@ -514,7 +524,7 @@ type rulesLintConfig struct {
 	nameValidationScheme model.ValidationScheme
 }
 
-func newRulesLintConfig(stringVal string, fatal, ignoreUnknownFields bool, nameValidationScheme model.ValidationScheme) rulesLintConfig {
+func newRulesLintConfig(notices io.Writer, stringVal string, fatal, ignoreUnknownFields bool, nameValidationScheme model.ValidationScheme) rulesLintConfig {
 	ls := rulesLintConfig{
 		fatal:                fatal,
 		ignoreUnknownFields:  ignoreUnknownFields,
@@ -531,7 +541,7 @@ func newRulesLintConfig(stringVal string, fatal, ignoreUnknownFields bool, nameV
 			ls.duplicateRules = true
 		case lintOptionNone:
 		default:
-			fmt.Printf("WARNING: unknown lint option: %q\n", setting)
+			fmt.Fprintf(notices, "WARNING: unknown lint option: %q\n", setting)
 		}
 	}
 	return ls
@@ -547,7 +557,7 @@ type configLintConfig struct {
 	lookbackDelta model.Duration
 }
 
-func newConfigLintConfig(optionsStr string, fatal, ignoreUnknownFields bool, nameValidationScheme model.ValidationScheme, lookbackDelta model.Duration) configLintConfig {
+func newConfigLintConfig(notices io.Writer, optionsStr string, fatal, ignoreUnknownFields bool, nameValidationScheme model.ValidationScheme, lookbackDelta model.Duration) configLintConfig {
 	c := configLintConfig{
 		rulesLintConfig: rulesLintConfig{
 			fatal: fatal,
@@ -575,7 +585,7 @@ func newConfigLintConfig(optionsStr string, fatal, ignoreUnknownFields bool, nam
 		rulesOptions = nil
 	}
 
-	c.rulesLintConfig = newRulesLintConfig(strings.Join(rulesOptions, ","), fatal, ignoreUnknownFields, nameValidationScheme)
+	c.rulesLintConfig = newRulesLintConfig(notices, strings.Join(rulesOptions, ","), fatal, ignoreUnknownFields, nameValidationScheme)
 
 	return c
 }
@@ -622,27 +632,32 @@ func CheckServerStatus(serverURL *url.URL, checkEndpoint string, roundTripper ht
 
 // CheckConfig validates configuration files.
 func CheckConfig(agentMode, checkSyntaxOnly bool, lintSettings configLintConfig, p parser.Parser, files ...string) int {
+	return newCheckOutput("text").checkConfigs(agentMode, checkSyntaxOnly, lintSettings, p, files...)
+}
+
+func (out *checkOutput) checkConfigs(agentMode, checkSyntaxOnly bool, lintSettings configLintConfig, p parser.Parser, files ...string) int {
 	failed := false
 	hasErrors := false
 
 	for _, f := range files {
-		ruleFiles, scrapeConfigs, err := checkConfig(agentMode, f, checkSyntaxOnly)
+		input := out.addInput(f, "config", "")
+		ruleFiles, scrapeConfigs, err := out.checkConfig(agentMode, f, checkSyntaxOnly, input)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "  FAILED:", err)
+			fmt.Fprintln(out.stderr, "  FAILED:", err)
 			hasErrors = true
 			failed = true
 		} else {
 			if len(ruleFiles) > 0 {
-				fmt.Printf("  SUCCESS: %d rule files found\n", len(ruleFiles))
+				fmt.Fprintf(out.stdout, "  SUCCESS: %d rule files found\n", len(ruleFiles))
 			}
-			fmt.Printf(" SUCCESS: %s is valid prometheus config file syntax\n", f)
+			fmt.Fprintf(out.stdout, " SUCCESS: %s is valid prometheus config file syntax\n", f)
 		}
-		fmt.Println()
+		fmt.Fprintln(out.stdout)
 
 		if !checkSyntaxOnly {
-			scrapeConfigsFailed := lintScrapeConfigs(scrapeConfigs, lintSettings)
+			scrapeConfigsFailed := out.lintScrapeConfigs(scrapeConfigs, lintSettings, input)
 			failed = failed || scrapeConfigsFailed
-			rulesFailed, rulesHaveErrors := checkRules(ruleFiles, lintSettings.rulesLintConfig, p, logger)
+			rulesFailed, rulesHaveErrors := out.checkRules(ruleFiles, lintSettings.rulesLintConfig, p, f)
 			failed = failed || rulesFailed
 			hasErrors = hasErrors || rulesHaveErrors
 		}
@@ -683,12 +698,19 @@ func checkFileExists(fn string) error {
 	return err
 }
 
-func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]string, []*config.ScrapeConfig, error) {
-	fmt.Println("Checking", filename)
+func (out *checkOutput) checkConfig(agentMode bool, filename string, checkSyntaxOnly bool, input *checkInput) ([]string, []*config.ScrapeConfig, error) {
+	fmt.Fprintln(out.stdout, "Checking", filename)
+	fail := func(message string, err error) ([]string, []*config.ScrapeConfig, error) {
+		input.addDiagnostic(checkDiagnostic{Severity: "error", Category: "validation", Message: message})
+		return nil, nil, err
+	}
 
 	cfg, err := config.LoadFile(filename, agentMode, logger)
 	if err != nil {
-		return nil, nil, err
+		if input.addYAMLDiagnostics(err) {
+			return nil, nil, err
+		}
+		return fail("Could not load or validate the Prometheus configuration.", err)
 	}
 
 	var ruleFiles []string
@@ -696,15 +718,15 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 		for _, rf := range cfg.RuleFiles {
 			rfs, err := filepath.Glob(rf)
 			if err != nil {
-				return nil, nil, err
+				return fail("Invalid rule file pattern.", err)
 			}
 			// If an explicit file was given, error if it is not accessible.
 			if !strings.Contains(rf, "*") {
 				if len(rfs) == 0 {
-					return nil, nil, fmt.Errorf("%q does not point to an existing file", rf)
+					return fail("A referenced rule file does not exist.", fmt.Errorf("%q does not point to an existing file", rf))
 				}
 				if err := checkFileExists(rfs[0]); err != nil {
-					return nil, nil, fmt.Errorf("error checking rule file %q: %w", rfs[0], err)
+					return fail("Could not access a referenced rule file.", fmt.Errorf("error checking rule file %q: %w", rfs[0], err))
 				}
 			}
 			ruleFiles = append(ruleFiles, rfs...)
@@ -718,26 +740,26 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 		var err error
 		scfgs, err = cfg.GetScrapeConfigs()
 		if err != nil {
-			return nil, nil, fmt.Errorf("error loading scrape configs: %w", err)
+			return fail("Could not load or validate scrape configurations.", fmt.Errorf("error loading scrape configs: %w", err))
 		}
 	}
 
 	for _, scfg := range scfgs {
 		if !checkSyntaxOnly && scfg.HTTPClientConfig.Authorization != nil {
 			if err := checkFileExists(scfg.HTTPClientConfig.Authorization.CredentialsFile); err != nil {
-				return nil, nil, fmt.Errorf("error checking authorization credentials or bearer token file %q: %w", scfg.HTTPClientConfig.Authorization.CredentialsFile, err)
+				return fail("Could not access a scrape authorization credentials file.", fmt.Errorf("error checking authorization credentials or bearer token file %q: %w", scfg.HTTPClientConfig.Authorization.CredentialsFile, err))
 			}
 		}
 
 		if err := checkTLSConfig(scfg.HTTPClientConfig.TLSConfig, checkSyntaxOnly); err != nil {
-			return nil, nil, err
+			return fail("Invalid scrape TLS configuration.", err)
 		}
 
 		for _, c := range scfg.ServiceDiscoveryConfigs {
 			switch c := c.(type) {
 			case *kubernetes.SDConfig:
 				if err := checkTLSConfig(c.HTTPClientConfig.TLSConfig, checkSyntaxOnly); err != nil {
-					return nil, nil, err
+					return fail("Invalid Kubernetes service discovery TLS configuration.", err)
 				}
 			case *file.SDConfig:
 				if checkSyntaxOnly {
@@ -746,26 +768,27 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 				for _, file := range c.Files {
 					files, err := filepath.Glob(file)
 					if err != nil {
-						return nil, nil, err
+						return fail("Invalid scrape file discovery pattern.", err)
 					}
 					if len(files) != 0 {
 						for _, f := range files {
 							var targetGroups []*targetgroup.Group
 							targetGroups, err = checkSDFile(f)
 							if err != nil {
-								return nil, nil, fmt.Errorf("checking SD file %q: %w", file, err)
+								return fail("Could not load a scrape service discovery file.", fmt.Errorf("checking SD file %q: %w", file, err))
 							}
 							if err := checkTargetGroupsForScrapeConfig(targetGroups, scfg); err != nil {
-								return nil, nil, err
+								return fail("Invalid target in a scrape service discovery file.", err)
 							}
 						}
 						continue
 					}
-					fmt.Printf("  WARNING: file %q for file_sd in scrape job %q does not exist\n", file, scfg.JobName)
+					fmt.Fprintf(out.stdout, "  WARNING: file %q for file_sd in scrape job %q does not exist\n", file, scfg.JobName)
+					input.addDiagnostic(checkDiagnostic{Severity: "warning", Category: "validation", Message: "A scrape service discovery file pattern matched no files."})
 				}
 			case discovery.StaticConfig:
 				if err := checkTargetGroupsForScrapeConfig(c, scfg); err != nil {
-					return nil, nil, err
+					return fail("Invalid static scrape target.", err)
 				}
 			}
 		}
@@ -794,27 +817,28 @@ func checkConfig(agentMode bool, filename string, checkSyntaxOnly bool) ([]strin
 				for _, file := range c.Files {
 					files, err := filepath.Glob(file)
 					if err != nil {
-						return nil, nil, err
+						return fail("Invalid Alertmanager file discovery pattern.", err)
 					}
 					if len(files) != 0 {
 						for _, f := range files {
 							var targetGroups []*targetgroup.Group
 							targetGroups, err = checkSDFile(f)
 							if err != nil {
-								return nil, nil, fmt.Errorf("checking SD file %q: %w", file, err)
+								return fail("Could not load an Alertmanager service discovery file.", fmt.Errorf("checking SD file %q: %w", file, err))
 							}
 
 							if err := checkTargetGroupsForAlertmanager(targetGroups, amcfg); err != nil {
-								return nil, nil, err
+								return fail("Invalid target in an Alertmanager service discovery file.", err)
 							}
 						}
 						continue
 					}
-					fmt.Printf("  WARNING: file %q for file_sd in alertmanager config does not exist\n", file)
+					fmt.Fprintf(out.stdout, "  WARNING: file %q for file_sd in alertmanager config does not exist\n", file)
+					input.addDiagnostic(checkDiagnostic{Severity: "warning", Category: "validation", Message: "An Alertmanager service discovery file pattern matched no files."})
 				}
 			case discovery.StaticConfig:
 				if err := checkTargetGroupsForAlertmanager(c, amcfg); err != nil {
-					return nil, nil, err
+					return fail("Invalid static Alertmanager target.", err)
 				}
 			}
 		}
@@ -875,12 +899,16 @@ func checkSDFile(filename string) ([]*targetgroup.Group, error) {
 
 // CheckRules validates rule files.
 func CheckRules(ls rulesLintConfig, p parser.Parser, files ...string) int {
+	return newCheckOutput("text").checkRuleInputs(ls, p, files...)
+}
+
+func (out *checkOutput) checkRuleInputs(ls rulesLintConfig, p parser.Parser, files ...string) int {
 	failed := false
 	hasErrors := false
 	if len(files) == 0 {
-		failed, hasErrors = checkRulesFromStdin(ls, p, logger)
+		failed, hasErrors = out.checkRulesFromStdin(ls, p)
 	} else {
-		failed, hasErrors = checkRules(files, ls, p, logger)
+		failed, hasErrors = out.checkRules(files, ls, p, "")
 	}
 
 	if failed && hasErrors {
@@ -894,76 +922,45 @@ func CheckRules(ls rulesLintConfig, p parser.Parser, files ...string) int {
 }
 
 // checkRulesFromStdin validates rule from stdin.
-func checkRulesFromStdin(ls rulesLintConfig, p parser.Parser, logger *slog.Logger) (bool, bool) {
-	failed := false
-	hasErrors := false
-	fmt.Println("Checking standard input")
+func (out *checkOutput) checkRulesFromStdin(ls rulesLintConfig, p parser.Parser) (bool, bool) {
+	input := out.addInput("", "rules", "")
+	fmt.Fprintln(out.stdout, "Checking standard input")
 	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "  FAILED:", err)
+		fmt.Fprintln(out.stderr, "  FAILED:", err)
+		input.addDiagnostic(checkDiagnostic{Severity: "error", Category: "validation", Message: "Could not read rules from standard input."})
 		return true, true
 	}
 	rgs, errs := rulefmt.Parse(data, ls.ignoreUnknownFields, ls.nameValidationScheme, p, logger)
-	if errs != nil {
-		failed = true
-		fmt.Fprintln(os.Stderr, "  FAILED:")
-		for _, e := range errs {
-			fmt.Fprintln(os.Stderr, e.Error())
-			hasErrors = hasErrors || !errors.Is(e, errLint)
-		}
-		if hasErrors {
-			return failed, hasErrors
-		}
-	}
-	if n, errs := checkRuleGroups(rgs, ls); errs != nil {
-		fmt.Fprintln(os.Stderr, "  FAILED:")
-		for _, e := range errs {
-			fmt.Fprintln(os.Stderr, e.Error())
-		}
-		failed = true
-		for _, err := range errs {
-			hasErrors = hasErrors || !errors.Is(err, errLint)
-		}
-	} else {
-		fmt.Printf("  SUCCESS: %d rules found\n", n)
-	}
-	fmt.Println()
-	return failed, hasErrors
+	return out.checkParsedRules(input, rgs, errs, ls)
 }
 
 // checkRules validates rule files.
-func checkRules(files []string, ls rulesLintConfig, p parser.Parser, logger *slog.Logger) (bool, bool) {
+func (out *checkOutput) checkRules(files []string, ls rulesLintConfig, p parser.Parser, configPath string) (bool, bool) {
 	failed := false
 	hasErrors := false
 	for _, f := range files {
-		fmt.Println("Checking", f)
+		input := out.addInput(f, "rules", configPath)
+		fmt.Fprintln(out.stdout, "Checking", f)
 		rgs, errs := rulefmt.ParseFile(f, ls.ignoreUnknownFields, ls.nameValidationScheme, p, logger)
-		if errs != nil {
-			failed = true
-			fmt.Fprintln(os.Stderr, "  FAILED:")
-			for _, e := range errs {
-				fmt.Fprintln(os.Stderr, e.Error())
-				hasErrors = hasErrors || !errors.Is(e, errLint)
-			}
-			if hasErrors {
-				continue
-			}
-		}
-		if n, errs := checkRuleGroups(rgs, ls); errs != nil {
-			fmt.Fprintln(os.Stderr, "  FAILED:")
-			for _, e := range errs {
-				fmt.Fprintln(os.Stderr, e.Error())
-			}
-			failed = true
-			for _, err := range errs {
-				hasErrors = hasErrors || !errors.Is(err, errLint)
-			}
-		} else {
-			fmt.Printf("  SUCCESS: %d rules found\n", n)
-		}
-		fmt.Println()
+		inputFailed, inputHasErrors := out.checkParsedRules(input, rgs, errs, ls)
+		failed = failed || inputFailed
+		hasErrors = hasErrors || inputHasErrors
 	}
 	return failed, hasErrors
+}
+
+func (out *checkOutput) checkParsedRules(input *checkInput, rgs *rulefmt.RuleGroups, parseErrs []error, ls rulesLintConfig) (bool, bool) {
+	if out.ruleErrors(input, parseErrs) {
+		return true, true
+	}
+	n, lintErrs := checkRuleGroups(rgs, ls)
+	hasErrors := out.ruleErrors(input, lintErrs)
+	if len(lintErrs) == 0 {
+		fmt.Fprintf(out.stdout, "  SUCCESS: %d rules found\n", n)
+	}
+	fmt.Fprintln(out.stdout)
+	return len(parseErrs) > 0 || len(lintErrs) > 0, hasErrors
 }
 
 func checkRuleGroups(rgs *rulefmt.RuleGroups, lintSettings rulesLintConfig) (int, []error) {
@@ -991,10 +988,11 @@ func checkRuleGroups(rgs *rulefmt.RuleGroups, lintSettings rulesLintConfig) (int
 	return numRules, nil
 }
 
-func lintScrapeConfigs(scrapeConfigs []*config.ScrapeConfig, lintSettings configLintConfig) bool {
+func (out *checkOutput) lintScrapeConfigs(scrapeConfigs []*config.ScrapeConfig, lintSettings configLintConfig, input *checkInput) bool {
 	for _, scfg := range scrapeConfigs {
 		if lintSettings.lookbackDelta > 0 && scfg.ScrapeInterval >= lintSettings.lookbackDelta {
-			fmt.Fprintf(os.Stderr, "  FAILED: too long scrape interval found, data point will be marked as stale - job: %s, interval: %s\n", scfg.JobName, scfg.ScrapeInterval)
+			fmt.Fprintf(out.stderr, "  FAILED: too long scrape interval found, data point will be marked as stale - job: %s, interval: %s\n", scfg.JobName, scfg.ScrapeInterval)
+			input.addDiagnostic(checkDiagnostic{Severity: "warning", Category: "lint", Message: "A scrape interval is at least as long as the query lookback delta; data points may be marked stale."})
 			return true
 		}
 	}
