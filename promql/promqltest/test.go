@@ -1925,6 +1925,9 @@ type LazyLoader struct {
 
 // LazyLoaderOpts are options for the lazy loader.
 type LazyLoaderOpts struct {
+	// MaxSamples is the maximum number of samples a query can load. If zero,
+	// it defaults to DefaultMaxSamplesPerQuery.
+	MaxSamples int
 	// Both of these must be set to true for regular PromQL (as of
 	// Prometheus v2.33). They can still be disabled here for legacy and
 	// other uses.
@@ -1999,10 +2002,14 @@ func (ll *LazyLoader) clear() error {
 		return err
 	}
 
+	maxSamples := ll.opts.MaxSamples
+	if maxSamples == 0 {
+		maxSamples = DefaultMaxSamplesPerQuery
+	}
 	opts := promql.EngineOpts{
 		Logger:                   nil,
 		Reg:                      nil,
-		MaxSamples:               10000,
+		MaxSamples:               maxSamples,
 		Timeout:                  100 * time.Second,
 		NoStepSubqueryIntervalFn: func(int64) int64 { return durationMilliseconds(ll.SubqueryInterval) },
 		EnableAtModifier:         ll.opts.EnableAtModifier,

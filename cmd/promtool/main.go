@@ -245,6 +245,8 @@ func main() {
 		"test-rule-file",
 		"The unit test file.",
 	).Required().ExistingFiles()
+	// Match prometheus's query.max-samples default for server rule evaluation.
+	testRulesMaxSamples := testRulesCmd.Flag("query.max-samples", "Maximum number of samples a single query can load into memory when testing rules. Set to 0 to disable the limit.").Default("50000000").Uint64()
 	testRulesDebug := testRulesCmd.Flag("debug", "Enable unit test debugging.").Default("false").Bool()
 	testRulesDiff := testRulesCmd.Flag("diff", "[Experimental] Print colored differential output between expected & received output.").Default("false").Bool()
 	testRulesIgnoreUnknownFields := testRulesCmd.Flag("ignore-unknown-fields", "Ignore unknown fields in the test files. This is useful when you want to extend rule files with custom metadata. Ensure that those fields are removed before loading them into the Prometheus server as it performs strict checks by default.").Default("false").Bool()
@@ -434,12 +436,22 @@ func main() {
 		os.Exit(QueryLabels(serverURL, httpRoundTripper, *queryLabelsMatch, *queryLabelsName, *queryLabelsBegin, *queryLabelsEnd, p))
 
 	case testRulesCmd.FullCommand():
+		// The query engine expects an int, which can be narrower than the flag.
+		if *testRulesMaxSamples > math.MaxInt {
+			fmt.Fprintf(os.Stderr, "error: --query.max-samples must be at most %d\n", math.MaxInt)
+			os.Exit(failureExitCode)
+		}
+		maxSamples := int(*testRulesMaxSamples)
+		if maxSamples == 0 {
+			maxSamples = math.MaxInt
+		}
 		results := io.Discard
 		if *junitOutFile != nil {
 			results = *junitOutFile
 		}
 		os.Exit(RulesUnitTestResult(results,
 			promqltest.LazyLoaderOpts{
+				MaxSamples:               maxSamples,
 				EnableAtModifier:         true,
 				EnableNegativeOffset:     true,
 				EnableDelayedNameRemoval: promqlEnableDelayedNameRemoval,
