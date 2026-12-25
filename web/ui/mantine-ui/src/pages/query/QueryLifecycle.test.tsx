@@ -18,6 +18,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Graph, { GraphProps } from "./Graph";
 import TableTab from "./TableTab";
+import TreeNode from "./TreeNode";
+import { nodeType } from "../../promql/ast";
 import { UPlotChartProps } from "./UPlotChart";
 import { GraphDisplayMode } from "../../state/queryPageSlice";
 
@@ -150,6 +152,35 @@ afterEach(() => {
   pending.length = 0;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it("keeps a query tree leaf's initial request active without sending a duplicate", async () => {
+  render(
+    <TreeNode
+      node={{
+        type: nodeType.vectorSelector,
+        name: "up",
+        matchers: [],
+        offset: 0,
+        offsetExpr: null,
+        timestamp: null,
+        startOrEnd: null,
+        anchored: false,
+        smoothed: false,
+      }}
+      selectedNode={null}
+      setSelectedNode={vi.fn()}
+      reverse={false}
+      childIdx={0}
+    />,
+    { wrapper },
+  );
+
+  expect(pending).toHaveLength(1);
+  expect(pending[0].signal.aborted).toBe(false);
+  await reply(0, true);
+  await screen.findByText(/1 result/);
+  expect(pending).toHaveLength(1);
 });
 
 describe("graph query executions", () => {
