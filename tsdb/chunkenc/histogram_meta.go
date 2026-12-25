@@ -17,6 +17,7 @@ import (
 	"math"
 
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/tsdb/encoding"
 )
 
 func writeHistogramChunkLayout(
@@ -83,6 +84,9 @@ func readHistogramChunkLayoutSpans(b *bstreamReader) ([]histogram.Span, error) {
 	if err != nil {
 		return nil, err
 	}
+	if num > math.MaxInt {
+		return nil, encoding.ErrInvalidSize
+	}
 	for i := 0; i < int(num); i++ {
 		length, err := readVarbitUint(b)
 		if err != nil {
@@ -114,6 +118,9 @@ func readHistogramChunkLayoutCustomBounds(b *bstreamReader) ([]float64, error) {
 	num, err := readVarbitUint(b)
 	if err != nil {
 		return nil, err
+	}
+	if num > math.MaxInt {
+		return nil, encoding.ErrInvalidSize
 	}
 	for i := 0; i < int(num); i++ {
 		bound, err := readCustomBound(b)

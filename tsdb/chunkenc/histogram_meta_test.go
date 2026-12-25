@@ -20,11 +20,13 @@ package chunkenc
 
 import (
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/tsdb/encoding"
 )
 
 // Example of a span layout and resulting bucket indices (_idx_ is used in this
@@ -527,6 +529,78 @@ func TestWriteReadHistogramChunkLayout(t *testing.T) {
 		require.Equal(t, want.negativeSpans, gotNegativeSpans)
 		require.Equal(t, want.customValues, gotCustomBounds)
 	}
+}
+
+func TestReadHistogramChunkLayoutOverflowingCount(t *testing.T) {
+	newReader := func(count uint64) *bstreamReader {
+		var bs bstream
+		putVarbitUint(&bs, count)
+		for range 64 {
+			bs.writeByte(0)
+		}
+		reader := newBReader(bs.bytes())
+		return &reader
+	}
+
+	t.Run("spans", func(t *testing.T) {
+		for _, tc := range []struct {
+			count    uint64
+			wantLen  int
+			wantErr  bool
+			wantSize bool
+		}{
+			{count: 5, wantLen: 5},
+			{count: 1048576, wantErr: true},
+			{count: math.MaxInt64, wantErr: true},
+			{count: 1 << 63, wantErr: true, wantSize: true},
+			{count: math.MaxUint64, wantErr: true, wantSize: true},
+		} {
+			t.Run(strconv.FormatUint(tc.count, 10), func(t *testing.T) {
+				spans, err := readHistogramChunkLayoutSpans(newReader(tc.count))
+				if tc.wantSize {
+					require.ErrorIs(t, err, encoding.ErrInvalidSize)
+					require.Nil(t, spans)
+					return
+				}
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, spans, tc.wantLen)
+			})
+		}
+	})
+
+	t.Run("custom bounds", func(t *testing.T) {
+		for _, tc := range []struct {
+			count    uint64
+			wantLen  int
+			wantErr  bool
+			wantSize bool
+		}{
+			{count: 5, wantLen: 5},
+			{count: 1048576, wantErr: true},
+			{count: math.MaxInt64, wantErr: true},
+			{count: 1 << 63, wantErr: true, wantSize: true},
+			{count: math.MaxUint64, wantErr: true, wantSize: true},
+		} {
+			t.Run(strconv.FormatUint(tc.count, 10), func(t *testing.T) {
+				bounds, err := readHistogramChunkLayoutCustomBounds(newReader(tc.count))
+				if tc.wantSize {
+					require.ErrorIs(t, err, encoding.ErrInvalidSize)
+					require.Nil(t, bounds)
+					return
+				}
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, bounds, tc.wantLen)
+			})
+		}
+	})
 }
 
 func TestSpansFromBidirectionalCompareSpans(t *testing.T) {
