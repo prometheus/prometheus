@@ -99,6 +99,10 @@ type PrometheusConverter struct {
 	labelOrder  []uint32
 	// seenTargetInfo tracks target_info samples within a batch to prevent duplicates.
 	seenTargetInfo map[targetInfoKey]struct{}
+	// targetInfoGrid and targetInfoTimestamps are scratch space for generating
+	// target_info samples.
+	targetInfoGrid       []uint64
+	targetInfoTimestamps []pcommon.Timestamp
 
 	// Label caching for optimization - computed once per resource/scope boundary.
 	resourceLabels *cachedResourceLabels
@@ -424,7 +428,7 @@ func (c *PrometheusConverter) FromMetrics(ctx context.Context, md pmetric.Metric
 		if earliestTimestamp < pcommon.Timestamp(math.MaxUint64) {
 			// We have at least one metric sample for this resource.
 			// Generate a corresponding target_info series.
-			if err := c.addResourceTargetInfo(resource, settings, earliestTimestamp.AsTime(), latestTimestamp.AsTime()); err != nil {
+			if err := c.addResourceTargetInfo(resourceMetrics, settings, earliestTimestamp, latestTimestamp); err != nil {
 				errs = errors.Join(errs, err)
 			}
 		}
