@@ -150,8 +150,8 @@ importers:
         specifier: ^2.18.1
         version: 2.18.1
       uplot:
-        specifier: ^1.6.32
-        version: 1.6.32
+        specifier: github:leeoniya/uPlot#2efafc94528c01c0c6da9486b0477d524c588d57
+        version: https://codeload.github.com/leeoniya/uPlot/tar.gz/2efafc94528c01c0c6da9486b0477d524c588d57
       use-query-params:
         specifier: ^2.2.2
         version: 2.2.2(react-dom@19.3.1(react@19.3.1))(react-router-dom@7.18.4(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)
@@ -3420,8 +3420,9 @@ packages:
     peerDependencies:
       browserslist: '>= 4.21.0'
 
-  uplot@1.6.32:
-    resolution: {integrity: sha512-KIMVnG68zvu5XXUbC4LQEPnhwOxBuLyW1AHtpm6IKTXImkbLgkMy+jabjLgSLMasNuGGzQm/ep3tOkyTxpiQIw==}
+  uplot@https://codeload.github.com/leeoniya/uPlot/tar.gz/2efafc94528c01c0c6da9486b0477d524c588d57:
+    resolution: {gitHosted: true, integrity: sha512-yw0GtylUbsvAAQYfqcweBV1vPaWiFpxk9P2PwDkQ+OejCExiCGXEEzI1aQXQyLHLMkr02QZmMNW84Cojg+pdZA==, tarball: https://codeload.github.com/leeoniya/uPlot/tar.gz/2efafc94528c01c0c6da9486b0477d524c588d57}
+    version: 1.6.32
 
   uri-js@4.4.1:
     resolution: {integrity: sha512-7rKUyy33Q1yc98pQ1DAmLtwX109F7TIfWlW1Ydo8Wl1ii1SeHieeh0HHfPeL2fMXK6z0s8ecKs9frCuLJvndBg==}
@@ -6835,7 +6836,7 @@ snapshots:
       escalade: 3.2.0
       picocolors: 1.1.1
 
-  uplot@1.6.32: {}
+  uplot@https://codeload.github.com/leeoniya/uPlot/tar.gz/2efafc94528c01c0c6da9486b0477d524c588d57: {}
 
   uri-js@4.4.1:
     dependencies:

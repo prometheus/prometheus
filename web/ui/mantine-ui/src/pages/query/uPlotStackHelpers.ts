@@ -1,5 +1,5 @@
 import { lighten } from "@mantine/core";
-import uPlot, { AlignedData, TypedArray } from "uplot";
+import uPlot from "uplot";
 
 // Stacking code adapted from https://leeoniya.github.io/uPlot/demos/stack.js
 function stack(
@@ -19,7 +19,7 @@ function stack(
     data2.push(
       (omit(i)
         ? data[i]
-        : data[i].map((v, i) => (accum[i] += +(v || 0)))) as TypedArray
+        : data[i].map((v, i) => (accum[i] += +(v || 0)))) as uPlot.TypedArray
     );
   }
 
@@ -31,10 +31,14 @@ function stack(
     }
   }
 
-  bands = bands.filter((b) => b.series[1] > -1);
+  // Drop the band generated for the topmost series: it has no series above
+  // it, so its upper edge is the -1 returned by findIndex. Current uPlot
+  // throws during drawing when a band references a series index of -1,
+  // which blanks the whole chart.
+  bands = bands.filter((b) => b.series[0] > -1);
 
   return {
-    data: [data[0]].concat(data2) as AlignedData,
+    data: [data[0]].concat(data2) as uPlot.AlignedData,
     bands,
   };
 }
@@ -80,7 +84,7 @@ export function setStackedOpts(opts: uPlot.Options, data: uPlot.AlignedData) {
   opts.scales = opts.scales || {};
   opts.scales.y = {
     range: (_u, _min, max) => {
-      const minMax = uPlot.rangeNum(0, max, 0.1, true);
+      const minMax = uPlot.rangeNum(0, max ?? 0, 0.1, true);
       return [0, minMax[1]];
     },
   };
