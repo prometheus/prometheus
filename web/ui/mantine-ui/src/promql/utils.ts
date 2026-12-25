@@ -4,7 +4,10 @@ import ASTNode, {
   valueType,
   Call,
   compOperatorTypes,
+  matchType,
+  MatrixSelector,
   setOperatorTypes,
+  VectorSelector,
 } from "./ast";
 import { functionArgNames } from "./functionMeta";
 
@@ -277,6 +280,31 @@ const labelNameCharsetRe = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 export const metricContainsExtendedCharset = (str: string) => {
   return str !== "" && !metricNameRe.test(str);
+};
+
+// These tokens are not metric identifiers in the PromQL grammar.
+const reservedMetricName =
+  /^(?:bool|on|ignoring|group_left|group_right|atan2|inf|nan)$/i;
+
+export const getSelectorParts = ({
+  name,
+  matchers,
+}: VectorSelector | MatrixSelector) => {
+  // A metric name outside the braces cannot coexist with another __name__
+  // matcher. Only use the shorthand for a single, non-empty equality.
+  const nameMatchers = matchers.filter((m) => m.name === "__name__");
+  const shorthand =
+    nameMatchers.length === 1 && nameMatchers[0].type === matchType.equal
+      ? nameMatchers[0].value
+      : "";
+  const metricName = name || shorthand;
+  return {
+    metricName,
+    quoteMetricName:
+      metricContainsExtendedCharset(metricName) ||
+      reservedMetricName.test(metricName),
+    matchers: shorthand ? matchers.filter((m) => m !== nameMatchers[0]) : matchers,
+  };
 };
 
 export const labelNameContainsExtendedCharset = (str: string) => {
