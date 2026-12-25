@@ -21,6 +21,21 @@ Prometheus uses GitHub to manage reviews of pull requests.
 
 * Be sure to sign off on the [DCO](https://github.com/probot/dco#how-it-works).
 
+## Writing style
+
+Follow these conventions when adding user-facing text or code documentation:
+
+* Write comments as complete sentences that start with a capital letter and end
+  with a period, as described in the Go guidance on [comment
+  sentences](https://go.dev/wiki/CodeReviewComments#comment-sentences).
+* Do not capitalize [error
+  strings](https://go.dev/wiki/CodeReviewComments#error-strings) or end them
+  with punctuation, unless the first word is normally capitalized.
+* Write log messages and test failure messages as normal English. Capitalize
+  them and use a period when they are complete sentences, but not when they end
+  with content such as a quoted error or filename.
+* Write flag help text as a complete, capitalized sentence ending with a period.
+
 ## Steps to Contribute
 
 Should you wish to work on an issue, please claim it first by commenting on the GitHub issue that you want to work on it. This is to prevent duplicated efforts from contributors on the same issue.
