@@ -306,26 +306,31 @@ func readPrometheusLabels(r io.Reader, n int) ([]labels.Labels, error) {
 
 	var mets []labels.Labels
 	hashes := map[uint64]struct{}{}
-	i := 0
-
-	for scanner.Scan() && i < n {
-		r := strings.NewReplacer("\"", "", "{", "", "}", "")
-		s := r.Replace(scanner.Text())
-
-		labelChunks := strings.Split(s, ",")
-		m := make([]labels.Label, 0, len(labelChunks))
-		for _, labelChunk := range labelChunks {
-			split := strings.Split(labelChunk, ":")
-			m = append(m, labels.Label{Name: split[0], Value: split[1]})
+	for line := 1; len(mets) < n && scanner.Scan(); line++ {
+		var values map[string]*string
+		if err := json.Unmarshal(scanner.Bytes(), &values); err != nil {
+			return nil, fmt.Errorf("decode labels on line %d: %w", line, err)
 		}
-		ml := labels.New(m...) // This sorts by name - order of the k/v labels matters, don't assume we'll always receive them already sorted.
+		if values == nil {
+			return nil, fmt.Errorf("decode labels on line %d: expected a JSON object", line)
+		}
+		labelPairs := make([]labels.Label, 0, len(values))
+		for name, value := range values {
+			if value == nil {
+				return nil, fmt.Errorf("decode labels on line %d: label %q has a null value", line, name)
+			}
+			labelPairs = append(labelPairs, labels.Label{Name: name, Value: *value})
+		}
+		ml := labels.New(labelPairs...)
 		h := ml.Hash()
 		if _, ok := hashes[h]; ok {
 			continue
 		}
 		mets = append(mets, ml)
 		hashes[h] = struct{}{}
-		i++
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read labels: %w", err)
 	}
 	return mets, nil
 }
