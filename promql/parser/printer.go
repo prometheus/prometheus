@@ -124,6 +124,24 @@ func writeLabels(b *bytes.Buffer, ss []string, unquotedUTF8Names bool) {
 	}
 }
 
+// labelsLen returns the number of bytes writeLabels writes for ss, without
+// building the string. It exists so estimateSize can size a matching clause
+// without allocating a copy of it that writeTo then builds again.
+func labelsLen(ss []string, unquotedUTF8Names bool) int {
+	n := 0
+	for i, s := range ss {
+		if i > 0 {
+			n += 2
+		}
+		if labelNameRequiresQuoting(s, unquotedUTF8Names) {
+			n += len(strconv.Quote(s))
+		} else {
+			n += len(s)
+		}
+	}
+	return n
+}
+
 func labelNameRequiresQuoting(s string, unquotedUTF8Names bool) bool {
 	if !unquotedUTF8Names {
 		return !model.LegacyValidation.IsValidLabelName(s)
@@ -159,8 +177,62 @@ func (node *BinaryExpr) returnBool() string {
 }
 
 func (node *BinaryExpr) String() string {
-	matching := node.getMatchingStr()
-	return node.lhs().String() + " " + node.Op.String() + node.returnBool() + matching + " " + node.RHS.String()
+	var b bytes.Buffer
+	b.Grow(estimateSize(node))
+	node.writeTo(&b)
+	return b.String()
+}
+
+// writeTo writes the expression into b without building an intermediate string
+// for each nested operand, so printing an expression tree allocates once for
+// the whole tree rather than once per level.
+func (node *BinaryExpr) writeTo(b *bytes.Buffer) {
+	writeToExpr(b, node.lhs())
+	b.WriteByte(' ')
+	b.WriteString(node.Op.String())
+	b.WriteString(node.returnBool())
+	b.WriteString(node.getMatchingStr())
+	b.WriteByte(' ')
+	writeToExpr(b, node.RHS)
+}
+
+// estimateSize returns a capacity hint for printing e. It counts nodes rather
+// than characters, which is enough to allocate the buffer once for a deeply
+// nested tree, and it allocates nothing itself.
+func estimateSize(e Expr) int {
+	switch node := e.(type) {
+	case *BinaryExpr:
+		return 2 + estimateSize(node.LHS) + estimateSize(node.RHS) + len(node.Op.String()) + node.matchingStrLen()
+	case *ParenExpr:
+		return 2 + estimateSize(node.Expr)
+	case *UnaryExpr:
+		return 1 + estimateSize(node.Expr)
+	case *VectorSelector:
+		n := len(node.Name)
+		for _, matcher := range node.LabelMatchers {
+			if matcher == nil {
+				continue
+			}
+			n += len(matcher.Name) + len(matcher.Value) + 4
+		}
+		return n + 8
+	}
+	return 16
+}
+
+// writeToExpr writes e into b, using e's own writeTo where it has one so nested
+// expressions share a single buffer.
+func writeToExpr(b *bytes.Buffer, e Expr) {
+	switch node := e.(type) {
+	case *BinaryExpr:
+		node.writeTo(b)
+	case *ParenExpr:
+		node.writeTo(b)
+	case *UnaryExpr:
+		node.writeTo(b)
+	default:
+		b.WriteString(e.String())
+	}
 }
 
 // lhs returns the left operand to print, in parentheses if it is the base of
@@ -234,6 +306,46 @@ func (node *BinaryExpr) getMatchingStr() string {
 		}
 	}
 	return matching
+}
+
+// matchingStrLen returns the length of getMatchingStr's result without
+// building it, so sizing the print buffer does not allocate a matching clause
+// that writeTo then allocates a second time.
+func (node *BinaryExpr) matchingStrLen() int {
+	vm := node.VectorMatching
+	if vm == nil {
+		return 0
+	}
+	n := 0
+	if len(vm.MatchingLabels) > 0 || vm.On || vm.Card == CardManyToOne || vm.Card == CardOneToMany {
+		vmTag := "ignoring"
+		if vm.On {
+			vmTag = "on"
+		}
+		// " " + tag + " (" + labels + ")"
+		n += 1 + len(vmTag) + 2 + labelsLen(vm.MatchingLabels, node.unquotedUTF8Names) + 1
+	}
+	if vm.Card == CardManyToOne || vm.Card == CardOneToMany {
+		vmCard := "right"
+		if vm.Card == CardManyToOne {
+			vmCard = "left"
+		}
+		// " group_" + card + " (" + labels + ")"
+		n += 1 + len("group_") + len(vmCard) + 2 + labelsLen(vm.Include, node.unquotedUTF8Names) + 1
+	}
+	if vm.FillValues.LHS != nil || vm.FillValues.RHS != nil {
+		if vm.FillValues.LHS != nil && vm.FillValues.RHS != nil && *vm.FillValues.LHS == *vm.FillValues.RHS {
+			n += len(fmt.Sprintf(" fill (%v)", *vm.FillValues.LHS))
+		} else {
+			if vm.FillValues.LHS != nil {
+				n += len(fmt.Sprintf(" fill_left (%v)", *vm.FillValues.LHS))
+			}
+			if vm.FillValues.RHS != nil {
+				n += len(fmt.Sprintf(" fill_right (%v)", *vm.FillValues.RHS))
+			}
+		}
+	}
+	return n
 }
 
 func (node *DurationExpr) String() string {
@@ -433,7 +545,16 @@ func (node *NumberLiteral) String() string {
 }
 
 func (node *ParenExpr) String() string {
-	return "(" + node.Expr.String() + ")"
+	var b bytes.Buffer
+	b.Grow(estimateSize(node))
+	node.writeTo(&b)
+	return b.String()
+}
+
+func (node *ParenExpr) writeTo(b *bytes.Buffer) {
+	b.WriteByte('(')
+	writeToExpr(b, node.Expr)
+	b.WriteByte(')')
 }
 
 func (node *StringLiteral) String() string {
@@ -441,7 +562,15 @@ func (node *StringLiteral) String() string {
 }
 
 func (node *UnaryExpr) String() string {
-	return node.Op.String() + node.Expr.String()
+	var b bytes.Buffer
+	b.Grow(estimateSize(node))
+	node.writeTo(&b)
+	return b.String()
+}
+
+func (node *UnaryExpr) writeTo(b *bytes.Buffer) {
+	b.WriteString(node.Op.String())
+	writeToExpr(b, node.Expr)
 }
 
 func (node *UnaryExpr) ShortString() string {
