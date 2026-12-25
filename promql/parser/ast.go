@@ -265,8 +265,15 @@ func (*StringLiteral) Type() ValueType  { return ValueTypeString }
 func (e *UnaryExpr) Type() ValueType    { return e.Expr.Type() }
 func (*VectorSelector) Type() ValueType { return ValueTypeVector }
 func (e *BinaryExpr) Type() ValueType {
-	if e.LHS.Type() == ValueTypeScalar && e.RHS.Type() == ValueTypeScalar {
+	// Evaluate each operand type once: Type() recurses down the expression
+	// tree, so calling it twice per operand would make deeply nested
+	// expressions exponentially slow.
+	lt, rt := e.LHS.Type(), e.RHS.Type()
+	if lt == ValueTypeScalar && rt == ValueTypeScalar {
 		return ValueTypeScalar
+	}
+	if lt == ValueTypeMatrix || rt == ValueTypeMatrix {
+		return ValueTypeMatrix
 	}
 	return ValueTypeVector
 }
