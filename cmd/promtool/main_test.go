@@ -293,6 +293,46 @@ func TestCheckTargetConfig(t *testing.T) {
 	}
 }
 
+func TestCheckConfigFileSDReportsMatchedFile(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{
+			name: "scrape",
+			config: "scrape_configs:\n- job_name: test\n  file_sd_configs:\n  - files: ['targets-*.yml']\n" +
+				"  relabel_configs:\n  - target_label: job\n    replacement: test\n",
+		},
+		{
+			name: "alertmanager",
+			config: "alerting:\n  alertmanagers:\n  - file_sd_configs:\n    - files: ['targets-*.yml']\n" +
+				"    relabel_configs:\n    - target_label: job\n      replacement: test\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, "prometheus.yml")
+			path := filepath.Join(dir, "targets-z.yml")
+			require.NoError(t, os.WriteFile(cfg, []byte(tc.config), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "targets-a.yml"), []byte("- targets: [localhost:9090]\n"), 0o600))
+
+			require.NoError(t, os.WriteFile(path, []byte("- targats: [localhost:9090]\n"), 0o600))
+			_, _, err := checkConfig(false, cfg, false)
+			require.ErrorContains(t, err, fmt.Sprintf("checking SD file %q:", path))
+			require.ErrorContains(t, err, "field targats not found")
+
+			require.NoError(t, os.WriteFile(path, []byte("- targets: [http://bad]\n"), 0o600))
+			_, _, err = checkConfig(false, cfg, false)
+			require.ErrorContains(t, err, fmt.Sprintf("checking SD file %q:", path))
+			require.ErrorContains(t, err, "is not a valid hostname")
+		})
+	}
+}
+
 func TestCheckConfigSyntax(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
