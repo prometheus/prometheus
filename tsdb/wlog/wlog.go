@@ -40,6 +40,7 @@ import (
 const (
 	DefaultSegmentSize = 128 * 1024 * 1024 // DefaultSegmentSize is 128 MB.
 	pageSize           = 32 * 1024         // pageSize is 32KB.
+	PageSize           = pageSize          // PageSize is the size of a WAL page.
 	recordHeaderSize   = 7
 	WblDirName         = "wbl"
 )

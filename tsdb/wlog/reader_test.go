@@ -195,6 +195,54 @@ func TestReader(t *testing.T) {
 	}
 }
 
+func TestReader_StrictTruncation(t *testing.T) {
+	record := encodedRecord(recFull, []byte("payload"))
+	for _, tc := range []struct {
+		name      string
+		truncate  int
+		wantError bool
+	}{
+		{name: "empty", truncate: 0},
+		{name: "after type byte", truncate: 1, wantError: true},
+		{name: "partial header", truncate: 2, wantError: true},
+		{name: "incomplete header", truncate: 3, wantError: true},
+		{name: "missing payload", truncate: recordHeaderSize, wantError: true},
+		{name: "partial payload", truncate: recordHeaderSize + 1, wantError: true},
+		{name: "complete", truncate: len(record)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewStrictReader(bytes.NewReader(record[:tc.truncate]))
+			for r.Next() {
+			}
+			if tc.wantError {
+				require.Error(t, r.Err())
+			} else {
+				require.NoError(t, r.Err())
+			}
+		})
+	}
+}
+
+func TestReader_StrictOffsetPagePosition(t *testing.T) {
+	prefix := encodedRecord(recFull, []byte("a"))
+	offset := len(prefix)
+	if offset%pageSize == 0 {
+		t.Fatal("test offset must not be page aligned")
+	}
+	seg := append([]byte(nil), prefix...)
+	seg = append(seg, encodedRecord(recFull, []byte("bb"))...)
+	seg = append(seg, make([]byte, pageSize-len(seg))...)
+	seg = append(seg, encodedRecord(recFull, []byte("c"))...)
+
+	r := NewStrictReaderWithOffset(bytes.NewReader(seg[offset:]), int64(offset))
+	require.True(t, r.Next())
+	require.Equal(t, []byte("bb"), r.Record())
+	require.True(t, r.Next())
+	require.Equal(t, []byte("c"), r.Record())
+	require.False(t, r.Next())
+	require.NoError(t, r.Err())
+}
+
 func TestReader_Live(t *testing.T) {
 	logger := promslog.NewNopLogger()
 

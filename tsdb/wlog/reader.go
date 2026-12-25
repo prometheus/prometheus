@@ -26,9 +26,10 @@ import (
 
 // Reader reads WAL records from an io.Reader.
 type Reader struct {
-	rdr io.Reader
-	err error
-	rec []byte
+	rdr       io.Reader
+	err       error
+	rec       []byte
+	strictEOF bool
 
 	precomprBuf []byte
 	decBuf      compression.DecodeBuffer
@@ -40,6 +41,16 @@ type Reader struct {
 // NewReader returns a new reader.
 func NewReader(r io.Reader) *Reader {
 	return &Reader{rdr: r, decBuf: compression.NewSyncDecodeBuffer()}
+}
+
+// NewStrictReader returns a reader that treats EOF in the middle of a record as an error.
+func NewStrictReader(r io.Reader) *Reader {
+	return NewStrictReaderWithOffset(r, 0)
+}
+
+// NewStrictReaderWithOffset returns a strict reader whose page accounting starts at the physical offset in the segment.
+func NewStrictReaderWithOffset(r io.Reader, offset int64) *Reader {
+	return &Reader{rdr: r, decBuf: compression.NewSyncDecodeBuffer(), strictEOF: true, total: offset}
 }
 
 // Next advances the reader to the next records and returns true if it exists.
@@ -69,10 +80,14 @@ func (r *Reader) nextNew() (err error) {
 
 	i := 0
 	for {
-		if _, err = io.ReadFull(r.rdr, hdr[:1]); err != nil {
+		n, err := io.ReadFull(r.rdr, hdr[:1])
+		if err != nil {
+			if r.strictEOF && i > 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				err = io.ErrUnexpectedEOF
+			}
 			return fmt.Errorf("read first header byte: %w", err)
 		}
-		r.total++
+		r.total += int64(n)
 		r.curRecTyp = recTypeFromHeader(hdr[0])
 
 		compr := compression.None
@@ -98,6 +113,9 @@ func (r *Reader) nextNew() (err error) {
 			}
 			n, err := io.ReadFull(r.rdr, buf[:k])
 			if err != nil {
+				if r.strictEOF && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+					err = io.ErrUnexpectedEOF
+				}
 				return fmt.Errorf("read remaining zeros: %w", err)
 			}
 			r.total += int64(n)
@@ -109,8 +127,11 @@ func (r *Reader) nextNew() (err error) {
 			}
 			continue
 		}
-		n, err := io.ReadFull(r.rdr, hdr[1:])
+		n, err = io.ReadFull(r.rdr, hdr[1:])
 		if err != nil {
+			if r.strictEOF && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				err = io.ErrUnexpectedEOF
+			}
 			return fmt.Errorf("read remaining header: %w", err)
 		}
 		r.total += int64(n)
@@ -125,6 +146,9 @@ func (r *Reader) nextNew() (err error) {
 		}
 		n, err = io.ReadFull(r.rdr, buf[:length])
 		if err != nil {
+			if r.strictEOF && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				err = io.ErrUnexpectedEOF
+			}
 			return err
 		}
 		r.total += int64(n)

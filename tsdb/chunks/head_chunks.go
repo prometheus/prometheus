@@ -159,6 +159,77 @@ func (f *chunkPos) setSeq(seq uint64) {
 	f.seq = seq
 }
 
+// setSequence updates the expected chunk file sequence without dropping below the configured floor.
+func (cdm *ChunkDiskMapper) setSequence(seq uint64) {
+	if seq < cdm.sequenceFloor {
+		seq = cdm.sequenceFloor
+	}
+	if seq != cdm.evtlPos.seq {
+		cdm.evtlPos.offset = 0
+		cdm.evtlPos.setSeq(seq)
+	}
+}
+
+// SetSequenceFloor prevents future chunk files from using sequence numbers at or below seq.
+func (cdm *ChunkDiskMapper) SetSequenceFloor(seq uint64) error {
+	cdm.evtlPosMtx.Lock()
+	defer cdm.evtlPosMtx.Unlock()
+	if seq > cdm.sequenceFloor {
+		cdm.sequenceFloor = seq
+	}
+	if seq > cdm.evtlPos.seq {
+		cdm.setSequence(seq)
+	}
+	return cdm.ensureSequenceGapLocked(seq)
+}
+
+// ensureSequenceGapLocked materializes empty files so raising the sequence floor
+// does not leave a gap after older live files. evtlPosMtx must be held.
+func (cdm *ChunkDiskMapper) ensureSequenceGapLocked(upTo uint64) error {
+	if cdm.writeQueue != nil {
+		cdm.writeQueue.waitEmpty()
+	}
+	cdm.readPathMtx.RLock()
+	maxSeq := -1
+	for seq := range cdm.mmappedChunkFiles {
+		if seq > maxSeq {
+			maxSeq = seq
+		}
+	}
+	cdm.readPathMtx.RUnlock()
+	if maxSeq < 0 || uint64(maxSeq) >= upTo {
+		return nil
+	}
+	for seq := uint64(maxSeq + 1); seq <= upTo; seq++ {
+		_, newFile, createdSeq, err := cutSegmentFileWithSeq(cdm.dir, MagicHeadChunks, headChunksFormatV1, 0, int(seq))
+		if err != nil {
+			return err
+		}
+		if createdSeq != int(seq) {
+			newFile.Close()
+			return fmt.Errorf("created placeholder chunk file %d, expected %d", createdSeq, seq)
+		}
+		if err := newFile.Sync(); err != nil {
+			newFile.Close()
+			os.Remove(segmentFile(cdm.dir.Name(), int(seq)))
+			return err
+		}
+		if err := newFile.Close(); err != nil {
+			os.Remove(segmentFile(cdm.dir.Name(), int(seq)))
+			return err
+		}
+		f, err := fileutil.OpenMmapFile(segmentFile(cdm.dir.Name(), int(seq)))
+		if err != nil {
+			return err
+		}
+		cdm.readPathMtx.Lock()
+		cdm.closers[int(seq)] = f
+		cdm.mmappedChunkFiles[int(seq)] = &mmappedChunkFile{byteSlice: realByteSlice(f.Bytes())}
+		cdm.readPathMtx.Unlock()
+	}
+	return nil
+}
+
 // shouldCutNewFile returns whether a new file should be cut based on the file size.
 // Not thread safe, a lock must be held when calling this.
 func (f *chunkPos) shouldCutNewFile(bytesToWrite uint64) bool {
@@ -203,8 +274,9 @@ type ChunkDiskMapper struct {
 
 	// The values in evtlPos represent the file position which will eventually be
 	// reached once the content of the write queue has been fully processed.
-	evtlPosMtx sync.Mutex
-	evtlPos    chunkPos
+	evtlPosMtx    sync.Mutex
+	evtlPos       chunkPos
+	sequenceFloor uint64
 
 	byteBuf      [MaxHeadChunkMetaSize]byte // Buffer used to write the header of the chunk.
 	chkWriter    *bufio.Writer              // Writer for the current open file.
@@ -367,7 +439,7 @@ func (cdm *ChunkDiskMapper) openMMapFiles() (returnErr error) {
 		}
 	}
 
-	cdm.evtlPos.setSeq(uint64(lastSeq))
+	cdm.setSequence(uint64(lastSeq))
 
 	return nil
 }
@@ -1020,6 +1092,17 @@ func (cdm *ChunkDiskMapper) deleteFiles(removedFiles []int) ([]int, error) {
 		}
 		delete(cdm.mmappedChunkFiles, seq)
 		delete(cdm.closers, seq)
+		if seq == cdm.curFileSequence {
+			if cdm.curFile != nil {
+				if err := cdm.curFile.Close(); err != nil {
+					cdm.readPathMtx.Unlock()
+					return removedFiles, err
+				}
+				cdm.curFile = nil
+			}
+			cdm.curFileSequence = 0
+			cdm.curFileOffset.Store(0)
+		}
 	}
 	cdm.readPathMtx.Unlock()
 
@@ -1058,10 +1141,11 @@ func (cdm *ChunkDiskMapper) DeleteCorrupted(originalErr error) error {
 	pendingDeletes, err := cdm.deleteFiles(segs)
 	cdm.evtlPosMtx.Lock()
 	if err == nil {
-		cdm.evtlPos.setSeq(uint64(lastSeq))
+		cdm.setSequence(uint64(lastSeq))
+		err = cdm.ensureSequenceGapLocked(cdm.sequenceFloor)
 	} else {
 		// In case of error, set it to the last file number on the disk that was not deleted.
-		cdm.evtlPos.setSeq(uint64(pendingDeletes[len(pendingDeletes)-1]))
+		cdm.setSequence(uint64(pendingDeletes[len(pendingDeletes)-1]))
 	}
 	cdm.evtlPosMtx.Unlock()
 
