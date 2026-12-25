@@ -201,7 +201,8 @@
     "metadata_relabeling": false,
     "openmetrics2": false,
     "start_timestamp_zero_ingestion": false,
-    "type_and_unit_labels": false
+    "type_and_unit_labels": false,
+    "warn_duplicate_targets": false
   },
   "service_discovery_providers": {
     "aws": true,

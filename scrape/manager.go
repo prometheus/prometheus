@@ -70,7 +70,7 @@ func NewManager(
 		return nil, errors.New("scrape.NewManager: provide either appendable or appendableV2")
 	}
 
-	sm, err := newScrapeMetrics(registerer)
+	sm, err := newScrapeMetrics(registerer, o.WarnDuplicateTargets)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scrape manager due to error: %w", err)
 	}
@@ -99,6 +99,7 @@ func NewManager(
 		r.Set(features.Scrape, "start_timestamp_zero_ingestion", o.EnableStartTimestampZeroIngestion)
 		r.Set(features.Scrape, "type_and_unit_labels", o.EnableTypeAndUnitLabels)
 		r.Set(features.Scrape, "openmetrics2", o.EnableOpenMetrics2)
+		r.Set(features.Scrape, "warn_duplicate_targets", o.WarnDuplicateTargets)
 	}
 
 	return m, nil
@@ -115,6 +116,9 @@ type Options struct {
 	AppendMetadata bool
 	// Option to increase the interval used by scrape manager to throttle target groups updates.
 	DiscoveryReloadInterval model.Duration
+
+	// WarnDuplicateTargets enables warnings and a metric for duplicate public target label sets.
+	WarnDuplicateTargets bool
 
 	// Option to enable the ingestion of the created timestamp as a synthetic zero sample.
 	// See: https://github.com/prometheus/proposals/blob/main/proposals/2023-06-13_created-timestamp.md
@@ -208,7 +212,11 @@ type Manager struct {
 
 	graceShut chan struct{}
 
-	offsetSeed             uint64     // Global offsetSeed seed is used to spread scrape workload across HA setup.
+	offsetSeed uint64 // Global offsetSeed seed is used to spread scrape workload across HA setup.
+
+	// Only the reloader accesses the targets that shared public labels in the last sync.
+	previousDuplicateTargets map[*Target]bool
+
 	mtxScrape              sync.Mutex // Guards the fields below.
 	scrapeConfigs          map[string]*config.ScrapeConfig
 	scrapePools            map[string]*scrapePool
@@ -318,6 +326,74 @@ func (m *Manager) reload() {
 	}
 	m.mtxScrape.Unlock()
 	wg.Wait()
+
+	if m.metrics.targetDuplicates != nil {
+		m.metrics.targetDuplicates.Set(float64(m.warnIfDuplicateTargetLabelSets(m.TargetsActive())))
+	}
+}
+
+func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Target) int {
+	totalTargets := 0
+	for _, targets := range targetsByPool {
+		totalTargets += len(targets)
+	}
+
+	type targetSource struct {
+		pool   string
+		target *Target
+	}
+	firstSourceByLabelSet := make(map[string]targetSource, totalTargets)
+	var logBuilder labels.Builder
+	var labelBytes []byte
+	duplicateTargets := make(map[*Target]bool)
+
+	// Visit surviving duplicates first so each new target is compared with an existing one.
+	for _, previouslyDuplicate := range []bool{true, false} {
+		if previouslyDuplicate && len(m.previousDuplicateTargets) == 0 {
+			continue
+		}
+		for pool, targets := range targetsByPool {
+			for _, target := range targets {
+				if m.previousDuplicateTargets[target] != previouslyDuplicate {
+					continue
+				}
+				// SeparatorByte cannot occur in valid UTF-8, so the full key is unambiguous.
+				labelBytes = labelBytes[:0]
+				target.LabelsRange(func(l labels.Label) {
+					labelBytes = append(labelBytes, l.Name...)
+					labelBytes = append(labelBytes, model.SeparatorByte)
+					labelBytes = append(labelBytes, l.Value...)
+					labelBytes = append(labelBytes, model.SeparatorByte)
+				})
+				labelKey := string(labelBytes)
+
+				firstSource, seen := firstSourceByLabelSet[labelKey]
+				if !seen {
+					firstSourceByLabelSet[labelKey] = targetSource{pool: pool, target: target}
+					continue
+				}
+				// Track both targets for the next sync.
+				duplicateTargets[target] = true
+				duplicateTargets[firstSource.target] = true
+				if previouslyDuplicate {
+					continue
+				}
+
+				targetURL, otherURL := target.URL(), firstSource.target.URL()
+				targetURL.RawQuery, otherURL.RawQuery = "", ""
+				m.logger.Warn("Found duplicate target label sets",
+					"labels", target.Labels(&logBuilder).String(),
+					"scrape_pool", pool,
+					"other_scrape_pool", firstSource.pool,
+					"target", targetURL.String(),
+					"other_target", otherURL.String(),
+				)
+			}
+		}
+	}
+
+	m.previousDuplicateTargets = duplicateTargets
+	return totalTargets - len(firstSourceByLabelSet)
 }
 
 // setOffsetSeed calculates a global offsetSeed per server relying on extra label set.

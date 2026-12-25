@@ -194,3 +194,13 @@ func TestSetFeatureListOptions_OTLPOpenMetricsFloatLabels(t *testing.T) {
 		})
 	}
 }
+
+func TestSetFeatureListOptions_WarnDuplicateTargets(t *testing.T) {
+	var defaults flagConfig
+	require.NoError(t, defaults.setFeatureListOptions(promslog.NewNopLogger()))
+	require.False(t, defaults.scrape.WarnDuplicateTargets)
+
+	enabled := flagConfig{featureList: []string{"warn-duplicate-targets"}}
+	require.NoError(t, enabled.setFeatureListOptions(promslog.NewNopLogger()))
+	require.True(t, enabled.scrape.WarnDuplicateTargets)
+}

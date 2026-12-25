@@ -90,7 +90,7 @@ func TestMain(m *testing.M) {
 
 func newTestRegistryAndScrapeMetrics(t testing.TB) (*prometheus.Registry, *scrapeMetrics) {
 	reg := prometheus.NewRegistry()
-	metrics, err := newScrapeMetrics(reg)
+	metrics, err := newScrapeMetrics(reg, false)
 	require.NoError(t, err)
 	return reg, metrics
 }

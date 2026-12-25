@@ -16,8 +16,10 @@ package scrape
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +28,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -33,6 +36,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/prometheus/client_golang/prometheus"
+	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
@@ -901,6 +905,205 @@ func TestManagerTargetsUpdates(t *testing.T) {
 	}
 }
 
+func TestManagerDuplicateTargetLabelSets(t *testing.T) {
+	const samePool = `
+scrape_configs:
+- job_name: api
+  static_configs: [{targets: ["test.invalid:8080", "test.invalid:8081"]}]
+  relabel_configs:
+  - source_labels: [__address__]
+    regex: '([^:]+):[0-9]+'
+    target_label: instance
+    replacement: '$1'
+`
+	type source struct{ pool, url string }
+	api := []source{{"api", "http://test.invalid:8080/metrics"}, {"api", "http://test.invalid:8081/metrics"}}
+	for _, tc := range []struct {
+		name        string
+		config      string
+		disabled    bool
+		wantSources []source
+		wantLabels  string
+	}{
+		{
+			name: "different addresses in one pool", config: samePool, wantSources: api,
+			wantLabels: `{instance="test.invalid", job="api"}`,
+		},
+		{name: "disabled", config: samePool, disabled: true, wantSources: api},
+		{
+			name:        "custom public labels distinguish targets",
+			wantSources: api,
+			config: `
+scrape_configs:
+- job_name: api
+  static_configs:
+  - {targets: ["test.invalid:8080"], labels: {instance: shared, zone: first}}
+  - {targets: ["test.invalid:8081"], labels: {instance: shared, zone: second}}
+`,
+		},
+		{
+			name:       "same address across pools after relabelling",
+			wantLabels: `{instance="test.invalid:8080"}`,
+			wantSources: []source{
+				{"first", "http://test.invalid:8080/metrics?token=from_config"},
+				{"second", "http://test.invalid:8080/metrics?token=from_relabeling"},
+			},
+			config: `
+scrape_configs:
+- job_name: first
+  params: {token: [from_config]}
+  static_configs: [{targets: ["test.invalid:8080"], labels: {foo: bar}}]
+  relabel_configs:
+  - {action: labeldrop, regex: 'job|foo'}
+- job_name: second
+  static_configs: [{targets: ["test.invalid:8080"], labels: {foo: baz}}]
+  relabel_configs:
+  - {target_label: __param_token, replacement: from_relabeling}
+  - {action: labeldrop, regex: 'job|foo'}
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var output bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelWarn}))
+				opts := &Options{
+					WarnDuplicateTargets:    !tc.disabled,
+					DiscoveryReloadInterval: model.Duration(time.Second),
+					InitialScrapeOffset:     time.Hour, // Keep scrape loops asleep during discovery.
+					fqdn:                    synctestFQDN,
+				}
+				reg := prometheus.NewRegistry()
+				m, err := NewManager(opts, logger, nil, nil, teststorage.NewAppendable(), reg)
+				require.NoError(t, err)
+				defer m.Stop()
+
+				checkGauge := func(want int) {
+					t.Helper()
+					expected := ""
+					if !tc.disabled {
+						expected = fmt.Sprintf(`# HELP prometheus_target_duplicates Number of active scrape targets beyond the first for each public label set after relabeling, as of the last target discovery sync.
+# TYPE prometheus_target_duplicates gauge
+prometheus_target_duplicates %d
+`, want)
+					}
+					require.NoError(t, prom_testutil.GatherAndCompare(reg, strings.NewReader(expected), "prometheus_target_duplicates"))
+				}
+				checkGauge(0)
+
+				cfg := loadConfiguration(t, tc.config)
+				require.NoError(t, m.ApplyConfig(cfg))
+				type targetSets = map[string][]*targetgroup.Group
+				active, empty := targetSets{}, targetSets{}
+				for _, sc := range cfg.ScrapeConfigs {
+					active[sc.JobName] = sc.ServiceDiscoveryConfigs[0].(discovery.StaticConfig)
+					empty[sc.JobName] = nil
+				}
+				updates := make(chan targetSets)
+				go func() {
+					if err := m.Run(updates); err != nil {
+						t.Error(err)
+					}
+				}()
+				update := func(sets targetSets) {
+					output.Reset()
+					updates <- sets
+					synctest.Wait()
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+				update(active)
+
+				var sources []source
+				for pool, targets := range m.TargetsActive() {
+					for _, target := range targets {
+						sources = append(sources, source{pool, target.URL().String()})
+					}
+				}
+				require.ElementsMatch(t, tc.wantSources, sources)
+				if tc.wantLabels == "" {
+					require.Empty(t, output.String())
+					checkGauge(0)
+					return
+				}
+				checkGauge(1)
+
+				var entry map[string]string
+				require.NoError(t, json.Unmarshal(output.Bytes(), &entry))
+				require.Equal(t, "WARN", entry["level"])
+				require.Equal(t, "Found duplicate target label sets", entry["msg"])
+				require.Equal(t, tc.wantLabels, entry["labels"])
+				// Only logged URLs should omit query parameters.
+				for i := range sources {
+					sources[i].url, _, _ = strings.Cut(sources[i].url, "?")
+				}
+				require.ElementsMatch(t, sources, []source{
+					{entry["scrape_pool"], entry["target"]},
+					{entry["other_scrape_pool"], entry["other_target"]},
+				})
+
+				update(active)
+				checkGauge(1)
+				require.Empty(t, output.String())
+				update(empty)
+				checkGauge(0)
+				require.Empty(t, output.String())
+				update(active)
+				checkGauge(1)
+				require.Contains(t, output.String(), "Found duplicate target label sets")
+			})
+		})
+	}
+}
+
+func TestManagerDuplicateTargetWarningOrder(t *testing.T) {
+	shared := labels.FromStrings(model.JobLabel, "api", model.InstanceLabel, "shared")
+	a, b := newTestTarget("a", 0, shared), newTestTarget("b", 0, shared)
+	c, d := newTestTarget("c", 0, shared), newTestTarget("d", 0, shared)
+	check := func(targets []*Target, want ...string) {
+		t.Helper()
+		var output bytes.Buffer
+		m := &Manager{logger: slog.New(slog.NewJSONHandler(&output, nil))}
+		m.warnIfDuplicateTargetLabelSets(map[string][]*Target{"api": {a, b}})
+		output.Reset()
+		require.Equal(t, len(targets)-1, m.warnIfDuplicateTargetLabelSets(map[string][]*Target{"api": targets}))
+		var got []string
+		dec := json.NewDecoder(&output)
+		for dec.More() {
+			var entry map[string]string
+			require.NoError(t, dec.Decode(&entry))
+			require.Contains(t, []string{a.String(), b.String()}, entry["other_target"])
+			got = append(got, entry["target"])
+		}
+		require.ElementsMatch(t, want, got)
+	}
+	check([]*Target{a, b, c}, c.String())
+	check([]*Target{c, a, b}, c.String())
+	check([]*Target{c, d, b, a}, c.String(), d.String())
+	check([]*Target{b, a})
+}
+
+func BenchmarkManagerDuplicateTargetLabelSets(b *testing.B) {
+	const targetCount, poolCount = 100_000, 4
+	m := &Manager{logger: promslog.NewNopLogger(), scrapePools: make(map[string]*scrapePool)}
+	for pool := range poolCount {
+		targets := make(map[uint64]*Target, targetCount/poolCount)
+		// Share a symbol table across targets in the same pool, as scrapePool.Sync does.
+		lb := labels.NewBuilder(labels.EmptyLabels())
+		lb.Set(model.JobLabel, "api")
+		for i := pool; i < targetCount; i += poolCount {
+			lb.Set(model.InstanceLabel, strconv.Itoa(i))
+			target := newTestTarget(fmt.Sprintf("target-%d.invalid:8080", i), 0, lb.Labels())
+			targets[target.hash()] = target
+		}
+		m.scrapePools[strconv.Itoa(pool)] = &scrapePool{activeTargets: targets}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		m.warnIfDuplicateTargetLabelSets(m.TargetsActive())
+	}
+}
+
 func TestManagerRunReturnsWhenTargetSetsClosed(t *testing.T) {
 	m, err := NewManager(&Options{}, nil, nil, nil, teststorage.NewAppendable(), prometheus.NewRegistry())
 	require.NoError(t, err)
@@ -1362,7 +1565,7 @@ func TestUnregisterMetrics(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	// Check that all metrics can be unregistered, allowing a second manager to be created.
 	for range 2 {
-		opts := Options{}
+		opts := Options{WarnDuplicateTargets: true}
 		manager, err := NewManager(&opts, nil, nil, nil, teststorage.NewAppendable(), reg)
 		require.NotNil(t, manager)
 		require.NoError(t, err)
