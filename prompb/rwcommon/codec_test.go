@@ -47,6 +47,82 @@ func TestToLabels(t *testing.T) {
 	})
 }
 
+func TestToLabelsWithTypeAndUnit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		labels   labels.Labels
+		meta     metadata.Metadata
+		expected labels.Labels
+	}{
+		{
+			name:     "no type and unit",
+			labels:   labels.FromStrings("__name__", "metric1", "foo", "bar"),
+			meta:     metadata.Metadata{Type: model.MetricTypeUnknown},
+			expected: labels.FromStrings("__name__", "metric1", "foo", "bar"),
+		},
+		{
+			name:     "no type and unit keeps existing type and unit labels",
+			labels:   labels.FromStrings("__name__", "metric1", "__type__", "counter", "__unit__", "seconds", "foo", "bar"),
+			meta:     metadata.Metadata{Type: model.MetricTypeUnknown, Help: "help"},
+			expected: labels.FromStrings("__name__", "metric1", "__type__", "counter", "__unit__", "seconds", "foo", "bar"),
+		},
+		{
+			name:     "type and unit",
+			labels:   labels.FromStrings("__name__", "metric1", "foo", "bar"),
+			meta:     metadata.Metadata{Type: model.MetricTypeCounter, Unit: "seconds", Help: "help"},
+			expected: labels.FromStrings("__name__", "metric1", "__type__", "counter", "__unit__", "seconds", "foo", "bar"),
+		},
+		{
+			name:     "type only",
+			labels:   labels.FromStrings("__name__", "metric1", "foo", "bar"),
+			meta:     metadata.Metadata{Type: model.MetricTypeGauge},
+			expected: labels.FromStrings("__name__", "metric1", "__type__", "gauge", "foo", "bar"),
+		},
+		{
+			name:     "unit only",
+			labels:   labels.FromStrings("__name__", "metric1", "foo", "bar"),
+			meta:     metadata.Metadata{Type: model.MetricTypeUnknown, Unit: "bytes"},
+			expected: labels.FromStrings("__name__", "metric1", "__unit__", "bytes", "foo", "bar"),
+		},
+		{
+			name:     "metadata overrides existing type and unit labels",
+			labels:   labels.FromStrings("__name__", "metric1", "__type__", "counter", "__unit__", "seconds", "foo", "bar"),
+			meta:     metadata.Metadata{Type: model.MetricTypeGauge, Unit: "bytes"},
+			expected: labels.FromStrings("__name__", "metric1", "__type__", "gauge", "__unit__", "bytes", "foo", "bar"),
+		},
+		{
+			// Same as the receiver did before: existing type and unit labels are
+			// dropped, even if the metadata only has one of them.
+			name:     "metadata with type only drops existing unit label",
+			labels:   labels.FromStrings("__name__", "metric1", "__type__", "counter", "__unit__", "seconds", "foo", "bar"),
+			meta:     metadata.Metadata{Type: model.MetricTypeGauge},
+			expected: labels.FromStrings("__name__", "metric1", "__type__", "gauge", "foo", "bar"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sym := writev2.NewSymbolTable()
+			ts := writev2.TimeSeries{LabelsRefs: sym.SymbolizeLabels(tc.labels, nil)}
+			b := labels.NewScratchBuilder(0)
+			result, err := ts.ToLabelsWithTypeAndUnit(&b, sym.Symbols(), tc.meta)
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, result)
+		})
+	}
+
+	t.Run("invalid label refs", func(t *testing.T) {
+		meta := metadata.Metadata{Type: model.MetricTypeCounter, Unit: "seconds"}
+		b := labels.NewScratchBuilder(0)
+
+		ts := writev2.TimeSeries{LabelsRefs: []uint32{1, 2, 3}}
+		_, err := ts.ToLabelsWithTypeAndUnit(&b, []string{"", "__name__", "metric1", "foo"}, meta)
+		require.ErrorContains(t, err, "invalid labelRefs length 3")
+
+		ts = writev2.TimeSeries{LabelsRefs: []uint32{1, 999}}
+		_, err = ts.ToLabelsWithTypeAndUnit(&b, []string{"", "__name__"}, meta)
+		require.ErrorContains(t, err, "outside of symbols table")
+	})
+}
+
 func TestFromMetadataType(t *testing.T) {
 	for _, tc := range []struct {
 		desc       string

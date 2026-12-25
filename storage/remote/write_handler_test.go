@@ -1253,6 +1253,54 @@ func BenchmarkRemoteWriteHandler(b *testing.B) {
 	}
 }
 
+// BenchmarkRemoteWriteHandler_V2TypeAndUnitLabels measures the receiver cost of
+// Remote Write 2.0 requests with metadata, with and without adding type and unit labels.
+func BenchmarkRemoteWriteHandler_V2TypeAndUnitLabels(b *testing.B) {
+	symbols := writev2.NewSymbolTable()
+	series := make([]writev2.TimeSeries, 0, 100)
+	for i := range 100 {
+		series = append(series, writev2.TimeSeries{
+			LabelsRefs: symbols.SymbolizeLabels(labels.FromStrings(
+				"__name__", "http_request_duration_seconds",
+				"instance", "pod-"+strconv.Itoa(i),
+				"job", "api-server",
+				"namespace", "prod",
+			), nil),
+			Metadata: writev2.Metadata{
+				Type:    writev2.Metadata_METRIC_TYPE_GAUGE,
+				UnitRef: symbols.Symbolize("seconds"),
+			},
+			Samples: []writev2.Sample{{Value: 1, Timestamp: 1}},
+		})
+	}
+	payload, _, _, _, err := buildV2WriteRequest(series, symbols.Symbols(), nil, nil, "snappy")
+	require.NoError(b, err)
+
+	for _, enableTypeAndUnitLabels := range []bool{false, true} {
+		b.Run(fmt.Sprintf("type-and-unit-labels=%v", enableTypeAndUnitLabels), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				// Fresh appendable, so samples are not rejected as duplicates.
+				handler := NewWriteHandler(promslog.NewNopLogger(), nil, &mockAppendable{}, []remoteapi.WriteMessageType{remoteapi.WriteV2MessageType}, enableTypeAndUnitLabels, false)
+				req, err := http.NewRequest(http.MethodPost, "", bytes.NewReader(payload))
+				require.NoError(b, err)
+				req.Header.Set("Content-Type", remoteWriteContentTypeHeaders[remoteapi.WriteV2MessageType])
+				req.Header.Set("Content-Encoding", compression.Snappy)
+				req.Header.Set(RemoteWriteVersionHeader, RemoteWriteVersion20HeaderValue)
+				recorder := httptest.NewRecorder()
+				b.StartTimer()
+
+				handler.ServeHTTP(recorder, req)
+
+				b.StopTimer()
+				require.Equal(b, http.StatusNoContent, recorder.Code, recorder.Body.String())
+				b.StartTimer()
+			}
+		})
+	}
+}
+
 func TestCommitErr_V1Message(t *testing.T) {
 	payload, _, _, err := buildWriteRequest(writeRequestFixture.Timeseries, nil, nil, nil, "snappy")
 	require.NoError(t, err)
