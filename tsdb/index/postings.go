@@ -682,65 +682,104 @@ func (it *intersectPostings) Err() error {
 }
 
 // Merge returns a new iterator over the union of the input iterators.
-func Merge[T Postings](_ context.Context, its ...T) Postings {
+func Merge[T Postings](ctx context.Context, its ...T) Postings {
 	if len(its) == 0 {
 		return EmptyPostings()
+	}
+	if err := ctx.Err(); err != nil {
+		return ErrPostings(err)
 	}
 	if len(its) == 1 {
 		return its[0]
 	}
 
-	p, ok := newMergedPostings(its)
-	if !ok {
-		return EmptyPostings()
+	const maxVal = storage.SeriesRef(math.MaxUint64)
+	// loser.New primes every input. Check for errors before yielding any result.
+	it := &mergedPostings[T]{ctx: ctx, inputs: its, h: loser.New(its, maxVal)}
+	if err := it.Err(); err != nil {
+		return ErrPostings(err)
 	}
-	return p
+	return it
 }
 
 type mergedPostings[T Postings] struct {
-	p   []T
-	h   *loser.Tree[storage.SeriesRef, T]
-	cur storage.SeriesRef
+	inputs     []T
+	ctx        context.Context
+	iterations uint64
+	err        error
+	h          *loser.Tree[storage.SeriesRef, T]
+	cur        storage.SeriesRef
 }
 
-func newMergedPostings[T Postings](p []T) (m *mergedPostings[T], nonEmpty bool) {
-	const maxVal = storage.SeriesRef(math.MaxUint64) // This value must be higher than all real values used in the tree.
-	lt := loser.New(p, maxVal)
-	return &mergedPostings[T]{p: p, h: lt}, true
+// A single Next or Seek may advance many inputs before returning a ref.
+func (it *mergedPostings[T]) canceled() bool {
+	it.iterations++
+	if it.iterations%checkContextEveryNIterations == 0 {
+		it.err = it.ctx.Err()
+	}
+	return it.err != nil
+}
+
+// Check the child before replacing the winner. Otherwise the tree can
+// silently drop a failed input and yield a later, incorrect reference.
+func (it *mergedPostings[T]) fix(winner T, ok bool) bool {
+	if !ok {
+		if it.err = winner.Err(); it.err != nil {
+			return false
+		}
+	}
+	it.h.Fix(!ok)
+	return !it.h.IsEmpty()
 }
 
 func (it *mergedPostings[T]) Next() bool {
+	if it.err != nil || it.h.IsEmpty() {
+		return false
+	}
 	for {
-		if !it.h.Next() {
+		if it.canceled() {
 			return false
 		}
-		// Remove duplicate entries.
-		newItem := it.h.At()
-		if newItem != it.cur {
-			it.cur = newItem
+		if it.h.At() == it.cur {
+			winner := it.h.Winner()
+			if !it.fix(winner, winner.Next()) {
+				return false
+			}
+		}
+		if it.h.At() != it.cur {
+			it.cur = it.h.At()
 			return true
 		}
 	}
 }
 
 func (it *mergedPostings[T]) Seek(id storage.SeriesRef) bool {
-	for !it.h.IsEmpty() && it.h.At() < id {
-		finished := !it.h.Winner().Seek(id)
-		it.h.Fix(finished)
-	}
-	if it.h.IsEmpty() {
+	if it.err != nil || it.h.IsEmpty() {
 		return false
+	}
+	for it.h.At() < id {
+		if it.canceled() {
+			return false
+		}
+		winner := it.h.Winner()
+		if !it.fix(winner, winner.Seek(id)) {
+			return false
+		}
 	}
 	it.cur = it.h.At()
 	return true
 }
 
-func (it mergedPostings[T]) At() storage.SeriesRef {
+func (it *mergedPostings[T]) At() storage.SeriesRef {
 	return it.cur
 }
 
-func (it mergedPostings[T]) Err() error {
-	for _, p := range it.p {
+func (it *mergedPostings[T]) Err() error {
+	if it.err != nil {
+		return it.err
+	}
+	// A child can report an error even when it is not the current winner.
+	for _, p := range it.inputs {
 		if err := p.Err(); err != nil {
 			return err
 		}
@@ -767,6 +806,7 @@ type removedPostings struct {
 	cur storage.SeriesRef
 
 	initialized bool
+	done        bool
 	fok, rok    bool
 }
 
@@ -781,14 +821,24 @@ func (rp *removedPostings) At() storage.SeriesRef {
 	return rp.cur
 }
 
+// Once the exclusion iterator fails, we cannot tell which remaining
+// references to keep. Check Err only when advancing it fails.
+func (rp *removedPostings) setRemoveReady(ok bool) {
+	rp.rok = ok
+	if !ok && rp.remove.Err() != nil {
+		rp.fok = false
+	}
+}
+
 func (rp *removedPostings) Next() bool {
 	if !rp.initialized {
 		rp.fok = rp.full.Next()
-		rp.rok = rp.remove.Next()
+		rp.setRemoveReady(rp.remove.Next())
 		rp.initialized = true
 	}
 	for {
 		if !rp.fok {
+			rp.done = true
 			return false
 		}
 
@@ -805,7 +855,7 @@ func (rp *removedPostings) Next() bool {
 			return true
 		case rcur < fcur:
 			// Forward the remove postings to the right position.
-			rp.rok = rp.remove.Seek(fcur)
+			rp.setRemoveReady(rp.remove.Seek(fcur))
 		default:
 			// Skip the current posting.
 			rp.fok = rp.full.Next()
@@ -814,20 +864,27 @@ func (rp *removedPostings) Next() bool {
 }
 
 func (rp *removedPostings) Seek(id storage.SeriesRef) bool {
+	if rp.done {
+		return false
+	}
 	if rp.cur >= id {
 		return true
 	}
 
 	rp.fok = rp.full.Seek(id)
-	rp.rok = rp.remove.Seek(id)
+	// Once exhausted, seeking the exclusion again would recheck every
+	// input of a merged iterator for errors on every forward seek.
+	if !rp.initialized || rp.rok {
+		rp.setRemoveReady(rp.remove.Seek(id))
+	}
 	rp.initialized = true
 
 	return rp.Next()
 }
 
 func (rp *removedPostings) Err() error {
-	if rp.full.Err() != nil {
-		return rp.full.Err()
+	if err := rp.full.Err(); err != nil {
+		return err
 	}
 
 	return rp.remove.Err()
