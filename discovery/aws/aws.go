@@ -112,12 +112,18 @@ type SDConfig struct {
 func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	// Alias to avoid recursion
 	type plain SDConfig
-	var aux plain
+	// The HTTP client options are inlined, so their defaults have to be set here.
+	aux := plain{HTTPClientConfig: config.DefaultHTTPClientConfig}
 	// Unmarshal into aux
 	if err := unmarshal(&aux); err != nil {
 		return err
 	}
 	*c = SDConfig(aux)
+
+	// Inlining skips HTTPClientConfig's UnmarshalYAML, which validates it.
+	if err := c.HTTPClientConfig.Validate(); err != nil {
+		return err
+	}
 
 	// The role configs below take these filters without their own UnmarshalYAML.
 	if slices.Contains(c.Filters, nil) {
