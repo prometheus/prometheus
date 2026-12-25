@@ -488,6 +488,10 @@ func main() {
 		"Maximum duration before timing out read of the request, and closing idle connections.").
 		Default("5m").SetValue(&cfg.webTimeout)
 
+	a.Flag("web.shutdown-timeout",
+		"Maximum duration to wait for in-flight requests to complete during graceful shutdown.").
+		Default("10s").DurationVar(&cfg.web.ShutdownTimeout)
+
 	a.Flag("web.max-connections", "Maximum number of simultaneous connections across all listeners.").
 		Default("512").IntVar(&cfg.web.MaxConnections)
 
@@ -1374,9 +1378,34 @@ func main() {
 				return nil
 			},
 			func(error) {
+				// Restore default signal handling so a second SIGTERM/Ctrl-C
+				// force-exits instead of being captured while we drain.
+				signal.Stop(term)
 				close(cancel)
 				webHandler.SetReady(web.Stopping)
 				notifs.AddNotification(notifications.ShuttingDown)
+			},
+		)
+	}
+	{
+		// Web handler.
+		// The run group interrupts actors in the order they were added, so stop
+		// the web handler first and wait for in-flight requests to drain before
+		// stopping the actors it depends on (scrape/discovery managers, storage).
+		webDone := make(chan struct{})
+		g.Add(
+			func() error {
+				defer close(webDone)
+				if err := webHandler.Run(ctxWeb, listeners, *webConfig); err != nil {
+					return fmt.Errorf("error starting web server: %w", err)
+				}
+				logger.Info("Web handler stopped")
+				return nil
+			},
+			func(error) {
+				logger.Info("Stopping web handler...")
+				cancelWeb()
+				<-webDone
 			},
 		)
 	}
@@ -1699,22 +1728,6 @@ func main() {
 					logger.Error("Error stopping storage", "err", err)
 				}
 				close(cancel)
-			},
-		)
-	}
-	{
-		// Web handler.
-		g.Add(
-			func() error {
-				if err := webHandler.Run(ctxWeb, listeners, *webConfig); err != nil {
-					return fmt.Errorf("error starting web server: %w", err)
-				}
-				logger.Info("Web handler stopped")
-				return nil
-			},
-			func(error) {
-				logger.Info("Stopping web handler...")
-				cancelWeb()
 			},
 		)
 	}

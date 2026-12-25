@@ -38,6 +38,7 @@ import (
 
 	"github.com/alecthomas/kingpin/v2"
 	"github.com/grafana/regexp"
+	"github.com/oklog/run"
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
@@ -1592,4 +1593,69 @@ func TestIndexV4Feature(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestShutdownOrderingWebDrainsBeforeStorage guards the run.Group interrupt
+// ordering the graceful-shutdown fix relies on: the web actor is registered
+// before storage and its interrupt blocks until in-flight requests drain, so
+// storage is closed only afterwards. oklog/run documents that all actors are
+// interrupted but not the order; this test fails if that order ever changes.
+func TestShutdownOrderingWebDrainsBeforeStorage(t *testing.T) {
+	var g run.Group
+
+	// Termination handler, registered first (mirrors main.go).
+	signalCh := make(chan struct{})
+	cancel := make(chan struct{})
+	g.Add(
+		func() error {
+			select {
+			case <-signalCh:
+			case <-cancel:
+			}
+			return nil
+		},
+		func(error) { close(cancel) },
+	)
+
+	// Web handler, registered before storage. Its interrupt waits for drain.
+	webDone := make(chan struct{})
+	webCancelled := make(chan struct{})
+	requestDone := make(chan struct{})
+	g.Add(
+		func() error {
+			defer close(webDone)
+			<-webCancelled
+			<-requestDone // Drain the in-flight request.
+			return nil
+		},
+		func(error) {
+			close(webCancelled)
+			<-webDone
+		},
+	)
+	// The in-flight request completes once shutdown begins.
+	go func() {
+		<-webCancelled
+		close(requestDone)
+	}()
+
+	// Storage, registered after web. Must close only after web has drained.
+	storageDone := make(chan struct{})
+	g.Add(
+		func() error {
+			<-storageDone
+			return nil
+		},
+		func(error) {
+			select {
+			case <-webDone:
+			default:
+				t.Error("storage interrupted before web finished draining")
+			}
+			close(storageDone)
+		},
+	)
+
+	close(signalCh)
+	require.NoError(t, g.Run())
 }
