@@ -22,6 +22,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-zookeeper/zk"
@@ -140,6 +141,7 @@ func (c *NerveSDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 type Discovery struct {
 	conn *zk.Conn
 
+	paths   []string
 	sources map[string]*targetgroup.Group
 
 	updates     chan treecache.ZookeeperTreeCacheEvent
@@ -185,43 +187,53 @@ func NewDiscovery(
 	updates := make(chan treecache.ZookeeperTreeCacheEvent)
 	sd := &Discovery{
 		conn:    conn,
+		paths:   paths,
 		updates: updates,
 		sources: map[string]*targetgroup.Group{},
 		parse:   pf,
 		logger:  logger,
-	}
-	for _, path := range paths {
-		pathUpdate := make(chan treecache.ZookeeperTreeCacheEvent)
-		sd.pathUpdates = append(sd.pathUpdates, pathUpdate)
-		sd.treeCaches = append(sd.treeCaches, treecache.NewZookeeperTreeCache(conn, path, pathUpdate, logger))
 	}
 	return sd, nil
 }
 
 // Run implements the Discoverer interface.
 func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
+	var forwardWg sync.WaitGroup
 	defer func() {
 		for _, tc := range d.treeCaches {
 			tc.Stop()
 		}
+		// Close the ZooKeeper connection before draining pathUpdates so any
+		// in-flight GetW/ChildrenW calls abort instead of blocking Stop.
+		d.conn.Close()
 		for _, pathUpdate := range d.pathUpdates {
-			// Drain event channel in case the treecache leaks goroutines otherwise.
+			// Drain event channel until Stop closes it so treecache goroutines exit cleanly.
 			for range pathUpdate {
 			}
 		}
-		d.conn.Close()
+		forwardWg.Wait()
 	}()
 
+	if ctx.Err() != nil {
+		return
+	}
+
+	for _, path := range d.paths {
+		pathUpdate := make(chan treecache.ZookeeperTreeCacheEvent)
+		d.pathUpdates = append(d.pathUpdates, pathUpdate)
+		d.treeCaches = append(d.treeCaches, treecache.NewZookeeperTreeCache(d.conn, path, pathUpdate, d.logger))
+	}
+
 	for _, pathUpdate := range d.pathUpdates {
-		go func(update chan treecache.ZookeeperTreeCacheEvent) {
-			for event := range update {
+		forwardWg.Go(func() {
+			for event := range pathUpdate {
 				select {
 				case d.updates <- event:
 				case <-ctx.Done():
 					return
 				}
 			}
-		}(pathUpdate)
+		})
 	}
 
 	for {

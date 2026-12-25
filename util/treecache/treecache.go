@@ -64,15 +64,18 @@ func (zl ZookeeperLogger) Printf(s string, i ...any) {
 // A ZookeeperTreeCache keeps data from all children of a Zookeeper path
 // locally cached and updated according to received events.
 type ZookeeperTreeCache struct {
-	conn   *zk.Conn
-	prefix string
-	events chan ZookeeperTreeCacheEvent
-	stop   chan struct{}
-	wg     *sync.WaitGroup
-	head   *zookeeperTreeCacheNode
+	conn     *zk.Conn
+	prefix   string
+	events   chan ZookeeperTreeCacheEvent
+	stop     chan struct{}
+	stopOnce sync.Once
+	wg       *sync.WaitGroup
+	head     *zookeeperTreeCacheNode
 
 	logger *slog.Logger
 }
+
+var errStopped = errors.New("tree cache stopped")
 
 // A ZookeeperTreeCacheEvent models a Zookeeper event for a path.
 type ZookeeperTreeCacheEvent struct {
@@ -112,23 +115,46 @@ func NewZookeeperTreeCache(conn *zk.Conn, path string, events chan ZookeeperTree
 
 // Stop stops the tree cache.
 func (tc *ZookeeperTreeCache) Stop() {
-	tc.stop <- struct{}{}
-	go func() {
-		// Drain tc.head.events so that go routines can make progress and exit.
-		for range tc.head.events {
-		}
-	}()
-	go func() {
-		tc.wg.Wait()
-		// Close the tc.head.events after all members of the wait group have exited.
-		// This makes the go routine above exit.
-		close(tc.head.events)
-		close(tc.events)
-	}()
+	tc.stopOnce.Do(func() {
+		close(tc.stop)
+		go func() {
+			// Drain tc.head.events so that watcher goroutines can make progress and exit.
+			for range tc.head.events {
+			}
+		}()
+		go func() {
+			tc.wg.Wait()
+			// Close tc.head.events after all members of the wait group have exited.
+			// This makes the goroutine above exit.
+			close(tc.head.events)
+			close(tc.events)
+		}()
+	})
+}
+
+func (tc *ZookeeperTreeCache) isStopped() bool {
+	select {
+	case <-tc.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 func (tc *ZookeeperTreeCache) loop(path string) {
-	defer tc.wg.Done()
+	var retryTimer *time.Timer
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+		tc.wg.Done()
+	}()
+
+	stopNodes := func() {
+		// Stop head as well.
+		tc.head.done <- struct{}{}
+		tc.recursiveStop(tc.head)
+	}
 
 	failureMode := false
 	retryChan := make(chan struct{})
@@ -136,12 +162,22 @@ func (tc *ZookeeperTreeCache) loop(path string) {
 	failure := func() {
 		failureCounter.Inc()
 		failureMode = true
-		time.AfterFunc(time.Second*10, func() {
-			retryChan <- struct{}{}
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+		retryTimer = time.AfterFunc(time.Second*10, func() {
+			select {
+			case retryChan <- struct{}{}:
+			case <-tc.stop:
+			}
 		})
 	}
 
 	err := tc.recursiveNodeUpdate(path, tc.head)
+	if errors.Is(err, errStopped) || tc.isStopped() {
+		stopNodes()
+		return
+	}
 	if err != nil {
 		tc.logger.Error("Error during initial read of Zookeeper", "err", err)
 		failure()
@@ -176,6 +212,9 @@ func (tc *ZookeeperTreeCache) loop(path string) {
 				}
 
 				switch err := tc.recursiveNodeUpdate(ev.Path, node); {
+				case errors.Is(err, errStopped) || tc.isStopped():
+					stopNodes()
+					return
 				case err != nil:
 					tc.logger.Error("Error during processing of Zookeeper event", "err", err)
 					failure()
@@ -192,30 +231,47 @@ func (tc *ZookeeperTreeCache) loop(path string) {
 			// Reset root child nodes before traversing the Zookeeper path.
 			tc.head.children = make(map[string]*zookeeperTreeCacheNode)
 
-			if err := tc.recursiveNodeUpdate(tc.prefix, tc.head); err != nil {
+			err := tc.recursiveNodeUpdate(tc.prefix, tc.head)
+			if errors.Is(err, errStopped) || tc.isStopped() {
+				tc.recursiveStop(previousState)
+				stopNodes()
+				return
+			}
+			if err != nil {
 				tc.logger.Error("Error during Zookeeper resync", "err", err)
 				// Revert to our previous state.
 				tc.head.children = previousState.children
 				failure()
 			} else {
 				tc.resyncState(tc.prefix, tc.head, previousState)
+				if tc.isStopped() {
+					stopNodes()
+					return
+				}
 				tc.logger.Info("Zookeeper resync successful")
 				failureMode = false
 			}
 		case <-tc.stop:
-			// Stop head as well.
-			tc.head.done <- struct{}{}
-			tc.recursiveStop(tc.head)
+			stopNodes()
 			return
 		}
 	}
 }
 
 func (tc *ZookeeperTreeCache) recursiveNodeUpdate(path string, node *zookeeperTreeCacheNode) error {
+	if tc.isStopped() {
+		return errStopped
+	}
 	data, _, dataWatcher, err := tc.conn.GetW(path)
+	if tc.isStopped() {
+		return errStopped
+	}
 	switch {
 	case errors.Is(err, zk.ErrNoNode):
 		tc.recursiveDelete(path, node)
+		if tc.isStopped() {
+			return errStopped
+		}
 		if node == tc.head {
 			return fmt.Errorf("path %s does not exist", path)
 		}
@@ -226,13 +282,23 @@ func (tc *ZookeeperTreeCache) recursiveNodeUpdate(path string, node *zookeeperTr
 
 	if node.data == nil || !bytes.Equal(*node.data, data) {
 		node.data = &data
-		tc.events <- ZookeeperTreeCacheEvent{Path: path, Data: node.data}
+		select {
+		case tc.events <- ZookeeperTreeCacheEvent{Path: path, Data: node.data}:
+		case <-tc.stop:
+			return errStopped
+		}
 	}
 
 	children, _, childWatcher, err := tc.conn.ChildrenW(path)
+	if tc.isStopped() {
+		return errStopped
+	}
 	switch {
 	case errors.Is(err, zk.ErrNoNode):
 		tc.recursiveDelete(path, node)
+		if tc.isStopped() {
+			return errStopped
+		}
 		return nil
 	case err != nil:
 		return err
@@ -240,6 +306,9 @@ func (tc *ZookeeperTreeCache) recursiveNodeUpdate(path string, node *zookeeperTr
 
 	currentChildren := map[string]struct{}{}
 	for _, child := range children {
+		if tc.isStopped() {
+			return errStopped
+		}
 		currentChildren[child] = struct{}{}
 		childNode := node.children[child]
 		// Does not already exists or we previous had a watch that
@@ -257,7 +326,7 @@ func (tc *ZookeeperTreeCache) recursiveNodeUpdate(path string, node *zookeeperTr
 		}
 	}
 
-	// Remove nodes that no longer exist
+	// Remove nodes that no longer exist.
 	for name, childNode := range node.children {
 		if _, ok := currentChildren[name]; !ok || node.data == nil {
 			tc.recursiveDelete(path+"/"+name, childNode)
@@ -265,6 +334,9 @@ func (tc *ZookeeperTreeCache) recursiveNodeUpdate(path string, node *zookeeperTr
 		}
 	}
 
+	if tc.isStopped() {
+		return errStopped
+	}
 	tc.wg.Go(func() {
 		numWatchers.Inc()
 		// Pass up zookeeper events, until the node is deleted.
@@ -282,6 +354,9 @@ func (tc *ZookeeperTreeCache) recursiveNodeUpdate(path string, node *zookeeperTr
 
 func (tc *ZookeeperTreeCache) resyncState(path string, currentState, previousState *zookeeperTreeCacheNode) {
 	for child, previousNode := range previousState.children {
+		if tc.isStopped() {
+			return
+		}
 		if currentNode, present := currentState.children[child]; present {
 			tc.resyncState(path+"/"+child, currentNode, previousNode)
 		} else {
@@ -296,7 +371,11 @@ func (tc *ZookeeperTreeCache) recursiveDelete(path string, node *zookeeperTreeCa
 		node.stopped = true
 	}
 	if node.data != nil {
-		tc.events <- ZookeeperTreeCacheEvent{Path: path, Data: nil}
+		select {
+		case tc.events <- ZookeeperTreeCacheEvent{Path: path, Data: nil}:
+		case <-tc.stop:
+			return
+		}
 		node.data = nil
 	}
 	for name, childNode := range node.children {
