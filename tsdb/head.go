@@ -2505,16 +2505,21 @@ func (h *Head) mmapHeadChunks() {
 	// one goroutine at a time, so it's safe to grow it once and keep reusing
 	// the backing array instead of allocating a new slice per stripe.
 	var candidates []*memSeries
+	var mmapScratch headChunksScratch
 	for i := range h.series.size {
-		count += h.mmapHeadChunksInStripe(i, &candidates)
+		ready := h.series.mmapReady[i].Load()
+		if ready == 0 {
+			continue // No series in this stripe need mmapping.
+		}
+		count += h.mmapHeadChunksInStripe(i, int(ready), &candidates, &mmapScratch)
 	}
+	mmapScratch.release()
 	h.metrics.mmapChunksTotal.Add(float64(count))
 }
 
 // mmapHeadChunksInStripe m-maps chunks for the series in a single stripe that
 // need it.
-func (h *Head) mmapHeadChunksInStripe(i int, candidates *[]*memSeries) (count int) {
-	ready := int(h.series.mmapReady[i].Load())
+func (h *Head) mmapHeadChunksInStripe(i, ready int, candidates *[]*memSeries, mmapScratch *headChunksScratch) (count int) {
 	if ready == 0 {
 		return 0 // No series in this stripe need mmapping.
 	}
@@ -2548,7 +2553,7 @@ func (h *Head) mmapHeadChunksInStripe(i int, candidates *[]*memSeries) (count in
 	*candidates = buf
 
 	for _, series := range buf {
-		n := h.mmapSeriesChunks(series)
+		n := h.mmapSeriesChunks(series, mmapScratch)
 		if n > 0 {
 			count += n
 			h.series.decMmapReady(series.ref)
@@ -2557,13 +2562,13 @@ func (h *Head) mmapHeadChunksInStripe(i int, candidates *[]*memSeries) (count in
 	return count
 }
 
-func (h *Head) mmapSeriesChunks(s *memSeries) int {
+func (h *Head) mmapSeriesChunks(s *memSeries, mmapScratch *headChunksScratch) int {
 	s.Lock()
 	defer s.Unlock()
 	if s.isGCed() {
 		return 0
 	}
-	return s.mmapChunks(h.chunkDiskMapper)
+	return s.mmapChunks(h.chunkDiskMapper, mmapScratch)
 }
 
 // seriesHashmap lets TSDB find a memSeries by its label set, via a 64-bit hash.
@@ -3514,6 +3519,52 @@ func (mc *memChunk) len() (count int) {
 		elem = elem.prev
 	}
 	return count
+}
+
+// headChunksScratch is a pass-scoped reusable buffer for collecting head chunks.
+// Use it through a pointer; buf may alias storage, so do not copy it after use.
+type headChunksScratch struct {
+	// buf is reused across series within a pass.
+	buf []*memChunk
+	// storage is inline backing storage for up to one completed chunk,
+	// avoiding a heap allocation in the common case.
+	storage [1]*memChunk
+}
+
+// prepare ensures the scratch buffer has capacity for expectedLen chunks and
+// returns it resized to that length.
+func (b *headChunksScratch) prepare(expectedLen int) []*memChunk {
+	if cap(b.buf) == 0 && expectedLen <= len(b.storage) {
+		b.buf = b.storage[:0]
+	}
+	if cap(b.buf) > headChunksBufMaxCap || cap(b.buf) < expectedLen {
+		b.buf = make([]*memChunk, expectedLen)
+	} else {
+		b.buf = b.buf[:expectedLen]
+	}
+	return b.buf
+}
+
+// reuse returns buf to the scratch buffer for use by another series. It
+// intentionally leaves stale entries in the unused tail uncleared for
+// performance; release clears them at the end of the pass.
+func (b *headChunksScratch) reuse(buf []*memChunk) {
+	if cap(buf) > headChunksBufMaxCap {
+		b.buf = nil
+		return
+	}
+	b.buf = buf[:0]
+}
+
+// release clears retained chunk references and drops oversized buffers at the
+// end of a pass.
+func (b *headChunksScratch) release() {
+	if cap(b.buf) > headChunksBufMaxCap {
+		b.buf = nil
+		return
+	}
+	clear(b.buf[:cap(b.buf)])
+	b.buf = b.buf[:0]
 }
 
 // collectHeadChunks walks the headChunks linked list once and returns a slice

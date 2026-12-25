@@ -451,7 +451,7 @@ func BenchmarkLoadWLs(b *testing.B) {
 									// ignores the latest chunk, so we need to cut a new head chunk to guarantee the chunk with
 									// the sample at c.mmappedChunkT is mmapped.
 									s.cutNewHeadChunk(c.mmappedChunkT, chunkenc.EncXOR, c.mmappedChunkT)
-									s.mmapChunks(chunkDiskMapper)
+									s.mmapChunks(chunkDiskMapper, nil)
 								}
 								require.NoError(b, chunkDiskMapper.Close())
 							}
@@ -1638,7 +1638,7 @@ func TestMemSeries_truncateChunks(t *testing.T) {
 		ok, _ := s.append(0, int64(i), float64(i), 0, cOpts)
 		require.True(t, ok, "sample append failed")
 	}
-	s.mmapChunks(chunkDiskMapper)
+	s.mmapChunks(chunkDiskMapper, nil)
 
 	// Check that truncate removes half of the chunks and afterwards
 	// that the ID of the last chunk still gives us the same chunk afterwards.
@@ -1788,7 +1788,7 @@ func TestMemSeries_truncateChunks_scenarios(t *testing.T) {
 					ok, _ := series.append(0, int64(i), float64(i), 0, cOpts)
 					require.True(t, ok, "sample append failed")
 				}
-				series.mmapChunks(chunkDiskMapper)
+				series.mmapChunks(chunkDiskMapper, nil)
 			}
 
 			if tc.headChunks == 0 {
@@ -2240,7 +2240,7 @@ func testMemSeriesAppend(t *testing.T, useXOR2 bool, stFunc func(ts int64) int64
 	ok, chunkCreated = s.append(stFunc(999), 999, 2, 0, cOpts)
 	require.True(t, ok, "append failed")
 	require.False(t, chunkCreated, "second sample should use same chunk")
-	s.mmapChunks(chunkDiskMapper)
+	s.mmapChunks(chunkDiskMapper, nil)
 
 	ok, chunkCreated = s.append(stFunc(1000), 1000, 3, 0, cOpts)
 	require.True(t, ok, "append failed")
@@ -2250,7 +2250,7 @@ func testMemSeriesAppend(t *testing.T, useXOR2 bool, stFunc func(ts int64) int64
 	require.True(t, ok, "append failed")
 	require.False(t, chunkCreated, "second sample should use same chunk")
 
-	s.mmapChunks(chunkDiskMapper)
+	s.mmapChunks(chunkDiskMapper, nil)
 	require.Len(t, s.mmappedChunks, 1, "there should be only 1 mmapped chunk")
 	require.Equal(t, int64(998), s.mmappedChunks[0].minTime, "wrong chunk range")
 	require.Equal(t, int64(999), s.mmappedChunks[0].maxTime, "wrong chunk range")
@@ -2264,7 +2264,7 @@ func testMemSeriesAppend(t *testing.T, useXOR2 bool, stFunc func(ts int64) int64
 		ok, _ := s.append(stFunc(ts), ts, float64(i), 0, cOpts)
 		require.True(t, ok, "append failed")
 	}
-	s.mmapChunks(chunkDiskMapper)
+	s.mmapChunks(chunkDiskMapper, nil)
 
 	require.Greater(t, len(s.mmappedChunks)+1, 7, "expected intermediate chunks")
 
@@ -2359,7 +2359,7 @@ func testMemSeriesAppendHistogram(t *testing.T, useXOR2 bool, stFunc func(ts int
 	require.True(t, ok, "append failed")
 	require.False(t, chunkCreated, "second sample should use same chunk")
 
-	s.mmapChunks(chunkDiskMapper)
+	s.mmapChunks(chunkDiskMapper, nil)
 	require.Len(t, s.mmappedChunks, 1, "there should be only 1 mmapped chunk")
 	require.Equal(t, int64(998), s.mmappedChunks[0].minTime, "wrong chunk range")
 	require.Equal(t, int64(999), s.mmappedChunks[0].maxTime, "wrong chunk range")
@@ -2370,7 +2370,7 @@ func testMemSeriesAppendHistogram(t *testing.T, useXOR2 bool, stFunc func(ts int
 	require.True(t, ok, "append failed")
 	require.False(t, chunkCreated, "third sample should trigger a re-encoded chunk")
 
-	s.mmapChunks(chunkDiskMapper)
+	s.mmapChunks(chunkDiskMapper, nil)
 	require.Len(t, s.mmappedChunks, 1, "there should be only 1 mmapped chunk")
 	require.Equal(t, int64(998), s.mmappedChunks[0].minTime, "wrong chunk range")
 	require.Equal(t, int64(999), s.mmappedChunks[0].maxTime, "wrong chunk range")
@@ -2419,7 +2419,7 @@ func TestMemSeries_append_atVariableRate(t *testing.T) {
 	require.True(t, ok, "new chunk sample was not appended")
 	require.True(t, chunkCreated, "sample at block duration timestamp should create a new chunk")
 
-	s.mmapChunks(chunkDiskMapper)
+	s.mmapChunks(chunkDiskMapper, nil)
 	var totalSamplesInChunks int
 	for i, c := range s.mmappedChunks {
 		totalSamplesInChunks += int(c.numSamples)
@@ -2793,7 +2793,7 @@ func TestHeadReadWriterRepair(t *testing.T) {
 			require.True(t, ok, "series append failed")
 			require.False(t, chunkCreated, "chunk was created")
 			h.chunkDiskMapper.CutNewFile()
-			s.mmapChunks(h.chunkDiskMapper)
+			s.mmapChunks(h.chunkDiskMapper, nil)
 		}
 		require.NoError(t, h.Close())
 
@@ -5959,6 +5959,24 @@ func TestHead_mmapHeadChunks(t *testing.T) {
 	// Enough samples to cross the nextAt boundary multiple times, producing 3 head chunks per series.
 	const chunkCutIterations = 2*DefaultSamplesPerChunk + 10
 
+	newSeriesWithChunks := func(t *testing.T, h *Head, ref chunks.HeadSeriesRef, chunksWanted uint32) *memSeries {
+		t.Helper()
+		s := newMemSeries(labels.FromStrings("series", strconv.Itoa(int(ref))), ref, 0, defaultIsolationDisabled, false)
+		cOpts := chunkOpts{
+			chunkDiskMapper: h.chunkDiskMapper,
+			chunkRange:      1000,
+			samplesPerChunk: 2,
+		}
+		ts := int64(0)
+		for s.headChunkCount.Load() < chunksWanted {
+			ok, _ := s.append(0, ts, float64(ts), 0, cOpts)
+			require.True(t, ok, "sample append failed")
+			ts++
+		}
+		require.Equal(t, chunksWanted, s.headChunkCount.Load())
+		return s
+	}
+
 	t.Run("basic", func(t *testing.T) {
 		h, _ := newTestHead(t, DefaultBlockDuration, compression.None, false)
 		require.NoError(t, h.Init(0))
@@ -6061,6 +6079,134 @@ func TestHead_mmapHeadChunks(t *testing.T) {
 		require.Equal(t, uint32(1), getCount(lblsB), "series B headChunkCount should be 1 after mmap")
 	})
 
+	t.Run("scratch buffer reuse policy", func(t *testing.T) {
+		t.Run("small buffer retained and cleared", func(t *testing.T) {
+			buf := make([]*memChunk, 2, headChunksBufMaxCap)
+			buf[0] = &memChunk{}
+			buf[1] = &memChunk{}
+
+			var scratch headChunksScratch
+			scratch.reuse(buf)
+			require.NotNil(t, scratch.buf)
+			require.Empty(t, scratch.buf)
+			require.Equal(t, headChunksBufMaxCap, cap(scratch.buf))
+			require.NotNil(t, buf[0])
+			require.NotNil(t, buf[1])
+
+			scratch.release()
+			require.NotNil(t, scratch.buf)
+			require.Empty(t, scratch.buf)
+			require.Equal(t, headChunksBufMaxCap, cap(scratch.buf))
+			for _, chk := range buf[:cap(buf)] {
+				require.Nil(t, chk)
+			}
+		})
+
+		t.Run("oversized buffer released", func(t *testing.T) {
+			buf := make([]*memChunk, 1, headChunksBufMaxCap+1)
+			buf[0] = &memChunk{}
+
+			scratch := headChunksScratch{buf: buf}
+			scratch.release()
+			require.Nil(t, scratch.buf)
+		})
+
+		t.Run("oversized buffer replaced during prepare", func(t *testing.T) {
+			scratch := headChunksScratch{buf: make([]*memChunk, 0, headChunksBufMaxCap+1)}
+
+			prepared := scratch.prepare(4)
+			require.Len(t, prepared, 4)
+			require.Equal(t, 4, cap(prepared))
+		})
+
+		t.Run("oversized buffer dropped during reuse", func(t *testing.T) {
+			var scratch headChunksScratch
+			scratch.reuse(make([]*memChunk, 0, headChunksBufMaxCap+1))
+			require.Nil(t, scratch.buf)
+		})
+	})
+
+	t.Run("scratch tail retained until release", func(t *testing.T) {
+		h, _ := newTestHead(t, 1000, compression.None, false)
+		var scratch headChunksScratch
+		longSeries := newSeriesWithChunks(t, h, 1, 5)
+		require.Equal(t, 4, longSeries.mmapChunks(h.chunkDiskMapper, &scratch))
+		require.Empty(t, scratch.buf)
+		require.GreaterOrEqual(t, cap(scratch.buf), 4)
+
+		tail := scratch.buf[:cap(scratch.buf)]
+		oldTail := append([]*memChunk(nil), tail...)
+		for i, chk := range oldTail {
+			require.NotNil(t, chk, "tail entry %d should be populated after long series", i)
+		}
+
+		shortSeries := newSeriesWithChunks(t, h, 2, 2)
+		require.Equal(t, 1, shortSeries.mmapChunks(h.chunkDiskMapper, &scratch))
+		require.Empty(t, scratch.buf)
+		require.Equal(t, len(oldTail), cap(scratch.buf))
+		tail = scratch.buf[:cap(scratch.buf)]
+		require.NotSame(t, oldTail[0], tail[0], "entry 0 should be overwritten by short series")
+		for i := 1; i < len(oldTail); i++ {
+			require.Same(t, oldTail[i], tail[i], "tail entry %d should not be cleared per series", i)
+		}
+
+		scratch.release()
+		require.LessOrEqual(t, cap(scratch.buf), headChunksBufMaxCap)
+		for i, chk := range scratch.buf[:cap(scratch.buf)] {
+			require.Nil(t, chk, "tail entry %d should be cleared by release", i)
+		}
+	})
+
+	t.Run("headChunkCount drift", func(t *testing.T) {
+		const actualChunks = 4
+		for _, tc := range []struct {
+			name       string
+			count      uint32
+			wantMaxCap int
+		}{
+			{name: "zero", count: 0},
+			{name: "underestimated", count: 1},
+			{name: "overestimated", count: 5},
+			{name: "above max cap", count: headChunksBufMaxCap + 100, wantMaxCap: headChunksBufMaxCap},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, _ := newTestHead(t, 1000, compression.None, false)
+				s := newSeriesWithChunks(t, h, 1, actualChunks)
+
+				expected := collectHeadChunks(s.headChunks.prev, nil)
+				require.Len(t, expected, actualChunks-1)
+
+				staleBuf := make([]*memChunk, 8)
+				for i := range staleBuf {
+					staleBuf[i] = &memChunk{
+						chunk:   chunkenc.NewXORChunk(),
+						minTime: -int64(i + 1),
+						maxTime: -int64(i + 1),
+					}
+				}
+				var scratch headChunksScratch
+				scratch.reuse(staleBuf)
+
+				s.headChunkCount.Store(tc.count)
+				n := s.mmapChunks(h.chunkDiskMapper, &scratch)
+				require.Equal(t, len(expected), n)
+				require.Len(t, s.mmappedChunks, len(expected))
+				for i, exp := range expected {
+					require.Equal(t, exp.minTime, s.mmappedChunks[i].minTime)
+					require.Equal(t, exp.maxTime, s.mmappedChunks[i].maxTime)
+					require.Equal(t, uint16(exp.chunk.NumSamples()), s.mmappedChunks[i].numSamples)
+				}
+				require.Equal(t, uint32(1), s.headChunkCount.Load())
+				require.Nil(t, s.headChunks.prev)
+				if tc.wantMaxCap > 0 {
+					require.LessOrEqual(t, cap(scratch.buf), headChunksBufMaxCap)
+					require.Equal(t, tc.wantMaxCap, cap(scratch.buf))
+				}
+				scratch.release()
+			})
+		}
+	})
+
 	// Regression test for https://github.com/prometheus/prometheus/issues/17941:
 	// if mmapChunks panics (via handleChunkWriteError) while mmapHeadChunks holds
 	// the stripe and series locks, those locks must still be released. A leaked
@@ -6152,6 +6298,8 @@ func TestHead_mmapHeadChunks(t *testing.T) {
 		require.NotNil(t, series)
 		require.GreaterOrEqual(t, series.headChunkCount.Load(), uint32(2), "series must be mmap-ready")
 		stripe := h.series.refStripe(chunks.HeadSeriesRef(ref))
+		ready := int(h.series.mmapReady[stripe].Load())
+		require.Positive(t, ready, "series must be marked mmap-ready")
 
 		// gcSeries: hold the series lock.
 		series.Lock()
@@ -6159,7 +6307,8 @@ func TestHead_mmapHeadChunks(t *testing.T) {
 		go func() {
 			defer close(mmapDone)
 			var candidates []*memSeries
-			h.mmapHeadChunksInStripe(stripe, &candidates)
+			var scratch headChunksScratch
+			h.mmapHeadChunksInStripe(stripe, ready, &candidates, &scratch)
 		}()
 		select {
 		case <-mmapDone:
@@ -6293,7 +6442,7 @@ func TestHead_mmapHeadChunks(t *testing.T) {
 		require.Equal(t, headChunkCountBefore, series.headChunkCount.Load())
 		require.Zero(t, h.series.mmapReady[stripe].Load())
 
-		require.Equal(t, 0, h.mmapSeriesChunks(series), "mmapSeriesChunks must be a no-op on an evicted series")
+		require.Equal(t, 0, h.mmapSeriesChunks(series, nil), "mmapSeriesChunks must be a no-op on an evicted series")
 		require.Same(t, headChunksBefore, series.headChunks)
 		require.Equal(t, headChunkCountBefore, series.headChunkCount.Load())
 		require.Len(t, series.mmappedChunks, mmappedChunksBefore)
@@ -6482,7 +6631,7 @@ func TestHead_mmapHeadChunks(t *testing.T) {
 				// Invoke the WAL-replay-style helper with a sample timestamped
 				// past the next chunk boundary to force a chunk cut.
 				s.Lock()
-				_, chunkCreated := h.appendChunkAndMmap(s, func() (bool, bool) {
+				_, chunkCreated := h.appendChunkAndMmap(s, nil, func() (bool, bool) {
 					return tc.appendInternal(s, ts+h.chunkRange.Load(), chunkOpts{
 						chunkDiskMapper: h.chunkDiskMapper,
 						chunkRange:      h.chunkRange.Load(),
