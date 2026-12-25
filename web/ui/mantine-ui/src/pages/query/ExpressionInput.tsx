@@ -38,6 +38,7 @@ import {
   lightTheme,
   promqlHighlighter,
 } from "../../codemirror/theme";
+import { selectCompletionOnHover } from "../../codemirror/completionHover";
 import {
   bracketMatching,
   indentOnInput,
@@ -264,6 +265,7 @@ const ExpressionInput: FC<ExpressionInputProps> = ({
           bracketMatching(),
           closeBrackets(),
           autocompletion(),
+          selectCompletionOnHover,
           highlightSelectionMatches(),
           EditorView.lineWrapping,
           keymap.of([
