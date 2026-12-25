@@ -23,10 +23,58 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v2"
 
 	"github.com/prometheus/prometheus/discovery"
 	"github.com/prometheus/prometheus/discovery/targetgroup"
 )
+
+func TestSDConfigServerURL(t *testing.T) {
+	t.Parallel()
+
+	valid := `
+server: https://uyuni.example.com
+username: user
+password: pass
+`
+	var cfg SDConfig
+	require.NoError(t, yaml.UnmarshalStrict([]byte(valid), &cfg))
+
+	cases := []struct {
+		name   string
+		server string
+		errMsg string
+	}{
+		{
+			name:   "missing scheme",
+			server: "uyuni.example.com",
+			errMsg: "Uyuni Server URL scheme must be http or https",
+		},
+		{
+			name:   "non HTTP scheme",
+			server: "ftp://uyuni.example.com",
+			errMsg: "Uyuni Server URL scheme must be http or https",
+		},
+		{
+			name:   "missing host",
+			server: "https://:8443",
+			errMsg: "Uyuni Server URL host is missing",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conf := `
+server: ` + tc.server + `
+username: user
+password: pass
+`
+			var got SDConfig
+			err := yaml.UnmarshalStrict([]byte(conf), &got)
+			require.EqualError(t, err, tc.errMsg)
+		})
+	}
+}
 
 func testUpdateServices(respHandler http.HandlerFunc) ([]*targetgroup.Group, error) {
 	// Create a test server with mock HTTP handler.

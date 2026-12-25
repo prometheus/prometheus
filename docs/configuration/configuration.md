@@ -3625,7 +3625,7 @@ The following meta labels are available on targets during [relabeling](#relabel_
 See below for the configuration options for Uyuni discovery:
 
 ```yaml
-# The URL to connect to the Uyuni server.
+# The HTTP or HTTPS URL of the Uyuni server.
 server: <string>
 
 # Credentials are used to authenticate the requests to Uyuni API.

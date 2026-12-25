@@ -2867,6 +2867,18 @@ var expectedErrors = []struct {
 		errMsg:   "Uyuni SD configuration requires server host",
 	},
 	{
+		filename: "uyuni_server_no_scheme.bad.yml",
+		errMsg:   "Uyuni Server URL scheme must be http or https",
+	},
+	{
+		filename: "uyuni_server_ftp.bad.yml",
+		errMsg:   "Uyuni Server URL scheme must be http or https",
+	},
+	{
+		filename: "uyuni_server_no_host.bad.yml",
+		errMsg:   "Uyuni Server URL host is missing",
+	},
+	{
 		filename: "uyuni_token_file.bad.yml",
 		errMsg:   "at most one of bearer_token & bearer_token_file must be configured",
 	},
