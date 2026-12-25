@@ -714,6 +714,67 @@ nansum{quantile="0.99"} NaN`
 	}
 }
 
+func TestOpenMetricsParseTimestampRounding(t *testing.T) {
+	input := `# TYPE metric_a gauge
+metric_a 1 1.001
+# TYPE metric_b gauge
+metric_b 1 1.001 # {id="a"} 1 1.001
+# EOF
+`
+	exp := []parsedEntry{
+		{m: "metric_a", typ: model.MetricTypeGauge},
+		{
+			m:    "metric_a",
+			v:    1,
+			t:    int64p(1001),
+			lset: labels.FromStrings("__name__", "metric_a"),
+		},
+		{m: "metric_b", typ: model.MetricTypeGauge},
+		{
+			m:    "metric_b",
+			v:    1,
+			t:    int64p(1001),
+			lset: labels.FromStrings("__name__", "metric_b"),
+			es: []exemplar.Exemplar{
+				{Labels: labels.FromStrings("id", "a"), Value: 1, HasTs: true, Ts: 1001},
+			},
+		},
+	}
+	p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable())
+	got := testParse(t, p)
+	requireEntries(t, exp, got)
+}
+
+func TestOpenMetricsParseStartTimestampRounding(t *testing.T) {
+	input := `# TYPE foo counter
+foo_total 42
+foo_created 1.001
+# TYPE bar counter
+bar_total 42
+bar_created 1.0009999999999999999
+# EOF
+`
+	exp := []parsedEntry{
+		{m: "foo", typ: model.MetricTypeCounter},
+		{
+			m:    "foo_total",
+			v:    42,
+			st:   1001,
+			lset: labels.FromStrings("__name__", "foo_total"),
+		},
+		{m: "bar", typ: model.MetricTypeCounter},
+		{
+			m:    "bar_total",
+			v:    42,
+			st:   1000,
+			lset: labels.FromStrings("__name__", "bar_total"),
+		},
+	}
+	p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+	got := testParse(t, p)
+	requireEntries(t, exp, got)
+}
+
 func TestOpenMetricsParse_UTF8(t *testing.T) {
 	input := `# HELP "go.gc_duration_seconds" A summary of the GC invocation durations.
 # TYPE "go.gc_duration_seconds" summary

@@ -586,3 +586,124 @@ func parseFloat(s string) (float64, error) {
 	}
 	return strconv.ParseFloat(s, 64)
 }
+
+// parseTimestampMilliseconds converts a decimal seconds string to whole milliseconds,
+// truncating sub-millisecond digits. It avoids float64 rounding errors that can drop
+// a millisecond from values such as 1.001.
+func parseTimestampMilliseconds(s string) int64 {
+	neg := false
+	i := 0
+	if i < len(s) && (s[i] == '-' || s[i] == '+') {
+		neg = s[i] == '-'
+		i++
+	}
+	// Cap the exponent far beyond any fractional digit count we can see in s.
+	expCap := len(s) + 64
+	fracDigits := 0
+	digitCount := 0
+	dotSeen := false
+	expSeen := false
+	expNeg := false
+	exp := 0
+	for j := i; j < len(s); j++ {
+		switch c := s[j]; {
+		case c >= '0' && c <= '9':
+			if expSeen {
+				if exp < expCap {
+					exp = min(exp*10+int(c-'0'), expCap)
+				}
+				continue
+			}
+			digitCount++
+			if dotSeen {
+				fracDigits++
+			}
+		case c == '.':
+			if !dotSeen && !expSeen {
+				dotSeen = true
+			}
+		case c == 'e' || c == 'E':
+			if !expSeen {
+				expSeen = true
+				if j+1 < len(s) && (s[j+1] == '-' || s[j+1] == '+') {
+					expNeg = s[j+1] == '-'
+					j++
+				}
+			}
+		}
+	}
+	if expNeg {
+		exp = -exp
+	}
+	shift := exp - fracDigits + 3
+	maxMag := uint64(math.MaxInt64)
+	var magnitude uint64
+	overflow := false
+	if shift >= 0 {
+		for j := i; j < len(s); j++ {
+			c := s[j]
+			if c == 'e' || c == 'E' {
+				break
+			}
+			if c < '0' || c > '9' {
+				continue
+			}
+			if overflow {
+				break
+			}
+			digit := uint64(c - '0')
+			if magnitude > (maxMag-digit)/10 {
+				overflow = true
+				continue
+			}
+			magnitude = magnitude*10 + digit
+		}
+		if !overflow && magnitude != 0 {
+			if shift > 19 {
+				overflow = true
+			} else {
+				for range shift {
+					if magnitude > maxMag/10 {
+						overflow = true
+						break
+					}
+					magnitude *= 10
+				}
+			}
+		}
+	} else {
+		keep := digitCount + shift
+		if keep > 0 {
+			seen := 0
+			for j := i; j < len(s) && seen < keep; j++ {
+				c := s[j]
+				if c == 'e' || c == 'E' {
+					break
+				}
+				if c < '0' || c > '9' {
+					continue
+				}
+				seen++
+				if overflow {
+					break
+				}
+				digit := uint64(c - '0')
+				if magnitude > (maxMag-digit)/10 {
+					overflow = true
+					continue
+				}
+				magnitude = magnitude*10 + digit
+			}
+		}
+	}
+	if overflow || magnitude > maxMag {
+		if neg {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	if neg {
+		return -int64(magnitude)
+	}
+	return int64(magnitude)
+}

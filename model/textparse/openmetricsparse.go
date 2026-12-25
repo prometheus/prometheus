@@ -83,10 +83,11 @@ type OpenMetricsParser struct {
 	mtype     model.MetricType
 	unit      string
 
-	val   float64
-	ts    int64
-	hasTS bool
-	start int
+	val     float64
+	valText []byte
+	ts      int64
+	hasTS   bool
+	start   int
 	// offsets is a list of offsets into series that describe the positions
 	// of the metric name and label names and values for this series.
 	// p.offsets[0] is the start character of the metric name.
@@ -355,7 +356,7 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 
 		// All timestamps in OpenMetrics are Unix Epoch in seconds. Convert to milliseconds.
 		// https://github.com/prometheus/OpenMetrics/blob/v1.0.0/specification/OpenMetrics.md#timestamps
-		st := int64(p.val * 1000.0)
+		st := parseTimestampMilliseconds(yoloString(p.valText))
 		p.setSTParseValues(st, currHash, currName, true)
 		return st
 	}
@@ -604,14 +605,15 @@ func (p *OpenMetricsParser) parseComment() error {
 	case tTimestamp:
 		p.hasExemplarTs = true
 		var ts float64
+		rawTS := yoloString(p.l.buf()[1:])
 		// A float is enough to hold what we need for millisecond resolution.
-		if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
+		if ts, err = parseFloat(rawTS); err != nil {
 			return fmt.Errorf("%w while parsing: %q", err, p.l.b[p.start:p.l.i])
 		}
 		if math.IsNaN(ts) || math.IsInf(ts, 0) {
 			return fmt.Errorf("invalid exemplar timestamp %f", ts)
 		}
-		p.exemplarTs = int64(ts * 1000)
+		p.exemplarTs = parseTimestampMilliseconds(rawTS)
 		switch t3 := p.nextToken(); t3 {
 		case tLinebreak:
 		default:
@@ -712,6 +714,7 @@ func (p *OpenMetricsParser) parseSeriesEndOfLine(t token) error {
 	if err != nil {
 		return err
 	}
+	p.valText = p.l.buf()[1:]
 
 	p.hasTS = false
 	switch t2 := p.nextToken(); t2 {
@@ -726,14 +729,15 @@ func (p *OpenMetricsParser) parseSeriesEndOfLine(t token) error {
 	case tTimestamp:
 		p.hasTS = true
 		var ts float64
+		rawTS := yoloString(p.l.buf()[1:])
 		// A float is enough to hold what we need for millisecond resolution.
-		if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
+		if ts, err = parseFloat(rawTS); err != nil {
 			return fmt.Errorf("%w while parsing: %q", err, p.l.b[p.start:p.l.i])
 		}
 		if math.IsNaN(ts) || math.IsInf(ts, 0) {
 			return fmt.Errorf("invalid timestamp %f", ts)
 		}
-		p.ts = int64(ts * 1000)
+		p.ts = parseTimestampMilliseconds(rawTS)
 		switch t3 := p.nextToken(); t3 {
 		case tLinebreak:
 		case tComment:
