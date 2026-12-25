@@ -623,12 +623,45 @@ func TestUnmarshalConfig(t *testing.T) {
 		EnableHTTP2:     true,
 	}
 
+	exposedPathsConfig := DefaultSDConfig
+	exposedPathsConfig.Role = RoleServiceExposedPaths
+
 	cases := []struct {
 		name       string
 		config     string
 		expected   SDConfig
 		errMessage string
 	}{
+		{
+			name:     "omitted role",
+			config:   "{}",
+			expected: DefaultSDConfig,
+		},
+		{
+			name:     "empty role",
+			config:   "role: ''",
+			expected: DefaultSDConfig,
+		},
+		{
+			name:     "service role",
+			config:   "role: service",
+			expected: DefaultSDConfig,
+		},
+		{
+			name:     "exposed paths role",
+			config:   "role: service_exposed_paths",
+			expected: exposedPathsConfig,
+		},
+		{
+			name:       "invalid role",
+			config:     "role: invalid",
+			errMessage: `unknown consul SD role "invalid"`,
+		},
+		{
+			name:       "invalid role type",
+			config:     "role: [service]",
+			errMessage: "yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into string",
+		},
 		{
 			name: "good",
 			config: `
@@ -685,7 +718,39 @@ oauth2:
 			}
 			require.Empty(t, test.errMessage, "Expected error.")
 
+			require.Equal(t, test.expected.Role, config.Role)
 			require.Equal(t, test.expected, config)
+		})
+	}
+
+	t.Run("invalid programmatic role", func(t *testing.T) {
+		t.Parallel()
+		conf := DefaultSDConfig
+		conf.Role = "invalid"
+		metrics := NewTestMetrics(t, &conf, prometheus.NewRegistry())
+		_, err := NewDiscovery(&conf, nil, metrics)
+		require.EqualError(t, err, `unknown consul SD role "invalid"`)
+	})
+}
+
+func TestNewDiscoveryRole(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		role Role
+		want Role
+	}{
+		{name: "empty", want: RoleService},
+		{name: "service", role: RoleService, want: RoleService},
+		{name: "exposed paths", role: RoleServiceExposedPaths, want: RoleServiceExposedPaths},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conf := DefaultSDConfig
+			conf.Role = tc.role
+			d := newDiscovery(t, &conf)
+			require.Equal(t, tc.want, d.role)
+			require.Equal(t, tc.role, conf.Role, "constructor must not mutate the supplied configuration")
 		})
 	}
 }
