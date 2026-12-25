@@ -214,3 +214,52 @@ func TestCompressionHandler_ContentLength(t *testing.T) {
 		}
 	}
 }
+
+func TestCompressionHandler_AcceptEncodingNegotiation(t *testing.T) {
+	testCases := []struct {
+		name            string
+		acceptEncodings []string
+		wantEncoding    string
+	}{
+		{
+			name:            "quality parameter",
+			acceptEncodings: []string{"br, gzip;q=0.8"},
+			wantEncoding:    gzipEncoding,
+		},
+		{
+			name:            "case-insensitive coding",
+			acceptEncodings: []string{"GZIP;q=1.0"},
+			wantEncoding:    gzipEncoding,
+		},
+		{
+			name:            "multiple Accept-Encoding headers",
+			acceptEncodings: []string{"br", "deflate"},
+			wantEncoding:    deflateEncoding,
+		},
+		{
+			name:            "zero quality disables gzip",
+			acceptEncodings: []string{"gzip;q=0, deflate;q=0.5"},
+			wantEncoding:    deflateEncoding,
+		},
+		{
+			name:            "zero quality with decimals disables compression",
+			acceptEncodings: []string{"gzip; q=0.000"},
+			wantEncoding:    "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/test", http.NoBody)
+			for _, v := range tc.acceptEncodings {
+				req.Header.Add(acceptEncodingHeader, v)
+			}
+
+			ch := getCompressionHandlerFunc()
+			ch.ServeHTTP(rec, req)
+
+			require.Equal(t, tc.wantEncoding, rec.Header().Get(contentEncodingHeader))
+		})
+	}
+}
