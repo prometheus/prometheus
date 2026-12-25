@@ -95,8 +95,8 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	switch strings.ToUpper(c.Type) {
 	case "SRV":
 	case "A", "AAAA", "MX", "NS":
-		if c.Port == 0 {
-			return errors.New("a port is required in DNS-SD configs for all record types except SRV")
+		if c.Port < 1 || c.Port > 65535 {
+			return errors.New("a port between 1 and 65535 is required in DNS-SD configs for all record types except SRV")
 		}
 	default:
 		return fmt.Errorf("invalid DNS-SD records type %s", c.Type)
