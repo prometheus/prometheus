@@ -17,11 +17,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -174,9 +176,33 @@ func TestRetryAfterDuration(t *testing.T) {
 			tInput:   "", // Expected layout is http.TimeFormat, hence an error.
 			expected: defaultBackoff,
 		},
+		{
+			name:     "past date",
+			tInput:   "Fri, 31 Dec 1999 23:59:59 GMT",
+			expected: -model.Duration(time.Second),
+		},
+		{
+			name:     "far-future date",
+			tInput:   "Fri, 31 Dec 9999 23:59:59 GMT",
+			expected: model.Duration(math.MaxInt64),
+		},
 	}
 	for _, c := range tc {
-		require.Equal(t, c.expected, retryAfterDuration(c.tInput), c.name)
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				require.Equal(t, c.expected, retryAfterDuration(c.tInput), c.name)
+			})
+		})
+	}
+
+	for _, layout := range []string{http.TimeFormat, time.RFC850, time.ANSIC} {
+		t.Run(layout, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(250 * time.Millisecond)
+				retryAt := time.Now().Truncate(time.Second).Add(2 * time.Second)
+				require.Equal(t, model.Duration(1750*time.Millisecond), retryAfterDuration(retryAt.UTC().Format(layout)))
+			})
+		})
 	}
 }
 
