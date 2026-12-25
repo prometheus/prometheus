@@ -1484,6 +1484,47 @@ func TestRelabelValidate(t *testing.T) {
 			},
 			expected: `"invalid_type" is invalid 'replacement' for replace action on __type__`,
 		},
+		{
+			config: Config{
+				SourceLabels:         model.LabelNames{"foo-bar"},
+				Regex:                MustNewRegexp("(.*)"),
+				Action:               Replace,
+				Replacement:          "$1",
+				TargetLabel:          "foo",
+				NameValidationScheme: model.LegacyValidation,
+			},
+			expected: `"foo-bar" is invalid 'source_labels' value for replace action`,
+		},
+		{
+			// The same name is a valid label name with UTF-8 validation.
+			config: Config{
+				SourceLabels:         model.LabelNames{"foo-bar"},
+				Regex:                MustNewRegexp("(.*)"),
+				Action:               Replace,
+				Replacement:          "$1",
+				TargetLabel:          "foo",
+				NameValidationScheme: model.UTF8Validation,
+			},
+		},
+		{
+			config: Config{
+				SourceLabels:         model.LabelNames{""},
+				Regex:                MustNewRegexp("(.*)"),
+				Action:               Keep,
+				NameValidationScheme: model.UTF8Validation,
+			},
+			expected: `"" is invalid 'source_labels' value for keep action`,
+		},
+		{
+			config: Config{
+				SourceLabels:         model.LabelNames{"__meta_kubernetes_pod_name", "__address__"},
+				Regex:                MustNewRegexp("(.*)"),
+				Action:               HashMod,
+				Modulus:              10,
+				TargetLabel:          "__tmp_hash",
+				NameValidationScheme: model.LegacyValidation,
+			},
+		},
 	}
 	for i, test := range tests {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
