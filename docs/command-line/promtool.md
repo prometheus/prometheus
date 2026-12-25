@@ -213,6 +213,34 @@ $ curl -s http://localhost:9100/metrics | promtool check metrics `--extended` `-
 
 
 
+##### `promtool check scrape`
+
+Scrape a target once and report what Prometheus would ingest, including the effect of metric relabeling and scrape limits. The target is used as if it had just been discovered; service discovery meta labels are not available.
+
+
+
+###### Flags
+
+| Flag | Description | Default |
+| --- | --- | --- |
+| <code class="text-nowrap">--target</code> | Target to scrape, either host:port or a URL. |  |
+| <code class="text-nowrap">--timeout</code> | Scrape timeout. Defaults to the job's scrape_timeout. | `0s` |
+| <code class="text-nowrap">--output</code> | Output format. | `table` |
+| <code class="text-nowrap">--show-series</code> | Print every resulting series instead of only the summary. |  |
+
+
+
+
+###### Arguments
+
+| Argument | Description | Required |
+| --- | --- | --- |
+| config-file | The prometheus config file. | Yes |
+| job | The job to use for scraping. | Yes |
+
+
+
+
 ### `promtool query`
 
 Run query against a Prometheus server.
