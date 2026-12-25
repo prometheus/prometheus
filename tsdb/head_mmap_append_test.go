@@ -15,13 +15,16 @@ package tsdb
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -343,15 +346,22 @@ func TestMemSeries_appendable(t *testing.T) {
 		app := h.AppenderV2(t.Context())
 		ref, err := app.Append(0, ls, 0, 100, 0, tsdbutil.GenerateTestHistogram(1), nil, storage.AOptions{})
 		require.NoError(t, err)
-		_, err = app.Append(0, ls, 0, 200, 0, tsdbutil.GenerateTestHistogram(2), nil, storage.AOptions{})
+		_, err = app.Append(0, ls, 0, 200, 0, &histogram.Histogram{Sum: math.Float64frombits(value.StaleNaN)}, nil, storage.AOptions{})
 		require.NoError(t, err)
 		require.NoError(t, app.Commit())
-		h, _ = reopenHeadMmapOnly(t, opts, h, chunks.HeadSeriesRef(ref))
+		h, ms := reopenHeadMmapOnly(t, opts, h, chunks.HeadSeriesRef(ref))
 		// The last mmapped sample is a histogram, so a float at the same timestamp
 		// must be rejected as a type conflict rather than taking the OOO path.
 		app = h.AppenderV2(t.Context())
 		_, err = app.Append(0, ls, 0, 200, 42, nil, nil, storage.AOptions{})
 		require.ErrorIs(t, err, storage.NewDuplicateHistogramToFloatErr(200, 42))
 		require.NoError(t, app.Rollback())
+		// A float staleness marker duplicates the histogram staleness marker, so it
+		// is accepted and dropped without cutting a new head chunk.
+		app = h.AppenderV2(t.Context())
+		_, err = app.Append(0, ls, 0, 200, math.Float64frombits(value.StaleNaN), nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		require.Nil(t, ms.headChunks)
 	})
 }
