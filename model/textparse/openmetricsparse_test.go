@@ -1199,6 +1199,195 @@ func TestOMNullByteHandling(t *testing.T) {
 	}
 }
 
+// startTimestampFirstParser calls StartTimestamp as soon as Next returns a
+// series, so that all other accessors of the series, and all following
+// entries, are read after StartTimestamp peeked ahead.
+type startTimestampFirstParser struct {
+	Parser
+}
+
+func (p startTimestampFirstParser) Next() (Entry, error) {
+	et, err := p.Parser.Next()
+	if et == EntrySeries {
+		_ = p.StartTimestamp()
+	}
+	return et, err
+}
+
+// TestOpenMetricsStartTimestampPreservesState tests that peeking ahead for the
+// _created line in StartTimestamp does not change the current series or the
+// entries that follow it, whether or not the _created line is found.
+func TestOpenMetricsStartTimestampPreservesState(t *testing.T) {
+	input := `# HELP foo_seconds Counter without _created, followed by a family that starts with UNIT.
+# TYPE foo_seconds counter
+# UNIT foo_seconds seconds
+foo_seconds_total{a="1"} 1.0 1520879607.789 # {id="counter-test"} 5 1520879607.0
+foo_seconds_total{a="2"} 2.0
+# UNIT bar_bytes bytes
+# TYPE bar_bytes histogram
+# HELP bar_bytes Histogram with _created.
+bar_bytes_bucket{le="1"} 1 # {id="histogram-test"} 0.5
+bar_bytes_bucket{le="+Inf"} 2 # {id="histogram-inf-test",xx="yy"} 2.5 1520879608.0
+bar_bytes_count 2
+bar_bytes_sum 1.5
+bar_bytes_created 1520872609.125
+# TYPE "baz.qux_seconds" summary
+# UNIT "baz.qux_seconds" seconds
+{"baz.qux_seconds",quantile="0.5"} 3.0
+{"baz.qux_seconds_count"} 2
+{"baz.qux_seconds_sum"} 6.5
+# TYPE quux_ratio gauge
+# UNIT quux_ratio ratio
+quux_ratio 0.5
+# EOF
+`
+
+	for _, typeAndUnitEnabled := range []bool{false, true} {
+		exp := []parsedEntry{
+			{
+				m:    "foo_seconds",
+				help: "Counter without _created, followed by a family that starts with UNIT.",
+			}, {
+				m:   "foo_seconds",
+				typ: model.MetricTypeCounter,
+			}, {
+				m:    "foo_seconds",
+				unit: "seconds",
+			}, {
+				m: `foo_seconds_total{a="1"}`,
+				v: 1,
+				t: int64p(1520879607789),
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "foo_seconds_total", "__type__", string(model.MetricTypeCounter), "__unit__", "seconds", "a", "1"),
+					labels.FromStrings("__name__", "foo_seconds_total", "a", "1"),
+				),
+				es: []exemplar.Exemplar{
+					{Labels: labels.FromStrings("id", "counter-test"), Value: 5, HasTs: true, Ts: 1520879607000},
+				},
+			}, {
+				m: `foo_seconds_total{a="2"}`,
+				v: 2,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "foo_seconds_total", "__type__", string(model.MetricTypeCounter), "__unit__", "seconds", "a", "2"),
+					labels.FromStrings("__name__", "foo_seconds_total", "a", "2"),
+				),
+			}, {
+				m:    "bar_bytes",
+				unit: "bytes",
+			}, {
+				m:   "bar_bytes",
+				typ: model.MetricTypeHistogram,
+			}, {
+				m:    "bar_bytes",
+				help: "Histogram with _created.",
+			}, {
+				m: `bar_bytes_bucket{le="1"}`,
+				v: 1,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "bar_bytes_bucket", "__type__", string(model.MetricTypeHistogram), "__unit__", "bytes", "le", "1.0"),
+					labels.FromStrings("__name__", "bar_bytes_bucket", "le", "1.0"),
+				),
+				es: []exemplar.Exemplar{
+					{Labels: labels.FromStrings("id", "histogram-test"), Value: 0.5},
+				},
+				st: 1520872609125,
+			}, {
+				m: `bar_bytes_bucket{le="+Inf"}`,
+				v: 2,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "bar_bytes_bucket", "__type__", string(model.MetricTypeHistogram), "__unit__", "bytes", "le", "+Inf"),
+					labels.FromStrings("__name__", "bar_bytes_bucket", "le", "+Inf"),
+				),
+				es: []exemplar.Exemplar{
+					{Labels: labels.FromStrings("id", "histogram-inf-test", "xx", "yy"), Value: 2.5, HasTs: true, Ts: 1520879608000},
+				},
+				st: 1520872609125,
+			}, {
+				m: `bar_bytes_count`,
+				v: 2,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "bar_bytes_count", "__type__", string(model.MetricTypeHistogram), "__unit__", "bytes"),
+					labels.FromStrings("__name__", "bar_bytes_count"),
+				),
+				st: 1520872609125,
+			}, {
+				m: `bar_bytes_sum`,
+				v: 1.5,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "bar_bytes_sum", "__type__", string(model.MetricTypeHistogram), "__unit__", "bytes"),
+					labels.FromStrings("__name__", "bar_bytes_sum"),
+				),
+				st: 1520872609125,
+			}, {
+				m:   "baz.qux_seconds",
+				typ: model.MetricTypeSummary,
+			}, {
+				m:    "baz.qux_seconds",
+				unit: "seconds",
+			}, {
+				m: `{"baz.qux_seconds",quantile="0.5"}`,
+				v: 3,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "baz.qux_seconds", "__type__", string(model.MetricTypeSummary), "__unit__", "seconds", "quantile", "0.5"),
+					labels.FromStrings("__name__", "baz.qux_seconds", "quantile", "0.5"),
+				),
+			}, {
+				m: `{"baz.qux_seconds_count"}`,
+				v: 2,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "baz.qux_seconds_count", "__type__", string(model.MetricTypeSummary), "__unit__", "seconds"),
+					labels.FromStrings("__name__", "baz.qux_seconds_count"),
+				),
+			}, {
+				m: `{"baz.qux_seconds_sum"}`,
+				v: 6.5,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "baz.qux_seconds_sum", "__type__", string(model.MetricTypeSummary), "__unit__", "seconds"),
+					labels.FromStrings("__name__", "baz.qux_seconds_sum"),
+				),
+			}, {
+				m:   "quux_ratio",
+				typ: model.MetricTypeGauge,
+			}, {
+				m:    "quux_ratio",
+				unit: "ratio",
+			}, {
+				m: `quux_ratio`,
+				v: 0.5,
+				lset: typeAndUnitLabels(
+					typeAndUnitEnabled,
+					labels.FromStrings("__name__", "quux_ratio", "__type__", string(model.MetricTypeGauge), "__unit__", "ratio"),
+					labels.FromStrings("__name__", "quux_ratio"),
+				),
+			},
+		}
+		opts := []OpenMetricsOption{WithOMParserSTSeriesSkipped()}
+		if typeAndUnitEnabled {
+			opts = append(opts, WithOMParserTypeAndUnitLabels())
+		}
+
+		for _, stFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("type-and-unit=%v/st-first=%v", typeAndUnitEnabled, stFirst), func(t *testing.T) {
+				p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), opts...)
+				if stFirst {
+					p = startTimestampFirstParser{p}
+				}
+				got := testParse(t, p)
+				requireEntries(t, exp, got)
+			})
+		}
+	}
+}
+
 // TestSTParseFailures tests known failure edge cases, we know does not work due
 // current OM spec limitations or clients with broken OM format.
 // TODO(maniktherana): Make sure OM 1.1/2.0 pass ST via metadata or exemplar-like to avoid this.
