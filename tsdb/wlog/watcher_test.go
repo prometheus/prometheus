@@ -14,6 +14,7 @@ package wlog
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path"
@@ -1341,4 +1342,83 @@ func TestWatcher_StartSegment_CheckpointNotReplayed(t *testing.T) {
 		gotTs = append(gotTs, s.T)
 	}
 	require.Equal(t, startSegmentTimestamps(seriesCount, 2), gotTs, "expected only segment 2 samples, no checkpoint replay")
+}
+
+// TestWatcher_SendsSamplesAppendedAfterReplay verifies that records appended to
+// the WAL after the watcher has replayed the existing records and reached the
+// end of the live segment are forwarded even if their timestamps are not newer
+// than the watcher start time. This happens after a backward wall-clock step
+// and for out-of-order samples appended later.
+func TestWatcher_SendsSamplesAppendedAfterReplay(t *testing.T) {
+	dir := t.TempDir()
+	wdir := path.Join(dir, "wal")
+	require.NoError(t, os.Mkdir(wdir, 0o777))
+
+	w, err := NewSize(nil, nil, wdir, 32*1024, compression.None)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, w.Close())
+	})
+
+	var enc record.Encoder
+	startTime := time.Now()
+	startMs := timestamp.FromTime(startTime)
+	oldMs := startMs - 1000
+
+	// Records that already exist in the WAL when the watcher starts. Their
+	// timestamps are not newer than the start time, so the initial replay must
+	// not forward them.
+	require.NoError(t, w.Log(enc.Series([]record.RefSeries{{Ref: 1, Labels: labels.FromStrings("__name__", "test_metric")}}, nil)))
+	require.NoError(t, w.Log(enc.Samples([]record.RefSample{{Ref: 1, T: oldMs - 1000, V: 1}}, nil)))
+	hs, cbHs := enc.HistogramSamples([]record.RefHistogramSample{{Ref: 1, T: oldMs - 1000, H: &histogram.Histogram{Count: 1, Sum: 1}}}, nil)
+	require.Empty(t, cbHs)
+	require.NoError(t, w.Log(hs))
+	fhs, cbFhs := enc.FloatHistogramSamples([]record.RefFloatHistogramSample{{Ref: 1, T: oldMs - 1000, FH: &histogram.FloatHistogram{Count: 1, Sum: 1}}}, nil)
+	require.Empty(t, cbFhs)
+	require.NoError(t, w.Log(fhs))
+
+	wt := newWriteToMock(0)
+	watcher := NewWatcher(wMetrics, nil, promslog.NewNopLogger(), "test", wt, dir, false, true, false, nil, -1, false)
+	watcher.SetMetrics()
+	watcher.SetStartTime(startTime)
+
+	seg, err := OpenReadSegment(SegmentName(wdir, 0))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, seg.Close())
+	})
+	reader := NewLiveReader(watcher.logger, nil, seg)
+
+	// Keep reading until the end of the live segment, as the tailing watcher
+	// does on startup.
+	require.NoError(t, watcher.readAndHandleError(reader, 0, false, math.MaxInt64))
+	wt.mu.Lock()
+	require.Empty(t, wt.samplesAppended)
+	require.Empty(t, wt.histogramsAppended)
+	require.Empty(t, wt.floatHistogramsAppended)
+	wt.mu.Unlock()
+
+	// These records are appended after the watcher caught up. They are new data
+	// for remote write even though their timestamps are not newer than the
+	// start time.
+	newMs := startMs - 500
+	require.NoError(t, w.Log(enc.Samples([]record.RefSample{{Ref: 1, T: newMs, V: 2}}, nil)))
+	hs, cbHs = enc.HistogramSamples([]record.RefHistogramSample{{Ref: 1, T: newMs, H: &histogram.Histogram{Count: 2, Sum: 2}}}, nil)
+	require.Empty(t, cbHs)
+	require.NoError(t, w.Log(hs))
+	fhs, cbFhs = enc.FloatHistogramSamples([]record.RefFloatHistogramSample{{Ref: 1, T: newMs, FH: &histogram.FloatHistogram{Count: 2, Sum: 2}}}, nil)
+	require.Empty(t, cbFhs)
+	require.NoError(t, w.Log(fhs))
+
+	require.NoError(t, watcher.readAndHandleError(reader, 0, false, math.MaxInt64))
+
+	wt.mu.Lock()
+	defer wt.mu.Unlock()
+	require.Len(t, wt.samplesAppended, 1)
+	require.Equal(t, newMs, wt.samplesAppended[0].T)
+	require.Equal(t, 2.0, wt.samplesAppended[0].V)
+	require.Len(t, wt.histogramsAppended, 1)
+	require.Equal(t, newMs, wt.histogramsAppended[0].T)
+	require.Len(t, wt.floatHistogramsAppended, 1)
+	require.Equal(t, newMs, wt.floatHistogramsAppended[0].T)
 }
