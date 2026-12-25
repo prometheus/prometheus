@@ -2716,47 +2716,39 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 	)
 	minMmapFile = math.MaxInt32
 
-	// For one series, truncate old chunks and check if any chunks left. If not, mark as deleted and collect the ID.
-	check := func(hashShard int, hash uint64, series *memSeries, deletedForCallback map[chunks.HeadSeriesRef]labels.Labels) {
-		series.Lock()
-		defer series.Unlock()
-
-		wasMmapReady := series.headChunkCount.Load() >= 2
-		rmChunks += series.truncateChunksBefore(mint, minOOOMmapRef)
-		if wasMmapReady && series.headChunkCount.Load() < 2 {
-			s.decMmapReady(series.ref)
-		}
-
-		// Replay merges in-order chunks by timestamp, which need not match disk file order.
-		for _, ch := range series.mmappedChunks {
-			seq, _ := ch.ref.Unpack()
-			if seq < minMmapFile {
-				minMmapFile = seq
-			}
-		}
-		if series.ooo != nil && len(series.ooo.oooMmappedChunks) > 0 {
-			seq, _ := series.ooo.oooMmappedChunks[0].ref.Unpack()
-			if seq < minMmapFile {
-				minMmapFile = seq
-			}
-			for _, ch := range series.ooo.oooMmappedChunks {
-				if ch.minTime < minOOOTime {
-					minOOOTime = ch.minTime
-				}
-			}
-		}
-		if series.ooo != nil && series.ooo.oooHeadChunk != nil {
-			if series.ooo.oooHeadChunk.minTime < minOOOTime {
-				minOOOTime = series.ooo.oooHeadChunk.minTime
-			}
-		}
+	// retainSeriesLocked records surviving chunk bounds for series and reports whether
+	// series must stay in the head. Caller must hold series.Lock().
+	retainSeriesLocked := func(series *memSeries) bool {
 		if len(series.mmappedChunks) > 0 || series.headChunks != nil || series.hasPendingCommit() ||
 			(series.ooo != nil && (len(series.ooo.oooMmappedChunks) > 0 || series.ooo.oooHeadChunk != nil)) {
+			// Replay merges in-order chunks by timestamp, which need not match disk file order.
+			for _, ch := range series.mmappedChunks {
+				seq, _ := ch.ref.Unpack()
+				if seq < minMmapFile {
+					minMmapFile = seq
+				}
+			}
+			if series.ooo != nil && len(series.ooo.oooMmappedChunks) > 0 {
+				seq, _ := series.ooo.oooMmappedChunks[0].ref.Unpack()
+				if seq < minMmapFile {
+					minMmapFile = seq
+				}
+				for _, ch := range series.ooo.oooMmappedChunks {
+					if ch.minTime < minOOOTime {
+						minOOOTime = ch.minTime
+					}
+				}
+			}
+			if series.ooo != nil && series.ooo.oooHeadChunk != nil {
+				if series.ooo.oooHeadChunk.minTime < minOOOTime {
+					minOOOTime = series.ooo.oooHeadChunk.minTime
+				}
+			}
 			seriesMint := series.minTime()
 			if seriesMint < actualMint {
 				actualMint = seriesMint
 			}
-			return
+			return true
 		}
 		// Exemplars are not persisted in blocks. Keep their series reference resolvable
 		// until WAL truncation and replay can discard them by timestamp. An empty
@@ -2764,37 +2756,153 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		if series.hasExemplar && series.lastExemplarTs >= mint {
 			// Clear the appender so it does not retain the removed sample chunk.
 			series.app = nil
-			return
+			return true
 		}
-		// The series is gone entirely. We need to keep the series lock
-		// and make sure we have acquired the stripe locks for hash and ID of the
-		// series alike.
-		// If we don't hold them all, there's a very small chance that a series receives
-		// samples again while we are half-way into deleting it.
-		stripe := s.refStripe(series.ref)
-		if hashShard != stripe {
-			s.locks[stripe].Lock()
-			defer s.locks[stripe].Unlock()
-		}
-
-		stale, isHist, buckets := series.sampleState()
-		if stale {
-			staleSeriesDeleted++
-		}
-		if isHist {
-			histogramSeriesDeleted++
-			histogramBucketsDeleted += buckets
-		}
-
-		deleted[storage.SeriesRef(series.ref)] = struct{}{}
-		series.setGCed()
-		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
-		s.hashes[hashShard].del(hash, series.ref)
-		delete(s.series[stripe], series.ref)
-		deletedForCallback[series.ref] = series.lset // OK to access lset; series is locked at the top of this function.
+		return false
 	}
 
-	s.iterForDeletion(check)
+	// Lock both stripes in index order before locking the series. This matches
+	// stripe-before-series lock ordering (required under -tags dedupelabels) and
+	// prevents cycles between two-stripe deletions.
+	lockStripes := func(a, b int) {
+		switch {
+		case a == b:
+			s.locks[a].Lock()
+		case a < b:
+			s.locks[a].Lock()
+			s.locks[b].Lock()
+		default:
+			s.locks[b].Lock()
+			s.locks[a].Lock()
+		}
+	}
+	unlockStripes := func(a, b int) {
+		switch {
+		case a == b:
+			s.locks[a].Unlock()
+		case a < b:
+			s.locks[b].Unlock()
+			s.locks[a].Unlock()
+		default:
+			s.locks[a].Unlock()
+			s.locks[b].Unlock()
+		}
+	}
+
+	type hashSeries struct {
+		hash   uint64
+		series *memSeries
+	}
+	var (
+		snapshot []hashSeries
+		toDelete []hashSeries
+	)
+
+	// Process one hash stripe at a time so concurrent lookups are not blocked by
+	// chunk truncation across surviving series.
+	for hashShard := range s.size {
+		// Phase 1: snapshot the stripe under RLock (growing the buffer outside the lock)
+		// and truncate chunks without holding any stripe lock.
+		snapshot = snapshot[:0]
+		for {
+			s.locks[hashShard].RLock()
+			need := len(s.hashes[hashShard].unique)
+			for _, all := range s.hashes[hashShard].conflicts {
+				need += len(all)
+			}
+			if need == 0 {
+				s.locks[hashShard].RUnlock()
+				break
+			}
+			if cap(snapshot) >= need {
+				for hash, series := range s.hashes[hashShard].unique {
+					snapshot = append(snapshot, hashSeries{hash: hash, series: series})
+				}
+				for hash, all := range s.hashes[hashShard].conflicts {
+					for _, series := range all {
+						snapshot = append(snapshot, hashSeries{hash: hash, series: series})
+					}
+				}
+				s.locks[hashShard].RUnlock()
+				break
+			}
+			s.locks[hashShard].RUnlock()
+			snapshot = make([]hashSeries, 0, max(need, cap(snapshot)*2))
+		}
+		if len(snapshot) == 0 {
+			continue
+		}
+
+		toDelete = toDelete[:0]
+		for _, cand := range snapshot {
+			series := cand.series
+			series.Lock()
+			if series.isGCed() {
+				series.Unlock()
+				continue
+			}
+
+			wasMmapReady := series.headChunkCount.Load() >= 2
+			rmChunks += series.truncateChunksBefore(mint, minOOOMmapRef)
+			if wasMmapReady && series.headChunkCount.Load() < 2 {
+				s.decMmapReady(series.ref)
+			}
+
+			keep := retainSeriesLocked(series)
+			series.Unlock()
+			if !keep {
+				toDelete = append(toDelete, cand)
+			}
+		}
+
+		if len(toDelete) == 0 {
+			continue
+		}
+
+		// Phase 2: re-verify each deletion candidate under both stripe locks and the
+		// series lock, because a concurrent append, exemplar, or pending commit may have
+		// revived the series after Phase 1 released series.Lock(). Locking per candidate
+		// keeps exclusive lock holds O(1) even under heavy churn.
+		var deletedForCallback map[chunks.HeadSeriesRef]labels.Labels
+		for _, cand := range toDelete {
+			series := cand.series
+			refStripe := s.refStripe(series.ref)
+
+			lockStripes(hashShard, refStripe)
+			series.Lock()
+			if series.isGCed() || retainSeriesLocked(series) {
+				series.Unlock()
+				unlockStripes(hashShard, refStripe)
+				continue
+			}
+
+			stale, isHist, buckets := series.sampleState()
+			series.setGCed()
+			lset := series.lset // Safe to read under series.Lock(); underlying label bytes are immutable.
+			s.hashes[hashShard].del(cand.hash, series.ref)
+			delete(s.series[refStripe], series.ref)
+			series.Unlock()
+			unlockStripes(hashShard, refStripe)
+
+			if stale {
+				staleSeriesDeleted++
+			}
+			if isHist {
+				histogramSeriesDeleted++
+				histogramBucketsDeleted += buckets
+			}
+			deleted[storage.SeriesRef(series.ref)] = struct{}{}
+			lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
+			if deletedForCallback == nil {
+				deletedForCallback = make(map[chunks.HeadSeriesRef]labels.Labels, len(toDelete))
+			}
+			deletedForCallback[series.ref] = lset
+		}
+
+		if len(deletedForCallback) > 0 {
+			s.seriesLifecycleCallback.PostDeletion(deletedForCallback)
+		}
+	}
 
 	if actualMint == math.MaxInt64 {
 		actualMint = mint
