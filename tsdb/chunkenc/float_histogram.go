@@ -182,10 +182,25 @@ type FloatHistogramAppender struct {
 	t, tDelta          int64
 	sum, cnt, zCnt     xorValue
 	pBuckets, nBuckets []xorValue
+
+	// lastValue is the most recently appended float histogram, retained for
+	// duplicate detection and stale-marker tracking.
+	lastValue *histogram.FloatHistogram
 }
 
 func (a *FloatHistogramAppender) GetCounterResetHeader() CounterResetHeader {
 	return CounterResetHeader(a.b.bytes()[histogramFlagPos] & CounterResetHeaderMask)
+}
+
+// SetLastFloatHistogram sets the value returned by LastValue. Used to restore
+// the state of an appender obtained from Chunk.Appender, e.g. after loading a
+// snapshot.
+func (a *FloatHistogramAppender) SetLastFloatHistogram(fh *histogram.FloatHistogram) {
+	a.lastValue = fh
+}
+
+func (a *FloatHistogramAppender) LastValue() (float64, *histogram.Histogram, *histogram.FloatHistogram) {
+	return 0, nil, a.lastValue
 }
 
 func (a *FloatHistogramAppender) setCounterResetHeader(cr CounterResetHeader) {
@@ -523,6 +538,9 @@ func (a *FloatHistogramAppender) appendableGauge(h *histogram.FloatHistogram) (
 // new sample count (num+1), which the caller must persist via setNumSamples.
 func (a *FloatHistogramAppender) appendFloatHistogram(num int, t int64, h *histogram.FloatHistogram) int {
 	var tDelta int64
+
+	// Retain the original histogram, as h is replaced for stale markers below.
+	a.lastValue = h
 
 	if value.IsStaleNaN(h.Sum) {
 		// Emptying out other fields to write no buckets, and an empty

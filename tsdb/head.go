@@ -40,7 +40,6 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
-	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -1222,7 +1221,7 @@ func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) 
 				h.series.decMmapReady(ms.ref)
 			}
 			ms.setHeadChunks(nil, 0)
-			ms.app = nil
+			h.addNativeHistogramBuckets(-ms.clearAppender())
 		}
 		return nil
 	}); err != nil {
@@ -1454,17 +1453,7 @@ func isSeriesWithoutOOO(s *memSeries) bool {
 
 // isStaleSeries reports whether s's most recent in-order sample is a stale-NaN marker.
 func isStaleSeries(s *memSeries) bool {
-	// Determine staleness from the series' current sample type. lastValue is not
-	// cleared when a histogram is appended, so it must only be consulted when the
-	// most recent sample is a float.
-	switch {
-	case s.lastHistogramValue != nil:
-		return value.IsStaleNaN(s.lastHistogramValue.Sum)
-	case s.lastFloatHistogramValue != nil:
-		return value.IsStaleNaN(s.lastFloatHistogramValue.Sum)
-	default:
-		return value.IsStaleNaN(s.lastValue)
-	}
+	return s.lastSample.isStale()
 }
 
 // truncateStaleSeries removes the provided series as long as they're still stale and carry no
@@ -2281,7 +2270,8 @@ func (h *Head) NumNativeHistogramSeries() uint64 {
 
 // NumNativeHistogramBuckets returns the total positive and negative bucket
 // entries in each series' most recent in-order native histogram, including
-// entries carried by staleness markers.
+// entries carried by staleness markers. A series without a head chunk, e.g.
+// one kept only for its exemplars, contributes again from its next sample.
 func (h *Head) NumNativeHistogramBuckets() uint64 {
 	return h.numNativeHistogramBuckets.Load()
 }
@@ -2763,7 +2753,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		// series retained for exemplars must not affect the minimum sample time.
 		if series.hasExemplar && series.lastExemplarTs >= mint {
 			// Clear the appender so it does not retain the removed sample chunk.
-			series.app = nil
+			histogramBucketsDeleted += series.clearAppender()
 			return
 		}
 		// The series is gone entirely. We need to keep the series lock
@@ -3217,6 +3207,9 @@ type memSeries struct {
 	lastExemplarTs int64
 	// Whether an exemplar timestamp has been recorded, including zero or negative timestamps.
 	hasExemplar bool
+	// Type and staleness of the latest in-order sample. Unlike the sample value,
+	// which the head chunk appender keeps, it survives the appender being cleared.
+	lastSample lastSampleState
 	// Tracks the WAL series record's status before other records reference this series.
 	// seriesWALUnlogged: The series record still needs to be logged.
 	// seriesWALWriting: The WAL batch containing the series record is being prepared or written.
@@ -3251,19 +3244,14 @@ type memSeries struct {
 	// headChunks/headChunkCount pair go through pushHeadChunk and setHeadChunks.
 	// Chunk counts are bounded by the 3-byte field in HeadChunkRef, so cannot overflow uint32.
 	// Explicitly uses sync/atomic.Uint32 (4 bytes) so state and the chunk count
-	// occupy one 8-byte word before lastValue.
+	// occupy one 8-byte word.
 	headChunkCount stdatomic.Uint32
-
-	// We keep the last value here (in addition to appending it to the chunk) so we can check for duplicates.
-	lastValue float64
-
-	// We keep the last histogram value here (in addition to appending it to the chunk) so we can check for duplicates.
-	lastHistogramValue      *histogram.Histogram
-	lastFloatHistogramValue *histogram.FloatHistogram
 
 	// Current appender for the head chunk. Set when a new head chunk is cut.
 	// It is nil only if headChunks is nil. E.g. if there was an appender that created a new series, but rolled back the commit
 	// (the first sample would create a headChunk, hence appender, but rollback skipped it while the Append() call would create a series).
+	// It also keeps the last appended value, see chunkenc.Appender.LastValue, which
+	// is used for duplicate detection.
 	app chunkenc.Appender
 
 	// txs is nil if isolation is disabled.
@@ -3326,18 +3314,62 @@ func (s *memSeries) setComputedHistogramChunkEndTime(computed bool) {
 	s.state &^= seriesHistogramChunkHasComputedEndTimeFlag
 }
 
+// lastSampleState packs the value type of a series' latest in-order sample
+// (chunkenc.ValNone if there is none) and whether it is a stale marker.
+type lastSampleState uint8
+
+const (
+	lastSampleValueTypeMask lastSampleState = 0b11
+	lastSampleStaleFlag     lastSampleState = 0b100
+)
+
+func newLastSampleState(vt chunkenc.ValueType, isStale bool) lastSampleState {
+	l := lastSampleState(vt) & lastSampleValueTypeMask
+	if isStale {
+		l |= lastSampleStaleFlag
+	}
+	return l
+}
+
+func (l lastSampleState) valueType() chunkenc.ValueType {
+	return chunkenc.ValueType(l & lastSampleValueTypeMask)
+}
+
+func (l lastSampleState) isStale() bool {
+	return l&lastSampleStaleFlag != 0
+}
+
+func (l lastSampleState) isHistogram() bool {
+	vt := l.valueType()
+	return vt == chunkenc.ValHistogram || vt == chunkenc.ValFloatHistogram
+}
+
 // sampleState reports the latest in-order sample's staleness, type, and bucket
 // count. Floats have no buckets; histogram bucket entries are counted even when
-// the sample is stale.
+// the sample is stale. The buckets are only known while the series has an
+// appender, see clearAppender.
 func (s *memSeries) sampleState() (isStale, isHistogram bool, buckets int) {
-	switch {
-	case s.lastHistogramValue != nil:
-		return value.IsStaleNaN(s.lastHistogramValue.Sum), true, len(s.lastHistogramValue.PositiveBuckets) + len(s.lastHistogramValue.NegativeBuckets)
-	case s.lastFloatHistogramValue != nil:
-		return value.IsStaleNaN(s.lastFloatHistogramValue.Sum), true, len(s.lastFloatHistogramValue.PositiveBuckets) + len(s.lastFloatHistogramValue.NegativeBuckets)
-	default:
-		return value.IsStaleNaN(s.lastValue), false, 0
+	isStale, isHistogram = s.lastSample.isStale(), s.lastSample.isHistogram()
+	if !isHistogram || s.app == nil {
+		return isStale, isHistogram, 0
 	}
+	switch _, h, fh := s.app.LastValue(); {
+	case h != nil:
+		buckets = len(h.PositiveBuckets) + len(h.NegativeBuckets)
+	case fh != nil:
+		buckets = len(fh.PositiveBuckets) + len(fh.NegativeBuckets)
+	}
+	return isStale, isHistogram, buckets
+}
+
+// clearAppender drops the head chunk appender, e.g. so that it does not retain a
+// removed chunk. The appender holds the latest histogram sample, so the bucket
+// count it contributed is returned and must be removed from the native
+// histogram bucket gauge by the caller.
+func (s *memSeries) clearAppender() (buckets int) {
+	_, _, buckets = s.sampleState()
+	s.app = nil
+	return buckets
 }
 
 // memSeriesOOOFields contains the fields required by memSeries
