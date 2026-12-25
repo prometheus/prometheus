@@ -277,13 +277,20 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 	}
 	maxt := mint.Add(tg.maxEvalTime())
 
-	// Optional floating point compare fuzzing.
-	var compareFloat64 cmp.Option = cmp.Options{}
-	if fuzzyCompare {
-		compareFloat64 = cmp.Comparer(func(x, y float64) bool {
+	// An expected NaN matches a NaN result. NaNs are matched with
+	// math.IsNaN, not by bit pattern, so a stale marker would also match.
+	// The comparer applies to every float64 that cmp compares, including
+	// native histogram fields. Optionally, the comparison of other values
+	// is fuzzy.
+	compareFloat64 := cmp.Comparer(func(x, y float64) bool {
+		if math.IsNaN(x) || math.IsNaN(y) {
+			return math.IsNaN(x) && math.IsNaN(y)
+		}
+		if fuzzyCompare {
 			return x == y || math.Nextafter(x, math.Inf(-1)) == y || math.Nextafter(x, math.Inf(1)) == y
-		})
-	}
+		}
+		return x == y
+	})
 
 	// Pre-processing some data for testing alerts.
 	// All this preparation is so that we can test alerts as we evaluate the rules.
