@@ -193,7 +193,14 @@ func (p *NHCBParser) StartTimestamp() int64 {
 func (p *NHCBParser) Next() (Entry, error) {
 	for {
 		if p.state == stateEmitting {
-			p.state = stateStart
+			if p.entry == EntryHistogram {
+				// The cached entry is a native histogram that followed the
+				// classic histogram we just emitted, so classic series with
+				// its labels must not be converted.
+				p.state = stateInhibiting
+			} else {
+				p.state = stateStart
+			}
 			if p.entry == EntrySeries {
 				isNHCB := p.handleClassicHistogramSeries(p.lset)
 				if isNHCB && !p.keepClassicHistograms {
@@ -250,9 +257,23 @@ func (p *NHCBParser) Next() (Entry, error) {
 			}
 			return p.entry, p.err
 		case EntryHistogram:
-			p.state = stateInhibiting
 			p.bytes, p.ts, p.h, p.fh = p.parser.Histogram()
 			p.parser.Labels(&p.lset)
+			if p.state == stateCollecting && !p.differentMetric() {
+				// The native histogram has the same labels as the buffered
+				// classic histogram, so it supersedes it: drop the buffered
+				// classic histogram instead of converting it.
+				p.resetTempNHCB()
+				p.state = stateStart
+			}
+			if p.processNHCB() {
+				// A buffered classic histogram with different labels was
+				// converted. Emit it first; the native histogram cached in
+				// p.entry is returned by the next call.
+				p.storeExponentialLabels()
+				return EntryHistogram, nil
+			}
+			p.state = stateInhibiting
 			p.storeExponentialLabels()
 		case EntryType:
 			p.bName, p.typ = p.parser.Type()
@@ -401,11 +422,17 @@ func (p *NHCBParser) processNHCB() bool {
 	} else {
 		p.state = stateStart
 	}
+	p.resetTempNHCB()
+	return err == nil
+}
+
+// resetTempNHCB discards the buffered classic histogram, including its
+// exemplars and timestamps, so none of it leaks into a later histogram.
+func (p *NHCBParser) resetTempNHCB() {
 	p.tempNHCB.Reset()
 	p.tempExemplarCount = 0
 	p.tempST = 0
 	p.tempTS, p.hasTempTS = 0, false
-	return err == nil
 }
 
 // formatAndBuildNHCB populates builder with the base histogram labels (stripping
