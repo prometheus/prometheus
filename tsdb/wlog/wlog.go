@@ -959,10 +959,11 @@ func NewSegmentsRangeReader(sr ...SegmentRange) (io.ReadCloser, error) {
 // early, as it is used by Reader.Err() to tell Repair which segment is corrupt.
 // As such we pad the end of non-page align segments with zeros.
 type segmentBufReader struct {
-	buf  *bufio.Reader
-	segs []*Segment
-	cur  int // Index into segs.
-	off  int // Offset of read data into current segment.
+	buf    *bufio.Reader
+	segs   []*Segment
+	cur    int // Index into segs.
+	off    int // Offset of read data into current segment.
+	padded int // Number of zero bytes faked past the end of the current segment.
 }
 
 func NewSegmentBufReader(segs ...*Segment) io.ReadCloser {
@@ -984,6 +985,9 @@ func NewSegmentBufReaderWithOffset(offset int, segs ...*Segment) (io.ReadCloser,
 	sbr := &segmentBufReader{
 		buf:  bufio.NewReaderSize(segs[0], 16*pageSize),
 		segs: segs,
+		// off tracks the position in the segment, not in this reader, so that
+		// Err and the truncation check compare against the file size.
+		off: offset,
 	}
 	var err error
 	if offset > 0 {
@@ -1025,6 +1029,7 @@ func (r *segmentBufReader) Read(b []byte) (n int, err error) {
 
 		// Return early, even if we didn't fill b.
 		r.off += i
+		r.padded += i
 		return n + i, nil
 	}
 
@@ -1037,6 +1042,7 @@ func (r *segmentBufReader) Read(b []byte) (n int, err error) {
 	// Move to next segment.
 	r.cur++
 	r.off = 0
+	r.padded = 0
 	r.buf.Reset(r.segs[r.cur])
 	return n, nil
 }
