@@ -77,13 +77,47 @@ func TestValidateExemplar(t *testing.T) {
 	}
 	require.Equal(t, storage.ErrExemplarLabelLength, es.ValidateExemplar(l, e4))
 
-	e5 := exemplar.Exemplar{
-		Labels: labels.FromStrings("trace_id", "aaaa", "trace_id", "bbbb"),
-		Value:  0.1,
-		Ts:     4,
+	matcher := []*labels.Matcher{{Type: labels.MatchEqual, Name: "service", Value: "asdf"}}
+	before, err := es.Select(math.MinInt64, math.MaxInt64, matcher)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	require.Len(t, before[0].Exemplars, 2)
+
+	for _, tc := range []struct {
+		name  string
+		pairs []string
+	}{
+		{
+			name:  "duplicate label names",
+			pairs: []string{"trace_id", "aaaa", "trace_id", "bbbb"},
+		},
+		{
+			name:  "non-adjacent duplicate label names",
+			pairs: []string{"trace_id", "aaaa", "span_id", "bbbb", "trace_id", "cccc"},
+		},
+		{
+			name:  "descending label names",
+			pairs: []string{"trace_id", "aaaa", "span_id", "bbbb"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := labels.NewScratchBuilder(len(tc.pairs) / 2)
+			for i := 0; i < len(tc.pairs); i += 2 {
+				builder.Add(tc.pairs[i], tc.pairs[i+1])
+			}
+			invalid := exemplar.Exemplar{
+				Labels: builder.Labels(),
+				Value:  0.1,
+				Ts:     4,
+			}
+			require.ErrorIs(t, es.ValidateExemplar(l, invalid), ErrInvalidExemplar, "error is expected when the exemplar label names are invalid")
+			require.ErrorIs(t, es.AddExemplar(l, invalid), ErrInvalidExemplar, "error is expected when the exemplar label names are invalid")
+
+			after, err := es.Select(math.MinInt64, math.MaxInt64, matcher)
+			require.NoError(t, err)
+			require.Equal(t, before, after, "rejected exemplars must not change stored exemplars")
+		})
 	}
-	require.ErrorIs(t, es.ValidateExemplar(l, e5), ErrInvalidExemplar, "error is expected when the exemplar label names are not unique")
-	require.ErrorIs(t, es.AddExemplar(l, e5), ErrInvalidExemplar, "error is expected when the exemplar label names are not unique")
 }
 
 func TestCircularExemplarStorage_AddExemplar(t *testing.T) {
