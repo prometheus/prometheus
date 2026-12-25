@@ -987,7 +987,7 @@ func NewSegmentBufReaderWithOffset(offset int, segs ...*Segment) (io.ReadCloser,
 	}
 	var err error
 	if offset > 0 {
-		_, err = sbr.buf.Discard(offset)
+		sbr.off, err = sbr.buf.Discard(offset)
 	}
 	return sbr, err
 }
@@ -1039,6 +1039,20 @@ func (r *segmentBufReader) Read(b []byte) (n int, err error) {
 	r.off = 0
 	r.buf.Reset(r.segs[r.cur])
 	return n, nil
+}
+
+// readNoPad reads len(b) bytes from the current segment without synthesizing
+// zero padding or advancing to the next segment on EOF.
+func (r *segmentBufReader) readNoPad(b []byte) (int, error) {
+	if len(r.segs) == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	n, err := io.ReadFull(r.buf, b)
+	r.off += n
+	if errors.Is(err, io.EOF) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // Size computes the size of the write log.

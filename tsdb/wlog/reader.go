@@ -39,7 +39,11 @@ type Reader struct {
 
 // NewReader returns a new reader.
 func NewReader(r io.Reader) *Reader {
-	return &Reader{rdr: r, decBuf: compression.NewSyncDecodeBuffer()}
+	var total int64
+	if sbr, ok := r.(*segmentBufReader); ok {
+		total = int64(sbr.off)
+	}
+	return &Reader{rdr: r, total: total, decBuf: compression.NewSyncDecodeBuffer()}
 }
 
 // Next advances the reader to the next records and returns true if it exists.
@@ -73,7 +77,7 @@ func (r *Reader) nextNew() (err error) {
 			return fmt.Errorf("read first header byte: %w", err)
 		}
 		r.total++
-		r.curRecTyp = recTypeFromHeader(hdr[0])
+		recTyp := recTypeFromHeader(hdr[0])
 
 		compr := compression.None
 		if hdr[0]&snappyMask == snappyMask {
@@ -83,7 +87,7 @@ func (r *Reader) nextNew() (err error) {
 		}
 
 		// Gobble up zero bytes.
-		if r.curRecTyp == recPageTerm {
+		if recTyp == recPageTerm {
 			// recPageTerm is a single byte that indicates the rest of the page is padded.
 			// If it's the first byte in a page, buf is too small and
 			// needs to be resized to fit pageSize-1 bytes.
@@ -109,7 +113,8 @@ func (r *Reader) nextNew() (err error) {
 			}
 			continue
 		}
-		n, err := io.ReadFull(r.rdr, hdr[1:])
+		r.curRecTyp = recTyp
+		n, err := r.readNoPad(hdr[1:])
 		if err != nil {
 			return fmt.Errorf("read remaining header: %w", err)
 		}
@@ -123,7 +128,7 @@ func (r *Reader) nextNew() (err error) {
 		if length > pageSize-recordHeaderSize {
 			return fmt.Errorf("invalid record size %d", length)
 		}
-		n, err = io.ReadFull(r.rdr, buf[:length])
+		n, err = r.readNoPad(buf[:length])
 		if err != nil {
 			return err
 		}
@@ -146,6 +151,23 @@ func (r *Reader) nextNew() (err error) {
 		// to determine valid content record sequences.
 		i++
 	}
+}
+
+// readNoPad reads len(b) bytes without allowing segmentBufReader to synthesize
+// zero padding on a short segment EOF. Any EOF is mapped to io.ErrUnexpectedEOF
+// so Next reports corruption instead of treating it as a clean end of stream.
+func (r *Reader) readNoPad(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if sbr, ok := r.rdr.(*segmentBufReader); ok {
+		return sbr.readNoPad(b)
+	}
+	n, err := io.ReadFull(r.rdr, b)
+	if errors.Is(err, io.EOF) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // Err returns the last encountered error wrapped in a corruption error.
