@@ -225,8 +225,8 @@ github.com/hashicorp/nomad/api v0.0.0-20261126093134-4e5e3946827f h1:y9L319if2UZ
 github.com/hashicorp/nomad/api v0.0.0-20261126093134-4e5e3946827f/go.mod h1:x/V7eEDwMx7UTOAb/Bc4mMsTfy5GdOP4sQY0a4Mmm1g=
 github.com/hashicorp/serf v0.10.4 h1:TCQOrJXHZ1Xf80c4WBhMM9OwUFgDaIP0R+YvoQUKadI=
 github.com/hashicorp/serf v0.10.4/go.mod h1:l+s5Q1OSPWU6b9l9m7ODJzTp7mLevSaVzAI03Nka2F0=
-github.com/hetznercloud/hcloud-go/v2 v2.53.0 h1:GC8U/52bG7gTDB0pnwKrXcG0JsR5qnmVwuYnjHitcug=
-github.com/hetznercloud/hcloud-go/v2 v2.53.0/go.mod h1:K0kt2xJQO5cRpoU/JPy5JLRCG0Ua0hKyiawu2z2pkOY=
+github.com/hetznercloud/hcloud-go/v2 v2.54.0 h1:yKm19UxKsJ8K0aXphZCD3JK5zd7rRdjtsfHKMyjPKe0=
+github.com/hetznercloud/hcloud-go/v2 v2.54.0/go.mod h1:PCA7XAKCZVKFL5LVTzN7hoi6e6/K5ffxkqTyQ3BcDvw=
 github.com/influxdata/influxdb-client-go/v2 v2.14.0 h1:AjbBfJuq+QoaXNcrova8smSjwJdUHnwvfjMF71M1iI4=
 github.com/influxdata/influxdb-client-go/v2 v2.14.0/go.mod h1:Ahpm3QXKMJslpXl3IftVLVezreAUtBOTZssDrjZEFHI=
 github.com/influxdata/line-protocol v0.0.0-20200327222509-2487e7298839 h1:W9WBk7wlPfJLvMCdtV4zPulc4uCPrlywQOmbFOhgQNU=
