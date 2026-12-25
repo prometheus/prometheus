@@ -154,44 +154,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each(["table", "graph"] as const)(
-  "does not repeat the %s query when the tree selects its root",
-  async (tab) => {
-    panel.expr = "time( )";
-    panel.showTree = true;
-    panel.visualizer.activeTab = tab;
-    render(
-      <MemoryRouter>
-        <QueryPanel idx={0} metricNames={[]} />
-      </MemoryRouter>,
-      { wrapper },
-    );
-
-    const parse = pending.find(({ url }) => url.includes("/parse_query?"))!;
-    await act(async () => {
-      parse.resolve({
-        ok: true,
-        json: async () => ({
-          status: "success",
-          data: { type: "call", func: functionSignatures.time, args: [] },
-        }),
-      });
-    });
-    await screen.findByRole("button", { name: "Close tree view" });
-
-    const queries = pending
-      .map(({ url }) => new URL(url, "http://localhost"))
-      .filter((url) =>
-        tab === "table"
-          ? url.searchParams.has("time")
-          : url.pathname.endsWith("/query_range"),
-      );
-    expect(queries.map((url) => url.searchParams.get("query"))).toEqual([
-      panel.expr,
-    ]);
-  },
-);
-
 describe("graph query executions", () => {
   it("refreshes an identical result with its new range and retains the previous pair while loading", async () => {
     const { rerender } = render(<Graph {...graphProps} />, { wrapper });
@@ -274,3 +236,41 @@ describe("table query executions", () => {
     ).toBe("400");
   });
 });
+
+it.each(["table", "graph"] as const)(
+  "does not repeat the %s query when the tree selects its root",
+  async (tab) => {
+    panel.expr = "time( )";
+    panel.showTree = true;
+    panel.visualizer.activeTab = tab;
+    render(
+      <MemoryRouter>
+        <QueryPanel idx={0} metricNames={[]} />
+      </MemoryRouter>,
+      { wrapper },
+    );
+
+    const parse = pending.find(({ url }) => url.includes("/parse_query?"))!;
+    await act(async () => {
+      parse.resolve({
+        ok: true,
+        json: async () => ({
+          status: "success",
+          data: { type: "call", func: functionSignatures.time, args: [] },
+        }),
+      });
+    });
+    await screen.findByRole("button", { name: "Close tree view" });
+
+    const queries = pending
+      .map(({ url }) => new URL(url, "http://localhost"))
+      .filter((url) =>
+        tab === "table"
+          ? url.searchParams.has("time")
+          : url.pathname.endsWith("/query_range"),
+      );
+    expect(queries.map((url) => url.searchParams.get("query"))).toEqual([
+      panel.expr,
+    ]);
+  },
+);

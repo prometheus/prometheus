@@ -55,6 +55,11 @@ const mergeChildStates = (states: NodeState[]): NodeState => {
   return "success";
 };
 
+/**
+ * TreeNodeSelection identifies the selected node in the query tree.
+ * When isRoot is true, the panel reuses the submitted expression to preserve
+ * its formatting. For child nodes, the panel serializes the selected subtree.
+ */
 export interface TreeNodeSelection {
   id: string;
   node: ASTNode;
