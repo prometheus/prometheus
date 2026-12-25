@@ -3807,28 +3807,43 @@ func (*unsupportedChunk) Encoding() chunkenc.Encoding {
 	return EncUnsupportedXOR
 }
 
-// TODO(bwplotka): Bad benchmark (no b.Loop/b.N), fix or remove.
 func BenchmarkCuttingHeadHistogramChunks(b *testing.B) {
 	const (
 		numSamples = 50000
 		numBuckets = 100
 	)
 	samples := histogram.GenerateBigTestHistograms(numSamples, numBuckets)
-
-	h, _ := newTestHead(b, DefaultBlockDuration, compression.None, false)
-	defer func() {
-		require.NoError(b, h.Close())
-	}()
-
-	a := h.AppenderV2(context.Background())
-	ts := time.Now().UnixMilli()
 	lbls := labels.FromStrings("foo", "bar")
 
-	b.ResetTimer()
-
-	for _, s := range samples {
-		_, err := a.Append(0, lbls, 0, ts, 0, s, nil, storage.AOptions{})
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		dir, err := os.MkdirTemp("", "test-head-histogram-*")
 		require.NoError(b, err)
+		wal, err := wlog.NewSize(nil, nil, filepath.Join(dir, "wal"), 32768, compression.None)
+		require.NoError(b, err)
+		opts := newTestHeadDefaultOptions(DefaultBlockDuration, false)
+		opts.ChunkDirRoot = dir
+		h, err := NewHead(nil, nil, wal, nil, opts, nil)
+		require.NoError(b, err)
+		require.NoError(b, h.chunkDiskMapper.IterateAllChunks(func(chunks.HeadSeriesRef, chunks.ChunkDiskMapperRef, int64, int64, uint16, chunkenc.Encoding, bool) error {
+			return nil
+		}))
+		a := h.AppenderV2(context.Background())
+		ts := time.Now().UnixMilli()
+		b.StartTimer()
+
+		for i, s := range samples {
+			_, err := a.Append(0, lbls, 0, ts+int64(i), 0, s, nil, storage.AOptions{})
+			require.NoError(b, err)
+		}
+		require.NoError(b, a.Commit())
+
+		b.StopTimer()
+		require.Greater(b, prom_testutil.ToFloat64(h.metrics.chunksCreated), 1.0)
+		require.NoError(b, h.Close())
+		require.NoError(b, os.RemoveAll(dir))
+		b.StartTimer()
 	}
 }
 
