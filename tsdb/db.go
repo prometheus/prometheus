@@ -1738,7 +1738,7 @@ func (db *DB) compactOOOHead(ctx context.Context) error {
 			db.mtx.Unlock()
 		}
 
-		if err := db.head.truncateOOO(lastWBLFile, minOOOMmapRef); err != nil {
+		if err := db.head.truncateOOO(lastWBLFile, minOOOMmapRef, oooHead.compactedSeries); err != nil {
 			return fmt.Errorf("truncate ooo wbl: %w", err)
 		}
 	}

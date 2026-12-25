@@ -932,7 +932,7 @@ func (wp *walSubsetProcessor) processWALSamples(h *Head, mmappedChunks, oooMmapp
 	return missingSeries, unknownSampleRefs, unknownHistogramRefs, mmapOverlappingChunks
 }
 
-func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
+func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, lastMmapRef chunks.ChunkDiskMapperRef, compactedRefs map[chunks.HeadSeriesRef]struct{}) (err error) {
 	// Track number of missing series records that were referenced by other records.
 	unknownSeriesRefs := &seriesRefSet{refs: make(map[chunks.HeadSeriesRef]struct{}), mtx: sync.Mutex{}}
 	// Track number of samples, histogram samples, and m-map markers that referenced a series we don't know about
@@ -971,7 +971,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 		processors[i].setup()
 
 		go func(wp *wblSubsetProcessor) {
-			missingSeries, unknownSamples, unknownHistograms := wp.processWBLSamples(h)
+			missingSeries, unknownSamples, unknownHistograms := wp.processWBLSamples(h, compactedRefs)
 			unknownSeriesRefs.merge(missingSeries)
 			unknownSampleRefs.Add(unknownSamples)
 			unknownHistogramRefs.Add(unknownHistograms)
@@ -1095,6 +1095,9 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 
 				ms := h.series.getByID(rm.Ref)
 				if ms == nil {
+					if _, ok := compactedRefs[rm.Ref]; ok {
+						continue
+					}
 					mmapMarkerUnknownRefs.Inc()
 					missingSeries[rm.Ref] = struct{}{}
 					continue
@@ -1267,7 +1270,7 @@ func (wp *wblSubsetProcessor) reuseHistogramBuf() []histogramRecord {
 
 // processWBLSamples adds the samples it receives to the head and passes
 // the buffer received to an output channel for reuse.
-func (wp *wblSubsetProcessor) processWBLSamples(h *Head) (map[chunks.HeadSeriesRef]struct{}, uint64, uint64) {
+func (wp *wblSubsetProcessor) processWBLSamples(h *Head, compactedRefs map[chunks.HeadSeriesRef]struct{}) (map[chunks.HeadSeriesRef]struct{}, uint64, uint64) {
 	defer close(wp.output)
 	defer close(wp.histogramsOutput)
 
@@ -1301,6 +1304,9 @@ func (wp *wblSubsetProcessor) processWBLSamples(h *Head) (map[chunks.HeadSeriesR
 		for _, s := range in.samples {
 			ms := h.series.getByID(s.Ref)
 			if ms == nil {
+				if _, ok := compactedRefs[s.Ref]; ok {
+					continue
+				}
 				unknownSampleRefs++
 				missingSeries[s.Ref] = struct{}{}
 				continue
@@ -1326,6 +1332,9 @@ func (wp *wblSubsetProcessor) processWBLSamples(h *Head) (map[chunks.HeadSeriesR
 		for _, s := range in.histogramSamples {
 			ms := h.series.getByID(s.ref)
 			if ms == nil {
+				if _, ok := compactedRefs[s.ref]; ok {
+					continue
+				}
 				unknownHistogramRefs++
 				missingSeries[s.ref] = struct{}{}
 				continue
