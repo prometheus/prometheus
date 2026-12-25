@@ -2334,6 +2334,8 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI
 "help":"Number of OS threads created"}]}`,
 		},
 		// With non-duplicate metadata for the same metric from different targets.
+		// The entries differ in Type and Unit as well as Help so the sort
+		// exercises every comparator key.
 		{
 			endpoint: api.metricMetadata,
 			metadata: []targetMetadata{
@@ -2342,8 +2344,8 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI
 					metadata: []scrape.MetricMetadata{
 						{
 							MetricFamily: "go_threads",
-							Type:         model.MetricTypeGauge,
-							Help:         "Number of OS threads created",
+							Type:         model.MetricTypeSummary,
+							Help:         "A summary of the GC invocation durations.",
 							Unit:         "",
 						},
 					},
@@ -2354,28 +2356,21 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI
 						{
 							MetricFamily: "go_threads",
 							Type:         model.MetricTypeGauge,
-							Help:         "Number of OS threads that were created.",
-							Unit:         "",
+							Help:         "Number of OS threads created",
+							Unit:         "bytes",
 						},
 					},
 				},
 			},
 			response: map[string][]metadata.Metadata{
 				"go_threads": {
-					{Type: model.MetricTypeGauge, Help: "Number of OS threads created"},
-					{Type: model.MetricTypeGauge, Help: "Number of OS threads that were created."},
+					{Type: model.MetricTypeGauge, Help: "Number of OS threads created", Unit: "bytes"},
+					{Type: model.MetricTypeSummary, Help: "A summary of the GC invocation durations."},
 				},
 			},
-			responseAsJSON: `{"go_threads": [{"type":"gauge","unit":"",
-"help":"Number of OS threads created"},{"type":"gauge","unit":"",
-"help":"Number of OS threads that were created."}]}`,
-			sorter: func(m any) {
-				v := m.(map[string][]metadata.Metadata)["go_threads"]
-
-				sort.Slice(v, func(i, j int) bool {
-					return v[i].Help < v[j].Help
-				})
-			},
+			responseAsJSON: `{"go_threads": [{"type":"gauge","unit":"bytes",
+"help":"Number of OS threads created"},{"type":"summary","unit":"",
+"help":"A summary of the GC invocation durations."}]}`,
 		},
 		// With a limit for the number of metrics returned.
 		{
@@ -2413,7 +2408,16 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI
 					},
 				},
 			},
-			responseLen: 2,
+			// A limit must select a deterministic metric family, not whichever
+			// one a random map iteration happens to visit first.
+			response: map[string][]metadata.Metadata{
+				"go_gc_duration_seconds": {
+					{Type: model.MetricTypeSummary, Help: "A summary of the GC invocation durations."},
+				},
+				"go_threads": {
+					{Type: model.MetricTypeGauge, Help: "Number of OS threads created"},
+				},
+			},
 		},
 		// With a limit for the number of metadata per metric.
 		{
@@ -2483,8 +2487,11 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI
 					},
 				},
 			},
-			responseLen:           1,
-			responseMetadataTotal: 1,
+			response: map[string][]metadata.Metadata{
+				"go_gc_duration_seconds": {
+					{Type: model.MetricTypeSummary, Help: "A summary of the GC invocation durations."},
+				},
+			},
 		},
 
 		// With a limit for the number of metadata per metric and per metric, while having multiple targets.
@@ -2533,10 +2540,16 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI
 					},
 				},
 			},
-			responseLen:           1,
-			responseMetadataTotal: 1,
+			// The sorted names put go_gc_duration_seconds first, and after sorting
+			// by Type, Unit and Help the blackbox entry sorts before the test one.
+			response: map[string][]metadata.Metadata{
+				"go_gc_duration_seconds": {
+					{Type: model.MetricTypeSummary, Help: "A summary of the GC invocation durations, but from a different target."},
+				},
+			},
 		},
-		// When requesting a specific metric that is present.
+		// When requesting a specific metric that is present. The two entries
+		// share Type and differ in Unit and Help so the Unit sort key is exercised.
 		{
 			endpoint: api.metricMetadata,
 			query:    url.Values{"metric": []string{"go_threads"}},
@@ -2547,7 +2560,7 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI
 						{
 							MetricFamily: "go_threads",
 							Type:         model.MetricTypeGauge,
-							Help:         "Number of OS threads created",
+							Help:         "Number of OS threads that were created.",
 							Unit:         "",
 						},
 					},
@@ -2564,26 +2577,19 @@ func testEndpoints(t *testing.T, api *API, tr *testTargetRetriever, testLabelAPI
 						{
 							MetricFamily: "go_threads",
 							Type:         model.MetricTypeGauge,
-							Help:         "Number of OS threads that were created.",
-							Unit:         "",
+							Help:         "Number of OS threads created",
+							Unit:         "threads",
 						},
 					},
 				},
 			},
 			response: map[string][]metadata.Metadata{
 				"go_threads": {
-					{Type: model.MetricTypeGauge, Help: "Number of OS threads created"},
 					{Type: model.MetricTypeGauge, Help: "Number of OS threads that were created."},
+					{Type: model.MetricTypeGauge, Help: "Number of OS threads created", Unit: "threads"},
 				},
 			},
-			responseAsJSON: `{"go_threads": [{"type":"gauge","unit":"","help":"Number of OS threads created"},{"type":"gauge","unit":"","help":"Number of OS threads that were created."}]}`,
-			sorter: func(m any) {
-				v := m.(map[string][]metadata.Metadata)["go_threads"]
-
-				sort.Slice(v, func(i, j int) bool {
-					return v[i].Help < v[j].Help
-				})
-			},
+			responseAsJSON: `{"go_threads": [{"type":"gauge","unit":"","help":"Number of OS threads that were created."},{"type":"gauge","unit":"threads","help":"Number of OS threads created"}]}`,
 		},
 		// With a specific metric that is not present.
 		{
