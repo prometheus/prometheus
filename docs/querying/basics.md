@@ -16,6 +16,10 @@ In the Prometheus UI, the "Table" tab is for instant queries and the "Graph" tab
 
 Other programs can fetch the result of a PromQL expression via the [HTTP API](api.md).
 
+PromQL expressions are limited to 64 KiB (65,536 bytes), including whitespace and
+comments. Larger expressions are rejected before parsing to bound expression-tree
+size and nesting depth.
+
 ## Examples
 
 This document is a Prometheus basic language reference. For learning, it may be easier to
