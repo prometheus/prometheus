@@ -15,6 +15,7 @@ package chunkenc
 
 import (
 	"errors"
+	"fmt"
 	"math/rand"
 	"testing"
 
@@ -215,6 +216,38 @@ func TestPool(t *testing.T) {
 		}
 		require.EqualError(t, p.Put(c), `invalid chunk encoding "none"`)
 	})
+}
+
+func TestChunkShorterThanHeader(t *testing.T) {
+	p := NewPool()
+	for _, tc := range []struct {
+		encoding   Encoding
+		headerSize int
+	}{
+		{EncXOR, chunkHeaderSize},
+		{EncXOR2, chunkHeaderSize + chunkSTHeaderSize},
+		{EncHistogram, histogramHeaderSize},
+		{EncFloatHistogram, histogramHeaderSize},
+		{EncHistogramST, histogramHeaderSize},
+		{EncFloatHistogramST, histogramHeaderSize},
+	} {
+		t.Run(tc.encoding.String(), func(t *testing.T) {
+			short := make([]byte, tc.headerSize-1)
+			expErr := fmt.Sprintf("%q chunk of %d bytes is shorter than its %d byte header", tc.encoding, len(short), tc.headerSize)
+
+			_, err := FromData(tc.encoding, short)
+			require.EqualError(t, err, expErr)
+
+			_, err = p.Get(tc.encoding, short)
+			require.EqualError(t, err, expErr)
+
+			// Data holding exactly the header is an empty, but valid, chunk.
+			c, err := FromData(tc.encoding, make([]byte, tc.headerSize))
+			require.NoError(t, err)
+			require.Equal(t, 0, c.NumSamples())
+			require.Equal(t, ValNone, c.Iterator(nil).Next())
+		})
+	}
 }
 
 type fakeChunk struct {
