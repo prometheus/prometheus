@@ -1810,6 +1810,55 @@ eval instant at 14m mad_over_time(quantile_sort[15m])
   {case="descending"} 4
   {case="NaNs"} NaN
 
+# Tests for quantile_rank_over_time.
+clear
+load 10s
+  rank{case="ascending"} 1 2 3 4 5
+  rank{case="descending"} 5 4 3 2 1
+  rank{case="middle"} 1 5 2 4 3
+  rank{case="ties"} 2 2 1 3 2
+  rank{case="one sample"} 7
+  rank{case="NaN current"} 1 2 3 4 NaN
+  rank{case="NaN history"} NaN 3 1 NaN 2
+  rank{case="infinities"} -Inf 1 Inf 0 2
+  rank_histogram{case="only histogram samples"} {{schema:0 sum:1 count:2}}x4
+  rank_histogram{case="mix samples"} 2 0 1 {{schema:0 sum:1 count:2}}x2
+
+# Each series is ranked against its own history.
+eval instant at 40s quantile_rank_over_time(rank[50s])
+  expect no_info
+  expect no_warn
+  {case="ascending"} 1
+  {case="descending"} 0.2
+  {case="middle"} 0.6
+  {case="ties"} 0.8
+  {case="one sample"} 1
+  {case="NaN current"} NaN
+  {case="NaN history"} 0.6666666666666666
+  {case="infinities"} 0.8
+
+eval instant at 1m quantile_rank_over_time(rank_histogram{case="only histogram samples"}[2m])
+  expect no_info
+  expect no_warn
+  #empty
+
+# The most recent float sample is ranked; histogram samples are ignored.
+eval instant at 1m quantile_rank_over_time(rank_histogram{case="mix samples"}[2m])
+  expect info
+  expect no_warn
+  {case="mix samples"} 0.6666666666666666
+
+clear
+load 10s
+  rank_window 3 1 4 1 5 9 2 6
+
+# The rank is recomputed over a sliding window at every step.
+eval range from 20s to 70s step 10s quantile_rank_over_time(rank_window[30s])
+  {} 1 0.6666666666666666 1 1 0.3333333333333333 0.6666666666666666
+
+eval range from 20s to 70s step 10s quantile_rank_over_time(rank_window[30s:10s])
+  {} 1 0.6666666666666666 1 1 0.3333333333333333 0.6666666666666666
+
 clear
 
 # Test time-related functions.

@@ -373,6 +373,12 @@ var Functions = map[string]*Function{
 		ArgTypes:   []ValueType{ValueTypeScalar, ValueTypeMatrix},
 		ReturnType: ValueTypeVector,
 	},
+	"quantile_rank_over_time": {
+		Name:         "quantile_rank_over_time",
+		ArgTypes:     []ValueType{ValueTypeMatrix},
+		ReturnType:   ValueTypeVector,
+		Experimental: true,
+	},
 	"rad": {
 		Name:       "rad",
 		ArgTypes:   []ValueType{ValueTypeVector},

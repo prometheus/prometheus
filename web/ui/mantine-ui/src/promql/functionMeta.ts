@@ -85,6 +85,7 @@ export const functionDescriptions: Record<string, string> = {
   month: 'return the month for provided timestamps',
   predict_linear: 'predict the value of a gauge into the future',
   quantile_over_time: 'calculate value quantiles over time for input series',
+  quantile_rank_over_time: 'return the quantile rank of the latest sample within the range for input series',
   rate: 'calculate per-second increase over a range vector (for counters)',
   resets: 'return number of value decreases (resets) in input series of time',
   round: 'round values of input series to nearest integer',
