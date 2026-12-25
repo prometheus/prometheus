@@ -30,18 +30,34 @@ aware of.
 The response is consumed as is, unmodified. On each refresh interval (default: 1
 minute), Prometheus will perform a GET request to the HTTP SD endpoint. The GET
 request contains a `X-Prometheus-Refresh-Interval-Seconds` HTTP header with the
-refresh interval.
+refresh interval and `Accept-Encoding: zstd, gzip`.
 
 The SD endpoint must answer with an HTTP 200 response, with the HTTP Header
-`Content-Type: application/json`. The answer must be UTF-8 formatted.
+`Content-Type: application/json`. The answer must be UTF-8 formatted and may be
+uncompressed, `gzip`-compressed, or `zstd`-compressed.
 If no targets should be transmitted, HTTP 200 must also be emitted, with
 an empty list `[]`. Target lists are unordered.
 
+Endpoints may return `ETag` and/or `Last-Modified` headers. On subsequent
+requests Prometheus sends `If-None-Match` and/or `If-Modified-Since` and
+accepts HTTP `304 Not Modified` as a no-op refresh without emitting target
+updates or re-running relabeling. On HTTP `429 Too Many Requests` or
+`503 Service Unavailable`, endpoints may set a `Retry-After` header
+(delta-seconds or HTTP-date); Prometheus honors it alongside jittered
+exponential backoff.
+
 Prometheus caches target lists. If an error occurs while fetching an updated
-targets list, Prometheus keeps using the current targets list. The targets list
-is not saved across restart. The `prometheus_sd_refresh_failures_total` counter
+targets list, Prometheus keeps using the current targets list unless
+`max_stale_duration` is configured and elapses without a successful refresh or
+`304` response, in which case cached targets are cleared. By default the
+targets list is not saved across restart; setting `cache_file` atomically
+persists the latest targets and cache validators (`ETag`, `Last-Modified`) on
+disk across restarts. The `prometheus_sd_refresh_failures_total` counter
 metric tracks the number of refresh failures and the `prometheus_sd_refresh_duration_seconds`
-summary can be used to track HTTP SD refresh attempts or performance. These metrics are
+summary can be used to track HTTP SD refresh attempts or performance. In
+addition, `prometheus_sd_http_failures_total`, `prometheus_sd_http_requests_total`,
+`prometheus_sd_http_response_bytes_total`, and
+`prometheus_sd_http_stale_expirations_total` expose HTTP SD specific metrics. These metrics are
 removed on Prometheus configuration reload once no HTTP SD configuration updates them,
 for example when the scrape job is removed.
 
