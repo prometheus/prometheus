@@ -112,12 +112,15 @@ type SDConfig struct {
 func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	// Alias to avoid recursion
 	type plain SDConfig
-	var aux plain
+	aux := plain{RefreshInterval: DefaultSDConfig.RefreshInterval}
 	// Unmarshal into aux
 	if err := unmarshal(&aux); err != nil {
 		return err
 	}
 	*c = SDConfig(aux)
+	if c.RefreshInterval <= 0 {
+		return fmt.Errorf("refresh_interval must be positive, got %s", c.RefreshInterval)
+	}
 
 	// The role configs below take these filters without their own UnmarshalYAML.
 	if slices.Contains(c.Filters, nil) {
