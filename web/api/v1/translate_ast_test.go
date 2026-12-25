@@ -16,10 +16,32 @@ package v1
 import (
 	"testing"
 
+	jsoniter "github.com/json-iterator/go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/promql/parser"
 )
+
+func TestTranslateASTFillValues(t *testing.T) {
+	p := parser.NewParser(parser.Options{EnableBinopFillModifiers: true})
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{`foo + fill_left(1.5) bar`, `{"lhs":1.5,"rhs":null}`},
+		{`foo + fill(NaN) bar`, `{"lhs":"NaN","rhs":"NaN"}`},
+		{`foo + fill_left(-Inf) fill_right(+Inf) bar`, `{"lhs":"-Inf","rhs":"+Inf"}`},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			expr, err := p.ParseExpr(tc.query)
+			require.NoError(t, err)
+
+			data, err := JSONCodec{}.Encode(&Response{Status: statusSuccess, Data: translateAST(expr)})
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, jsoniter.Get(data, "data", "matching", "fillValues").ToString())
+		})
+	}
+}
 
 func TestTranslateASTDurationExpressions(t *testing.T) {
 	p := parser.NewParser(parser.Options{})

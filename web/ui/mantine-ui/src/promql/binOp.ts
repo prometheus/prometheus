@@ -300,10 +300,11 @@ export const computeVectorVectorBinOp = (
 ): BinOpResult => {
   // For the simplification of further calculations, we assume that the "one" side of a one-to-many match
   // is always the right-hand side of the binop and swap otherwise to ensure this. We swap back in the end.
-  [lhs, rhs] =
-    matching.card === vectorMatchCardinality.oneToMany
-      ? [rhs, lhs]
-      : [lhs, rhs];
+  let { lhs: fillLHS, rhs: fillRHS } = matching.fillValues;
+  if (matching.card === vectorMatchCardinality.oneToMany) {
+    [lhs, rhs] = [rhs, lhs];
+    [fillLHS, fillRHS] = [fillRHS, fillLHS];
+  }
 
   const groups: BinOpMatchGroups = {};
   const sigf = signatureFunc(matching.on, matching.labels);
@@ -375,18 +376,18 @@ export const computeVectorVectorBinOp = (
 
   // Check for any LHS / RHS with no series and fill in default values, if specified.
   Object.values(groups).forEach((mg) => {
-    if (mg.lhs.length === 0 && matching.fillValues.lhs !== null) {
+    if (mg.lhs.length === 0 && fillLHS !== null) {
       mg.lhs.push({
         metric: mg.groupLabels,
-        value: [0, formatPrometheusFloat(matching.fillValues.lhs as number)],
+        value: [0, fillLHS.toString()],
         filled: true,
       });
       mg.lhsCount = 1;
     }
-    if (mg.rhs.length === 0 && matching.fillValues.rhs !== null) {
+    if (mg.rhs.length === 0 && fillRHS !== null) {
       mg.rhs.push({
         metric: mg.groupLabels,
-        value: [0, formatPrometheusFloat(matching.fillValues.rhs as number)],
+        value: [0, fillRHS.toString()],
         filled: true,
       });
       mg.rhsCount = 1;

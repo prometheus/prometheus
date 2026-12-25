@@ -109,9 +109,11 @@ export interface LabelMatcher {
   value: string;
 }
 
+type FillValue = number | "NaN" | "+Inf" | "-Inf" | null;
+
 export interface FillValues {
-  lhs: number | null;
-  rhs: number | null;
+  lhs: FillValue;
+  rhs: FillValue;
 }
 export interface VectorMatching {
   card: vectorMatchCardinality;
