@@ -142,6 +142,10 @@ export const baseTheme = EditorView.theme({
 
 export const lightTheme = EditorView.theme(
   {
+    '.cm-content': {
+      colorScheme: 'light',
+    },
+
     '.cm-tooltip': {
       backgroundColor: '#f8f8f8',
       borderColor: 'rgba(52, 79, 113, 0.2)',
@@ -213,6 +217,7 @@ export const darkTheme = EditorView.theme(
   {
     '.cm-content': {
       caretColor: '#fff',
+      colorScheme: 'dark',
     },
 
     '.cm-tooltip.cm-completionInfo': {
