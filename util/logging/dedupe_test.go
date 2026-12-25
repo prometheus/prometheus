@@ -18,43 +18,52 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 )
 
+// TestDedupe verifies that the Deduper suppresses identical log lines emitted
+// within its configured window and re-emits them once the window has elapsed.
+//
+// The test runs inside a synctest bubble so the dedupe window and the
+// subsequent sleep use a fake clock, avoiding flakes on loaded runners where
+// wall-clock time can exceed the window mid-loop.
 func TestDedupe(t *testing.T) {
-	var buf bytes.Buffer
-	d := Dedupe(promslog.New(&promslog.Config{Writer: &buf}), 100*time.Millisecond)
-	dlog := slog.New(d)
-	defer d.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		d := Dedupe(promslog.New(&promslog.Config{Writer: &buf}), time.Minute)
+		dlog := slog.New(d)
+		defer d.Stop()
 
-	// Log 10 times quickly, ensure they are deduped.
-	for range 10 {
+		// Log 10 times quickly, ensure they are deduped.
+		for range 10 {
+			dlog.Info("test", "hello", "world")
+		}
+
+		// Trim empty lines
+		lines := []string{}
+		for line := range strings.SplitSeq(buf.String(), "\n") {
+			if line != "" {
+				lines = append(lines, line)
+			}
+		}
+		require.Len(t, lines, 1)
+
+		// Wait, then log again, make sure it is logged.
+		time.Sleep(2 * time.Minute)
 		dlog.Info("test", "hello", "world")
-	}
-
-	// Trim empty lines
-	lines := []string{}
-	for line := range strings.SplitSeq(buf.String(), "\n") {
-		if line != "" {
-			lines = append(lines, line)
+		// Trim empty lines
+		lines = []string{}
+		for line := range strings.SplitSeq(buf.String(), "\n") {
+			if line != "" {
+				lines = append(lines, line)
+			}
 		}
-	}
-	require.Len(t, lines, 1)
-
-	// Wait, then log again, make sure it is logged.
-	time.Sleep(200 * time.Millisecond)
-	dlog.Info("test", "hello", "world")
-	// Trim empty lines
-	lines = []string{}
-	for line := range strings.SplitSeq(buf.String(), "\n") {
-		if line != "" {
-			lines = append(lines, line)
-		}
-	}
-	require.Len(t, lines, 2)
+		require.Len(t, lines, 2)
+	})
 }
 
 func TestDedupeConcurrent(t *testing.T) {

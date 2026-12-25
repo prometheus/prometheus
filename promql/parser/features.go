@@ -47,10 +47,13 @@ func (pql *promQLParser) RegisterFeatures(r features.Collector) {
 	}
 
 	// Register functions.
-	for f, fc := range Functions {
+	for f, fc := range pql.options.functions() {
 		r.Set(features.PromQLFunctions, f, !fc.Experimental || pql.options.EnableExperimentalFunctions)
 	}
 
 	// Register duration expressions.
 	r.Enable(features.PromQL, "duration_expr")
+
+	// Register unquoted UTF-8 names.
+	r.Enable(features.PromQL, "unquoted_utf8_names")
 }

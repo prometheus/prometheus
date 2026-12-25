@@ -33,19 +33,6 @@ import (
 
 type benchAppendFunc func(b *testing.B, h *Head, ts int64, series []storage.Series, samplesPerAppend int64) storage.AppenderTransaction
 
-func appendV1Float(b *testing.B, h *Head, ts int64, series []storage.Series, samplesPerAppend int64) storage.AppenderTransaction {
-	var err error
-	app := h.Appender(b.Context())
-	for _, s := range series {
-		var ref storage.SeriesRef
-		for sampleIndex := range samplesPerAppend {
-			ref, err = app.Append(ref, s.Labels(), ts+sampleIndex, float64(ts+sampleIndex))
-			require.NoError(b, err)
-		}
-	}
-	return app
-}
-
 func appendV2Float(b *testing.B, h *Head, ts int64, series []storage.Series, samplesPerAppend int64) storage.AppenderTransaction {
 	var err error
 	app := h.AppenderV2(b.Context())
@@ -53,64 +40,6 @@ func appendV2Float(b *testing.B, h *Head, ts int64, series []storage.Series, sam
 		var ref storage.SeriesRef
 		for sampleIndex := range samplesPerAppend {
 			ref, err = app.Append(ref, s.Labels(), 0, ts+sampleIndex, float64(ts+sampleIndex), nil, nil, storage.AOptions{})
-			require.NoError(b, err)
-		}
-	}
-	return app
-}
-
-func appendV1FloatOrHistogramWithExemplars(b *testing.B, h *Head, ts int64, series []storage.Series, samplesPerAppend int64) storage.AppenderTransaction {
-	var err error
-	app := h.Appender(b.Context())
-	for i, s := range series {
-		var ref storage.SeriesRef
-		for sampleIndex := range samplesPerAppend {
-			// if i is even, append a sample, else append a histogram.
-			if i%2 == 0 {
-				ref, err = app.Append(ref, s.Labels(), ts+sampleIndex, float64(ts+sampleIndex))
-				require.NoError(b, err)
-				// Every sample also has an exemplar attached.
-				_, err = app.AppendExemplar(ref, s.Labels(), exemplar.Exemplar{
-					Labels: labels.FromStrings("trace_id", strconv.Itoa(rand.Int())),
-					Value:  rand.Float64(),
-					Ts:     ts + sampleIndex,
-				})
-				require.NoError(b, err)
-				continue
-			}
-
-			h := &histogram.Histogram{
-				Count:         7 + uint64(ts*5),
-				ZeroCount:     2 + uint64(ts),
-				ZeroThreshold: 0.001,
-				Sum:           18.4 * rand.Float64(),
-				Schema:        1,
-				PositiveSpans: []histogram.Span{
-					{Offset: 0, Length: 2},
-					{Offset: 1, Length: 2},
-				},
-				PositiveBuckets: []int64{ts + 1, 1, -1, 0},
-			}
-			ref, err = app.AppendHistogram(ref, s.Labels(), ts, h, nil)
-			require.NoError(b, err)
-			// Every histogram sample also has 3 exemplars attached.
-			_, err = app.AppendExemplar(ref, s.Labels(), exemplar.Exemplar{
-				Labels: labels.FromStrings("trace_id", strconv.Itoa(rand.Int())),
-				Value:  rand.Float64(),
-				Ts:     ts + sampleIndex,
-			})
-			require.NoError(b, err)
-			_, err = app.AppendExemplar(ref, s.Labels(), exemplar.Exemplar{
-				Labels: labels.FromStrings("trace_id", strconv.Itoa(rand.Int())),
-				Value:  rand.Float64(),
-				Ts:     ts + sampleIndex,
-			})
-			require.NoError(b, err)
-			_, err = app.AppendExemplar(ref, s.Labels(), exemplar.Exemplar{
-				Labels: labels.FromStrings("trace_id", strconv.Itoa(rand.Int())),
-				Value:  rand.Float64(),
-				Ts:     ts + sampleIndex,
-			})
 			require.NoError(b, err)
 		}
 	}
@@ -182,25 +111,27 @@ func appendV2FloatOrHistogramWithExemplars(b *testing.B, h *Head, ts int64, seri
 type appendCase struct {
 	name       string
 	appendFunc benchAppendFunc
+	// If nonzero, enables out-of-order ingestion (with a WBL) and is the timestamp of an
+	// initial in-order sample for each series, so the head max time is far ahead of
+	// everything appended in the benchmark loop, making all those samples out-of-order.
+	ooo int64
 }
 
 func appendCases() []appendCase {
 	return []appendCase{
 		{
-			name:       "appender=v1/case=floats",
-			appendFunc: appendV1Float,
-		},
-		{
 			name:       "appender=v2/case=floats",
 			appendFunc: appendV2Float,
 		},
 		{
-			name:       "appender=v1/case=floatsHistogramsExemplars",
-			appendFunc: appendV1FloatOrHistogramWithExemplars,
-		},
-		{
 			name:       "appender=v2/case=floatsHistogramsExemplars",
 			appendFunc: appendV2FloatOrHistogramWithExemplars,
+		},
+		{
+			name:       "appender=v2/case=floatsOOO",
+			appendFunc: appendV2Float,
+			// This is far past any timestamp the benchmark appends.
+			ooo: int64(1) << 40,
 		},
 	}
 }
@@ -229,7 +160,18 @@ func BenchmarkHeadAppender_AppendCommit(b *testing.B) {
 				b.Run(fmt.Sprintf("%s/series=%d/samples_per_append=%d", appendCase.name, seriesCount, samplesPerAppend), func(b *testing.B) {
 					opts := newTestHeadDefaultOptions(10000, false)
 					opts.EnableExemplarStorage = true // We benchmark with exemplars, benchmark with them.
+					// The window must cover the distance from the head max time down to the loop's timestamps.
+					opts.OutOfOrderTimeWindow.Store(appendCase.ooo)
 					h, _ := newTestHeadWithOptions(b, compression.None, opts)
+					if appendCase.ooo != 0 {
+						// Move the head max time ahead, so all appends in the benchmark loop are out-of-order.
+						app := h.AppenderV2(b.Context())
+						for _, s := range series[:seriesCount] {
+							_, err := app.Append(0, s.Labels(), 0, appendCase.ooo, 0, nil, nil, storage.AOptions{})
+							require.NoError(b, err)
+						}
+						require.NoError(b, app.Commit())
+					}
 
 					ts := int64(1000)
 
@@ -268,23 +210,30 @@ func BenchmarkHeadStripeSeriesCreate(b *testing.B) {
 }
 
 func BenchmarkHeadStripeSeriesCreateParallel(b *testing.B) {
-	chunkDir := b.TempDir()
-	// Put a series, select it. GC it and then access it.
-	opts := DefaultHeadOptions()
-	opts.ChunkRange = 1000
-	opts.ChunkDirRoot = chunkDir
-	h, err := NewHead(nil, nil, nil, nil, opts, nil)
-	require.NoError(b, err)
-	defer h.Close()
+	for _, parallelism := range []int{1, 10, 100, 1000} {
+		b.Run(fmt.Sprintf("goroutines-per-cpu=%d", parallelism), func(b *testing.B) {
+			chunkDir := b.TempDir()
+			opts := DefaultHeadOptions()
+			opts.ChunkRange = 1000
+			opts.ChunkDirRoot = chunkDir
+			h, err := NewHead(nil, nil, nil, nil, opts, nil)
+			require.NoError(b, err)
+			defer h.Close()
+			// Init orders the postings, as on a running head.
+			require.NoError(b, h.Init(0))
 
-	var count atomic.Int64
+			var count atomic.Int64
 
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			i := count.Inc()
-			h.getOrCreate(uint64(i), labels.FromStrings("a", strconv.Itoa(int(i))), false)
-		}
-	})
+			b.ResetTimer()
+			b.SetParallelism(parallelism)
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					i := count.Inc()
+					h.getOrCreate(uint64(i), labels.FromStrings("a", strconv.Itoa(int(i)), "job", "bench"), false)
+				}
+			})
+		})
+	}
 }
 
 func BenchmarkHeadStripeSeriesCreate_PreCreationFailure(b *testing.B) {
@@ -327,12 +276,12 @@ func BenchmarkMmapHeadChunks(b *testing.B) {
 				ts := int64(0)
 				const batchSize = 1000
 				for batchStart := 0; batchStart < seriesCount; batchStart += batchSize {
-					app := db.Appender(b.Context())
+					app := db.AppenderV2(b.Context())
 					batchEnd := min(batchStart+batchSize, seriesCount)
 					for i := batchStart; i < batchEnd; i++ {
 						lbls := labels.FromStrings("__name__", "bench", "i", strconv.Itoa(i))
 						lblsPerSeries[i] = lbls
-						ref, err := app.Append(0, lbls, ts, float64(i))
+						ref, err := app.Append(0, lbls, 0, ts, float64(i), nil, nil, storage.AOptions{})
 						require.NoError(b, err)
 						refs[i] = ref
 					}
@@ -350,19 +299,19 @@ func BenchmarkMmapHeadChunks(b *testing.B) {
 				// suffice: one near the current ts, one past nextAt.
 				makeReady := func() {
 					ts++ // small increment for first sample
-					app := db.Appender(b.Context())
+					app := db.AppenderV2(b.Context())
 					for _, idx := range readyIndices {
 						var err error
-						refs[idx], err = app.Append(refs[idx], lblsPerSeries[idx], ts, float64(ts))
+						refs[idx], err = app.Append(refs[idx], lblsPerSeries[idx], 0, ts, float64(ts), nil, nil, storage.AOptions{})
 						require.NoError(b, err)
 					}
 					require.NoError(b, app.Commit())
 
 					ts += chunkRange // jump past nextAt to force chunk cut
-					app = db.Appender(b.Context())
+					app = db.AppenderV2(b.Context())
 					for _, idx := range readyIndices {
 						var err error
-						refs[idx], err = app.Append(refs[idx], lblsPerSeries[idx], ts, float64(ts))
+						refs[idx], err = app.Append(refs[idx], lblsPerSeries[idx], 0, ts, float64(ts), nil, nil, storage.AOptions{})
 						require.NoError(b, err)
 					}
 					require.NoError(b, app.Commit())
@@ -381,5 +330,49 @@ func BenchmarkMmapHeadChunks(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// BenchmarkHeadAppenderV2_Append_OldST appends to long-running counters, whose start timestamp is
+// older than the head's min valid time, so they get no zero sample.
+func BenchmarkHeadAppenderV2_Append_OldST(b *testing.B) {
+	series := genSeries(1000, 10, 0, 0) // Only using the generated labels.
+	for _, zeroIngestion := range []bool{false, true} {
+		b.Run(fmt.Sprintf("EnableSTAsZeroSample=%t", zeroIngestion), func(b *testing.B) {
+			opts := newTestHeadDefaultOptions(DefaultBlockDuration, false)
+			opts.ChunkDirRoot = b.TempDir()
+			opts.EnableSTAsZeroSample = zeroIngestion
+			// No WAL, so that the appender dominates the measurement.
+			h, err := NewHead(nil, nil, nil, nil, opts, nil)
+			require.NoError(b, err)
+			b.Cleanup(func() {
+				require.NoError(b, h.Close())
+			})
+
+			const st = 1
+			ts := 10 * DefaultBlockDuration
+			refs := make([]storage.SeriesRef, len(series))
+			appendAll := func() {
+				app := h.AppenderV2(b.Context())
+				for i, s := range series {
+					var err error
+					refs[i], err = app.Append(refs[i], s.Labels(), st, ts, 1, nil, nil, storage.AOptions{})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := app.Commit(); err != nil {
+					b.Fatal(err)
+				}
+				ts += 15_000
+			}
+			appendAll() // Moves the head's min valid time past st.
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				appendAll()
+			}
+		})
 	}
 }

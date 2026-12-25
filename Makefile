@@ -23,6 +23,7 @@ TSDB_BENCHMARK_OUTPUT_DIR ?= ./benchout
 
 GOLANGCI_LINT_OPTS ?= --timeout 4m
 GOYACC_VERSION ?= v0.6.0
+GOLEX_VERSION ?= v1.1.0
 
 include Makefile.common
 
@@ -51,6 +52,17 @@ update-npm-deps:
 upgrade-npm-deps:
 	@echo ">> upgrading npm dependencies"
 	./scripts/npm-deps.sh "latest"
+
+.PHONY: bump-versions
+bump-versions:
+	./scripts/bump_changelog_version.sh
+	$(MAKE) ui-bump-version
+	git add CHANGELOG.md
+
+.PHONY: test-scripts
+test-scripts:
+	@echo ">> testing release scripts"
+	./scripts/bump_changelog_version_test.sh
 
 .PHONY: ui-bump-version
 ui-bump-version:
@@ -170,13 +182,29 @@ install-goyacc:
 	@echo ">> installing goyacc $(GOYACC_VERSION)"
 	@go install golang.org/x/tools/cmd/goyacc@$(GOYACC_VERSION)
 
+.PHONY: generate-textparse-lexers
+generate-textparse-lexers:
+	@echo ">> generating textparse lexers"
+	@PATH="$(FIRST_GOPATH)/bin:$$PATH" $(GO) generate ./model/textparse
+
+.PHONY: check-generated-textparse-lexers
+check-generated-textparse-lexers: generate-textparse-lexers
+	@echo ">> checking generated textparse lexers"
+	@git diff --exit-code -- model/textparse/promlex.l.go model/textparse/openmetricslex.l.go || (echo "Generated textparse lexer files are out of date. Please run 'make generate-textparse-lexers' and commit the changes." && false)
+
+.PHONY: install-golex
+install-golex:
+	@echo ">> installing golex $(GOLEX_VERSION)"
+	@$(GO) install modernc.org/golex@$(GOLEX_VERSION)
+
 .PHONY: test
 # If we only want to test go code we have to change the test target
 # which is called by all.
 ifeq ($(GO_ONLY),1)
 test: common-test check-go-mod-version
 else
-test: check-generated-parser common-test check-node-version ui-test ui-lint check-go-mod-version
+test: check-generated-parser common-test check-node-version ui-test ui-lint \
+    check-go-mod-version test-scripts
 endif
 
 .PHONY: tarball

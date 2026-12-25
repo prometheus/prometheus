@@ -14,6 +14,7 @@
 package textparse
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -125,6 +126,9 @@ nansum{quantile="0.99"} NaN`
 
 	input += "\n# HELP metric foo\x00bar"
 	input += "\nnull_byte_metric{a=\"abc\x00\"} 1"
+	input += "\n# TYPE esc_ex counter"
+	input += "\nesc_ex_total 3 # {trace_id=\"a\\nb\\\"c\\\\d\",\"trace\\\"_id\"=\"a\"} 1.5 1699999999.0"
+	input += "\nesc_ex_created 1699999900.0"
 	input += "\n# EOF\n"
 
 	for _, typeAndUnitEnabled := range []bool{false, true} {
@@ -682,6 +686,21 @@ nansum{quantile="0.99"} NaN`
 					m:    "null_byte_metric{a=\"abc\x00\"}",
 					v:    1,
 					lset: todoDetectFamilySwitch(typeAndUnitEnabled, labels.FromStrings("__name__", "null_byte_metric", "a", "abc\x00"), model.MetricTypeSummary),
+				}, {
+					m:   "esc_ex",
+					typ: model.MetricTypeCounter,
+				}, {
+					m: "esc_ex_total",
+					v: 3,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "esc_ex_total", "__type__", string(model.MetricTypeCounter)),
+						labels.FromStrings("__name__", "esc_ex_total"),
+					),
+					es: []exemplar.Exemplar{
+						{Labels: labels.FromStrings("trace\"_id", "a", "trace_id", "a\nb\"c\\d"), Value: 1.5, HasTs: true, Ts: 1699999999000},
+					},
+					st: 1699999900000,
 				},
 			}
 			opts := []OpenMetricsOption{WithOMParserSTSeriesSkipped()}
@@ -710,6 +729,7 @@ func TestOpenMetricsParse_UTF8(t *testing.T) {
 {"Heizölrückstoßabdämpfung 10€ metric with \"interesting\" {character\nchoices}","strange©™\n'quoted' \"name\""="6"} 10.0
 quotedexemplar_count 1 # {"id.thing"="histogram-count-test"} 4
 quotedexemplar2_count 1 # {"id.thing"="histogram-count-test",other="hello"} 4
+escapedexemplar_count 1 # {"id\"thing"="a\nb\"c\\d"} 4
 `
 
 	input += "# EOF\n"
@@ -772,6 +792,13 @@ choices}`, "strange©™\n'quoted' \"name\"", "6"),
 			lset: labels.FromStrings("__name__", "quotedexemplar2_count"),
 			es: []exemplar.Exemplar{
 				{Labels: labels.FromStrings("id.thing", "histogram-count-test", "other", "hello"), Value: 4},
+			},
+		}, {
+			m:    `escapedexemplar_count`,
+			v:    1,
+			lset: labels.FromStrings("__name__", "escapedexemplar_count"),
+			es: []exemplar.Exemplar{
+				{Labels: labels.FromStrings("id\"thing", "a\nb\"c\\d"), Value: 4},
 			},
 		},
 	}
@@ -1274,4 +1301,71 @@ func resetValAndLset(e []parsedEntry) {
 		e[i].v = 0
 		e[i].lset = labels.EmptyLabels()
 	}
+}
+
+func TestOpenMetricsParse_StartTimestampReuseAndAllocs(t *testing.T) {
+	input := `# TYPE reqs counter
+reqs_total{env="production-long-label-value-to-grow-buffer",method="POST"} 10
+reqs_created{env="production-long-label-value-to-grow-buffer",method="POST"} 1700000001.5
+reqs_total{env="a",method="G"} 20
+reqs_total{env="b",method="H"} 30
+reqs_created{env="b",method="H"} 1700000002.5
+# TYPE other gauge
+other 1
+# EOF
+`
+	p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped())
+	got := testParse(t, p)
+	resetValAndLset(got)
+	requireEntries(t, []parsedEntry{
+		{m: "reqs", typ: model.MetricTypeCounter},
+		{m: `reqs_total{env="production-long-label-value-to-grow-buffer",method="POST"}`, st: 1700000001500},
+		{m: `reqs_total{env="a",method="G"}`, st: 0},
+		{m: `reqs_total{env="b",method="H"}`, st: 1700000002500},
+		{m: "other", typ: model.MetricTypeGauge},
+		{m: "other", st: 0},
+	}, got)
+
+	// Verify steady-state StartTimestamp lookahead performs zero heap allocations
+	// both when a matching _created line is found and when none exists.
+	allocInput := []byte(`# TYPE c counter
+c_total{k="v1"} 1
+c_total{k="v2"} 2
+c_created{k="v2"} 1700000003.0
+# EOF
+`)
+	ap := NewOpenMetricsParser(allocInput, labels.NewSymbolTable(), WithOMParserSTSeriesSkipped()).(*OpenMetricsParser)
+	allocs := testing.AllocsPerRun(1000, func() {
+		*ap.l = openMetricsLexer{b: allocInput}
+		ap.stHashSet = 0
+		ap.mtype = ""
+
+		et, err := ap.Next()
+		if err != nil || et != EntryType {
+			t.Fatalf("unexpected entry %v, err %v", et, err)
+		}
+
+		// Series 1: no _created line; performs a full lookahead.
+		et, err = ap.Next()
+		if err != nil || et != EntrySeries {
+			t.Fatalf("unexpected entry %v, err %v", et, err)
+		}
+		if st := ap.StartTimestamp(); st != 0 {
+			t.Fatalf("expected st 0, got %d", st)
+		}
+
+		// Series 2: matching _created line; performs lookahead and hashes both series.
+		et, err = ap.Next()
+		if err != nil || et != EntrySeries {
+			t.Fatalf("unexpected entry %v, err %v", et, err)
+		}
+		if st := ap.StartTimestamp(); st != 1700000003000 {
+			t.Fatalf("expected st 1700000003000, got %d", st)
+		}
+
+		if _, err = ap.Next(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF, got %v", err)
+		}
+	})
+	require.Zero(t, allocs)
 }
