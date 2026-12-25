@@ -857,6 +857,15 @@ func (g *Group) RestoreForState(ts time.Time) {
 			continue
 		}
 
+		// Restoration only changes pending and firing alerts. The rule also
+		// keeps resolved alerts for some time, but Eval replaces a resolved
+		// alert when it becomes active again. Skip the ALERTS_FOR_STATE query
+		// for a rule that has no pending or firing alerts.
+		if state := alertRule.State(); state != StatePending && state != StateFiring {
+			alertRule.SetRestored(true)
+			continue
+		}
+
 		alertHoldDuration := alertRule.HoldDuration()
 
 		sset, err := alertRule.QueryForStateSeries(g.opts.Context, q)
