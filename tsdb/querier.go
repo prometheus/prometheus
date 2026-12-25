@@ -34,7 +34,7 @@ import (
 )
 
 // checkContextEveryNIterations is used in some tight loops to check if the context is done.
-const checkContextEveryNIterations = 100
+const checkContextEveryNIterations = 128
 
 type blockBaseQuerier struct {
 	blockID    ulid.ULID
@@ -598,19 +598,45 @@ func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hi
 	// Limit is applied at the end, after filtering. StartAfter is also passed
 	// to the reader, so that values before it need no postings lookup.
 	var (
-		readHints  *storage.LabelHints
+		readHints  storage.LabelHints
 		startAfter string
 	)
 	if hints != nil && hints.StartAfter != "" {
 		startAfter = hints.StartAfter
-		readHints = &storage.LabelHints{StartAfter: startAfter}
+		readHints.StartAfter = startAfter
 		// The values are past startAfter after the drop below, so the
 		// limit does not have to filter and copy them again.
 		limitHints := *hints
 		limitHints.StartAfter = ""
 		hints = &limitHints
 	}
-	allValues, err := r.LabelValues(ctx, name, readHints)
+
+	// If we have a matcher for the label name, we can filter out values that don't match
+	// before we fetch postings. This is especially useful for labels with many values.
+	// e.g. __name__ with a selector like {__name__="xyz"}
+	hasMatchersForOtherLabels := false
+	var filter func(string) bool
+	if hints != nil && hints.ValueFilter != nil {
+		filter = hints.ValueFilter
+	}
+	// Construct a single function which chains all matchers on the label name.
+	for _, m := range matchers {
+		if m.Name != name {
+			hasMatchersForOtherLabels = true
+			continue
+		}
+		if filter == nil {
+			filter = m.Matches
+		} else {
+			prevFilter := filter
+			filter = func(s string) bool {
+				return prevFilter(s) && m.Matches(s)
+			}
+		}
+	}
+	readHints.ValueFilter = filter
+
+	allValues, err := r.LabelValues(ctx, name, &readHints)
 	if err != nil {
 		return nil, fmt.Errorf("fetching values of label %s: %w", name, err)
 	}
@@ -618,32 +644,6 @@ func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hi
 		// readHints has no Limit, so the reader can ignore StartAfter. The
 		// early stop below then needs the values before it gone.
 		allValues = slices.DeleteFunc(allValues, func(v string) bool { return v <= startAfter })
-	}
-
-	// If we have a matcher for the label name, we can filter out values that don't match
-	// before we fetch postings. This is especially useful for labels with many values.
-	// e.g. __name__ with a selector like {__name__="xyz"}
-	hasMatchersForOtherLabels := false
-	for _, m := range matchers {
-		if m.Name != name {
-			hasMatchersForOtherLabels = true
-			continue
-		}
-
-		// re-use the allValues slice to avoid allocations
-		// this is safe because the iteration is always ahead of the append
-		filteredValues := allValues[:0]
-		count := 1
-		for _, v := range allValues {
-			if count%checkContextEveryNIterations == 0 && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			count++
-			if m.Matches(v) {
-				filteredValues = append(filteredValues, v)
-			}
-		}
-		allValues = filteredValues
 	}
 
 	if len(allValues) == 0 {
@@ -654,22 +654,6 @@ func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hi
 	if !hasMatchersForOtherLabels {
 		allValues, _ = hints.ApplyLimit(allValues)
 		return allValues, nil
-	}
-
-	if hints != nil && hints.ValueFilter != nil {
-		filteredValues := allValues[:0]
-		for i, v := range allValues {
-			if (i+1)%checkContextEveryNIterations == 0 && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if hints.ValueFilter(v) {
-				filteredValues = append(filteredValues, v)
-			}
-		}
-		allValues = filteredValues
-		if len(allValues) == 0 {
-			return nil, nil
-		}
 	}
 
 	p, err := PostingsForMatchers(ctx, r, matchers...)

@@ -1568,7 +1568,8 @@ func TestMemPostings_LabelValuesLimitSmallest(t *testing.T) {
 		{"start after every value", "lbl", &storage.LabelHints{StartAfter: "e", Limit: 2, LimitSmallest: true}, []string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := p.LabelValues(ctx, tc.label, tc.hints)
+			got, err := p.LabelValues(ctx, tc.label, tc.hints)
+			require.NoError(t, err)
 			switch {
 			case tc.label == "missing":
 				require.Nil(t, got)
@@ -1593,5 +1594,7 @@ func TestMemPostings_LabelValuesLimitSmallest(t *testing.T) {
 	p.Delete(map[storage.SeriesRef]struct{}{3: {}}, map[labels.Label]struct{}{
 		{Name: "lbl", Value: "c"}: {},
 	})
-	require.Equal(t, []string{"a", "b", "d"}, p.LabelValues(ctx, "lbl", &storage.LabelHints{Limit: 3, LimitSmallest: true}))
+	got, err := p.LabelValues(ctx, "lbl", &storage.LabelHints{Limit: 3, LimitSmallest: true})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b", "d"}, got)
 }
