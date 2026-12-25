@@ -339,9 +339,9 @@ func lookupWithSearchPath(name string, qtype uint16, logger *slog.Logger) (*dns.
 // system-level problems (like network timeouts) and also
 // valid-but-unexpected DNS responses (SERVFAIL, REFUSED, etc).
 func lookupFromAnyServer(name string, qtype uint16, conf *dns.ClientConfig, logger *slog.Logger) (*dns.Msg, error) {
-	client := &dns.Client{}
-
 	for _, server := range conf.Servers {
+		// Create a fresh client per server so a TCP fallback on one server does not persist to the next.
+		client := &dns.Client{}
 		servAddr := net.JoinHostPort(server, conf.Port)
 		msg, err := askServerForName(name, qtype, client, servAddr, true)
 		if err != nil {
