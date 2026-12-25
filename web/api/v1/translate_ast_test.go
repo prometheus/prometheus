@@ -170,7 +170,7 @@ func TestTranslateASTDurationExpressions(t *testing.T) {
 			expr, err := p.ParseExpr(tcase.query)
 			require.NoError(t, err)
 
-			got := translateAST(expr).(map[string]any)
+			got := TranslateAST(expr).(map[string]any)
 			require.Equal(t, tcase.wantType, got["type"])
 			for field, want := range tcase.wantFields {
 				require.Contains(t, got, field)

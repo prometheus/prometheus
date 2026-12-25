@@ -752,7 +752,7 @@ func (api *API) parseQuery(r *http.Request) apiFuncResult {
 		return invalidParamError(err, "query")
 	}
 
-	return apiFuncResult{data: translateAST(expr), err: nil, warnings: nil, finalizer: nil}
+	return apiFuncResult{data: TranslateAST(expr), err: nil, warnings: nil, finalizer: nil}
 }
 
 func (api *API) extractQueryOpts(r *http.Request) (promql.QueryOpts, error) {
