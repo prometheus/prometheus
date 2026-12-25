@@ -145,11 +145,12 @@ func NewDiscovery(conf SDConfig, opts discovery.DiscovererOptions) (*Discovery, 
 		return nil, errors.New("invalid discovery metrics type")
 	}
 
-	rt, err := config.NewRoundTripperFromConfig(conf.HTTPClientConfig, "marathon_sd")
+	client, err := config.NewClientFromConfig(conf.HTTPClientConfig, "marathon_sd")
 	if err != nil {
 		return nil, err
 	}
 
+	rt := client.Transport
 	switch {
 	case len(conf.AuthToken) > 0:
 		rt, err = newAuthTokenRoundTripper(conf.AuthToken, rt)
@@ -159,9 +160,10 @@ func NewDiscovery(conf SDConfig, opts discovery.DiscovererOptions) (*Discovery, 
 	if err != nil {
 		return nil, err
 	}
+	client.Transport = rt
 
 	d := &Discovery{
-		client:     &http.Client{Transport: rt},
+		client:     client,
 		servers:    conf.Servers,
 		appsClient: fetchApps,
 	}
@@ -188,13 +190,47 @@ func newAuthTokenRoundTripper(token config.Secret, rt http.RoundTripper) (http.R
 	return &authTokenRoundTripper{token, rt}, nil
 }
 
-func (rt *authTokenRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+func roundTripWithToken(request *http.Request, rt http.RoundTripper, tokenFn func() (string, error)) (*http.Response, error) {
+	if isCrossHostRedirect(request) {
+		return rt.RoundTrip(request)
+	}
+	authToken, err := tokenFn()
+	if err != nil {
+		return nil, err
+	}
 	// According to https://web.archive.org/web/20190720050610/https://docs.mesosphere.com/1.11/security/oss/managing-authentication/
 	// DC/OS wants with "token=" a different Authorization header than implemented in httputil/client.go
 	// so we set this explicitly here.
-	request.Header.Set("Authorization", "token="+string(rt.authToken))
+	req := request.Clone(request.Context())
+	req.Header.Set("Authorization", "token="+authToken)
+	return rt.RoundTrip(req)
+}
 
-	return rt.rt.RoundTrip(request)
+func isCrossHostRedirect(req *http.Request) bool {
+	if req.Response == nil {
+		return false
+	}
+	orig := req
+	for orig.Response != nil && orig.Response.Request != nil {
+		orig = orig.Response.Request
+	}
+	origHost := strings.ToLower(orig.URL.Hostname())
+	if origHost == "" {
+		return true
+	}
+	for r := req; r.Response != nil && r.Response.Request != nil; r = r.Response.Request {
+		h := strings.ToLower(r.URL.Hostname())
+		if h != origHost && !strings.HasSuffix(h, "."+origHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rt *authTokenRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return roundTripWithToken(request, rt.rt, func() (string, error) {
+		return string(rt.authToken), nil
+	})
 }
 
 type authTokenFileRoundTripper struct {
@@ -213,17 +249,13 @@ func newAuthTokenFileRoundTripper(tokenFile string, rt http.RoundTripper) (http.
 }
 
 func (rt *authTokenFileRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
-	b, err := os.ReadFile(rt.authTokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("unable to read auth token file %s: %w", rt.authTokenFile, err)
-	}
-	authToken := strings.TrimSpace(string(b))
-
-	// According to https://web.archive.org/web/20190720050610/https://docs.mesosphere.com/1.11/security/oss/managing-authentication/
-	// DC/OS wants with "token=" a different Authorization header than implemented in httputil/client.go
-	// so we set this explicitly here.
-	request.Header.Set("Authorization", "token="+authToken)
-	return rt.rt.RoundTrip(request)
+	return roundTripWithToken(request, rt.rt, func() (string, error) {
+		b, err := os.ReadFile(rt.authTokenFile)
+		if err != nil {
+			return "", fmt.Errorf("unable to read auth token file %s: %w", rt.authTokenFile, err)
+		}
+		return strings.TrimSpace(string(b)), nil
+	})
 }
 
 func (d *Discovery) refresh(ctx context.Context) ([]*targetgroup.Group, error) {

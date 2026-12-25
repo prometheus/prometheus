@@ -16,12 +16,17 @@ package marathon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
@@ -601,4 +606,141 @@ func TestMarathonSDSendGroupWithContainerNetworkAndPortMapping(t *testing.T) {
 	require.Equal(t, "1.2.3.4:1234", string(tgt[model.AddressLabel]), "Wrong target address.")
 	require.Empty(t, string(tgt[model.LabelName(portMappingLabelPrefix+"prometheus")]), "Wrong portMappings label from the second port.")
 	require.Empty(t, string(tgt[model.LabelName(portDefinitionLabelPrefix+"prometheus")]), "Wrong portDefinitions label from the second port.")
+}
+
+func TestMarathonRedirectHandlingAndAuthTokenStripping(t *testing.T) {
+	t.Parallel()
+
+	tokenFile := filepath.Join(t.TempDir(), "marathon-token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("file-secret-token\n"), 0o600))
+
+	t.Run("follow_redirects false disables redirects", func(t *testing.T) {
+		var redirectHits int
+		thirdParty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			redirectHits++
+			_, _ = io.WriteString(w, `{"apps":[]}`)
+		}))
+		t.Cleanup(thirdParty.Close)
+
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, thirdParty.URL+"/v2/apps", http.StatusFound)
+		}))
+		t.Cleanup(origin.Close)
+
+		reg := prometheus.NewRegistry()
+		m := (&SDConfig{}).NewDiscovererMetrics(reg, discovery.NewRefreshMetrics(reg))
+		d, err := NewDiscovery(SDConfig{
+			Servers:          []string{origin.URL},
+			AuthToken:        "dcos-secret-token",
+			HTTPClientConfig: config.HTTPClientConfig{FollowRedirects: false},
+		}, discovery.DiscovererOptions{Metrics: m})
+		require.NoError(t, err)
+
+		_, err = d.refresh(t.Context())
+		require.Error(t, err)
+		require.Zero(t, redirectHits)
+	})
+
+	for _, tc := range []struct {
+		name      string
+		authToken config.Secret
+		tokenFile string
+		wantAuth  string
+	}{
+		{name: "auth_token", authToken: "dcos-secret-token", wantAuth: "token=dcos-secret-token"},
+		{name: "auth_token_file", tokenFile: tokenFile, wantAuth: "token=file-secret-token"},
+	} {
+		t.Run("cross-host redirect strips "+tc.name, func(t *testing.T) {
+			var thirdPartyAuth, originAuth string
+			thirdParty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				thirdPartyAuth = r.Header.Get("Authorization")
+				_, _ = io.WriteString(w, `{"apps":[]}`)
+			}))
+			t.Cleanup(thirdParty.Close)
+			tpPort := thirdParty.Listener.Addr().(*net.TCPAddr).Port
+			redirectURL := fmt.Sprintf("http://localhost:%d/v2/apps", tpPort)
+
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				originAuth = r.Header.Get("Authorization")
+				http.Redirect(w, r, redirectURL, http.StatusFound)
+			}))
+			t.Cleanup(origin.Close)
+
+			reg := prometheus.NewRegistry()
+			m := (&SDConfig{}).NewDiscovererMetrics(reg, discovery.NewRefreshMetrics(reg))
+			d, err := NewDiscovery(SDConfig{
+				Servers:          []string{origin.URL},
+				AuthToken:        tc.authToken,
+				AuthTokenFile:    tc.tokenFile,
+				HTTPClientConfig: config.HTTPClientConfig{FollowRedirects: true},
+			}, discovery.DiscovererOptions{Metrics: m})
+			require.NoError(t, err)
+
+			_, err = d.refresh(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, tc.wantAuth, originAuth)
+			require.Empty(t, thirdPartyAuth)
+		})
+	}
+
+	t.Run("same-host redirect keeps auth token", func(t *testing.T) {
+		var endAuth string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v2/apps/", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/redirected/v2/apps", http.StatusFound)
+		})
+		mux.HandleFunc("/redirected/v2/apps", func(w http.ResponseWriter, r *http.Request) {
+			endAuth = r.Header.Get("Authorization")
+			_, _ = io.WriteString(w, `{"apps":[]}`)
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+
+		reg := prometheus.NewRegistry()
+		m := (&SDConfig{}).NewDiscovererMetrics(reg, discovery.NewRefreshMetrics(reg))
+		d, err := NewDiscovery(SDConfig{
+			Servers:          []string{srv.URL},
+			AuthToken:        "dcos-secret-token",
+			HTTPClientConfig: config.HTTPClientConfig{FollowRedirects: true},
+		}, discovery.DiscovererOptions{Metrics: m})
+		require.NoError(t, err)
+
+		_, err = d.refresh(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, "token=dcos-secret-token", endAuth)
+	})
+
+	t.Run("redirect back to original host keeps auth token stripped", func(t *testing.T) {
+		var finalAuth string
+		final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			finalAuth = r.Header.Get("Authorization")
+			_, _ = io.WriteString(w, `{"apps":[]}`)
+		}))
+		t.Cleanup(final.Close)
+
+		middle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, final.URL+"/v2/apps", http.StatusFound)
+		}))
+		t.Cleanup(middle.Close)
+		middlePort := middle.Listener.Addr().(*net.TCPAddr).Port
+		middleURL := fmt.Sprintf("http://localhost:%d/v2/apps", middlePort)
+
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, middleURL, http.StatusFound)
+		}))
+		t.Cleanup(origin.Close)
+
+		reg := prometheus.NewRegistry()
+		m := (&SDConfig{}).NewDiscovererMetrics(reg, discovery.NewRefreshMetrics(reg))
+		d, err := NewDiscovery(SDConfig{
+			Servers:          []string{origin.URL},
+			AuthToken:        "dcos-secret-token",
+			HTTPClientConfig: config.HTTPClientConfig{FollowRedirects: true},
+		}, discovery.DiscovererOptions{Metrics: m})
+		require.NoError(t, err)
+
+		_, err = d.refresh(t.Context())
+		require.NoError(t, err)
+		require.Empty(t, finalAuth)
+	})
 }
