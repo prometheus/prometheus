@@ -1382,6 +1382,19 @@ func TestWatcher_SendsSamplesAppendedAfterReplay(t *testing.T) {
 	watcher.SetMetrics()
 	watcher.SetStartTime(startTime)
 
+	// Replaying an older segment for its series records must not mark the
+	// watcher as tailing.
+	size, err := getSegmentSize(wdir, 0)
+	require.NoError(t, err)
+	seriesSeg, err := OpenReadSegment(SegmentName(wdir, 0))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, seriesSeg.Close())
+	})
+	seriesReader := NewLiveReader(watcher.logger, nil, seriesSeg)
+	require.ErrorIs(t, watcher.readAndHandleError(seriesReader, 0, true, size), ErrIgnorable)
+	require.False(t, watcher.tailing)
+
 	seg, err := OpenReadSegment(SegmentName(wdir, 0))
 	require.NoError(t, err)
 	t.Cleanup(func() {

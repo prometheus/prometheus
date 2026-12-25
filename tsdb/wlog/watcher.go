@@ -438,7 +438,11 @@ func (w *Watcher) readAndHandleError(r *LiveReader, segmentNum int, onlySeries b
 	}
 	// All records that were already in the live segment have been replayed.
 	// Anything appended from now on is new data, so send it unconditionally.
-	w.tailing = true
+	// Only the live segment marks the watcher as tailing; replaying older
+	// segments for their series must not.
+	if !onlySeries {
+		w.tailing = true
+	}
 	return nil
 }
 
