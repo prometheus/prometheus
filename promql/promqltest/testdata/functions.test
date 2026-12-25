@@ -472,6 +472,74 @@ eval range from 10m to 20m step 5m predict_linear(http_requests_total[10m], time
 
 clear
 
+# A large baseline should not change the slope of one byte per 15 seconds.
+load 15s
+	used_bytes 1e15+1x2
+
+eval instant at 30s deriv(used_bytes[1m])
+	{} 0.06666666666666667
+
+# One week after the last sample, the increase is 2 + 604800 / 15 bytes.
+eval instant at 1w30s predict_linear(used_bytes[1m] offset 1w, 0) - 1e15
+	{} 40322
+
+clear
+
+# A distant evaluation time should not make the two timestamps indistinguishable.
+load 10ms
+	gauge 0 1
+
+eval instant at 1w predict_linear(gauge[1s] @ 0.01, 60)
+	{} 60486000
+
+clear
+
+# The middle value minus the mean overflows, but the slope is zero.
+load 500ms
+	symmetric 1e308 -1.7e308 1e308
+	rising 1e308 1.1e308 1.2e308
+	steep 0 1e308
+	gentle 0 0.5
+
+eval instant at 1s deriv(symmetric[2s])
+	{} 0
+
+eval instant at 1s predict_linear(symmetric[2s], 1)
+	{} 1e307
+
+# The values have a finite mean even though their sum overflows.
+eval instant at 1s deriv(rising[2s])
+	{} 2e307
+
+eval instant at 1s predict_linear(rising[2s], 1)
+	{} 1.4e308
+
+# The slope overflows, but the prediction 100ms ahead is finite.
+eval instant at 500ms deriv(steep[1s])
+	{} +Inf
+
+eval instant at 500ms predict_linear(steep[1s], 0.1)
+	{} 1.2e308
+
+# The prediction time fits in seconds, but not in half-second intervals.
+eval instant at 500ms predict_linear(gentle[1s], 1e308)
+	{} 1e308
+
+clear
+
+# Multiplying the centered values by the time differences in seconds overflows.
+load 4s
+	gauge -1e308 1e308
+
+eval instant at 4s deriv(gauge[5s])
+	{} 5e307
+
+# Predict back at the last sample without extrapolating a week ahead first.
+eval instant at 1w4s predict_linear(gauge[5s] offset 1w, -1w)
+	{} 1e308
+
+clear
+
 # Tests for label_replace.
 load 5m
   testmetric{src="source-value-10",dst="original-destination-value"} 0
