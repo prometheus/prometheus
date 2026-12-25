@@ -18,6 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +74,8 @@ type SDConfig struct {
 	Region           string                  `yaml:"region"`
 	Server           string                  `yaml:"server"`
 	TagSeparator     string                  `yaml:"tag_separator,omitempty"`
+	Token            config.Secret           `yaml:"token,omitempty"`
+	TokenFile        string                  `yaml:"token_file,omitempty"`
 }
 
 // NewDiscovererMetrics implements discovery.Config.
@@ -89,6 +94,7 @@ func (c *SDConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discovery.Di
 // SetDirectory joins any relative file paths with dir.
 func (c *SDConfig) SetDirectory(dir string) {
 	c.HTTPClientConfig.SetDirectory(dir)
+	c.TokenFile = config.JoinDir(dir, c.TokenFile)
 }
 
 // UnmarshalYAML implements the yaml.Unmarshaler interface.
@@ -102,7 +108,46 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if strings.TrimSpace(c.Server) == "" {
 		return errors.New("nomad SD configuration requires a server address")
 	}
-	return c.HTTPClientConfig.Validate()
+	_, err = c.validate()
+	return err
+}
+
+// validate parses the server address and validates the configuration.
+func (c *SDConfig) validate() (*url.URL, error) {
+	if err := c.HTTPClientConfig.Validate(); err != nil {
+		return nil, err
+	}
+	serverURL, err := parseServer(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	if serverURL.Scheme == "unix" {
+		if c.Token == "" && c.TokenFile == "" {
+			return nil, errors.New("nomad SD configuration requires a token when using a Unix socket")
+		}
+		if !reflect.DeepEqual(c.HTTPClientConfig, config.DefaultHTTPClientConfig) {
+			return nil, errors.New("nomad SD configuration: http_config must be omitted when server uses a Unix socket")
+		}
+	}
+	if (c.Token != "" || c.TokenFile != "") && (c.HTTPClientConfig.Authorization != nil || c.HTTPClientConfig.OAuth2 != nil) {
+		return nil, errors.New("nomad SD configuration: at most one of token, authorization, or oauth2 can be configured")
+	}
+	if c.Token != "" && c.TokenFile != "" {
+		return nil, errors.New("nomad SD configuration: at most one of token & token_file must be configured")
+	}
+	return serverURL, nil
+}
+
+// parseServer parses and validates the Nomad server address.
+func parseServer(server string) (*url.URL, error) {
+	u, err := url.Parse(server)
+	if err != nil {
+		return nil, fmt.Errorf("invalid nomad server address %q: %w", server, err)
+	}
+	if u.Scheme == "unix" && (u.Host != "" || u.Path == "") {
+		return nil, fmt.Errorf("invalid nomad server address %q: unix socket addresses must use the form unix:///path/to/socket", server)
+	}
+	return u, nil
 }
 
 // Discovery periodically performs nomad requests. It implements
@@ -116,6 +161,7 @@ type Discovery struct {
 	region          string
 	server          string
 	tagSeparator    string
+	tokenFile       string
 	metrics         *nomadMetrics
 }
 
@@ -133,22 +179,34 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*Discovery,
 		region:          conf.Region,
 		server:          conf.Server,
 		tagSeparator:    conf.TagSeparator,
+		tokenFile:       conf.TokenFile,
 		metrics:         m,
 	}
 
-	HTTPClient, err := config.NewClientFromConfig(conf.HTTPClientConfig, "nomad_sd")
+	serverURL, err := conf.validate()
 	if err != nil {
 		return nil, err
 	}
 
-	config := nomad.Config{
-		Address:    conf.Server,
-		HttpClient: HTTPClient,
-		Namespace:  conf.Namespace,
-		Region:     conf.Region,
+	nomadConfig := nomad.Config{
+		Address:   conf.Server,
+		Namespace: conf.Namespace,
+		Region:    conf.Region,
+		SecretID:  string(conf.Token),
 	}
 
-	client, err := nomad.NewClient(&config)
+	// The nomad/api package handles unix:// addresses natively. Using the
+	// Prometheus HTTP client would also send OAuth2 and proxy requests to the
+	// socket.
+	if serverURL.Scheme != "unix" {
+		HTTPClient, err := config.NewClientFromConfig(conf.HTTPClientConfig, "nomad_sd")
+		if err != nil {
+			return nil, err
+		}
+		nomadConfig.HttpClient = HTTPClient
+	}
+
+	client, err := nomad.NewClient(&nomadConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -168,8 +226,14 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*Discovery,
 }
 
 func (d *Discovery) refresh(context.Context) ([]*targetgroup.Group, error) {
+	token, err := d.token()
+	if err != nil {
+		d.metrics.failuresCount.Inc()
+		return nil, err
+	}
 	opts := &nomad.QueryOptions{
 		AllowStale: d.allowStale,
+		AuthToken:  token,
 	}
 	stubs, _, err := d.client.Services().List(opts)
 	if err != nil {
@@ -213,4 +277,19 @@ func (d *Discovery) refresh(context.Context) ([]*targetgroup.Group, error) {
 		}
 	}
 	return []*targetgroup.Group{tg}, nil
+}
+
+func (d *Discovery) token() (string, error) {
+	if d.tokenFile == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(d.tokenFile)
+	if err != nil {
+		return "", fmt.Errorf("unable to read nomad token file %s: %w", d.tokenFile, err)
+	}
+	token := strings.TrimSpace(string(b))
+	if token == "" {
+		return "", fmt.Errorf("nomad token file %s is empty", d.tokenFile)
+	}
+	return token, nil
 }

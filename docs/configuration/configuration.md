@@ -3121,6 +3121,12 @@ The following meta labels are available on targets during [relabeling](#relabel_
 * `__meta_nomad_service_port`: the service port of the target
 * `__meta_nomad_tags`: the list of tags of the target joined by the tag separator
 
+When connecting over a Unix socket, `<http_config>` must be omitted and the Nomad
+ACL token must be provided with `token` or `token_file`. The token is re-read
+from `token_file` on each refresh, which supports Nomad workload identity tokens.
+`token` and `token_file` are mutually exclusive with `authorization` and
+`oauth2`, and can also be used with an HTTP(S) server.
+
 ```yaml
 # The information to access the Nomad API. It is to be defined
 # as the Nomad documentation requires.
@@ -3128,8 +3134,15 @@ The following meta labels are available on targets during [relabeling](#relabel_
 [ namespace: <string> | default = default ]
 [ refresh_interval: <duration> | default = 60s ]
 [ region: <string> | default = global ]
-# The URL to connect to the API.
+# The URL to connect to the API. It can be an HTTP(S) URL or a Unix socket
+# address of the form unix:///path/to/nomad.sock.
 [ server: <string> | default = http://localhost:4646 ]
+# The Nomad ACL token, sent as X-Nomad-Token. Required when server is a Unix
+# socket, unless token_file is set.
+[ token: <secret> ]
+# Path to a file containing the Nomad ACL token. Re-read on each refresh, which
+# supports Nomad workload identity tokens.
+[ token_file: <string> ]
 [ tag_separator: <string> | default = , ]
 
 # HTTP client settings, including authentication methods (such as basic auth and
