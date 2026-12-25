@@ -96,9 +96,13 @@ type NHCBParser struct {
 	tempNHCB          convertnhcb.TempHistogram
 	tempExemplars     []exemplar.Exemplar
 	tempExemplarCount int
-	tempST            int64
-	tempTS            int64
-	hasTempTS         bool
+	// Exemplars of the current classic series, which storeExemplars drained
+	// from the underlying parser. Returned by Exemplar when the classic
+	// series is kept next to the NHCB.
+	classicExemplars []exemplar.Exemplar
+	tempST           int64
+	tempTS           int64
+	hasTempTS        bool
 
 	// Remembers the last base histogram metric name (assuming it's
 	// a classic histogram) so we can tell if the next float series
@@ -166,14 +170,21 @@ func (p *NHCBParser) Labels(l *labels.Labels) {
 
 func (p *NHCBParser) Exemplar(ex *exemplar.Exemplar) bool {
 	if p.state == stateEmitting {
-		if len(p.exemplars) == 0 {
-			return false
-		}
-		*ex = p.exemplars[0]
-		p.exemplars = p.exemplars[1:]
-		return true
+		return popExemplar(&p.exemplars, ex)
+	}
+	if p.classicExemplars != nil {
+		return popExemplar(&p.classicExemplars, ex)
 	}
 	return p.parser.Exemplar(ex)
+}
+
+func popExemplar(queue *[]exemplar.Exemplar, ex *exemplar.Exemplar) bool {
+	if len(*queue) == 0 {
+		return false
+	}
+	*ex = (*queue)[0]
+	*queue = (*queue)[1:]
+	return true
 }
 
 func (p *NHCBParser) StartTimestamp() int64 {
@@ -191,6 +202,7 @@ func (p *NHCBParser) StartTimestamp() int64 {
 }
 
 func (p *NHCBParser) Next() (Entry, error) {
+	p.classicExemplars = nil
 	for {
 		if p.state == stateEmitting {
 			p.state = stateStart
@@ -354,8 +366,13 @@ func (p *NHCBParser) processClassicHistogramSeries(lset labels.Labels, name stri
 }
 
 func (p *NHCBParser) storeExemplars() {
+	first := p.tempExemplarCount
 	for ex := p.nextExemplarPtr(); p.parser.Exemplar(ex); ex = p.nextExemplarPtr() {
 		p.tempExemplarCount++
+	}
+	if p.keepClassicHistograms {
+		// Non-nil even when empty: the underlying parser has been drained.
+		p.classicExemplars = p.tempExemplars[first:p.tempExemplarCount:p.tempExemplarCount]
 	}
 }
 
