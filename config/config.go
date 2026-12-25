@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"mime"
 	"net/url"
 	"os"
@@ -955,6 +956,9 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 	if c.ScrapeTimeout == 0 {
 		c.globalScrapeTimeout = globalConfig.ScrapeTimeout
 		c.ScrapeTimeout = min(globalConfig.ScrapeTimeout, c.ScrapeInterval)
+	}
+	if math.IsNaN(c.NativeHistogramMinBucketFactor) {
+		return fmt.Errorf("native_histogram_min_bucket_factor must not be NaN for scrape config with job name %q", c.JobName)
 	}
 	if c.BodySizeLimit == 0 {
 		c.BodySizeLimit = globalConfig.BodySizeLimit
