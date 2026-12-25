@@ -36,6 +36,10 @@ const (
 
 	labelSep = '\xfe' // Used at beginning of `Bytes` return.
 	sep      = '\xff' // Used between labels in `Bytes` and `Hash`.
+
+	// MaxEncodableLabelLength is the maximum byte length of a label name or value
+	// that stringlabels can encode (3-byte length encoding supports up to 2^24 - 1).
+	MaxEncodableLabelLength = (1 << 24) - 1
 )
 
 var seps = []byte{sep} // Used with Hash, which has no WriteByte method.

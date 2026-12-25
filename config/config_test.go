@@ -3222,11 +3222,11 @@ func TestGetScrapeConfigs(t *testing.T) {
 			ScrapeProtocols:            opts.ScrapeProtocols,
 			MetricNameValidationScheme: model.UTF8Validation,
 			MetricNameEscapingScheme:   model.AllowUTF8,
-
-			MetricsPath:       "/metrics",
-			Scheme:            "http",
-			EnableCompression: true,
-			HTTPClientConfig:  config.DefaultHTTPClientConfig,
+			LabelValueLengthLimit:      1024 * 1024,
+			MetricsPath:                "/metrics",
+			Scheme:                     "http",
+			EnableCompression:          true,
+			HTTPClientConfig:           config.DefaultHTTPClientConfig,
 			ServiceDiscoveryConfigs: discovery.Configs{
 				discovery.StaticConfig{
 					{
@@ -3315,8 +3315,8 @@ func TestGetScrapeConfigs(t *testing.T) {
 			configFile: "testdata/scrape_config_files_glob.good.yml",
 			expectedResult: []*ScrapeConfig{
 				{
-					JobName: "prometheus",
-
+					JobName:                        "prometheus",
+					LabelValueLengthLimit:          1024 * 1024,
 					HonorTimestamps:                true,
 					ScrapeInterval:                 model.Duration(60 * time.Second),
 					ScrapeTimeout:                  DefaultGlobalConfig.ScrapeTimeout,
@@ -3354,8 +3354,8 @@ func TestGetScrapeConfigs(t *testing.T) {
 					},
 				},
 				{
-					JobName: "node",
-
+					JobName:                        "node",
+					LabelValueLengthLimit:          1024 * 1024,
 					HonorTimestamps:                true,
 					ScrapeInterval:                 model.Duration(15 * time.Second),
 					ScrapeTimeout:                  DefaultGlobalConfig.ScrapeTimeout,
@@ -3811,6 +3811,103 @@ func TestGetScrapeConfigs_Loaded(t *testing.T) {
 		_, err = c.GetScrapeConfigs()
 		require.NoError(t, err)
 	})
+}
+
+func TestScrapeConfigLabelLengthLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		cfg                string
+		expectedErr        string
+		expectedGlobalVal  uint
+		expectedGlobalName uint
+		expectedScrapeVal  uint
+		expectedScrapeName uint
+	}{
+		{
+			name: "scrape label_value_length_limit exceeds ceiling",
+			cfg: `
+scrape_configs:
+  - job_name: test
+    label_value_length_limit: 16777216
+    static_configs:
+      - targets: ['localhost:9090']
+`,
+			expectedErr: `label_value_length_limit (16777216) cannot exceed maximum encodable size of 16777215 bytes for scrape config with job name "test"`,
+		},
+		{
+			name: "scrape label_name_length_limit exceeds ceiling",
+			cfg: `
+scrape_configs:
+  - job_name: test
+    label_name_length_limit: 16777216
+    static_configs:
+      - targets: ['localhost:9090']
+`,
+			expectedErr: `label_name_length_limit (16777216) cannot exceed maximum encodable size of 16777215 bytes for scrape config with job name "test"`,
+		},
+		{
+			name: "global label_value_length_limit exceeds ceiling without scrape_configs",
+			cfg: `
+global:
+  label_value_length_limit: 16777216
+`,
+			expectedErr: "global label_value_length_limit (16777216) cannot exceed maximum encodable size of 16777215 bytes",
+		},
+		{
+			name: "global label_name_length_limit exceeds ceiling without scrape_configs",
+			cfg: `
+global:
+  label_name_length_limit: 16777216
+`,
+			expectedErr: "global label_name_length_limit (16777216) cannot exceed maximum encodable size of 16777215 bytes",
+		},
+		{
+			name: "label length limits at exact ceiling boundary",
+			cfg: `
+scrape_configs:
+  - job_name: test
+    label_name_length_limit: 16777215
+    label_value_length_limit: 16777215
+    static_configs:
+      - targets: ['localhost:9090']
+`,
+			expectedGlobalVal:  1048576,
+			expectedGlobalName: 0,
+			expectedScrapeVal:  16777215,
+			expectedScrapeName: 16777215,
+		},
+		{
+			name: "explicit 0 inherits default label_value_length_limit",
+			cfg: `
+global:
+  label_value_length_limit: 0
+scrape_configs:
+  - job_name: test
+    label_value_length_limit: 0
+    static_configs:
+      - targets: ['localhost:9090']
+`,
+			expectedGlobalVal:  1048576,
+			expectedGlobalName: 0,
+			expectedScrapeVal:  1048576,
+			expectedScrapeName: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(tc.cfg, promslog.NewNopLogger())
+			if tc.expectedErr != "" {
+				require.ErrorContains(t, err, tc.expectedErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedGlobalVal, cfg.GlobalConfig.LabelValueLengthLimit)
+			require.Equal(t, tc.expectedGlobalName, cfg.GlobalConfig.LabelNameLengthLimit)
+			if len(cfg.ScrapeConfigs) > 0 {
+				require.Equal(t, tc.expectedScrapeVal, cfg.ScrapeConfigs[0].LabelValueLengthLimit)
+				require.Equal(t, tc.expectedScrapeName, cfg.ScrapeConfigs[0].LabelNameLengthLimit)
+			}
+		})
+	}
 }
 
 func TestRemoteWriteConfig_Mode(t *testing.T) {

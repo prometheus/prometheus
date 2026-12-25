@@ -172,10 +172,11 @@ var (
 
 	// DefaultGlobalConfig is the default global configuration.
 	DefaultGlobalConfig = GlobalConfig{
-		ScrapeInterval:     model.Duration(1 * time.Minute),
-		ScrapeTimeout:      model.Duration(10 * time.Second),
-		EvaluationInterval: model.Duration(1 * time.Minute),
-		RuleQueryOffset:    model.Duration(0 * time.Minute),
+		LabelValueLengthLimit: 1024 * 1024,
+		ScrapeInterval:        model.Duration(1 * time.Minute),
+		ScrapeTimeout:         model.Duration(10 * time.Second),
+		EvaluationInterval:    model.Duration(1 * time.Minute),
+		RuleQueryOffset:       model.Duration(0 * time.Minute),
 		// This is nil to be able to distinguish between the case when
 		// the normal default should be used and the case when a
 		// new default is needed due to an enabled feature flag.
@@ -527,10 +528,11 @@ type GlobalConfig struct {
 	// fail. 0 means no limit.
 	LabelLimit uint `yaml:"label_limit,omitempty"`
 	// More than this label name length post metric-relabeling will cause the
-	// scrape to fail. 0 means no limit.
+	// scrape to fail. 0 means no limit. Values cannot exceed 16777215 bytes.
 	LabelNameLengthLimit uint `yaml:"label_name_length_limit,omitempty"`
 	// More than this label value length post metric-relabeling will cause the
-	// scrape to fail. 0 means no limit.
+	// scrape to fail. 0 inherits DefaultGlobalConfig.LabelValueLengthLimit (1048576).
+	// Values cannot exceed 16777215 bytes.
 	LabelValueLengthLimit uint `yaml:"label_value_length_limit,omitempty"`
 	// Keep no more than this many dropped targets per job.
 	// 0 means no limit.
@@ -681,6 +683,17 @@ func (c *GlobalConfig) UnmarshalYAML(unmarshal func(any) error) error {
 
 	// First set the correct scrape interval, then check that the timeout
 	// (inferred or explicit) is not greater than that.
+
+	if gc.LabelValueLengthLimit == 0 {
+		gc.LabelValueLengthLimit = DefaultGlobalConfig.LabelValueLengthLimit
+	}
+	if gc.LabelValueLengthLimit > labels.MaxEncodableLabelLength {
+		return fmt.Errorf("global label_value_length_limit (%d) cannot exceed maximum encodable size of %d bytes", gc.LabelValueLengthLimit, labels.MaxEncodableLabelLength)
+	}
+	if gc.LabelNameLengthLimit > labels.MaxEncodableLabelLength {
+		return fmt.Errorf("global label_name_length_limit (%d) cannot exceed maximum encodable size of %d bytes", gc.LabelNameLengthLimit, labels.MaxEncodableLabelLength)
+	}
+
 	if gc.ScrapeInterval == 0 {
 		gc.ScrapeInterval = DefaultGlobalConfig.ScrapeInterval
 	}
@@ -855,10 +868,10 @@ type ScrapeConfig struct {
 	// fail. 0 means no limit.
 	LabelLimit uint `yaml:"label_limit,omitempty"`
 	// More than this label name length post metric-relabeling will cause the
-	// scrape to fail. 0 means no limit.
+	// scrape to fail. 0 inherits global.label_name_length_limit. Values cannot exceed 16777215 bytes.
 	LabelNameLengthLimit uint `yaml:"label_name_length_limit,omitempty"`
 	// More than this label value length post metric-relabeling will cause the
-	// scrape to fail. 0 means no limit.
+	// scrape to fail. 0 inherits global.label_value_length_limit. Values cannot exceed 16777215 bytes.
 	LabelValueLengthLimit uint `yaml:"label_value_length_limit,omitempty"`
 	// If there are more than this many buckets in a native histogram,
 	// buckets will be merged to stay within the limit.
@@ -974,6 +987,13 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 	if c.LabelValueLengthLimit == 0 {
 		c.LabelValueLengthLimit = globalConfig.LabelValueLengthLimit
 	}
+	if c.LabelValueLengthLimit > labels.MaxEncodableLabelLength {
+		return fmt.Errorf("label_value_length_limit (%d) cannot exceed maximum encodable size of %d bytes for scrape config with job name %q", c.LabelValueLengthLimit, labels.MaxEncodableLabelLength, c.JobName)
+	}
+	if c.LabelNameLengthLimit > labels.MaxEncodableLabelLength {
+		return fmt.Errorf("label_name_length_limit (%d) cannot exceed maximum encodable size of %d bytes for scrape config with job name %q", c.LabelNameLengthLimit, labels.MaxEncodableLabelLength, c.JobName)
+	}
+
 	if c.KeepDroppedTargets == 0 {
 		c.KeepDroppedTargets = globalConfig.KeepDroppedTargets
 	}
