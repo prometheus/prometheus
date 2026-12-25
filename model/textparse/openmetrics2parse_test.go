@@ -1434,7 +1434,7 @@ foo{"user.id"="x"} {count:1,sum:2.0,quantile:[0.5:1.0]}
 # EOF
 `,
 			exp: []parsedEntry{
-				{m: `my\"metric`, typ: model.MetricTypeHistogram},
+				{m: `my"metric`, typ: model.MetricTypeHistogram},
 				{
 					m:    "my\\\"metric_count\xffa\\\"k\xffx\\\"y\\n\xffb\xff\\\\\xffc\xff",
 					v:    2,
@@ -1464,7 +1464,7 @@ foo{"user.id"="x"} {count:1,sum:2.0,quantile:[0.5:1.0]}
 # EOF
 `,
 			exp: []parsedEntry{
-				{m: `my\"metric`, typ: model.MetricTypeSummary},
+				{m: `my"metric`, typ: model.MetricTypeSummary},
 				{
 					m:    "my\\\"metric_count\xffa\\\"k\xffx\\\"y\\n\xffb\xff\\\\\xffc\xff",
 					v:    2,

@@ -245,6 +245,10 @@ test_metric2{foo="bar"} 2
 # TYPE test_metric3 gauge
 # HELP test_metric3 this represents tricky case of "broken" text that is not trivial to detect
 test_metric3_metric4{foo="bar"} 2
+# TYPE "test\"metric5_seconds" counter
+# HELP "test\"metric5_seconds" help for a quoted name holding an escape
+# UNIT "test\"metric5_seconds" seconds
+{"test\"metric5_seconds_total"} 3
 # EOF`
 		scrape2 = `# TYPE test_metric counter
 # HELP test_metric different help text
@@ -267,6 +271,7 @@ test_metric2{foo="bar"} 22
 	teststorage.RequireEqual(t, []sample{
 		{L: labels.FromStrings("__name__", "test_metric_total"), M: metadata.Metadata{Type: "counter", Unit: "metric", Help: "some help text"}},
 		{L: labels.FromStrings("__name__", "test_metric2", "foo", "bar"), M: metadata.Metadata{Type: "gauge", Unit: "", Help: "other help text"}},
+		{L: labels.FromStrings("__name__", `test"metric5_seconds_total`), M: metadata.Metadata{Type: "counter", Unit: "seconds", Help: "help for a quoted name holding an escape"}},
 	}, appTest.ResultMetadata())
 	appTest.ResultReset()
 
@@ -279,6 +284,7 @@ test_metric2{foo="bar"} 22
 		teststorage.RequireEqual(t, []sample{
 			{L: labels.FromStrings("__name__", "test_metric_total"), M: metadata.Metadata{Type: "counter", Unit: "metric", Help: "some help text"}},
 			{L: labels.FromStrings("__name__", "test_metric2", "foo", "bar"), M: metadata.Metadata{Type: "gauge", Unit: "", Help: "other help text"}},
+			{L: labels.FromStrings("__name__", `test"metric5_seconds_total`), M: metadata.Metadata{Type: "counter", Unit: "seconds", Help: "help for a quoted name holding an escape"}},
 		}, appTest.ResultMetadata())
 	} else {
 		// Next (the same) scrape should not add new metadata entries.
