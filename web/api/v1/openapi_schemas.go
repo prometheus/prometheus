@@ -84,6 +84,7 @@ func (b *OpenAPIBuilder) buildComponents() *v3.Components {
 	schemas.Set("ScrapePoolsOutputBody", b.refResponseBodySchema("ScrapePoolsDiscovery", "Response body for scrape pools endpoint."))
 	schemas.Set("ScrapePoolConfigData", b.scrapePoolConfigDataSchema())
 	schemas.Set("ScrapePoolConfigOutputBody", b.refResponseBodySchema("ScrapePoolConfigData", "Response body for scrape pool config endpoint."))
+	schemas.Set("HTTPSDBody", b.httpSDSchema())
 
 	// Relabel schemas.
 	schemas.Set("Config", b.configSchema())
@@ -1103,6 +1104,25 @@ func (*OpenAPIBuilder) scrapePoolConfigDataSchema() *base.SchemaProxy {
 		AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{N: 1, B: false},
 		Required:             []string{"yaml"},
 		Properties:           props,
+	})
+}
+
+func (*OpenAPIBuilder) httpSDSchema() *base.SchemaProxy {
+	props := orderedmap.New[string, *base.SchemaProxy]()
+	props.Set("targets", stringArraySchemaWithDescription("Target list"))
+	props.Set("labels", schemaRef("#/components/schemas/Labels"))
+
+	return base.CreateSchemaProxy(&base.Schema{
+		Type:        []string{"array"},
+		Description: "List of discovered scrape targets",
+		Items: &base.DynamicValue[*base.SchemaProxy, bool]{
+			A: base.CreateSchemaProxy(&base.Schema{
+				Type:                 []string{"object"},
+				AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{N: 1, B: false},
+				Required:             []string{"yaml"},
+				Properties:           props,
+			}),
+		},
 	})
 }
 

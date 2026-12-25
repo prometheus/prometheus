@@ -328,6 +328,7 @@ func (b *OpenAPIBuilder) getAllPathDefinitions() *orderedmap.Map[string, *v3.Pat
 	paths.Set("/read", b.remoteReadPath())
 	paths.Set("/write", b.remoteWritePath())
 	paths.Set("/otlp/v1/metrics", b.otlpWritePath())
+	paths.Set("/discovery", b.discoveryPath())
 
 	// Notifications endpoints.
 	paths.Set("/notifications", b.notificationsPath())

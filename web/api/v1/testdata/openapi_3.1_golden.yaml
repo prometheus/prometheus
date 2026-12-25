@@ -3958,6 +3958,41 @@ paths:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/Error'
+    /discovery:
+        get:
+            tags:
+                - targets
+            summary: Published discovery targets
+            description: http_sd endpoint containing all targets discovered by this instance
+            operationId: discoveryPublish
+            responses:
+                "200":
+                    description: Succesfull publishing of discovered targets.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/HTTPSDBody'
+                            examples:
+                                discovery:
+                                    summary: Republishing static job
+                                    value:
+                                        - targets:
+                                            - localhost:9090
+                                          labels:
+                                            job: prometheus
+                default:
+                    description: Error fetching discovered tagets.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                            examples:
+                                tsdbNotReady:
+                                    summary: TSDB not ready
+                                    value:
+                                        error: TSDB not ready
+                                        errorType: internal
+                                        status: error
     /notifications:
         get:
             tags:
@@ -5491,6 +5526,22 @@ components:
                 - data
             additionalProperties: false
             description: Response body for scrape pool config endpoint.
+        HTTPSDBody:
+            type: array
+            items:
+                type: object
+                properties:
+                    targets:
+                        type: array
+                        items:
+                            type: string
+                        description: Target list
+                    labels:
+                        $ref: '#/components/schemas/Labels'
+                required:
+                    - yaml
+                additionalProperties: false
+            description: List of discovered scrape targets
         Config:
             type: object
             properties:
