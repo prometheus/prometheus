@@ -48,6 +48,15 @@ The other placeholders are specified separately.
 
 A valid example file can be found [here](/config/testdata/conf.good.yml).
 
+An editor-oriented [JSON Schema](/documentation/prometheus-schema.json) is
+available for validating the core configuration structure and providing
+completion in YAML-aware editors. It covers the commonly used global, scrape,
+alerting, remote write, remote read, and rule file settings. The schema is not
+yet exhaustive: less common service discovery integrations, provider-specific
+authentication, and experimental storage, tracing, and OTLP options remain
+open for forward compatibility. `promtool check config` remains the
+authoritative validation command.
+
 The global configuration specifies parameters that are valid in all other configuration
 contexts. They also serve as defaults for other configuration sections.
 
