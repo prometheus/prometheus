@@ -151,9 +151,11 @@ func NewOpenMetricsParser(b []byte, st *labels.SymbolTable, opts ...OpenMetricsO
 		opt(options)
 	}
 
+	builder := labels.NewScratchBuilderWithSymbolTable(st, 16)
+	builder.SetUnsafeAdd(true)
 	parser := &OpenMetricsParser{
 		l:                       &openMetricsLexer{b: b},
-		builder:                 labels.NewScratchBuilderWithSymbolTable(st, 16),
+		builder:                 builder,
 		skipSTSeries:            options.skipSTSeries,
 		enableTypeAndUnitLabels: options.enableTypeAndUnitLabels,
 	}
@@ -214,9 +216,9 @@ func (p *OpenMetricsParser) Comment() []byte {
 
 // Labels writes the labels of the current sample into the passed labels.
 func (p *OpenMetricsParser) Labels(l *labels.Labels) {
-	// Defensive copy in case the following keeps a reference.
-	// See https://github.com/prometheus/prometheus/issues/16490
-	s := string(p.series)
+	// p.builder has SetUnsafeAdd(true), so yoloString is safe across all labels
+	// implementations without allocating an intermediate string copy.
+	s := yoloString(p.series)
 
 	p.builder.Reset()
 	metricName := unreplace(s[p.offsets[0]-p.start : p.offsets[1]-p.start])
@@ -258,9 +260,9 @@ func (p *OpenMetricsParser) Exemplar(e *exemplar.Exemplar) bool {
 		return false
 	}
 
-	// Allocate the full immutable string immediately, so we just
-	// have to create references on it below.
-	s := string(p.exemplar)
+	// p.builder has SetUnsafeAdd(true), so yoloString is safe across all labels
+	// implementations without allocating an intermediate string copy.
+	s := yoloString(p.exemplar)
 
 	e.Value = p.exemplarVal
 	if p.hasExemplarTs {
