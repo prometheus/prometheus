@@ -4555,5 +4555,11 @@ tls_config:
   [ <tls_config> ]
 ```
 
+Additional [resource attributes](https://opentelemetry.io/docs/specs/semconv/resource/)
+can be set via the `OTEL_RESOURCE_ATTRIBUTES` environment variable, as described in the
+[OpenTelemetry specification](https://opentelemetry.io/docs/specs/otel/resource/sdk/#specifying-resource-information-via-an-environment-variable).
+For example, to distinguish replicas, you can set
+`OTEL_RESOURCE_ATTRIBUTES=service.instance.id=replica-X` on each instance.
+
 If query logging and tracing are both enabled, a traceID and spanID will be injected
 into the query log file for use in log/trace correlation.
