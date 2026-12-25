@@ -1025,6 +1025,45 @@ func TestUpdate(t *testing.T) {
 	reloadAndValidate(rgs, t, tmpFile, ruleManager, ogs)
 }
 
+func TestUpdateExternalLabels(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "rules.yml")
+	require.NoError(t, os.WriteFile(file, []byte(`groups:
+  - name: test
+    rules:
+      - alert: Example
+        expr: vector(1)
+        for: 1m
+        annotations:
+          cluster: '{{ $externalLabels.cluster }}'
+`), 0o600))
+
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager(&ManagerOptions{})
+		m.start()
+		defer m.Stop()
+
+		query := func(context.Context, string, time.Time) (promql.Vector, error) {
+			return promql.Vector{{F: 1}}, nil
+		}
+		for i, tc := range []struct {
+			cluster string
+			state   AlertState
+		}{
+			{"old", StatePending},
+			{"new", StateFiring},
+		} {
+			require.NoError(t, m.Update(time.Minute, []string{file}, labels.FromStrings("cluster", tc.cluster), "", nil))
+			rule := m.AlertingRules()[0]
+			_, err := rule.Eval(t.Context(), 0, time.Now().Add(time.Duration(i)*time.Minute), query, nil, 0)
+			require.NoError(t, err)
+			alerts := rule.ActiveAlerts()
+			require.Len(t, alerts, 1)
+			require.Equal(t, tc.cluster, alerts[0].Annotations.Get("cluster"))
+			require.Equal(t, tc.state, alerts[0].State)
+		}
+	})
+}
+
 // ruleGroupsTest for running tests over rules.
 type ruleGroupsTest struct {
 	Groups []ruleGroupTest `yaml:"groups"`
