@@ -51,6 +51,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/util/teststorage"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 func TestSampledReadEndpoint(t *testing.T) {
@@ -301,8 +302,16 @@ func BenchmarkStreamReadEndpoint(b *testing.B) {
 		"zone", "ie",
 	)
 	for _, seriesCount := range []int{10, 1000} {
-		for _, withExternalLabels := range []bool{false, true} {
-			b.Run(fmt.Sprintf("series_%d_external_labels_%t", seriesCount, withExternalLabels), func(b *testing.B) {
+		for _, tc := range []struct {
+			name     string
+			external labels.Labels
+		}{
+			{name: "false", external: labels.EmptyLabels()},
+			{name: "true", external: externalLabels},
+			// Without zone, all external labels sort before the last series label (service).
+			{name: "before_last_label", external: labels.NewBuilder(externalLabels).Del("zone").Labels()},
+		} {
+			b.Run(fmt.Sprintf("series_%d_external_labels_%s", seriesCount, tc.name), func(b *testing.B) {
 				store := teststorage.New(b)
 				app := store.AppenderV2(b.Context())
 				for i := range seriesCount {
@@ -334,11 +343,8 @@ func BenchmarkStreamReadEndpoint(b *testing.B) {
 				require.NoError(b, app.Commit())
 
 				cfg := config.Config{}
-				expectedLabels := labelCount
-				if withExternalLabels {
-					cfg.GlobalConfig.ExternalLabels = externalLabels
-					expectedLabels += externalLabels.Len()
-				}
+				cfg.GlobalConfig.ExternalLabels = tc.external
+				expectedLabels := labelCount + tc.external.Len()
 				api := NewReadHandler(nil, nil, store, func() config.Config { return cfg }, 0, 1, 1048576)
 
 				matcher, err := labels.NewMatcher(labels.MatchEqual, "__name__", "test_metric")
@@ -627,6 +633,117 @@ func TestStreamReadEndpoint(t *testing.T) {
 				QueryIndex: 2,
 			},
 		}, results)
+	})
+
+	t.Run("sorted with external labels", func(t *testing.T) {
+		// Adding the same external labels to every series keeps their order, except
+		// when the labels of a series are a prefix of the labels of a later series.
+		store := promqltest.LoadedStorage(t, `
+		load 1m
+			prefix{job="a"} 1
+			prefix{job="a", path="/x"} 2
+			prefix{job="a", path="/y"} 3
+			prefix{job="b"} 4
+			prefix{job="b", path="/z"} 5
+			nested{job="a"} 1
+			nested{job="a", path="/x"} 2
+			nested{job="a", path="/x", method="GET"} 3
+			nested{job="a", path="/x", zz="1"} 4
+			nested{job="a", zz="1"} 5
+			unaffected{job="a"} 1
+			unaffected{job="a", zone="z1"} 2
+			unaffected{job="b"} 3
+	`)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+		type series struct {
+			Labels labels.Labels
+			Value  float64
+		}
+		for _, tc := range []struct {
+			name           string
+			metric         string
+			externalLabels labels.Labels
+			expected       []series
+		}{
+			{
+				name:           "prefix",
+				metric:         "prefix",
+				externalLabels: labels.FromStrings("region", "foo"),
+				expected: []series{
+					{labels.FromStrings("__name__", "prefix", "job", "a", "path", "/x", "region", "foo"), 2},
+					{labels.FromStrings("__name__", "prefix", "job", "a", "path", "/y", "region", "foo"), 3},
+					{labels.FromStrings("__name__", "prefix", "job", "a", "region", "foo"), 1},
+					{labels.FromStrings("__name__", "prefix", "job", "b", "path", "/z", "region", "foo"), 5},
+					{labels.FromStrings("__name__", "prefix", "job", "b", "region", "foo"), 4},
+				},
+			},
+			{
+				name:           "nested prefixes",
+				metric:         "nested",
+				externalLabels: labels.FromStrings("cluster", "c1", "replica", "r1"),
+				expected: []series{
+					{labels.FromStrings("__name__", "nested", "cluster", "c1", "job", "a", "method", "GET", "path", "/x", "replica", "r1"), 3},
+					{labels.FromStrings("__name__", "nested", "cluster", "c1", "job", "a", "path", "/x", "replica", "r1"), 2},
+					{labels.FromStrings("__name__", "nested", "cluster", "c1", "job", "a", "path", "/x", "replica", "r1", "zz", "1"), 4},
+					{labels.FromStrings("__name__", "nested", "cluster", "c1", "job", "a", "replica", "r1"), 1},
+					{labels.FromStrings("__name__", "nested", "cluster", "c1", "job", "a", "replica", "r1", "zz", "1"), 5},
+				},
+			},
+			{
+				name:           "prefix with a label after the external labels",
+				metric:         "unaffected",
+				externalLabels: labels.FromStrings("region", "foo"),
+				expected: []series{
+					{labels.FromStrings("__name__", "unaffected", "job", "a", "region", "foo"), 1},
+					{labels.FromStrings("__name__", "unaffected", "job", "a", "region", "foo", "zone", "z1"), 2},
+					{labels.FromStrings("__name__", "unaffected", "job", "b", "region", "foo"), 3},
+				},
+			},
+			{
+				name:   "no external labels",
+				metric: "prefix",
+				expected: []series{
+					{labels.FromStrings("__name__", "prefix", "job", "a"), 1},
+					{labels.FromStrings("__name__", "prefix", "job", "a", "path", "/x"), 2},
+					{labels.FromStrings("__name__", "prefix", "job", "a", "path", "/y"), 3},
+					{labels.FromStrings("__name__", "prefix", "job", "b"), 4},
+					{labels.FromStrings("__name__", "prefix", "job", "b", "path", "/z"), 5},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := NewReadHandler(nil, nil, store, func() config.Config {
+					return config.Config{GlobalConfig: config.GlobalConfig{ExternalLabels: tc.externalLabels}}
+				}, 1e6, 1, 1<<20)
+				data, err := proto.Marshal(&prompb.ReadRequest{
+					Queries: []*prompb.Query{{
+						StartTimestampMs: 0, EndTimestampMs: 1,
+						Matchers: []*prompb.LabelMatcher{{Type: prompb.LabelMatcher_EQ, Name: "__name__", Value: tc.metric}},
+					}},
+					AcceptedResponseTypes: []prompb.ReadRequest_ResponseType{prompb.ReadRequest_STREAMED_XOR_CHUNKS},
+				})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/v1/read", bytes.NewReader(snappy.Encode(nil, data))))
+				require.Equal(t, http.StatusOK, recorder.Code)
+
+				body := recorder.Result().Body
+				ss := NewChunkedSeriesSet(NewChunkedReader(body, config.DefaultChunkedReadLimit, nil), body, 0, 1, func(error) {})
+				var got []series
+				for ss.Next() {
+					iter := ss.At().Iterator(nil)
+					require.Equal(t, chunkenc.ValFloat, iter.Next())
+					_, value := iter.At()
+					got = append(got, series{ss.At().Labels(), value})
+				}
+				require.NoError(t, ss.Err())
+				for i := 1; i < len(got); i++ {
+					require.Negative(t, labels.Compare(got[i-1].Labels, got[i].Labels), "series %d is not sorted after series %d", i, i-1)
+				}
+				testutil.RequireEqual(t, tc.expected, got)
+			})
+		}
 	})
 
 	t.Run("storage errors", func(t *testing.T) {

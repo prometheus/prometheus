@@ -900,8 +900,8 @@ func TestStreamResponse(t *testing.T) {
 				{Name: "zone", Value: "a"},
 			},
 			series: []labels.Labels{
-				labels.FromStrings("__name__", "up", "instance", "a", "job", "x"),
 				labels.FromStrings("__name__", "up"),
+				labels.FromStrings("__name__", "up", "instance", "a", "job", "x"),
 				// The series label wins over the external label of the same name.
 				labels.FromStrings("__name__", "up", "instance", "b", "job", "y", "zone", "override"),
 				labels.FromStrings("__name__", "up", "instance", "c", "job", "z", "pod", "p", "zone", "b"),
@@ -909,9 +909,9 @@ func TestStreamResponse(t *testing.T) {
 			},
 			expected: []labels.Labels{
 				labels.FromStrings("__name__", "up", "instance", "a", "job", "x", "region", "eu", "zone", "a"),
-				labels.FromStrings("__name__", "up", "region", "eu", "zone", "a"),
 				labels.FromStrings("__name__", "up", "instance", "b", "job", "y", "region", "eu", "zone", "override"),
 				labels.FromStrings("__name__", "up", "instance", "c", "job", "z", "pod", "p", "region", "eu", "zone", "b"),
+				labels.FromStrings("__name__", "up", "region", "eu", "zone", "a"),
 				labels.FromStrings("job", "w", "region", "eu", "zone", "a"),
 			},
 		},
@@ -993,11 +993,12 @@ func (c *mockChunkSeriesSet) Next() bool {
 }
 
 func (c *mockChunkSeriesSet) At() storage.ChunkSeries {
+	series := c.chunkedSeries[c.index]
 	return &storage.ChunkSeriesEntry{
-		Lset: c.chunkedSeries[c.index].ToLabels(&c.builder, nil),
+		Lset: series.ToLabels(&c.builder, nil),
 		ChunkIteratorFn: func(chunks.Iterator) chunks.Iterator {
 			return &mockChunkIterator{
-				chunks: c.chunkedSeries[c.index].Chunks,
+				chunks: series.Chunks,
 				index:  -1,
 			}
 		},
