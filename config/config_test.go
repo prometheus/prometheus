@@ -2927,6 +2927,22 @@ var expectedErrors = []struct {
 		errMsg:   "'storage.tsdb.retention.percentage' must be in the range [0, 100]",
 	},
 	{
+		filename: "tsdb_stale_series_compaction_threshold.bad.yml",
+		errMsg:   "'storage.tsdb.stale_series_compaction_threshold' must be in the range [0, 1]",
+	},
+	{
+		filename: "tsdb_stale_series_compaction_threshold_negative.bad.yml",
+		errMsg:   "'storage.tsdb.stale_series_compaction_threshold' must be in the range [0, 1]",
+	},
+	{
+		filename: "tsdb_stale_series_compaction_threshold_nan.bad.yml",
+		errMsg:   "'storage.tsdb.stale_series_compaction_threshold' must be in the range [0, 1]",
+	},
+	{
+		filename: "tsdb_retention_percentage_nan.bad.yml",
+		errMsg:   "'storage.tsdb.retention.percentage' must be in the range [0, 100]",
+	},
+	{
 		filename: "tsdb_chunk_encoding_floats.bad.yml",
 		errMsg:   `'storage.tsdb.chunk_encoding.floats' must be 'xor' or 'xor2', or the field must be omitted entirely, got "xor3"`,
 	},
@@ -2968,6 +2984,32 @@ func TestTSDBRetentionPercentageFloat(t *testing.T) {
 	c, err := LoadFile("testdata/tsdb_retention_percentage_float.good.yml", false, promslog.NewNopLogger())
 	require.NoError(t, err)
 	require.Equal(t, 0.5, c.StorageConfig.TSDBConfig.Retention.Percentage)
+}
+
+// The range checks are inclusive, so the boundary values themselves must load.
+func TestTSDBRangeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		filename string
+		want     float64
+	}{
+		{filename: "tsdb_stale_series_compaction_threshold_zero.good.yml", want: 0},
+		{filename: "tsdb_stale_series_compaction_threshold_one.good.yml", want: 1},
+	} {
+		c, err := LoadFile("testdata/"+tc.filename, false, promslog.NewNopLogger())
+		require.NoError(t, err, tc.filename)
+		require.Equal(t, tc.want, c.StorageConfig.TSDBConfig.StaleSeriesCompactionThreshold, tc.filename)
+	}
+	for _, tc := range []struct {
+		filename string
+		want     float64
+	}{
+		{filename: "tsdb_retention_percentage_zero.good.yml", want: 0},
+		{filename: "tsdb_retention_percentage_hundred.good.yml", want: 100},
+	} {
+		c, err := LoadFile("testdata/"+tc.filename, false, promslog.NewNopLogger())
+		require.NoError(t, err, tc.filename)
+		require.Equal(t, tc.want, c.StorageConfig.TSDBConfig.Retention.Percentage, tc.filename)
+	}
 }
 
 func TestTSDBChunkEncoding(t *testing.T) {

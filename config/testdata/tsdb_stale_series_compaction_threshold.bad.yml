@@ -1,0 +1,3 @@
+storage:
+  tsdb:
+    stale_series_compaction_threshold: 1.5

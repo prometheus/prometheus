@@ -1182,7 +1182,7 @@ func (t *TSDBRetentionConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if t.Size < 0 {
 		return fmt.Errorf("'storage.tsdb.retention.size' must be greater than or equal to 0, got %v", t.Size)
 	}
-	if t.Percentage < 0 || t.Percentage > 100 {
+	if !(t.Percentage >= 0 && t.Percentage <= 100) {
 		return fmt.Errorf("'storage.tsdb.retention.percentage' must be in the range [0, 100], got %v", t.Percentage)
 	}
 	return nil
@@ -1235,6 +1235,10 @@ func (t *TSDBConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 
 	t.OutOfOrderTimeWindow = time.Duration(t.OutOfOrderTimeWindowFlag).Milliseconds()
+
+	if !(t.StaleSeriesCompactionThreshold >= 0 && t.StaleSeriesCompactionThreshold <= 1) {
+		return fmt.Errorf("'storage.tsdb.stale_series_compaction_threshold' must be in the range [0, 1], got %v", t.StaleSeriesCompactionThreshold)
+	}
 
 	switch t.ChunkEncoding.Floats {
 	case "", FloatChunkEncodingXOR, FloatChunkEncodingXOR2:
