@@ -477,6 +477,35 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 	r.activeMtx.Lock()
 	defer r.activeMtx.Unlock()
 
+	// Enforce the limit before committing any alert state from this evaluation,
+	// so an over-limit evaluation is discarded as a whole: no new alerts are
+	// committed and existing alerts keep their state and annotations. The
+	// keep_firing_for timer of a firing alert missing from the result still has
+	// to advance, otherwise it would keep counting on every rejected evaluation
+	// and block the new alert forever.
+	if limit > 0 {
+		numActivePending := len(alerts)
+		for h, a := range r.active {
+			if _, ok := alerts[h]; ok {
+				continue
+			}
+			// A firing alert missing from the result still counts while
+			// keep_firing_for keeps it firing. Start the timer here so a
+			// rejected evaluation does not restart it on every attempt.
+			if a.State == StateFiring && r.keepFiringFor > 0 {
+				if a.KeepFiringSince.IsZero() {
+					a.KeepFiringSince = ts
+				}
+				if ts.Sub(a.KeepFiringSince) < r.keepFiringFor {
+					numActivePending++
+				}
+			}
+		}
+		if numActivePending > limit {
+			return nil, fmt.Errorf("exceeded limit of %d with %d alerts", limit, numActivePending)
+		}
+	}
+
 	for h, a := range alerts {
 		// Check whether we already have alerting state for the identifying label set.
 		// Update the last value and annotations if so, create a new alert entry otherwise.
@@ -489,7 +518,6 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 		r.active[h] = a
 	}
 
-	var numActivePending int
 	// Check if any pending alerts should be removed or fire now. Write out alert timeseries.
 	for fp, a := range r.active {
 		if _, ok := alerts[fp]; !ok {
@@ -533,7 +561,6 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 			// The alert is firing, reset keepFiringSince.
 			a.KeepFiringSince = time.Time{}
 		}
-		numActivePending++
 
 		if a.State == StatePending && ts.Sub(a.ActiveAt) >= r.holdDuration {
 			a.State = StateFiring
@@ -552,11 +579,6 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 			vec = append(vec, r.sample(a, ts.Add(-queryOffset)))
 			vec = append(vec, r.forStateSample(a, ts.Add(-queryOffset), float64(a.ActiveAt.Unix())))
 		}
-	}
-
-	if limit > 0 && numActivePending > limit {
-		r.active = map[uint64]*Alert{}
-		return nil, fmt.Errorf("exceeded limit of %d with %d alerts", limit, numActivePending)
 	}
 
 	return vec, nil
