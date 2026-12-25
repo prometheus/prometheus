@@ -37,23 +37,14 @@ type Reader struct {
 	curRecTyp   recType // Used for checking that the last record is not torn.
 }
 
-// truncated reports whether the last read consumed bytes past the end of the
-// segment on disk. segmentBufReader pads a short segment with zero bytes so that
-// Err reports the right segment, but those fabricated bytes decode as a valid
-// empty record: a zero length and a zero checksum, which is the CRC32 of an
-// empty payload. Segment files are written a page at a time, so a segment that
-// ends off a page boundary was torn mid-write and anything read past that point
-// is padding, not data.
+// truncated reports whether the last read ran past the end of the segment on
+// disk. segmentBufReader pads a short segment with zero bytes so that Err
+// reports the right segment, and those fabricated bytes decode as a valid empty
+// record: a zero length and a zero checksum, which is the CRC32 of an empty
+// payload. Reading into the padding means the record was cut off by a torn
+// write, so it must be reported rather than decoded.
 func (r *Reader) truncated() error {
-	b, ok := r.rdr.(*segmentBufReader)
-	if !ok || b.cur >= len(b.segs) {
-		return nil
-	}
-	st, err := b.segs[b.cur].Stat()
-	if err != nil {
-		return nil
-	}
-	if int64(b.off) > st.Size() {
+	if b, ok := r.rdr.(*segmentBufReader); ok && b.padded > 0 {
 		return io.ErrUnexpectedEOF
 	}
 	return nil
@@ -186,15 +177,11 @@ func (r *Reader) Err() error {
 	if b, ok := r.rdr.(*segmentBufReader); ok {
 		// Report where real data ends, not where the padded read stopped: Repair
 		// truncates the segment to this offset.
-		offset := int64(b.off)
-		if st, err := b.segs[b.cur].Stat(); err == nil && offset > st.Size() {
-			offset = st.Size()
-		}
 		return &WLCorruptionErr{
 			Err:     r.err,
 			Dir:     b.segs[b.cur].Dir(),
 			Segment: b.segs[b.cur].Index(),
-			Offset:  offset,
+			Offset:  int64(b.off - b.padded),
 		}
 	}
 	return &WLCorruptionErr{
