@@ -233,22 +233,21 @@ func (a *headAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t i
 	if a.head.opts.EnableMetadataWALRecords && !opts.Metadata.IsEmpty() {
 		s.Lock()
 		metaChanged := metadata.IsZeroHandle(s.meta) || !s.meta.Value().Equals(opts.Metadata)
-		if metaChanged {
-			// Keep the series until the metadata record is committed or rolled back.
-			s.markPendingCommit()
-			// No need to call trackSeriesRecord here; the sample append above already
-			// tracks any required WAL series record.
+		shouldAppend := false
+		var m record.RefMetadata
+		if metaChanged || a.pendingMetadata != nil || a.metadataSeq > 0 {
+			m = metadataRecord(s.ref, opts.Metadata)
+			shouldAppend = a.shouldAppendMetadata(s, m, metaChanged)
+			if shouldAppend {
+				// Keep the series until the metadata record is committed or rolled back.
+				s.markPendingCommit()
+				// No need to call trackSeriesRecord here; the sample append above already
+				// tracks any required WAL series record.
+			}
 		}
 		s.Unlock()
-		if metaChanged {
-			b := a.getCurrentBatch(stNone, s.ref)
-			b.metadata = append(b.metadata, record.RefMetadata{
-				Ref:  s.ref,
-				Type: record.GetMetricType(opts.Metadata.Type),
-				Unit: opts.Metadata.Unit,
-				Help: opts.Metadata.Help,
-			})
-			b.metadataSeries = append(b.metadataSeries, s)
+		if shouldAppend {
+			a.appendMetadata(s, m)
 		}
 	}
 	return storage.SeriesRef(s.ref), partialErr
