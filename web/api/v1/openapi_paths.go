@@ -287,8 +287,8 @@ func commonSearchParams() []*v3.Parameter {
 		queryParamWithExample("threshold", "Fuzzy threshold in the range 0-100. Default is 0, the lowest fuzzy threshold.", false, integerSchema(), []example{{"example", 80}}),
 		queryParamWithExample("algorithm", "Matching algorithm. Supported values are subsequence (default), jarowinkler, substring and substring_left. substring and substring_left ignore threshold.", false, enumStringSchema(SearchAlgorithms()...), nil),
 		queryParamWithExample("case_sensitive", "Whether matching is case-sensitive.", false, booleanSchema(), []example{{"example", true}}),
-		queryParamWithExample("sort_by", "Sort mode. Supported values are alpha and score.", false, enumStringSchema("alpha", "score"), nil),
-		queryParamWithExample("sort_dir", "Sort direction. Only valid with sort_by=alpha. Supported values are asc and dsc.", false, enumStringSchema("asc", "dsc"), nil),
+		queryParamWithExample("sort_by", "Sort mode. Supported values are alpha and score. If omitted, results are ordered by name or value ascending.", false, enumStringSchema("alpha", "score"), nil),
+		queryParamWithExample("sort_dir", "Sort direction. Only valid with explicit sort_by=alpha. Supported values are asc and dsc.", false, enumStringSchema("asc", "dsc"), nil),
 		queryParamWithExample("include_score", "Include the relevance score in each result.", false, booleanSchema(), []example{{"example", true}}),
 		queryParamWithExample("cursor", "The next_cursor from the trailer of the previous page. It must not be combined with other search parameters, and it is only valid for the search that returned it.", false, stringSchema(), nil),
 	}
@@ -306,7 +306,7 @@ func (b *OpenAPIBuilder) searchMetricNamesPath() *v3.PathItem {
 		queryParamWithExample("include_metadata", "Include metric metadata in each result.", false, booleanSchema(), []example{{"example", true}}),
 		queryParamWithExample("start", "Start timestamp for metric name search.", false, timestampSchema(), timestampExamples(exampleTime.Add(-1*time.Hour))),
 		queryParamWithExample("end", "End timestamp for metric name search.", false, timestampSchema(), timestampExamples(exampleTime)),
-		queryParamWithExample("limit", "Maximum number of metric names to return.", false, integerSchemaWithDefault(b.searchDefaultLimit()), []example{{"example", 20}}),
+		queryParamWithExample("limit", "Positive maximum number of metric names to return, subject to the operator-configured search limit.", false, integerSchemaWithDefault(b.searchDefaultLimit()), []example{{"example", 20}}),
 		queryParamWithExample("batch_size", "Preferred number of results per NDJSON batch. Clamped to 1000 and the effective result limit.", false, integerSchemaWithDefault(defaultSearchBatchSize), []example{{"example", 20}}),
 	)
 	return &v3.PathItem{
@@ -338,7 +338,7 @@ func (b *OpenAPIBuilder) searchLabelNamesPath() *v3.PathItem {
 	params = append(params,
 		queryParamWithExample("start", "Start timestamp for label name search.", false, timestampSchema(), timestampExamples(exampleTime.Add(-1*time.Hour))),
 		queryParamWithExample("end", "End timestamp for label name search.", false, timestampSchema(), timestampExamples(exampleTime)),
-		queryParamWithExample("limit", "Maximum number of label names to return.", false, integerSchemaWithDefault(b.searchDefaultLimit()), []example{{"example", 20}}),
+		queryParamWithExample("limit", "Positive maximum number of label names to return, subject to the operator-configured search limit.", false, integerSchemaWithDefault(b.searchDefaultLimit()), []example{{"example", 20}}),
 		queryParamWithExample("batch_size", "Preferred number of results per NDJSON batch. Clamped to 1000 and the effective result limit.", false, integerSchemaWithDefault(defaultSearchBatchSize), []example{{"example", 20}}),
 	)
 	return &v3.PathItem{
@@ -371,7 +371,7 @@ func (b *OpenAPIBuilder) searchLabelValuesPath() *v3.PathItem {
 	params = append(params,
 		queryParamWithExample("start", "Start timestamp for label value search.", false, timestampSchema(), timestampExamples(exampleTime.Add(-1*time.Hour))),
 		queryParamWithExample("end", "End timestamp for label value search.", false, timestampSchema(), timestampExamples(exampleTime)),
-		queryParamWithExample("limit", "Maximum number of label values to return.", false, integerSchemaWithDefault(b.searchDefaultLimit()), []example{{"example", 10}}),
+		queryParamWithExample("limit", "Positive maximum number of label values to return, subject to the operator-configured search limit.", false, integerSchemaWithDefault(b.searchDefaultLimit()), []example{{"example", 10}}),
 		queryParamWithExample("batch_size", "Preferred number of results per NDJSON batch. Clamped to 1000 and the effective result limit.", false, integerSchemaWithDefault(defaultSearchBatchSize), []example{{"example", 10}}),
 	)
 	return &v3.PathItem{

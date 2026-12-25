@@ -859,15 +859,19 @@ Common URL query parameters:
   as `jarowinkler` with `threshold=0`.
 - `case_sensitive=<bool>`: Toggle case-sensitive matching. Optional.
 - `sort_by=<string>`: Sort mode. Supported values depend on the endpoint.
+  When omitted, results are ordered by name or value ascending.
 - `sort_dir=<asc | dsc>`: Sort direction. Optional. Only valid with
-  `sort_by=alpha`.
+  an explicit `sort_by=alpha`.
 - `include_score=<bool>`: Include the relevance score in each result. Optional.
 - `start=<rfc3339 | unix_timestamp>`: Start timestamp. Optional.
 - `end=<rfc3339 | unix_timestamp>`: End timestamp. Optional.
-- `limit=<number>`: Maximum number of returned results. Optional. Default is
-  100.
+- `limit=<number>`: Positive maximum number of returned results. Optional.
+  Default is 100. A positive `--web.search.max-limit` rejects higher explicit
+  values with HTTP 400 and reduces the default when smaller; setting the flag
+  to 0 disables that operator cap but does not make `limit=0` valid.
 - `batch_size=<number>`: Preferred number of results per NDJSON batch.
-  Optional. Default is 100. Clamped to 1000 and the effective result limit.
+  Optional and positive. Default is 100. Clamped to 1000 and the effective
+  result limit.
 - `cursor=<string>`: The `next_cursor` of the previous page. Optional. It must
   not be combined with any other search parameter, including `label`.
 
