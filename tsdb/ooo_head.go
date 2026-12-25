@@ -14,6 +14,7 @@
 package tsdb
 
 import (
+	"iter"
 	"math"
 	"sort"
 
@@ -89,18 +90,23 @@ func (o *OOOChunk) NumSamples() int {
 	return len(o.samples)
 }
 
-// ToEncodedChunks returns chunks with the samples in the OOOChunk.
+// ToEncodedChunks returns an iterator over chunks with the samples in the OOOChunk.
+// If encoding fails, the iterator yields the error as its last element.
+// The iterator must not be used after the OOOChunk is modified.
 // useXOR2 selects XOR2 encoding for float samples; useHistogramST selects the
 // ST-capable chunk encoding for integer and float histogram samples.
-//
-//nolint:revive
-func (o *OOOChunk) ToEncodedChunks(mint, maxt int64, useXOR2, useHistogramST bool) (chks []memChunk, err error) {
-	if len(o.samples) == 0 {
-		return nil, nil
+func (o *OOOChunk) ToEncodedChunks(mint, maxt int64, useXOR2, useHistogramST bool) iter.Seq2[memChunk, error] {
+	return func(yield func(memChunk, error) bool) {
+		o.encodeChunks(mint, maxt, useXOR2, useHistogramST, yield)
 	}
-	// The most common case is that there will be a single chunk, with the same type of samples in it - this is always true for float samples.
-	chks = make([]memChunk, 0, 1)
+}
+
+func (o *OOOChunk) encodeChunks(mint, maxt int64, useXOR2, useHistogramST bool, yield func(memChunk, error) bool) {
+	if len(o.samples) == 0 {
+		return
+	}
 	var (
+		err   error
 		cmint int64
 		cmaxt int64
 		chunk chunkenc.Chunk
@@ -127,18 +133,22 @@ func (o *OOOChunk) ToEncodedChunks(mint, maxt int64, useXOR2, useHistogramST boo
 
 		if encoding != prevEncoding { // For the first sample, this will always be true as EncNone != EncXOR | EncXOR2 | EncHistogram | EncFloatHistogram
 			if prevEncoding != chunkenc.EncNone {
-				chks = append(chks, memChunk{chunk, cmint, cmaxt, nil})
+				if !yield(memChunk{chunk, cmint, cmaxt, nil}, nil) {
+					return
+				}
 			}
 			cmint = s.t
 			chunk, err = chunkenc.NewEmptyChunk(encoding)
 			if err != nil {
 				// This should never happen. No point using a default type as
 				// calling the wrong append function would panic.
-				return chks, err
+				yield(memChunk{}, err)
+				return
 			}
 			app, err = chunk.Appender()
 			if err != nil {
-				return chks, err
+				yield(memChunk{}, err)
+				return
 			}
 		}
 		switch encoding {
@@ -152,7 +162,9 @@ func (o *OOOChunk) ToEncodedChunks(mint, maxt int64, useXOR2, useHistogramST boo
 			newChunk, recoded, app, _ = app.AppendHistogram(prevApp, s.st, s.t, s.h, false)
 			if newChunk != nil { // A new chunk was allocated.
 				if !recoded {
-					chks = append(chks, memChunk{chunk, cmint, cmaxt, nil})
+					if !yield(memChunk{chunk, cmint, cmaxt, nil}, nil) {
+						return
+					}
 					cmint = s.t
 				}
 				chunk = newChunk
@@ -165,7 +177,9 @@ func (o *OOOChunk) ToEncodedChunks(mint, maxt int64, useXOR2, useHistogramST boo
 			newChunk, recoded, app, _ = app.AppendFloatHistogram(prevApp, s.st, s.t, s.fh, false)
 			if newChunk != nil { // A new chunk was allocated.
 				if !recoded {
-					chks = append(chks, memChunk{chunk, cmint, cmaxt, nil})
+					if !yield(memChunk{chunk, cmint, cmaxt, nil}, nil) {
+						return
+					}
 					cmint = s.t
 				}
 				chunk = newChunk
@@ -175,7 +189,6 @@ func (o *OOOChunk) ToEncodedChunks(mint, maxt int64, useXOR2, useHistogramST boo
 		prevEncoding = encoding
 	}
 	if prevEncoding != chunkenc.EncNone {
-		chks = append(chks, memChunk{chunk, cmint, cmaxt, nil})
+		yield(memChunk{chunk, cmint, cmaxt, nil}, nil)
 	}
-	return chks, nil
 }

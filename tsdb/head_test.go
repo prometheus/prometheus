@@ -5142,7 +5142,7 @@ func TestHeadAppender_STStorage_WBLReplay(t *testing.T) {
 			require.NotNil(t, ms.ooo)
 			require.NotNil(t, ms.ooo.oooHeadChunk)
 
-			chks, err := ms.ooo.oooHeadChunk.chunk.ToEncodedChunks(math.MinInt64, math.MaxInt64, true, true)
+			chks, err := collectEncodedChunks(ms.ooo.oooHeadChunk.chunk, math.MinInt64, math.MaxInt64, true, true)
 			require.NoError(t, err)
 			require.Len(t, chks, 1)
 

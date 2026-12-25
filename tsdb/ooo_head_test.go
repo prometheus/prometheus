@@ -320,7 +320,7 @@ func TestOOOChunks_ToEncodedChunks(t *testing.T) {
 				}
 			}
 
-			chunks, err := oooChunk.ToEncodedChunks(math.MinInt64, math.MaxInt64, false, false)
+			chunks, err := collectEncodedChunks(&oooChunk, math.MinInt64, math.MaxInt64, false, false)
 			require.NoError(t, err)
 			require.Len(t, chunks, len(tc.expectedChunks), "number of chunks")
 			sampleIndex := 0
@@ -483,7 +483,7 @@ func TestOOOChunks_ToEncodedChunks_WithST(t *testing.T) {
 					oooChunk.Insert(s.st, s.t, s.f, s.h, s.fh)
 				}
 
-				chunks, err := oooChunk.ToEncodedChunks(math.MinInt64, math.MaxInt64, ss.storeST, ss.storeST)
+				chunks, err := collectEncodedChunks(&oooChunk, math.MinInt64, math.MaxInt64, ss.storeST, ss.storeST)
 				require.NoError(t, err)
 				require.Len(t, chunks, 1, "number of chunks")
 
@@ -533,4 +533,15 @@ func TestOOOChunks_ToEncodedChunks_WithST(t *testing.T) {
 			})
 		}
 	}
+}
+
+// collectEncodedChunks drains OOOChunk.ToEncodedChunks into a slice.
+func collectEncodedChunks(o *OOOChunk, mint, maxt int64, useXOR2, useHistogramST bool) (chks []memChunk, err error) {
+	for c, err := range o.ToEncodedChunks(mint, maxt, useXOR2, useHistogramST) {
+		if err != nil {
+			return chks, err
+		}
+		chks = append(chks, c)
+	}
+	return chks, nil
 }
