@@ -46,23 +46,19 @@ const Graph: FC<GraphProps> = ({
   const { showQueryWarnings, showQueryInfoNotices } = useSettings();
 
   const effectiveExpr =
-    node === null
-      ? expr
-      : serializeNode(
-          node.type === nodeType.matrixSelector
-            ? {
-                type: nodeType.vectorSelector,
-                name: node.name,
-                matchers: node.matchers,
-                offset: node.offset,
-                offsetExpr: node.offsetExpr,
-                timestamp: node.timestamp,
-                startOrEnd: node.startOrEnd,
-                anchored: node.anchored,
-                smoothed: node.smoothed,
-              }
-            : node,
-        );
+    node?.type === nodeType.matrixSelector
+      ? serializeNode({
+          type: nodeType.vectorSelector,
+          name: node.name,
+          matchers: node.matchers,
+          offset: node.offset,
+          offsetExpr: node.offsetExpr,
+          timestamp: node.timestamp,
+          startOrEnd: node.startOrEnd,
+          anchored: node.anchored,
+          smoothed: node.smoothed,
+        })
+      : expr;
 
   const effectiveResolution = getEffectiveResolution(resolution, range) / 1000;
   const {

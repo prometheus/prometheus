@@ -55,10 +55,21 @@ const mergeChildStates = (states: NodeState[]): NodeState => {
   return "success";
 };
 
+/**
+ * TreeNodeSelection identifies the selected node in the query tree.
+ * When isRoot is true, the panel reuses the submitted expression to preserve
+ * its formatting. For child nodes, the panel serializes the selected subtree.
+ */
+export interface TreeNodeSelection {
+  id: string;
+  node: ASTNode;
+  isRoot: boolean;
+}
+
 const TreeNode: FC<{
   node: ASTNode;
-  selectedNode: { id: string; node: ASTNode } | null;
-  setSelectedNode: (Node: { id: string; node: ASTNode } | null) => void;
+  selectedNode: TreeNodeSelection | null;
+  setSelectedNode: (node: TreeNodeSelection | null) => void;
   parentEl?: HTMLDivElement | null;
   reportNodeState?: (childIdx: number, state: NodeState) => void;
   reverse: boolean;
@@ -88,7 +99,7 @@ const TreeNode: FC<{
   // Select the node when it is mounted and it is the root of the tree.
   useEffect(() => {
     if (parentEl === undefined) {
-      setSelectedNode({ id: nodeID, node: node });
+      setSelectedNode({ id: nodeID, node, isRoot: true });
     }
   }, [parentEl, setSelectedNode, nodeID, node]);
 
@@ -296,7 +307,11 @@ const TreeNode: FC<{
           if (selectedNode?.id === nodeID) {
             setSelectedNode(null);
           } else {
-            setSelectedNode({ id: nodeID, node: node });
+            setSelectedNode({
+              id: nodeID,
+              node,
+              isRoot: parentEl === undefined,
+            });
           }
         }}
       >
