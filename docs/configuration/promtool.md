@@ -30,15 +30,12 @@ A valid example file can be found [here](/documentation/examples/promtool-http-c
 # Note that `basic_auth` and `authorization` options are mutually exclusive.
 
 # Sets the `Authorization` header with the configured username and password.
-# `username_ref` and `password_ref`refer to the name of the secret within the secret manager.
-# `password`, `password_file` and `password_ref` are mutually exclusive.
+# `password` and `password_file` are mutually exclusive.
 basic_auth:
   [ username: <string> ]
   [ username_file: <filename> ]
-  [ username_ref: <string> ]
   [ password: <secret> ]
   [ password_file: <string> ]
-  [ password_ref: <string> ]
 
 # Optional the `Authorization` header configuration.
 authorization:
@@ -50,7 +47,6 @@ authorization:
   # Sets the credentials with the credentials read from the configured file.
   # It is mutually exclusive with `credentials`.
   [ credentials_file: <filename> ]
-  [ credentials_ref: <string> ]
 
 # Optional OAuth 2.0 configuration.
 # Cannot be used at the same time as basic_auth or authorization.
@@ -86,11 +82,10 @@ OAuth 2.0 authentication using the client credentials grant type.
 # `client_id` and `client_secret` are used to authenticate your
 # application with the authorization server in order to get
 # an access token.
-# `client_secret`, `client_secret_file` and `client_secret_ref` are mutually exclusive.
+# `client_secret` and `client_secret_file` are mutually exclusive.
 client_id: <string>
 [ client_secret: <secret> ]
 [ client_secret_file: <filename> ]
-[ client_secret_ref: <string> ]
 
 # `scopes` specify the reason for the resource access.
 scopes:
@@ -120,27 +115,21 @@ tls_config:
 
 ## <tls_config>
 ```yaml
-# For the following configurations, use either `ca`, `cert` and `key` or `ca_file`, `cert_file` and `key_file` or use `ca_ref`, `cert_ref` or `key_ref`.
+# For the following configurations, use either `ca`, `cert` and `key` or `ca_file`, `cert_file` and `key_file`.
 # Text of the CA certificate to use for the server.
 [ ca: <string> ]
 # CA certificate to validate the server certificate with.
 [ ca_file: <filename> ]
-# `ca_ref` is the name of the secret within the secret manager to use as the CA cert.
-[ ca_ref: <string> ]
 
 # Text of the client cert file for the server.
 [ cert: <string> ]
 # Certificate file for client certificate authentication.
 [ cert_file: <filename> ]
-# `cert_ref` is the name of the secret within the secret manager to use as the client certificate.
-[ cert_ref: <string> ]
 
 # Text of the client key file for the server.
 [ key: <secret> ]
 # Key file for client certificate authentication.
 [ key_file: <filename> ]
-# `key_ref` is the name of the secret within the secret manager to use as the client key.
-[ key_ref: <string> ]
 
 # ServerName extension to indicate the name of the server.
 # http://tools.ietf.org/html/rfc4366#section-3.1
