@@ -3302,20 +3302,47 @@ Serverset data must be in the JSON format, the Thrift format is not currently su
 
 [STACKIT](https://www.stackit.de/de/) SD configurations allow retrieving
 scrape targets from various APIs.
+This service discovery supports multiple roles through the `role` parameter.
 
-The following meta labels are available on targets during [relabeling](#relabel_config):
+The following meta labels are available on all targets during [relabeling](#relabel_config):
 
-* `__meta_stackit_project`: The ID of the project the server belongs to.
-* `__meta_stackit_availability_zone`: The availability zone of the server.
-* `__meta_stackit_label_<labelname>`: Each server label, with unsupported characters replaced by underscores.
-* `__meta_stackit_labelpresent_<labelname>`: "true" for each label of the server, with unsupported characters replaced by underscores.
-* `__meta_stackit_private_ipv4_<networkname>`: the private ipv4 address of the server within a given network
-* `__meta_stackit_public_ipv4`: the public ipv4 address of the server
+* `__meta_stackit_project`: The STACKIT project ID.
 * `__meta_stackit_id`: The ID of the target.
-* `__meta_stackit_type`: The type or brand of the target.
-* `__meta_stackit_name`: The server name.
-* `__meta_stackit_status`: The current status of the server.
+* `__meta_stackit_name`: The name of the target.
+* `__meta_stackit_status`: The current status of the target.
+
+One of the following `role` types can be configured to discover targets:
+
+#### `server`
+
+The `server` role (default) discovers STACKIT IaaS servers. The public IPv4
+address is used as the default target address when available, falling back to
+the private IPv4 address; servers without an IPv4 address are skipped.
+
+In addition to the common labels above, the following meta labels are available
+for `server` targets during [relabeling](#relabel_config):
+
+* `__meta_stackit_availability_zone`: The availability zone of the server.
+* `__meta_stackit_type`: The machine type of the server.
 * `__meta_stackit_power_status`: The power status of the server.
+* `__meta_stackit_public_ipv4`: The public IPv4 address of the server.
+* `__meta_stackit_private_ipv4_<networkname>`: The private IPv4 address of the server within a given network.
+* `__meta_stackit_label_<labelname>`: Each server label, with unsupported characters replaced by underscores.
+* `__meta_stackit_labelpresent_<labelname>`: `"true"` for each label of the server, with unsupported characters replaced by underscores.
+
+#### `postgres`
+
+The `postgres` role discovers STACKIT PostgreSQL Flex instances (using the v3
+API) and configures targets against the STACKIT Postgres metrics proxy
+(`postgres-prom-proxy.api.stackit.cloud:443`), setting `__scheme__` to `https`,
+`__metrics_path__` to `/v2/projects/<project>/regions/<region>/instances/<id>/metrics`,
+and `instance` to the Postgres instance ID by default (which can be overridden
+via `relabel_configs`).
+
+The `port` option is ignored for `role: postgres`, `region` defaults to `"eu01"`
+and cannot be empty (even when a custom `endpoint` is set), and scraping the
+metrics proxy requires scrape-level authentication (e.g. `oauth2`) on the
+scrape job.
 
 See below for the configuration options for STACKIT discovery:
 
@@ -3323,13 +3350,17 @@ See below for the configuration options for STACKIT discovery:
 # The STACKIT project
 project: <string>
 
+# Role of the targets to discover. Options: "server", "postgres".
+[ role: <string> | default = "server" ]
+
 # STACKIT region to use. No automatic discovery of the region is done.
+# Defaults to "eu01" and cannot be empty when role is "postgres" (even when endpoint is set).
 [ region: <string> | default = "eu01" ]
 
 # Custom API endpoint to be used. Format scheme://host:port
 [ endpoint: <string> ]
 
-# The port to scrape metrics from.
+# The port to scrape metrics from. Only applies to "server" role.
 [ port: <int> | default = 80 ]
 
 # Raw private key string used for authenticating a service account
@@ -3347,7 +3378,7 @@ project: <string>
 # Path to a file containing STACKIT credentials.
 [ credentials_file_path: <string> ]
 
-# The time after which the servers are refreshed.
+# The time after which the targets are refreshed.
 [ refresh_interval: <duration> | default = 60s ]
 
 # HTTP client settings, including authentication methods (such as basic auth and

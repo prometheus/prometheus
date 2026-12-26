@@ -48,13 +48,13 @@ func (m *SDMock) Setup() {
 	m.t.Cleanup(m.Server.Close)
 }
 
-// ShutdownServer creates the mock server.
+// ShutdownServer closes the mock server.
 func (m *SDMock) ShutdownServer() {
 	m.Server.Close()
 }
 
 const (
-	testToken     = "LRK9DAWQ1ZAEFSrCNEEzLCUwhYX1U3g7wMg4dTlkkDC96fyDuyJ39nVbVjCKSDfj"
+	testToken     = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjI1MjQ2MDgwMDB9.c2lnbmF0dXJl"
 	testProjectID = "00000000-0000-0000-0000-000000000000"
 )
 
@@ -87,6 +87,10 @@ func (m *SDMock) HandleServers() {
 	m.Mux.HandleFunc(fmt.Sprintf("/v1/projects/%s/servers", testProjectID), func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != fmt.Sprintf("Bearer %s", testToken) {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("details") != "true" {
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 
