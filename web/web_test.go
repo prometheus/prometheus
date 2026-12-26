@@ -39,6 +39,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -60,6 +61,7 @@ import (
 	"github.com/prometheus/prometheus/util/features"
 	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/prometheus/prometheus/util/testutil"
+	"github.com/prometheus/prometheus/web/ui"
 )
 
 func TestMain(m *testing.M) {
@@ -435,6 +437,64 @@ func TestGraphRedirect(t *testing.T) {
 
 		require.Equal(t, http.StatusFound, w.Code)
 		require.Equal(t, tc.location, w.Header().Get("Location"))
+	}
+}
+
+func TestUIContentSecurityPolicy(t *testing.T) {
+	assets := ui.Assets
+	t.Cleanup(func() { ui.Assets = assets })
+	index := &fstest.MapFile{Data: []byte(`<script>const X='';</script><title>TITLE_PLACEHOLDER</title><script type="module" src="./a.js"></script>`)}
+	ui.Assets = http.FS(fstest.MapFS{
+		"static/mantine-ui/index.html": index,
+		"static/react-app/index.html":  index,
+	})
+
+	for _, tc := range []struct {
+		name, url, policy string
+		useOldUI          bool
+	}{
+		{name: "new UI", url: "/query"},
+		{name: "old UI", url: "/graph", useOldUI: true},
+		{name: "policy from the web configuration file", url: "/query", policy: "script-src 'self' 'unsafe-inline'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := New(nil, &Options{
+				RoutePrefix:     "/",
+				ListenAddresses: []string{"somehost:9090"},
+				ExternalURL:     &url.URL{Scheme: "http", Host: "localhost.localdomain:9090"},
+				PageTitle:       "Prometheus",
+				UseOldUI:        tc.useOldUI,
+				Version:         &PrometheusVersion{},
+			})
+
+			serve := func() (nonce, policy string) {
+				w := httptest.NewRecorder()
+				if tc.policy != "" {
+					w.Header().Set("Content-Security-Policy", tc.policy)
+				}
+				handler.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.url, http.NoBody))
+				require.Equal(t, http.StatusOK, w.Code)
+
+				_, nonce, _ = strings.Cut(w.Body.String(), `<script nonce="`)
+				nonce, _, _ = strings.Cut(nonce, `"`)
+				require.NotEmpty(t, nonce)
+				require.Equal(t,
+					fmt.Sprintf(`<script nonce="%[1]s">const X='';</script><title>Prometheus</title><script nonce="%[1]s" type="module" src="./a.js"></script>`, nonce),
+					w.Body.String(),
+				)
+				return nonce, w.Header().Get("Content-Security-Policy")
+			}
+
+			nonce, policy := serve()
+			if tc.policy != "" {
+				require.Equal(t, tc.policy, policy)
+				return
+			}
+			require.Equal(t, fmt.Sprintf("script-src 'nonce-%s' 'strict-dynamic'; object-src 'none'; base-uri 'none'", nonce), policy)
+
+			other, _ := serve()
+			require.NotEqual(t, nonce, other)
+		})
 	}
 }
 
