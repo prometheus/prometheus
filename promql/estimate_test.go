@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/util/annotations"
 )
 
 // queryableOnly wraps a storage.Queryable so it does NOT satisfy
@@ -1183,6 +1184,162 @@ func TestEstimateCost_InvalidQuery(t *testing.T) {
 			}
 			require.Equal(t, promql.CostEstimate{}, estimate)
 			require.Zero(t, opens, "invalid queries must not open storage")
+		})
+	}
+}
+
+type clampedDensityQueryable struct {
+	minT, maxT int64
+	nSamples   int
+}
+
+func (d *clampedDensityQueryable) Querier(int64, int64) (storage.Querier, error) {
+	return &clampedDensityQuerier{}, nil
+}
+
+func (d *clampedDensityQueryable) CostSamplingQueryable() (storage.SampleAndChunkQueryable, bool) {
+	return d, true
+}
+
+func (d *clampedDensityQueryable) ChunkQuerier(int64, int64) (storage.ChunkQuerier, error) {
+	return &clampedDensityChunkQuerier{minT: d.minT, maxT: d.maxT, nSamples: d.nSamples}, nil
+}
+
+type clampedDensityQuerier struct{ storage.Querier }
+
+func (q *clampedDensityQuerier) Select(context.Context, bool, *storage.SelectHints, ...*labels.Matcher) storage.SeriesSet {
+	return &clampedSingleSeriesSet{idx: -1}
+}
+
+func (q *clampedDensityQuerier) Close() error { return nil }
+
+type clampedSingleSeriesSet struct{ idx int }
+
+func (s *clampedSingleSeriesSet) Next() bool {
+	if s.idx >= 0 {
+		return false
+	}
+	s.idx = 0
+	return true
+}
+
+func (s *clampedSingleSeriesSet) At() storage.Series {
+	return &storage.SeriesEntry{
+		Lset: labels.FromStrings("__name__", "metric"),
+		SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
+			return chunkenc.MockSeriesIterator(nil, []int64{1000_000}, []float64{1})
+		},
+	}
+}
+
+func (s *clampedSingleSeriesSet) Err() error                        { return nil }
+func (s *clampedSingleSeriesSet) Warnings() annotations.Annotations { return nil }
+
+type clampedDensityChunkQuerier struct {
+	storage.ChunkQuerier
+	minT, maxT int64
+	nSamples   int
+}
+
+func (q *clampedDensityChunkQuerier) Select(context.Context, bool, *storage.SelectHints, ...*labels.Matcher) storage.ChunkSeriesSet {
+	return &clampedSingleChunkSeriesSet{idx: -1, minT: q.minT, maxT: q.maxT, nSamples: q.nSamples}
+}
+
+func (q *clampedDensityChunkQuerier) Close() error { return nil }
+
+type clampedSingleChunkSeriesSet struct {
+	idx        int
+	minT, maxT int64
+	nSamples   int
+}
+
+func (s *clampedSingleChunkSeriesSet) Next() bool {
+	if s.idx >= 0 {
+		return false
+	}
+	s.idx = 0
+	return true
+}
+
+func (s *clampedSingleChunkSeriesSet) At() storage.ChunkSeries {
+	return &clampedDensityChunkSeries{minT: s.minT, maxT: s.maxT, nSamples: s.nSamples}
+}
+
+func (s *clampedSingleChunkSeriesSet) Err() error                        { return nil }
+func (s *clampedSingleChunkSeriesSet) Warnings() annotations.Annotations { return nil }
+
+type clampedDensityChunkSeries struct {
+	minT, maxT int64
+	nSamples   int
+}
+
+func (s *clampedDensityChunkSeries) Labels() labels.Labels {
+	return labels.FromStrings("__name__", "metric")
+}
+
+func (s *clampedDensityChunkSeries) Iterator(chunks.Iterator) chunks.Iterator {
+	return &clampedDensityChunkIter{idx: -1, minT: s.minT, maxT: s.maxT, nSamples: s.nSamples}
+}
+
+type clampedDensityChunkIter struct {
+	idx        int
+	minT, maxT int64
+	nSamples   int
+}
+
+func (i *clampedDensityChunkIter) Next() bool {
+	i.idx++
+	return i.idx < 50
+}
+
+func (i *clampedDensityChunkIter) At() chunks.Meta {
+	span := i.maxT - i.minT
+	base := i.minT + int64(i.idx)*span
+	return chunks.Meta{
+		MinTime: base,
+		MaxTime: base + span,
+		Chunk:   clampedFakeChunk{n: i.nSamples},
+	}
+}
+
+func (i *clampedDensityChunkIter) Err() error { return nil }
+
+type clampedFakeChunk struct {
+	chunkenc.Chunk
+	n int
+}
+
+func (c clampedFakeChunk) NumSamples() int { return c.n }
+
+func TestEstimateCostClampsDensityInterval(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		minT, maxT int64
+		nSamples   int
+		want       int64
+	}{
+		// 10 samples across 5ms gives intervalMs = 5/9 (~0.555ms), which must floor at 1ms.
+		{name: "sub-ms floors to 1ms", minT: 400_000, maxT: 400_005, nSamples: 10, want: 600_001},
+		// Interval above maxCostSamplingIntervalMs must clamp instead of overflowing int64.
+		{name: "overflowing interval clamps safely", minT: 0, maxT: 1_000_000_000_000_000, nSamples: 2, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &clampedDensityQueryable{minT: tc.minT, maxT: tc.maxT, nSamples: tc.nSamples}
+			est, _, err := promql.EstimateCost(
+				t.Context(),
+				q,
+				estimateTestParser,
+				`metric[10m]`,
+				time.Unix(1000, 0),
+				time.Unix(1000, 0),
+				0,
+				5*time.Minute,
+				time.Minute,
+				15*time.Second,
+			)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), est.SeriesTouched)
+			require.Equal(t, tc.want, est.SamplesRead)
 		})
 	}
 }
