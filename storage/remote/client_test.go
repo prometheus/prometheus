@@ -1153,3 +1153,59 @@ func TestClientWriteModeContentType(t *testing.T) {
 		})
 	}
 }
+
+// TestStoreAcceptedWithoutWrittenHeaders pins how a 2xx answer without the Remote
+// Write 2.0 Written headers is read. A 202 Accepted means the Receiver queued the
+// batch for asynchronous processing, so the absent counts are unknown, not zero.
+// https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#required-written-response-headers
+func TestStoreAcceptedWithoutWrittenHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		headers   map[string]string
+		wantEmpty bool
+	}{
+		{
+			name:      "202 accepted without headers",
+			status:    http.StatusAccepted,
+			wantEmpty: false,
+		},
+		{
+			name:   "202 accepted with the written headers",
+			status: http.StatusAccepted,
+			headers: map[string]string{
+				rw20WrittenSamplesHeader: "0",
+			},
+			wantEmpty: true,
+		},
+		{
+			name:      "200 without headers",
+			status:    http.StatusOK,
+			wantEmpty: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(server.Close)
+
+			serverURL, err := url.Parse(server.URL)
+			require.NoError(t, err)
+
+			c, err := NewWriteClient("test", &ClientConfig{
+				URL:           &config_util.URL{URL: serverURL},
+				Timeout:       model.Duration(time.Second),
+				WriteProtoMsg: remoteapi.WriteV2MessageType,
+			})
+			require.NoError(t, err)
+
+			rs, err := c.Store(t.Context(), []byte{}, 0)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantEmpty, rs.NoDataWritten())
+		})
+	}
+}
