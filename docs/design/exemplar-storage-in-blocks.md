@@ -1,6 +1,6 @@
 # Design proposal: Persist exemplars in TSDB blocks
 
-Status: proposal for maintainer discussion  
+Status: proposal for maintainer discussion
 Related issue: https://github.com/prometheus/prometheus/issues/11964
 
 ## Problem statement
