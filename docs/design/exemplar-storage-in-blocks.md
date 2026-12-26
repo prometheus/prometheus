@@ -1,92 +1,189 @@
 # Design proposal: Persist exemplars in TSDB blocks
 
-Status: initial proposal for discussion  
+Status: proposal for maintainer discussion  
 Related issue: https://github.com/prometheus/prometheus/issues/11964
 
-## Problem
+## Problem statement
 
-The OpenMetrics backfill path parses exemplar records, but the resulting TSDB blocks do not persist them. The head exemplar store is a bounded in-memory circular buffer and is not part of the persisted block representation. As a result, exemplars supplied to `promtool tsdb create-blocks-from openmetrics` are not available after the generated blocks are loaded.
+The OpenMetrics backfill command writes samples into TSDB blocks, but exemplars from the input are not available through the exemplar query API after the block is created.
 
-The immediate use case is reproducible offline backfill and validation of metrics together with their trace exemplars. The broader requirement is to make exemplars queryable for the lifetime of the samples in a persisted block.
+This is not only a missing call in the backfill loop. The current TSDB has no block-level exemplar representation:
+
+- The OpenMetrics parser already exposes exemplars through its Exemplar method.
+- AppenderV2 accepts exemplars in AppendV2Options.Exemplars.
+- The TSDB head stores exemplars in CircularExemplarStorage, a bounded in-memory circular buffer.
+- BlockWriter.Flush delegates to the compactor, which writes samples and their indexes/chunks, not exemplars.
+- DB.ExemplarQuerier currently returns a querier over the head exemplar store only.
+- Head garbage collection explicitly documents that exemplars are not persisted in blocks and that exemplar recovery after restart is not guaranteed.
+
+Relevant implementation paths:
+
+- model/textparse/openmetricsparse.go: OpenMetricsParser.Exemplar
+- model/textparse/openmetrics2parse.go: openMetrics2Parser.Exemplar
+- storage/interface_append.go: AppendV2Options.Exemplars
+- tsdb/exemplar.go: CircularExemplarStorage
+- tsdb/blockwriter.go: BlockWriter.Flush
+- tsdb/compact.go: LeveledCompactor
+- tsdb/db.go: DB.ExemplarQuerier
+- cmd/promtool/backfill.go: createBlocks
+
+A backfill-only change that extracts exemplars and passes them to AppendV2Options.Exemplars would exercise the existing ingestion API, but it would not make the exemplars queryable from the flushed block. The storage and query path must be designed together.
 
 ## Goals
 
-- Persist exemplars associated with a series and timestamp in a TSDB block.
-- Preserve the existing exemplar query semantics and label-based series selection.
-- Make block creation from OpenMetrics retain exemplars.
-- Preserve compatibility with existing blocks that contain no exemplar data.
-- Ensure compaction, block deletion, and retention handle exemplar data with the parent block.
+- Persist accepted exemplars with the TSDB block whose time range contains them.
+- Make exemplars queryable after reopening a database containing only persisted blocks.
+- Preserve existing exemplar selector semantics: series label matchers, time bounds, and grouping by series labels.
+- Preserve exemplars through block compaction and tombstone cleanup.
+- Keep old blocks readable without migration.
+- Allow promtool OpenMetrics backfill to write the same exemplar data that a live scrape can ingest.
+- Bound memory and query work for large blocks.
 
-## Non-goals for an initial implementation
+## Non-goals
 
-- Changing scrape-time exemplar ingestion or the head circular-buffer retention policy.
-- Introducing a new remote-write protocol or changing exemplar labels.
-- Guaranteeing an exact historical exemplar audit trail beyond the data accepted by the TSDB.
-- Designing a general-purpose trace store or cross-block global exemplar index.
+- Replacing the head's bounded circular exemplar buffer.
+- Changing OpenMetrics parsing or exemplar label validation rules.
+- Guaranteeing recovery of exemplars that were already evicted from the head buffer before a block is created.
+- Introducing a remote trace store or changing the exemplar API response format.
+- Defining a general-purpose audit log for every exemplar ever observed.
 
-## Proposed block representation
+## Proposed architecture
 
-Add an optional, versioned exemplar data file to each block. The file is owned by the block directory and is removed, copied, and compacted with the rest of that block's files. Existing blocks without the file remain valid and are interpreted as containing no persisted exemplars.
+### Block-owned exemplar data
 
-Each stored record needs:
+Add an optional exemplar data file to each TSDB block. The file belongs to the block directory and follows the same temporary-directory, atomic-finalization, deletion, and compaction lifecycle as the index and chunk files.
 
-- A block-local series reference (resolved through the block index).
-- The exemplar timestamp.
-- The exemplar value.
-- The exemplar label set.
+The first implementation should keep the on-disk encoding behind a small internal reader/writer interface. It should not expose file-format details to the storage API.
 
-The file should be independently readable without loading all exemplars into memory. A first implementation can use a sequential, bounded-record encoding grouped by series reference and ordered by timestamp, with an offset table that lets a query seek to the records for selected series. The exact encoding and compression should be selected after measuring representative block sizes and query costs; reusing existing chunk encodings should not be assumed to fit exemplar records.
+Each record needs:
 
-The file format needs an explicit version/magic header and strict bounds checking. Readers must reject malformed lengths, invalid label encodings, and unsupported versions rather than allocating based on untrusted sizes.
+- A block-local series identifier that resolves to the series labels in the block index.
+- Exemplar timestamp in milliseconds.
+- Exemplar value.
+- Exemplar label set.
 
-## Write path
+Records should be ordered by series identifier and timestamp. The format should support bounded sequential reads and seeking to a series range. A compact offset table can map series identifiers to record ranges; the exact encoding and compression should be selected after measuring representative blocks.
 
-The block writer should accept exemplar records alongside series data. It should validate that each exemplar references a series in the block, preserve the accepted timestamp/value/label tuple, and write records in deterministic series-reference/timestamp order.
+The file needs a magic header and explicit format version. Readers must validate record lengths, label counts, and offsets before allocating memory. Truncated files, unsupported versions, and invalid offsets must return errors rather than panic or allocate from untrusted lengths.
 
-For `promtool tsdb create-blocks-from openmetrics`, the parser's exemplar records should be passed to the block writer instead of being discarded. The backfill command should report exemplar write errors with the same care as sample write errors and must not leave a block that appears successful after a partial exemplar write.
+Blocks without the exemplar file represent an empty exemplar set and remain valid.
 
-The head-to-block compaction path should also include exemplars that fall within the block's time range. This needs an explicit decision about which head exemplars are eligible, since the head circular buffer may have evicted older records before compaction.
+### Block reader API
 
-## Read and query path
+Avoid adding a mandatory method to BlockReader if doing so would break downstream implementations. Introduce an optional block-exemplar reader interface, or an equivalent internal capability, that exposes exemplar selection by time range and series matchers.
 
-Expose an optional exemplar reader from the block reader. The TSDB exemplar query path should:
+The block reader should use the existing block index to resolve series selectors. It should not load every exemplar in a block into memory for each query.
 
-1. Resolve the requested label matchers to series references using the existing block index.
-2. Read exemplar records only for those references and the requested time interval.
-3. Merge results across blocks and the head store.
-4. Preserve the existing response ordering and result limits.
+### Head and block query merging
 
-Blocks without an exemplar file return an empty result. Query cancellation and limits must be applied while scanning, not only after materializing every matching exemplar.
+DB.ExemplarQuerier must merge results from:
 
-## Compaction and lifecycle
+1. The current head exemplar store.
+2. Every block overlapping the requested time range that implements the optional exemplar reader.
 
-Compaction must merge exemplar records from all source blocks into the output block, applying the same time-range and retention boundaries as the samples. Duplicate handling and ordering must be deterministic. Once the output block is committed, source-block deletion removes their exemplar files as part of normal directory cleanup.
+The merged result must preserve the existing storage.ExemplarQuerier.Select contract:
 
-A crash during block creation must not make a block with a partially written exemplar file appear complete. The existing temporary-file and atomic block-finalization pattern should be reused.
+- A matcher slice is an intersection.
+- Multiple matcher slices are a union.
+- Results are grouped by series labels.
+- Time bounds are applied consistently to head and block data.
 
-## Compatibility and migration
+Define deterministic ordering and duplicate handling before implementation. In particular, compaction must not cause the same exemplar to be returned from both a source block and its replacement after a block reload.
 
-- Existing block directories without the optional file continue to open.
-- New readers can read both old blocks and blocks with the new exemplar file.
-- Older Prometheus versions are not expected to read blocks written with persisted exemplars unless the format is explicitly designed for forward compatibility. This compatibility boundary needs to be documented before implementation.
-- No migration is required for existing blocks; they simply have no persisted exemplars.
+### Ingestion and promtool backfill
+
+The OpenMetrics parsers already expose exemplar records. The backfill loop should collect the exemplars belonging to the current sample and pass them through AppendV2Options.Exemplars when appending that sample.
+
+For OpenMetrics 1.0, the parser exposes at most one exemplar per sample. The OpenMetrics 2 parser can expose multiple exemplars, so the implementation must consume all available exemplars before advancing to the next parsed entry.
+
+The existing AppenderV2 contract requires the exemplar slice to be sorted by exemplar timestamp and treats the slice as unsafe for reuse. The backfill implementation must respect both requirements.
+
+This ingestion change is only complete when the block writer and compactor persist the head's accepted exemplars into the resulting block. Do not treat a successful Append or Commit as proof that exemplars have been written to the block.
+
+If exemplar appends can partially fail while the sample succeeds, promtool must report those failures. A command must not report a successful backfill while silently dropping rejected exemplars.
+
+### Compaction and tombstone cleanup
+
+Compaction must read exemplar records from every source block, select records within the output block's time range, remap their series identifiers to the output index, and write them to the output exemplar file.
+
+The compactor must define whether identical exemplars are deduplicated. If deduplicated, equality should include series labels, timestamp, value, and exemplar labels. Ordering must be deterministic.
+
+Tombstone cleanup must apply the same series and time-range deletion semantics to exemplars as to samples. If a series or time range is removed from a block, the matching exemplar records must not remain queryable.
+
+The output block should not be committed until the exemplar file has been fully written and validated. Reuse the existing block temporary-directory and atomic rename behavior so a partial exemplar file cannot make a block appear complete.
+
+### Retention and deletion
+
+Exemplars should initially follow the retention period and block deletion lifecycle of the samples in their block. A separate exemplar retention policy would complicate block selection, deletion, and query semantics and should be considered only with a concrete use case.
+
+Deleting a block removes its exemplar file as part of the normal block-directory deletion. Database deletion requests must also filter exemplars by the same time range and series matchers.
+
+## Compatibility
+
+- Existing blocks without an exemplar file continue to open and return no block exemplars.
+- New readers support both existing blocks and blocks containing the optional exemplar file.
+- New writers should not change the meaning of existing index or chunk files.
+- Older Prometheus versions are not expected to read new exemplar-bearing blocks unless maintainers explicitly require forward compatibility.
+- No migration is required for existing blocks.
+
+The block format versioning policy and compatibility boundary need maintainer agreement before the file format is finalized.
 
 ## Testing plan
 
-- Round-trip tests for exemplar timestamp, value, labels, and series association.
-- Empty and absent-file compatibility tests.
-- Malformed/truncated file and unsupported-version tests.
-- Block writer failure and crash-safe finalization tests.
-- Compaction tests covering multiple source blocks, ordering, duplicates, and time boundaries.
-- Query tests combining head and block exemplars, selectors, time ranges, cancellation, and result limits.
-- An end-to-end `promtool` test that creates a block from OpenMetrics containing exemplars, opens it, and verifies that `query_exemplars` returns them.
+### File format
 
-## Decisions needed before implementation
+- Round-trip records with multiple series, timestamps, values, and exemplar label sets.
+- Empty exemplar files and blocks where the file is absent.
+- Truncated headers, truncated records, invalid offsets, invalid label encodings, and unsupported versions.
+- Large record counts and bounded-memory reads.
 
-1. Should persisted exemplars be retained for the full sample-block retention period, or should they have an independent cap/retention policy?
-2. Is a separate exemplar file with a series-reference offset index acceptable, or is there a preferred block-format design?
-3. What backward/forward compatibility guarantee is required for mixed-version Prometheus deployments?
-4. Should head exemplars be persisted during compaction, and if so, what policy should govern exemplars already evicted from the circular buffer?
-5. Is the first deliverable limited to OpenMetrics backfill, or should block persistence and query support land together?
+### Ingestion and block writing
 
-This proposal deliberately leaves the on-disk encoding and compatibility versioning open until maintainers agree on the desired retention and compatibility contract.
+- OpenMetrics 1.0 input with one exemplar attached to a sample.
+- OpenMetrics 2 input with multiple exemplars attached to a sample.
+- Appender partial exemplar errors.
+- Backfill across multiple block time ranges.
+- Flush/reopen/query verifies the exemplar is present after the writer has closed.
+
+### Query behavior
+
+- Query head-only exemplars.
+- Query block-only exemplars after restart.
+- Query a range spanning head and multiple blocks.
+- Matchers as intersections and unions.
+- Time bounds at block boundaries.
+- Duplicate handling across compaction and reload.
+- Query cancellation and limits while scanning.
+
+### Compaction and deletion
+
+- Compact multiple source blocks containing exemplars.
+- Verify series identifier remapping.
+- Verify deterministic order and duplicate policy.
+- Apply tombstones to a series and a partial time range.
+- Verify source block deletion does not lose exemplars from the committed output block.
+
+### End-to-end
+
+Run promtool against an OpenMetrics fixture containing exemplars, open the resulting TSDB, and verify query_exemplars returns the expected series labels and exemplar values after the database is reopened.
+
+## Decisions needed
+
+1. Should the exemplar file be an optional block component, or should exemplar data be incorporated into an existing block structure?
+2. What series identifier should the file use: index reference, label hash plus collision resolution, or another stable block-local key?
+3. Should exemplar timestamps outside the sample's block time range be rejected, assigned to another block, or handled by a documented boundary rule?
+4. What exact duplicate policy should apply during ingestion and compaction?
+5. Should exemplars accepted by the head be copied to a block during normal head compaction, and what happens to exemplars evicted from the head buffer before compaction?
+6. Is backward compatibility with older Prometheus binaries required for blocks written by the new format?
+7. Should the first implementation include both block persistence and query support, with promtool backfill enabled only after both are available?
+
+## Suggested implementation sequence
+
+1. Agree on block ownership, series references, duplicate semantics, and compatibility.
+2. Add the block exemplar reader/writer and file-format tests.
+3. Persist exemplars from the head during block creation and compaction.
+4. Merge block and head exemplars in DB.ExemplarQuerier; add query, tombstone, and retention tests.
+5. Update promtool backfill to extract parser exemplars and pass them to AppenderV2.
+6. Add end-to-end backfill, reopen, and query coverage.
+
+The implementation should not start by adding only an AppendV2Options.Exemplars argument in promtool: without block persistence and block querying, that change does not satisfy the issue.
