@@ -1180,6 +1180,7 @@ func TestHead_WALCheckpointMultiRef(t *testing.T) {
 					{Ref: 2, Labels: labels.FromStrings("a", "1")},
 				},
 				[]record.RefSample{
+					{Ref: 1, T: 100, V: 1},
 					{Ref: 2, T: 500, V: 3},
 				},
 				[]tombstones.Stone{
