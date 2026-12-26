@@ -1327,77 +1327,46 @@ func (a *headAppenderBase) logSeriesRecords(enc record.Encoder, rec []byte) ([]b
 	return buf[:0], nil
 }
 
-// log writes all headAppender's data to the WAL.
-func (a *headAppenderBase) log() error {
-	if a.head.wal == nil {
-		return nil
-	}
+type encodedWALRecord struct {
+	errContext string
+	data       []byte
+}
 
-	buf := a.head.getBytesBuffer()
-	defer func() { a.head.putBytesBuffer(buf) }()
-
-	var rec []byte
-	enc := record.Encoder{EnableSTStorage: a.storeST}
-
-	log := func(rec []byte) error {
-		if len(a.seriesRecordCandidates) == 0 {
-			return a.head.wal.Log(rec)
-		}
-		var err error
-		buf, err = a.logSeriesRecords(enc, rec)
-		return err
+// encodeWALRecords encodes all WAL records from the appender's batches before
+// acquiring walCommitOrderMtx so concurrent commits can encode in parallel.
+func (a *headAppenderBase) encodeWALRecords(enc record.Encoder, dst []encodedWALRecord) []encodedWALRecord {
+	appendRecord := func(errContext string, rec []byte) {
+		dst = append(dst, encodedWALRecord{errContext: errContext, data: rec})
 	}
 	for _, b := range a.batches {
 		if len(b.metadata) > 0 {
-			rec = enc.Metadata(b.metadata, buf)
-			buf = rec[:0]
-
-			if err := log(rec); err != nil {
-				return fmt.Errorf("log metadata: %w", err)
-			}
+			appendRecord("log metadata", enc.Metadata(b.metadata, a.head.getBytesBuffer()))
 		}
 		// It's important to do (float) Samples before histogram samples
 		// to end up with the correct order.
 		if len(b.floats) > 0 {
-			rec = enc.Samples(b.floats, buf)
-			buf = rec[:0]
-
-			if err := log(rec); err != nil {
-				return fmt.Errorf("log samples: %w", err)
-			}
+			appendRecord("log samples", enc.Samples(b.floats, a.head.getBytesBuffer()))
 		}
 		if len(b.histograms) > 0 {
-			var customBucketsHistograms []record.RefHistogramSample
-			rec, customBucketsHistograms = enc.HistogramSamples(b.histograms, buf)
-			buf = rec[:0]
+			rec, customBucketsHistograms := enc.HistogramSamples(b.histograms, a.head.getBytesBuffer())
 			if len(rec) > 0 {
-				if err := log(rec); err != nil {
-					return fmt.Errorf("log histograms: %w", err)
-				}
+				appendRecord("log histograms", rec)
+			} else {
+				a.head.putBytesBuffer(rec)
 			}
-
 			if len(customBucketsHistograms) > 0 {
-				rec = enc.CustomBucketsHistogramSamples(customBucketsHistograms, buf)
-				if err := log(rec); err != nil {
-					return fmt.Errorf("log custom buckets histograms: %w", err)
-				}
+				appendRecord("log custom buckets histograms", enc.CustomBucketsHistogramSamples(customBucketsHistograms, a.head.getBytesBuffer()))
 			}
 		}
 		if len(b.floatHistograms) > 0 {
-			var customBucketsFloatHistograms []record.RefFloatHistogramSample
-			rec, customBucketsFloatHistograms = enc.FloatHistogramSamples(b.floatHistograms, buf)
-			buf = rec[:0]
+			rec, customBucketsFloatHistograms := enc.FloatHistogramSamples(b.floatHistograms, a.head.getBytesBuffer())
 			if len(rec) > 0 {
-				if err := log(rec); err != nil {
-					return fmt.Errorf("log float histograms: %w", err)
-				}
+				appendRecord("log float histograms", rec)
+			} else {
+				a.head.putBytesBuffer(rec)
 			}
-
 			if len(customBucketsFloatHistograms) > 0 {
-				rec = enc.CustomBucketsFloatHistogramSamples(customBucketsFloatHistograms, buf)
-				if err := log(rec); err != nil {
-					return fmt.Errorf("log custom buckets float histograms: %w", err)
-				}
+				appendRecord("log custom buckets float histograms", enc.CustomBucketsFloatHistogramSamples(customBucketsFloatHistograms, a.head.getBytesBuffer()))
 			}
 		}
 		// Exemplars should be logged after samples (float/native histogram/etc),
@@ -1405,11 +1374,25 @@ func (a *headAppenderBase) log() error {
 		// batch before the samples, which in turn means the exemplar is rejected
 		// for missing series, since series are created due to samples.
 		if len(b.exemplars) > 0 {
-			rec = enc.Exemplars(exemplarsForEncoding(b.exemplars), buf)
-			buf = rec[:0]
+			appendRecord("log exemplars", enc.Exemplars(exemplarsForEncoding(b.exemplars), a.head.getBytesBuffer()))
+		}
+	}
+	return dst
+}
 
-			if err := log(rec); err != nil {
-				return fmt.Errorf("log exemplars: %w", err)
+// logEncoded writes pre-encoded WAL records to the WAL.
+func (a *headAppenderBase) logEncoded(enc record.Encoder, records []encodedWALRecord) error {
+	for i := range records {
+		rec := records[i].data
+		if len(a.seriesRecordCandidates) == 0 {
+			if err := a.head.wal.Log(rec); err != nil {
+				return fmt.Errorf("%s: %w", records[i].errContext, err)
+			}
+		} else {
+			var err error
+			records[i].data, err = a.logSeriesRecords(enc, rec)
+			if err != nil {
+				return fmt.Errorf("%s: %w", records[i].errContext, err)
 			}
 		}
 	}
@@ -1577,22 +1560,6 @@ func handleAppendableError(err error, appended, oooRejected, oobRejected, tooOld
 	}
 }
 
-// commitFloats processes and commits the samples in the provided batch to the
-// series. It handles both in-order and out-of-order samples, updating the
-// appenderCommitContext with the results of the append operations.
-//
-// The function iterates over the samples in the headAppender and attempts to append each sample
-// to its corresponding series. It handles various error cases such as out-of-order samples,
-// out-of-bounds samples, and too-old samples, updating the appenderCommitContext accordingly.
-//
-// For out-of-order samples, it checks if the sample can be inserted into the series and updates
-// the out-of-order mmap markers if necessary. It also updates the write-ahead log (WBL) samples
-// and the minimum and maximum timestamps for out-of-order samples.
-//
-// For in-order samples, it attempts to append the sample to the series and updates the minimum
-// and maximum timestamps for in-order samples.
-//
-// The function also increments the chunk metrics if a new chunk is created and performs cleanup
 func (a *headAppenderBase) assignCommitTickets() map[*memSeries]seriesCommitTicket {
 	tickets := a.head.getCommitTicketMap()
 	assign := func(series []*memSeries) {
@@ -1653,6 +1620,22 @@ func (a *headAppenderBase) finishSeriesCommitOp(s *memSeries) {
 	}
 }
 
+// commitFloats processes and commits the samples in the provided batch to the
+// series. It handles both in-order and out-of-order samples, updating the
+// appenderCommitContext with the results of the append operations.
+//
+// The function iterates over the samples in the headAppender and attempts to append each sample
+// to its corresponding series. It handles various error cases such as out-of-order samples,
+// out-of-bounds samples, and too-old samples, updating the appenderCommitContext accordingly.
+//
+// For out-of-order samples, it checks if the sample can be inserted into the series and updates
+// the out-of-order mmap markers if necessary. It also updates the write-ahead log (WBL) samples
+// and the minimum and maximum timestamps for out-of-order samples.
+//
+// For in-order samples, it attempts to append the sample to the series and updates the minimum
+// and maximum timestamps for in-order samples.
+//
+// The function also increments the chunk metrics if a new chunk is created and performs cleanup
 // operations on the series after appending the samples.
 //
 // There are also specific functions to commit histograms and float histograms.
@@ -2089,14 +2072,31 @@ func (a *headAppenderBase) Commit() (err error) {
 		a.closed = true
 	}()
 
+	var encodedBuf [4]encodedWALRecord
+	var encoded []encodedWALRecord
+	var enc record.Encoder
+	if h.wal != nil {
+		enc = record.Encoder{EnableSTStorage: a.storeST}
+		encoded = a.encodeWALRecords(enc, encodedBuf[:0])
+	}
+	releaseEncoded := func() {
+		for i := range encoded {
+			h.putBytesBuffer(encoded[i].data)
+		}
+	}
+
 	h.walCommitOrderMtx.Lock()
-	if err := a.log(); err != nil {
-		h.walCommitOrderMtx.Unlock()
-		_ = a.Rollback()
-		return fmt.Errorf("write to WAL: %w", err)
+	if h.wal != nil {
+		if err := a.logEncoded(enc, encoded); err != nil {
+			h.walCommitOrderMtx.Unlock()
+			releaseEncoded()
+			_ = a.Rollback()
+			return fmt.Errorf("write to WAL: %w", err)
+		}
 	}
 	tracked, waitFast := h.beginWALCommitOrder(a)
 	h.walCommitOrderMtx.Unlock()
+	releaseEncoded()
 	defer h.endWALCommitOrder(a, tracked)
 	if waitFast {
 		h.waitForFastCommits()
