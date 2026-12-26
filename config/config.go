@@ -1340,9 +1340,6 @@ func (c *AlertingConfig) Validate(nameValidationScheme model.ValidationScheme) e
 		}
 	}
 	for _, rc := range c.AlertmanagerConfigs {
-		if rc == nil {
-			return errors.New("empty or null Alertmanager config section")
-		}
 		if err := rc.Validate(nameValidationScheme); err != nil {
 			return err
 		}
@@ -1370,6 +1367,11 @@ func (c *AlertingConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	for _, rlcfg := range c.AlertRelabelConfigs {
 		if rlcfg == nil {
 			return errors.New("empty or null alert relabeling rule")
+		}
+	}
+	for _, amcfg := range c.AlertmanagerConfigs {
+		if amcfg == nil {
+			return errors.New("empty or null Alertmanager config section")
 		}
 	}
 	return nil
