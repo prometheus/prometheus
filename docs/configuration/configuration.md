@@ -1820,6 +1820,7 @@ The `services` role discovers all [Swarm services](https://docs.docker.com/engin
 and exposes their ports as targets. For each published port of a service, a
 single target is generated. If a service has no published ports, a target per
 service is created using the `port` parameter defined in the SD configuration.
+Virtual IPs without an address, for example on the host network, are skipped.
 
 Available meta labels:
 
