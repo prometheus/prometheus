@@ -398,7 +398,11 @@ func (d *Discovery) watchServices(ctx context.Context, ch chan<- []*targetgroup.
 	if meta.LastIndex == *lastIndex {
 		return
 	}
-	*lastIndex = meta.LastIndex
+	if meta.LastIndex < *lastIndex {
+		*lastIndex = 0
+	} else {
+		*lastIndex = meta.LastIndex
+	}
 
 	// Check for new services.
 	for name := range srvs {
@@ -530,7 +534,11 @@ func (srv *consulService) watch(ctx context.Context, ch chan<- []*targetgroup.Gr
 	if meta.LastIndex == *lastIndex {
 		return
 	}
-	*lastIndex = meta.LastIndex
+	if meta.LastIndex < *lastIndex {
+		*lastIndex = 0
+	} else {
+		*lastIndex = meta.LastIndex
+	}
 
 	tgroup := targetgroup.Group{
 		Source:  srv.name,

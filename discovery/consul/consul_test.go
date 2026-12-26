@@ -689,3 +689,81 @@ oauth2:
 		})
 	}
 }
+
+func TestWatchResetsIndexWhenBackwards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("watchServices", func(t *testing.T) {
+		var seen []string
+		indices := []string{"100", "50", "50"}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = append(seen, r.URL.Query().Get("index"))
+			idx := indices[len(indices)-1]
+			if len(seen) <= len(indices) {
+				idx = indices[len(seen)-1]
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Consul-Index", idx)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer srv.Close()
+
+		u, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		conf := &SDConfig{Server: u.Host}
+		metrics := NewTestMetrics(t, conf, prometheus.NewRegistry())
+		d, err := NewDiscovery(conf, promslog.NewNopLogger(), metrics)
+		require.NoError(t, err)
+
+		ch := make(chan []*targetgroup.Group, 10)
+		var lastIndex uint64
+		services := make(map[string]func())
+		d.watchServices(t.Context(), ch, &lastIndex, services)
+		require.Equal(t, uint64(100), lastIndex)
+		d.watchServices(t.Context(), ch, &lastIndex, services)
+		require.Equal(t, uint64(0), lastIndex)
+		d.watchServices(t.Context(), ch, &lastIndex, services)
+		require.Equal(t, []string{"", "100", ""}, seen)
+	})
+
+	t.Run("consulService.watch", func(t *testing.T) {
+		var seen []string
+		indices := []string{"100", "50", "50"}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = append(seen, r.URL.Query().Get("index"))
+			idx := indices[len(indices)-1]
+			if len(seen) <= len(indices) {
+				idx = indices[len(seen)-1]
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Consul-Index", idx)
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer srv.Close()
+
+		u, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		conf := &SDConfig{Server: u.Host}
+		metrics := NewTestMetrics(t, conf, prometheus.NewRegistry())
+		d, err := NewDiscovery(conf, promslog.NewNopLogger(), metrics)
+		require.NoError(t, err)
+
+		cs := &consulService{
+			discovery:          d,
+			client:             d.client,
+			name:               "svc",
+			logger:             promslog.NewNopLogger(),
+			rpcFailuresCount:   d.metrics.rpcFailuresCount,
+			serviceRPCDuration: d.metrics.serviceRPCDuration,
+		}
+		ch := make(chan []*targetgroup.Group, 10)
+		var lastIndex uint64
+		health := d.client.Health()
+		cs.watch(t.Context(), ch, health, &lastIndex)
+		require.Equal(t, uint64(100), lastIndex)
+		cs.watch(t.Context(), ch, health, &lastIndex)
+		require.Equal(t, uint64(0), lastIndex)
+		cs.watch(t.Context(), ch, health, &lastIndex)
+		require.Equal(t, []string{"", "100", ""}, seen)
+	})
+}
