@@ -21,6 +21,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/prometheus/common/config"
@@ -42,6 +43,8 @@ func (s *serverSDTestSuite) SetupTest(t *testing.T) {
 }
 
 func TestServerSDRefresh(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		cfg  SDConfig
@@ -137,76 +140,180 @@ func TestServerSDRefresh(t *testing.T) {
 }
 
 func TestGetPostgresInstances(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
-		name           string
-		handler        func(w http.ResponseWriter, r *http.Request)
-		expectedLen    int
-		expectError    bool
-		expectedLabels model.LabelSet
+		name            string
+		handler         func(t *testing.T) http.HandlerFunc
+		expectError     bool
+		expectedTargets []model.LabelSet
 	}{
 		{
-			name: "success with instances",
-			handler: func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{
-					"items": [
-						{"id": "pg-111", "name": "db-1", "status": "READY"}
-					],
-					"count": 1
-				}`))
+			name: "success with single page",
+			handler: func(t *testing.T) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Query().Has("details") {
+						t.Errorf("unexpected details query parameter: %s", r.URL.RawQuery)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if page := r.URL.Query().Get("page"); page != "1" {
+						t.Errorf("unexpected page query parameter: got %q, want %q", page, "1")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if size := r.URL.Query().Get("size"); size != "100" {
+						t.Errorf("unexpected size query parameter: got %q, want %q", size, "100")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{
+						"instances": [
+							{"id": "pg-111", "name": "db-1", "state": "READY"}
+						],
+						"pagination": {
+							"page": 1,
+							"size": 100,
+							"totalPages": 1,
+							"totalRows": 1
+						}
+					}`))
+				}
 			},
-			expectedLen: 1,
-			expectedLabels: model.LabelSet{
-				"__address__":            model.LabelValue("postgres-prom-proxy.api.stackit.cloud:443"),
-				"__metrics_path__":       model.LabelValue("/v2/projects/test-proj/regions/eu01/instances/pg-111/metrics"),
-				"__scheme__":             model.LabelValue("https"),
-				"__meta_stackit_project": model.LabelValue("test-proj"),
-				"__meta_stackit_id":      model.LabelValue("pg-111"),
-				"__meta_stackit_name":    model.LabelValue("db-1"),
-				"__meta_stackit_status":  model.LabelValue("READY"),
-				"__meta_stackit_type":    model.LabelValue("postgres"),
+			expectedTargets: []model.LabelSet{
+				{
+					"__address__":            model.LabelValue("postgres-prom-proxy.api.stackit.cloud:443"),
+					"instance":               model.LabelValue("pg-111"),
+					"__metrics_path__":       model.LabelValue("/v2/projects/test-proj/regions/eu01/instances/pg-111/metrics"),
+					"__scheme__":             model.LabelValue("https"),
+					"__meta_stackit_project": model.LabelValue("test-proj"),
+					"__meta_stackit_id":      model.LabelValue("pg-111"),
+					"__meta_stackit_name":    model.LabelValue("db-1"),
+					"__meta_stackit_status":  model.LabelValue("READY"),
+				},
 			},
 		},
 		{
-			name: "empty items list",
-			handler: func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"items": [], "count": 0}`))
+			name: "success with multi-page pagination",
+			handler: func(t *testing.T) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Query().Has("details") {
+						t.Errorf("unexpected details query parameter: %s", r.URL.RawQuery)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if size := r.URL.Query().Get("size"); size != "100" {
+						t.Errorf("unexpected size query parameter: got %q, want %q", size, "100")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+
+					switch r.URL.Query().Get("page") {
+					case "1":
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{
+							"instances": [
+								{"id": "pg-111", "name": "db-1", "state": "READY"}
+							],
+							"pagination": {
+								"page": 1,
+								"size": 100,
+								"totalPages": 2,
+								"totalRows": 2
+							}
+						}`))
+					case "2":
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{
+							"instances": [
+								{"id": "pg-222", "name": "db-2", "state": "PROGRESSING"}
+							],
+							"pagination": {
+								"page": 2,
+								"size": 100,
+								"totalPages": 2,
+								"totalRows": 2
+							}
+						}`))
+					default:
+						t.Errorf("unexpected page query parameter: %s", r.URL.Query().Get("page"))
+						w.WriteHeader(http.StatusBadRequest)
+					}
+				}
 			},
-			expectedLen: 0,
+			expectedTargets: []model.LabelSet{
+				{
+					"__address__":            model.LabelValue("postgres-prom-proxy.api.stackit.cloud:443"),
+					"instance":               model.LabelValue("pg-111"),
+					"__metrics_path__":       model.LabelValue("/v2/projects/test-proj/regions/eu01/instances/pg-111/metrics"),
+					"__scheme__":             model.LabelValue("https"),
+					"__meta_stackit_project": model.LabelValue("test-proj"),
+					"__meta_stackit_id":      model.LabelValue("pg-111"),
+					"__meta_stackit_name":    model.LabelValue("db-1"),
+					"__meta_stackit_status":  model.LabelValue("READY"),
+				},
+				{
+					"__address__":            model.LabelValue("postgres-prom-proxy.api.stackit.cloud:443"),
+					"instance":               model.LabelValue("pg-222"),
+					"__metrics_path__":       model.LabelValue("/v2/projects/test-proj/regions/eu01/instances/pg-222/metrics"),
+					"__scheme__":             model.LabelValue("https"),
+					"__meta_stackit_project": model.LabelValue("test-proj"),
+					"__meta_stackit_id":      model.LabelValue("pg-222"),
+					"__meta_stackit_name":    model.LabelValue("db-2"),
+					"__meta_stackit_status":  model.LabelValue("PROGRESSING"),
+				},
+			},
+		},
+		{
+			name: "empty instances list",
+			handler: func(_ *testing.T) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"instances": [], "pagination": {"page": 1, "size": 100, "totalPages": 0, "totalRows": 0}}`))
+				}
+			},
+			expectedTargets: []model.LabelSet{},
 		},
 		{
 			name: "unexpected HTTP status code",
-			handler: func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = w.Write([]byte(`Internal Server Error`))
+			handler: func(_ *testing.T) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`Internal Server Error`))
+				}
 			},
 			expectError: true,
 		},
 		{
 			name: "invalid JSON response",
-			handler: func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{invalid-json`))
+			handler: func(_ *testing.T) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{invalid-json`))
+				}
 			},
 			expectError: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			suite := &serverSDTestSuite{}
-			suite.SetupTest(t)
-			defer suite.Mock.ShutdownServer()
+			mock := NewSDMock(t)
+			mock.Setup()
 
-			suite.Mock.Mux.HandleFunc("/v2/projects/test-proj/regions/eu01/instances", tc.handler)
+			mock.Mux.HandleFunc("/v3/projects/test-proj/regions/eu01/instances", tc.handler(t))
 
 			cfg := DefaultSDConfig
 			cfg.HTTPClientConfig.BearerToken = testToken
-			cfg.Endpoint = suite.Mock.Endpoint()
-			cfg.tokenURL = suite.Mock.Endpoint() + "token"
+			cfg.Endpoint = mock.Endpoint()
+			cfg.tokenURL = mock.Endpoint() + "token"
 			cfg.Project = "test-proj"
+			cfg.Role = RolePostgres
 
 			c, err := newClient(&cfg, promslog.NewNopLogger())
 			require.NoError(t, err)
@@ -218,44 +325,54 @@ func TestGetPostgresInstances(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			require.Len(t, targets, tc.expectedLen)
-
-			if tc.expectedLen > 0 {
-				require.Equal(t, tc.expectedLabels, targets[0])
-			}
+			require.NotNil(t, targets)
+			require.Equal(t, tc.expectedTargets, targets)
 		})
 	}
 }
 
 func TestBuildURL(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name         string
 		baseEndpoint string
+		query        url.Values
 		segments     []string
 		expected     string
 		expectError  bool
 	}{
 		{
-			name:         "valid endpoint with segments",
+			name:         "valid endpoint with query params",
 			baseEndpoint: "https://iaas.api.eu01.stackit.cloud",
+			query:        url.Values{"details": {"true"}},
 			segments:     []string{"v1", "projects", "proj-123", "servers"},
 			expected:     "https://iaas.api.eu01.stackit.cloud/v1/projects/proj-123/servers?details=true",
 		},
 		{
-			name:         "valid endpoint with trailing slash in base",
+			name:         "valid endpoint with trailing slash and query params",
 			baseEndpoint: "http://127.0.0.1:8080/",
-			segments:     []string{"v2", "instances"},
-			expected:     "http://127.0.0.1:8080/v2/instances?details=true",
+			query:        url.Values{"page": {"1"}, "size": {"100"}},
+			segments:     []string{"v3", "instances"},
+			expected:     "http://127.0.0.1:8080/v3/instances?page=1&size=100",
+		},
+		{
+			name:         "valid endpoint with nil query params",
+			baseEndpoint: "https://iaas.api.eu01.stackit.cloud",
+			query:        nil,
+			segments:     []string{"v1", "projects", "proj-123", "servers"},
+			expected:     "https://iaas.api.eu01.stackit.cloud/v1/projects/proj-123/servers",
 		},
 		{
 			name:         "invalid base endpoint URL",
 			baseEndpoint: "://invalid-url",
+			query:        nil,
 			segments:     []string{"v1"},
 			expectError:  true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res, err := buildURL(tc.baseEndpoint, tc.segments...)
+			res, err := buildURL(tc.baseEndpoint, tc.query, tc.segments...)
 			if tc.expectError {
 				require.Error(t, err)
 			} else {
@@ -267,6 +384,7 @@ func TestBuildURL(t *testing.T) {
 }
 
 func TestFetchJSON(t *testing.T) {
+	t.Parallel()
 	type testResponse struct {
 		Message string `json:"message"`
 	}
@@ -316,9 +434,10 @@ func TestFetchJSON(t *testing.T) {
 			var res testResponse
 			err = c.fetchJSON(context.Background(), server.URL, &res)
 			if tc.expectError {
-				require.Error(t, err)
 				if tc.errorMsg != "" {
-					require.Contains(t, err.Error(), tc.errorMsg)
+					require.ErrorContains(t, err, tc.errorMsg)
+				} else {
+					require.Error(t, err)
 				}
 			} else {
 				require.NoError(t, err)
@@ -334,37 +453,109 @@ func TestFetchJSON(t *testing.T) {
 
 		var res testResponse
 		err = c.fetchJSON(context.Background(), "::not-a-valid-url", &res)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "creating request")
+		require.ErrorContains(t, err, "creating request")
 	})
 }
 
 func TestRoleFiltering(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
-		name        string
-		role        Role
-		expectedLen int
+		name            string
+		role            Role
+		expectedTargets []model.LabelSet
 	}{
 		{
-			name:        "role server returns only server targets",
-			role:        RoleServer,
-			expectedLen: 1,
+			name: "role server returns only server targets",
+			role: RoleServer,
+			expectedTargets: []model.LabelSet{
+				{
+					"__address__":                      model.LabelValue("192.0.2.1:80"),
+					"__meta_stackit_project":           model.LabelValue(testProjectID),
+					"__meta_stackit_id":                model.LabelValue("srv-1"),
+					"__meta_stackit_name":              model.LabelValue("server-1"),
+					"__meta_stackit_availability_zone": model.LabelValue("eu01-1"),
+					"__meta_stackit_status":            model.LabelValue("ACTIVE"),
+					"__meta_stackit_power_status":      model.LabelValue("RUNNING"),
+					"__meta_stackit_type":              model.LabelValue("g1.1"),
+					"__meta_stackit_public_ipv4":       model.LabelValue("192.0.2.1"),
+				},
+			},
 		},
 		{
-			name:        "role postgres returns only postgres targets",
-			role:        RolePostgres,
-			expectedLen: 1,
+			name: "role postgres returns only postgres targets",
+			role: RolePostgres,
+			expectedTargets: []model.LabelSet{
+				{
+					"__address__":            model.LabelValue("postgres-prom-proxy.api.stackit.cloud:443"),
+					"instance":               model.LabelValue("pg-1"),
+					"__metrics_path__":       model.LabelValue("/v2/projects/" + testProjectID + "/regions/eu01/instances/pg-1/metrics"),
+					"__scheme__":             model.LabelValue("https"),
+					"__meta_stackit_project": model.LabelValue(testProjectID),
+					"__meta_stackit_id":      model.LabelValue("pg-1"),
+					"__meta_stackit_name":    model.LabelValue("pg-db-1"),
+					"__meta_stackit_status":  model.LabelValue("READY"),
+				},
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			suite := &serverSDTestSuite{}
-			suite.SetupTest(t)
-			defer suite.Mock.ShutdownServer()
+			mock := NewSDMock(t)
+			mock.Setup()
+
+			mock.Mux.HandleFunc("/v1/projects/"+testProjectID+"/servers", func(w http.ResponseWriter, r *http.Request) {
+				if tc.role != RoleServer {
+					t.Errorf("unexpected call to server endpoint for role %q", tc.role)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				if details := r.URL.Query().Get("details"); details != "true" {
+					t.Errorf("unexpected details query parameter: got %q, want %q", details, "true")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{
+					"items": [
+						{
+							"id": "srv-1",
+							"name": "server-1",
+							"availabilityZone": "eu01-1",
+							"status": "ACTIVE",
+							"powerStatus": "RUNNING",
+							"machineType": "g1.1",
+							"nics": [{"publicIp": "192.0.2.1"}]
+						}
+					]
+				}`))
+			})
+
+			mock.Mux.HandleFunc("/v3/projects/"+testProjectID+"/regions/eu01/instances", func(w http.ResponseWriter, r *http.Request) {
+				if tc.role != RolePostgres {
+					t.Errorf("unexpected call to postgres endpoint for role %q", tc.role)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				if r.URL.Query().Has("details") {
+					t.Errorf("unexpected details query parameter: %s", r.URL.RawQuery)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{
+					"instances": [
+						{"id": "pg-1", "name": "pg-db-1", "state": "READY"}
+					],
+					"pagination": {"page": 1, "size": 100, "totalPages": 1, "totalRows": 1}
+				}`))
+			})
 
 			cfg := DefaultSDConfig
 			cfg.HTTPClientConfig.BearerToken = testToken
-			cfg.Endpoint = suite.Mock.Endpoint()
-			cfg.tokenURL = suite.Mock.Endpoint() + "token"
+			cfg.Endpoint = mock.Endpoint()
+			cfg.tokenURL = mock.Endpoint() + "token"
 			cfg.Project = testProjectID
 			cfg.Role = tc.role
 
@@ -374,12 +565,15 @@ func TestRoleFiltering(t *testing.T) {
 			targetGroups, err := c.refresh(context.Background())
 			require.NoError(t, err)
 			require.Len(t, targetGroups, 1)
-			require.Len(t, targetGroups[0].Targets, tc.expectedLen)
+			require.Equal(t, stackitSource, targetGroups[0].Source)
+			require.Equal(t, tc.expectedTargets, targetGroups[0].Targets)
 		})
 	}
 }
 
 func TestRoleUnmarshalYAML(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name        string
 		input       string
@@ -395,6 +589,11 @@ func TestRoleUnmarshalYAML(t *testing.T) {
 			name:     "postgres role",
 			input:    "role: postgres\n",
 			expected: RolePostgres,
+		},
+		{
+			name:        "empty role",
+			input:       "role: \"\"\n",
+			expectError: true,
 		},
 		{
 			name:        "invalid role",
@@ -418,10 +617,13 @@ func TestRoleUnmarshalYAML(t *testing.T) {
 }
 
 func TestSDConfigUnmarshalYAML(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
-		name     string
-		input    string
-		expected SDConfig
+		name        string
+		input       string
+		expected    SDConfig
+		expectError bool
 	}{
 		{
 			name:  "default role when omitted",
@@ -442,12 +644,57 @@ func TestSDConfigUnmarshalYAML(t *testing.T) {
 				return cfg
 			}(),
 		},
+		{
+			name:        "postgres role with empty region and custom endpoint",
+			input:       "project: 00000000-0000-0000-0000-000000000000\nrole: postgres\nregion: \"\"\nendpoint: https://example.com\n",
+			expectError: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var cfg SDConfig
 			err := yaml.Unmarshal([]byte(tc.input), &cfg)
+			if tc.expectError {
+				require.Error(t, err)
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, cfg)
+		})
+	}
+}
+
+func TestNewClientValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		modify   func(*SDConfig)
+		errorMsg string
+	}{
+		{
+			name: "unknown role",
+			modify: func(cfg *SDConfig) {
+				cfg.Role = Role("invalid")
+			},
+			errorMsg: `unknown role "invalid"`,
+		},
+		{
+			name: "postgres role with empty region",
+			modify: func(cfg *SDConfig) {
+				cfg.Role = RolePostgres
+				cfg.Region = ""
+			},
+			errorMsg: "region is required for postgres role",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultSDConfig
+			cfg.Project = testProjectID
+			tc.modify(&cfg)
+
+			c, err := newClient(&cfg, promslog.NewNopLogger())
+			require.Nil(t, c)
+			require.ErrorContains(t, err, tc.errorMsg)
 		})
 	}
 }

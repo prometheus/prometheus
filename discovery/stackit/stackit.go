@@ -60,7 +60,7 @@ func (c *Role) UnmarshalYAML(unmarshal func(any) error) error {
 		return err
 	}
 	switch *c {
-	case RoleServer, RolePostgres, "":
+	case RoleServer, RolePostgres:
 		return nil
 	default:
 		return fmt.Errorf("unknown role %q, expecting one of: %s, %s", *c, RoleServer, RolePostgres)
@@ -130,6 +130,10 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 
 	if c.Endpoint == "" && c.Region == "" {
 		return errors.New("stackit_sd: endpoint and region missing")
+	}
+
+	if c.Role == RolePostgres && c.Region == "" {
+		return errors.New("stackit_sd: region is required for postgres role")
 	}
 
 	if _, err = url.Parse(c.Endpoint); err != nil {

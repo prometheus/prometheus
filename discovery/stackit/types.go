@@ -38,15 +38,19 @@ type ServerNetwork struct {
 	PublicIP    *string `json:"publicIp,omitempty"`
 }
 
-// PostgresListResponse represents the response for STACKIT Postgres instances list request.
-type PostgresListResponse struct {
-	Items *[]Postgres `json:"items"`
-	Count int         `json:"count"`
+// postgresListResponse represents the response for STACKIT Postgres Flex v3 instances list request.
+type postgresListResponse struct {
+	Instances  []postgres         `json:"instances"`
+	Pagination postgresPagination `json:"pagination"`
 }
 
-// Postgres represents a STACKIT Postgres instance.
-type Postgres struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Status string `json:"status"`
+type postgresPagination struct {
+	TotalPages int64 `json:"totalPages"`
+}
+
+// postgres represents a STACKIT Postgres Flex instance.
+type postgres struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	State string `json:"state"`
 }

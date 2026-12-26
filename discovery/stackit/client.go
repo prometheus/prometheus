@@ -16,6 +16,7 @@ package stackit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -30,15 +31,15 @@ import (
 	"github.com/stackitcloud/stackit-sdk-go/core/auth"
 	stackitconfig "github.com/stackitcloud/stackit-sdk-go/core/config"
 
-	"github.com/prometheus/prometheus/discovery/refresh"
 	"github.com/prometheus/prometheus/discovery/targetgroup"
 	"github.com/prometheus/prometheus/util/strutil"
 )
 
 const (
-	stackitIAASAPIEndpoint         = "https://iaas.api.%s.stackit.cloud"
-	stackitPostgresAPIEndpoint     = "https://postgres-flex-service.api.stackit.cloud"
-	stackitPostgresMetricsEndpoint = "https://postgres-prom-proxy.api.stackit.cloud/"
+	stackitIAASAPIEndpoint       = "https://iaas.api.%s.stackit.cloud"
+	stackitPostgresAPIEndpoint   = "https://postgres-flex-service.api.stackit.cloud"
+	stackitPostgresMetricsHost   = "postgres-prom-proxy.api.stackit.cloud:443"
+	stackitPostgresMetricsScheme = "https"
 
 	stackitLabelPrivateIPv4  = stackitLabelPrefix + "private_ipv4_"
 	stackitLabelType         = stackitLabelPrefix + "type"
@@ -46,60 +47,63 @@ const (
 	stackitLabelLabelPresent = stackitLabelPrefix + "labelpresent_"
 
 	stackitSource             = "stackit"
-	stackitPostgresType       = "postgres"
 	stackitLabelPresentValue  = "true"
 	stackitQueryParamDetails  = "details"
 	contentTypeJSON           = "application/json"
-	defaultHTTPPort           = "80"
-	defaultHTTPSPort          = "443"
-	schemeHTTPS               = "https"
+	postgresListPageSize      = 100
 	postgresMetricsPathFormat = "/v2/projects/%s/regions/%s/instances/%s/metrics"
 )
 
-type client interface {
-	getInstances(ctx context.Context) ([]model.LabelSet, error)
-	getPostgresInstances(ctx context.Context) ([]model.LabelSet, error)
-}
-
 type stackitClient struct {
-	*refresh.Discovery
-	httpClient          *http.Client
-	project             string
-	region              string
-	role                Role
-	port                int
-	logger              *slog.Logger
-	iaasAPIEndpoint     string
-	postgresAPIEndpoint string
+	httpClient  *http.Client
+	project     string
+	region      string
+	role        Role
+	port        int
+	logger      *slog.Logger
+	apiEndpoint string
 }
 
-var _ client = &stackitClient{}
+var _ refresher = (*stackitClient)(nil)
 
 // newClient returns a new client, which periodically refreshes its targets.
 func newClient(conf *SDConfig, logger *slog.Logger) (*stackitClient, error) {
-	iaasEndpoint := conf.Endpoint
-	if iaasEndpoint == "" {
-		iaasEndpoint = fmt.Sprintf(stackitIAASAPIEndpoint, conf.Region)
-	}
-
-	postgresEndpoint := conf.Endpoint
-	if postgresEndpoint == "" {
-		postgresEndpoint = stackitPostgresAPIEndpoint
-	}
-
 	r := conf.Role
 	if r == "" {
 		r = RoleServer
 	}
 
+	var (
+		apiEndpoint string
+		serverDesc  string
+	)
+	switch r {
+	case RoleServer:
+		apiEndpoint = conf.Endpoint
+		if apiEndpoint == "" {
+			apiEndpoint = fmt.Sprintf(stackitIAASAPIEndpoint, conf.Region)
+		}
+		serverDesc = "STACKIT IAAS API"
+	case RolePostgres:
+		if conf.Region == "" {
+			return nil, errors.New("region is required for postgres role")
+		}
+		apiEndpoint = conf.Endpoint
+		if apiEndpoint == "" {
+			apiEndpoint = stackitPostgresAPIEndpoint
+		}
+		serverDesc = "STACKIT Postgres Flex API"
+	default:
+		return nil, fmt.Errorf("unknown role %q, expecting one of: %s, %s", r, RoleServer, RolePostgres)
+	}
+
 	c := &stackitClient{
-		project:             conf.Project,
-		region:              conf.Region,
-		role:                r,
-		port:                conf.Port,
-		logger:              logger,
-		iaasAPIEndpoint:     iaasEndpoint,
-		postgresAPIEndpoint: postgresEndpoint,
+		project:     conf.Project,
+		region:      conf.Region,
+		role:        r,
+		port:        conf.Port,
+		logger:      logger,
+		apiEndpoint: apiEndpoint,
 	}
 
 	rt, err := config.NewRoundTripperFromConfig(conf.HTTPClientConfig, "stackit_sd")
@@ -108,8 +112,8 @@ func newClient(conf *SDConfig, logger *slog.Logger) (*stackitClient, error) {
 	}
 
 	servers := stackitconfig.ServerConfigurations{stackitconfig.ServerConfiguration{
-		URL:         c.iaasAPIEndpoint,
-		Description: "STACKIT IAAS API",
+		URL:         c.apiEndpoint,
+		Description: serverDesc,
 	}}
 
 	c.httpClient = &http.Client{
@@ -145,29 +149,28 @@ func newClient(conf *SDConfig, logger *slog.Logger) (*stackitClient, error) {
 }
 
 func (sc *stackitClient) refresh(ctx context.Context) ([]*targetgroup.Group, error) {
-	var targets []model.LabelSet
+	var (
+		targets []model.LabelSet
+		err     error
+	)
 
-	if sc.role == RoleServer {
-		serverTargets, err := sc.getInstances(ctx)
-		if err != nil {
-			return nil, err
-		}
-		targets = append(targets, serverTargets...)
+	switch sc.role {
+	case RoleServer:
+		targets, err = sc.getInstances(ctx)
+	case RolePostgres:
+		targets, err = sc.getPostgresInstances(ctx)
+	default:
+		return nil, fmt.Errorf("unknown role %q", sc.role)
 	}
-
-	if sc.role == RolePostgres {
-		postgresTargets, err := sc.getPostgresInstances(ctx)
-		if err != nil {
-			return nil, err
-		}
-		targets = append(targets, postgresTargets...)
+	if err != nil {
+		return nil, err
 	}
 
 	return []*targetgroup.Group{{Source: stackitSource, Targets: targets}}, nil
 }
 
 func (sc *stackitClient) getInstances(ctx context.Context) ([]model.LabelSet, error) {
-	reqURL, err := buildURL(sc.iaasAPIEndpoint, "v1", "projects", sc.project, "servers")
+	reqURL, err := buildURL(sc.apiEndpoint, url.Values{stackitQueryParamDetails: {"true"}}, "v1", "projects", sc.project, "servers")
 	if err != nil {
 		return nil, err
 	}
@@ -247,55 +250,48 @@ func (sc *stackitClient) getInstances(ctx context.Context) ([]model.LabelSet, er
 }
 
 func (sc *stackitClient) getPostgresInstances(ctx context.Context) ([]model.LabelSet, error) {
-	reqURL, err := buildURL(sc.postgresAPIEndpoint, "v2", "projects", sc.project, "regions", sc.region, "instances")
-	if err != nil {
-		return nil, err
-	}
+	targets := []model.LabelSet{}
 
-	var postgresListResponse PostgresListResponse
-	if err := sc.fetchJSON(ctx, reqURL, &postgresListResponse); err != nil {
-		return nil, err
-	}
-
-	if postgresListResponse.Items == nil || len(*postgresListResponse.Items) == 0 {
-		return []model.LabelSet{}, nil
-	}
-
-	parsedURL, err := url.Parse(stackitPostgresMetricsEndpoint)
-	if err != nil {
-		return nil, fmt.Errorf("invalid API endpoint URL %s: %w", stackitPostgresMetricsEndpoint, err)
-	}
-
-	host := parsedURL.Host
-	if parsedURL.Port() == "" {
-		if parsedURL.Scheme == schemeHTTPS {
-			host = net.JoinHostPort(host, defaultHTTPSPort)
-		} else {
-			host = net.JoinHostPort(host, defaultHTTPPort)
+	for page := int64(1); ; page++ {
+		query := url.Values{
+			"page": {strconv.FormatInt(page, 10)},
+			"size": {strconv.Itoa(postgresListPageSize)},
 		}
-	}
-
-	targets := make([]model.LabelSet, 0, len(*postgresListResponse.Items))
-	for _, postgresInstance := range *postgresListResponse.Items {
-		metricsPath := fmt.Sprintf(postgresMetricsPathFormat, sc.project, sc.region, postgresInstance.ID)
-		labels := model.LabelSet{
-			model.AddressLabel:     model.LabelValue(host),
-			model.MetricsPathLabel: model.LabelValue(metricsPath),
-			model.SchemeLabel:      model.LabelValue(parsedURL.Scheme),
-			stackitLabelProject:    model.LabelValue(sc.project),
-			stackitLabelID:         model.LabelValue(postgresInstance.ID),
-			stackitLabelName:       model.LabelValue(postgresInstance.Name),
-			stackitLabelStatus:     model.LabelValue(postgresInstance.Status),
-			stackitLabelType:       model.LabelValue(stackitPostgresType),
+		reqURL, err := buildURL(sc.apiEndpoint, query, "v3", "projects", sc.project, "regions", sc.region, "instances")
+		if err != nil {
+			return nil, err
 		}
 
-		targets = append(targets, labels)
+		var resp postgresListResponse
+		if err := sc.fetchJSON(ctx, reqURL, &resp); err != nil {
+			return nil, err
+		}
+
+		for _, postgresInstance := range resp.Instances {
+			metricsPath := fmt.Sprintf(postgresMetricsPathFormat, sc.project, sc.region, postgresInstance.ID)
+			labels := model.LabelSet{
+				model.AddressLabel:     model.LabelValue(stackitPostgresMetricsHost),
+				model.InstanceLabel:    model.LabelValue(postgresInstance.ID),
+				model.MetricsPathLabel: model.LabelValue(metricsPath),
+				model.SchemeLabel:      model.LabelValue(stackitPostgresMetricsScheme),
+				stackitLabelProject:    model.LabelValue(sc.project),
+				stackitLabelID:         model.LabelValue(postgresInstance.ID),
+				stackitLabelName:       model.LabelValue(postgresInstance.Name),
+				stackitLabelStatus:     model.LabelValue(postgresInstance.State),
+			}
+
+			targets = append(targets, labels)
+		}
+
+		if page >= resp.Pagination.TotalPages || len(resp.Instances) == 0 {
+			break
+		}
 	}
 
 	return targets, nil
 }
 
-func buildURL(baseEndpoint string, pathSegments ...string) (string, error) {
+func buildURL(baseEndpoint string, query url.Values, pathSegments ...string) (string, error) {
 	apiURL, err := url.Parse(baseEndpoint)
 	if err != nil {
 		return "", fmt.Errorf("invalid API endpoint URL %s: %w", baseEndpoint, err)
@@ -306,9 +302,16 @@ func buildURL(baseEndpoint string, pathSegments ...string) (string, error) {
 		return "", fmt.Errorf("joining URL path: %w", err)
 	}
 
-	q := apiURL.Query()
-	q.Set(stackitQueryParamDetails, "true")
-	apiURL.RawQuery = q.Encode()
+	if len(query) > 0 {
+		q := apiURL.Query()
+		for k, vals := range query {
+			q.Del(k)
+			for _, v := range vals {
+				q.Add(k, v)
+			}
+		}
+		apiURL.RawQuery = q.Encode()
+	}
 
 	return apiURL.String(), nil
 }
