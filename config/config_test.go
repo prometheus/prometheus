@@ -2751,6 +2751,10 @@ var expectedErrors = []struct {
 		errMsg:   "empty or null metric relabeling rule",
 	},
 	{
+		filename: "empty_alertmanager_config.bad.yml",
+		errMsg:   "empty or null Alertmanager config section",
+	},
+	{
 		filename: "empty_alert_relabel_config.bad.yml",
 		errMsg:   "empty or null alert relabeling rule",
 	},
