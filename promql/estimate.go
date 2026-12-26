@@ -294,7 +294,7 @@ func EstimateCost(ctx context.Context, q storage.Queryable, p parser.Parser, exp
 				avgPointCost = fallbackAvgPointCost
 				annos.Add(errCostSamplingFallback)
 			} else if density.intervalMs > 0 {
-				effInterval = time.Duration(density.intervalMs * float64(time.Millisecond))
+				effInterval = max(time.Millisecond, time.Duration(min(density.intervalMs, maxCostSamplingIntervalMs)*float64(time.Millisecond)))
 			}
 		case series > 0:
 			annos.Add(errCostSamplingFallback)
