@@ -134,7 +134,7 @@ func TestWALReplayPreservesMappedChunksAcrossSeriesRefs(t *testing.T) {
 					var enc record.Encoder
 					const keepAliveTs = 299 * int64(time.Minute/time.Millisecond)
 					require.NoError(t, w.Log(enc.Tombstones([]tombstones.Stone{
-						{Ref: storage.SeriesRef(firstRef), Intervals: tombstones.Intervals{{Mint: keepAliveTs, Maxt: keepAliveTs}}},
+						{Ref: firstRef, Intervals: tombstones.Intervals{{Mint: keepAliveTs, Maxt: keepAliveTs}}},
 					}, nil)))
 					require.NoError(t, w.Close())
 				}
