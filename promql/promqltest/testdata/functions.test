@@ -959,6 +959,43 @@ eval instant at 10000s double_exponential_smoothing(http_requests_histogram[1m],
 	expect no_info
 	#empty
 
+# double_exponential_smoothing rejects invalid scalar factors.
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 0, 0.1)
+	expect fail msg: invalid smoothing factor. Expected: 0 < sf < 1, got: 0.000000
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 1, 0.1)
+	expect fail msg: invalid smoothing factor. Expected: 0 < sf < 1, got: 1.000000
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], -1, 0.1)
+	expect fail msg: invalid smoothing factor. Expected: 0 < sf < 1, got: -1.000000
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 1/0, 0.1)
+	expect fail msg: invalid smoothing factor. Expected: 0 < sf < 1, got: +Inf
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], NaN, 0.1)
+	expect fail msg: invalid smoothing factor. Expected: 0 < sf < 1, got: NaN
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 0/0, 0.1)
+	expect fail msg: invalid smoothing factor. Expected: 0 < sf < 1, got: NaN
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 0.01, 0)
+	expect fail msg: invalid trend factor. Expected: 0 < tf < 1, got: 0.000000
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 0.01, 1)
+	expect fail msg: invalid trend factor. Expected: 0 < tf < 1, got: 1.000000
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 0.01, -1)
+	expect fail msg: invalid trend factor. Expected: 0 < tf < 1, got: -1.000000
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 0.01, 1/0)
+	expect fail msg: invalid trend factor. Expected: 0 < tf < 1, got: +Inf
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 0.01, NaN)
+	expect fail msg: invalid trend factor. Expected: 0 < tf < 1, got: NaN
+
+eval_fail instant at 10000s double_exponential_smoothing(http_requests[1m], 0.01, 0/0)
+	expect fail msg: invalid trend factor. Expected: 0 < tf < 1, got: NaN
+
 # negative trends
 clear
 load 10s
