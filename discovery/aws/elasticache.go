@@ -149,8 +149,9 @@ const (
 	elasticacheLabelServerlessCacheEndpoint              = elasticacheLabelServerlessCache + "endpoint_"
 	elasticacheLabelServerlessCacheEndpointAddress       = elasticacheLabelServerlessCacheEndpoint + "address"
 	elasticacheLabelServerlessCacheEndpointPort          = elasticacheLabelServerlessCacheEndpoint + "port"
-	elasticacheLabelServerlessCacheReaderEndpointAddress = elasticacheLabelServerlessCacheEndpoint + "reader_address"
-	elasticacheLabelServerlessCacheReaderEndpointPort    = elasticacheLabelServerlessCacheEndpoint + "reader_port"
+	elasticacheLabelServerlessCacheReaderEndpoint        = elasticacheLabelServerlessCache + "reader_endpoint_"
+	elasticacheLabelServerlessCacheReaderEndpointAddress = elasticacheLabelServerlessCacheReaderEndpoint + "address"
+	elasticacheLabelServerlessCacheReaderEndpointPort    = elasticacheLabelServerlessCacheReaderEndpoint + "port"
 
 	// security group membership (slice - use with index).
 	elasticacheLabelServerlessCacheSecurityGroupID = elasticacheLabelServerlessCache + "security_group_id"
@@ -160,13 +161,21 @@ const (
 
 	// cache usage limits.
 	elasticacheLabelServerlessCacheCacheUsageLimit                        = elasticacheLabelServerlessCache + "cache_usage_limit_"
-	elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorage        = elasticacheLabelServerlessCacheCacheUsageLimit + "data_storage"
+	elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorage        = elasticacheLabelServerlessCacheCacheUsageLimit + "data_storage_"
 	elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageMaximum = elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorage + "maximum"
 	elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageMinimum = elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorage + "minimum"
 	elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageUnit    = elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorage + "unit"
-	elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecond           = elasticacheLabelServerlessCacheCacheUsageLimit + "ecpu_per_second"
+	elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecond           = elasticacheLabelServerlessCacheCacheUsageLimit + "ecpu_per_second_"
 	elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecondMaximum    = elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecond + "maximum"
 	elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecondMinimum    = elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecond + "minimum"
+
+	// Previous label names, emitted before they were aligned with the documentation.
+	// They are deprecated but still set for backward compatibility, and will be
+	// removed in Prometheus 4.
+	elasticacheLabelServerlessCacheDeprecatedReaderEndpointAddress = elasticacheLabelServerlessCacheEndpoint + "reader_address"
+	elasticacheLabelServerlessCacheDeprecatedReaderEndpointPort    = elasticacheLabelServerlessCacheEndpoint + "reader_port"
+	elasticacheLabelServerlessCacheDeprecatedCacheDataStorage      = elasticacheLabelServerlessCacheCacheUsageLimit + "data_storage"
+	elasticacheLabelServerlessCacheDeprecatedECPUPerSecond         = elasticacheLabelServerlessCacheCacheUsageLimit + "ecpu_per_second"
 
 	// tags - create one label per tag key, with the format: elasticache_serverless_cache_tag_<tagkey>.
 	elasticacheLabelServerlessCacheTag = elasticacheLabelServerlessCache + "tag_"
@@ -439,53 +448,50 @@ func (d *ElasticacheDiscovery) describeCacheClusters(ctx context.Context, caches
 	mu := &sync.Mutex{}
 	errg, ectx := errgroup.WithContext(ctx)
 	errg.SetLimit(d.cfg.RequestConcurrency)
-	showCacheClustersNotInReplicationGroupsBools := []bool{false, true}
 	var cacheClusters []types.CacheCluster
+	// ShowCacheClustersNotInReplicationGroups is deliberately left unset:
+	// DescribeCacheClusters then returns every provisioned cluster, whereas
+	// setting it narrows the response to the subset that are not replication
+	// group members. Querying both ways returns each standalone cluster twice.
 	if len(caches) == 0 {
-		for _, showCacheClustersNotInReplicationGroupsBool := range showCacheClustersNotInReplicationGroupsBools {
-			errg.Go(func() error {
-				var nextToken *string
-				for {
-					output, err := d.elasticacheClient.DescribeCacheClusters(ectx, &elasticache.DescribeCacheClustersInput{
-						MaxRecords:                              aws.Int32(100),
-						Marker:                                  nextToken,
-						ShowCacheNodeInfo:                       aws.Bool(true),
-						ShowCacheClustersNotInReplicationGroups: aws.Bool(showCacheClustersNotInReplicationGroupsBool),
-					})
-					if err != nil {
-						return fmt.Errorf("failed to describe cache clusters: %w", err)
-					}
-					mu.Lock()
-					cacheClusters = append(cacheClusters, output.CacheClusters...)
-					mu.Unlock()
-					if output.Marker == nil {
-						break
-					}
-					nextToken = output.Marker
+		errg.Go(func() error {
+			var nextToken *string
+			for {
+				output, err := d.elasticacheClient.DescribeCacheClusters(ectx, &elasticache.DescribeCacheClustersInput{
+					MaxRecords:        aws.Int32(100),
+					Marker:            nextToken,
+					ShowCacheNodeInfo: aws.Bool(true),
+				})
+				if err != nil {
+					return fmt.Errorf("failed to describe cache clusters: %w", err)
 				}
-				return nil
-			})
-		}
+				mu.Lock()
+				cacheClusters = append(cacheClusters, output.CacheClusters...)
+				mu.Unlock()
+				if output.Marker == nil {
+					break
+				}
+				nextToken = output.Marker
+			}
+			return nil
+		})
 	} else {
 		for _, cacheID := range caches {
-			for _, showCacheClustersNotInReplicationGroupsBool := range showCacheClustersNotInReplicationGroupsBools {
-				errg.Go(func() error {
-					output, err := d.elasticacheClient.DescribeCacheClusters(ectx, &elasticache.DescribeCacheClustersInput{
-						MaxRecords:                              aws.Int32(100),
-						Marker:                                  nil,
-						ShowCacheNodeInfo:                       aws.Bool(true),
-						ShowCacheClustersNotInReplicationGroups: aws.Bool(showCacheClustersNotInReplicationGroupsBool),
-						CacheClusterId:                          aws.String(cacheID),
-					})
-					if err != nil {
-						return fmt.Errorf("failed to describe cache cluster %s: %w", cacheID, err)
-					}
-					mu.Lock()
-					cacheClusters = append(cacheClusters, output.CacheClusters...)
-					mu.Unlock()
-					return nil
+			errg.Go(func() error {
+				output, err := d.elasticacheClient.DescribeCacheClusters(ectx, &elasticache.DescribeCacheClustersInput{
+					MaxRecords:        aws.Int32(100),
+					Marker:            nil,
+					ShowCacheNodeInfo: aws.Bool(true),
+					CacheClusterId:    aws.String(cacheID),
 				})
-			}
+				if err != nil {
+					return fmt.Errorf("failed to describe cache cluster %s: %w", cacheID, err)
+				}
+				mu.Lock()
+				cacheClusters = append(cacheClusters, output.CacheClusters...)
+				mu.Unlock()
+				return nil
+			})
 		}
 	}
 
@@ -585,8 +591,8 @@ func (d *ElasticacheDiscovery) refresh(ctx context.Context) ([]*targetgroup.Grou
 	return []*targetgroup.Group{tg}, nil
 }
 
-// splitCacheTypes takes a list of cache ARNs and splits them into serverless cache IDs and cache cluster IDs based on their format.
-// Serverless caches are in the format arn:aws:elasticache:<REGION>:<ACCOUNT_ID>:serverlesscache:<CACHE_NAME>
+// splitCacheDeploymentOptions splits cache ARNs into serverless cache IDs and cache cluster IDs based on their format.
+// Serverless caches are in the format arn:aws:elasticache:<REGION>:<ACCOUNT_ID>:serverlesscache:<CACHE_NAME>.
 // Cache clusters are in the format arn:aws:elasticache:<REGION>:<ACCOUNT_ID>:replicationgroup:<CACHE_CLUSTER_ID>.
 func splitCacheDeploymentOptions(caches []string, logger *slog.Logger) (serverlessCacheIDs, cacheClusterIDs []string) {
 	for _, cacheARN := range caches {
@@ -681,9 +687,11 @@ func addServerlessCacheTargets(tg *targetgroup.Group, cache *types.ServerlessCac
 	if cache.ReaderEndpoint != nil {
 		if cache.ReaderEndpoint.Address != nil {
 			labels[elasticacheLabelServerlessCacheReaderEndpointAddress] = model.LabelValue(*cache.ReaderEndpoint.Address)
+			labels[elasticacheLabelServerlessCacheDeprecatedReaderEndpointAddress] = labels[elasticacheLabelServerlessCacheReaderEndpointAddress]
 		}
 		if cache.ReaderEndpoint.Port != nil {
 			labels[elasticacheLabelServerlessCacheReaderEndpointPort] = model.LabelValue(strconv.Itoa(int(*cache.ReaderEndpoint.Port)))
+			labels[elasticacheLabelServerlessCacheDeprecatedReaderEndpointPort] = labels[elasticacheLabelServerlessCacheReaderEndpointPort]
 		}
 	}
 
@@ -699,18 +707,23 @@ func addServerlessCacheTargets(tg *targetgroup.Group, cache *types.ServerlessCac
 		if cache.CacheUsageLimits.DataStorage != nil {
 			if cache.CacheUsageLimits.DataStorage.Maximum != nil {
 				labels[elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageMaximum] = model.LabelValue(strconv.Itoa(int(*cache.CacheUsageLimits.DataStorage.Maximum)))
+				labels[elasticacheLabelServerlessCacheDeprecatedCacheDataStorage+"maximum"] = labels[elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageMaximum]
 			}
 			if cache.CacheUsageLimits.DataStorage.Minimum != nil {
 				labels[elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageMinimum] = model.LabelValue(strconv.Itoa(int(*cache.CacheUsageLimits.DataStorage.Minimum)))
+				labels[elasticacheLabelServerlessCacheDeprecatedCacheDataStorage+"minimum"] = labels[elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageMinimum]
 			}
 			labels[elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageUnit] = model.LabelValue(cache.CacheUsageLimits.DataStorage.Unit)
+			labels[elasticacheLabelServerlessCacheDeprecatedCacheDataStorage+"unit"] = labels[elasticacheLabelServerlessCacheCacheUsageLimitCacheDataStorageUnit]
 		}
 		if cache.CacheUsageLimits.ECPUPerSecond != nil {
 			if cache.CacheUsageLimits.ECPUPerSecond.Maximum != nil {
 				labels[elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecondMaximum] = model.LabelValue(strconv.Itoa(int(*cache.CacheUsageLimits.ECPUPerSecond.Maximum)))
+				labels[elasticacheLabelServerlessCacheDeprecatedECPUPerSecond+"maximum"] = labels[elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecondMaximum]
 			}
 			if cache.CacheUsageLimits.ECPUPerSecond.Minimum != nil {
 				labels[elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecondMinimum] = model.LabelValue(strconv.Itoa(int(*cache.CacheUsageLimits.ECPUPerSecond.Minimum)))
+				labels[elasticacheLabelServerlessCacheDeprecatedECPUPerSecond+"minimum"] = labels[elasticacheLabelServerlessCacheCacheUsageLimitECPUPerSecondMinimum]
 			}
 		}
 	}

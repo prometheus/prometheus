@@ -27,6 +27,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/promslog"
+	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/timestamp"
@@ -88,6 +89,10 @@ type WatcherMetrics struct {
 
 // Watcher watches the TSDB WAL for a given WriteTo.
 type Watcher struct {
+	// segment is the value reported by LastProcessedSegment. It's first so it stays
+	// 64-bit aligned on 32-bit platforms.
+	segment atomic.Int64
+
 	name           string
 	writer         WriteTo
 	recordBuf      *record.BuffersPool
@@ -113,6 +118,11 @@ type Watcher struct {
 	readNotify chan struct{}
 	quit       chan struct{}
 	done       chan struct{}
+
+	// startSegment is the segment samples are sent from, or -1 to only send samples newer than the start time.
+	startSegment int
+	// enableSavepoint makes a retried Run send from the last processed segment.
+	enableSavepoint bool
 
 	// For testing, stop when we hit this segment.
 	MaxSegment int
@@ -202,6 +212,8 @@ func NewWatcher(
 	dir string,
 	sendExemplars, sendHistograms, sendMetadata bool,
 	recordBuf *record.BuffersPool,
+	startSegment int,
+	enableSavepoint bool,
 ) *Watcher {
 	if logger == nil {
 		logger = promslog.NewNopLogger()
@@ -209,7 +221,7 @@ func NewWatcher(
 	if recordBuf == nil {
 		recordBuf = record.NewBuffersPool()
 	}
-	return &Watcher{
+	w := &Watcher{
 		logger:         logger,
 		recordBuf:      recordBuf,
 		writer:         writer,
@@ -225,8 +237,12 @@ func NewWatcher(
 		quit:       make(chan struct{}),
 		done:       make(chan struct{}),
 
-		MaxSegment: -1,
+		startSegment:    startSegment,
+		enableSavepoint: enableSavepoint,
+		MaxSegment:      -1,
 	}
+	w.segment.Store(int64(startSegment))
+	return w
 }
 
 func (w *Watcher) Notify() {
@@ -304,6 +320,18 @@ func (w *Watcher) Run() error {
 		return fmt.Errorf("Segments: %w", err)
 	}
 
+	// On retry, resume from the last processed segment so unsent samples aren't skipped.
+	if current := int(w.segment.Load()); w.enableSavepoint && current > w.startSegment {
+		w.startSegment = current
+	}
+
+	// A start segment past the last segment means the WAL was reset, so resume from its tail.
+	if lastSegment >= 0 && w.startSegment > lastSegment {
+		w.logger.Warn("Start segment is past the last WAL segment, resuming from the last segment", "queue", w.name, "startSegment", w.startSegment, "lastSegment", lastSegment)
+		w.startSegment = lastSegment
+		w.segment.Store(int64(lastSegment))
+	}
+
 	// We want to ensure this is false across iterations since
 	// Run will be called again if there was a failure to read the WAL.
 	w.sendSamples = false
@@ -320,6 +348,14 @@ func (w *Watcher) Run() error {
 		if err = w.readCheckpoint(lastCheckpoint, (*Watcher).readSegment); err != nil {
 			return fmt.Errorf("readCheckpoint: %w", err)
 		}
+		// If Run is retried by loop() after a WAL read error (e.g. when a lagging
+		// watcher's next segment was deleted by WAL truncation), it can land on a
+		// newer checkpoint that garbageCollectSeries never processed. Since
+		// w.lastCheckpoint is updated below, garbageCollectSeries would then skip
+		// this checkpoint, so reset series older than checkpointIndex here.
+		if lastCheckpoint != w.lastCheckpoint {
+			w.writer.SeriesReset(checkpointIndex)
+		}
 	}
 	w.lastCheckpoint = lastCheckpoint
 
@@ -328,14 +364,23 @@ func (w *Watcher) Run() error {
 		return err
 	}
 
+	if w.startSegment >= 0 && currentSegment > w.startSegment {
+		w.logger.Warn("Start segment was already truncated from the WAL, samples in the truncated segments will not be sent", "queue", w.name, "startSegment", w.startSegment, "currentSegment", currentSegment)
+	}
+
 	w.logger.Debug("Tailing WAL", "lastCheckpoint", lastCheckpoint, "checkpointIndex", checkpointIndex, "currentSegment", currentSegment, "lastSegment", lastSegment)
 	for !isClosed(w.quit) {
 		w.currentSegmentMetric.Set(float64(currentSegment))
+		// Without a start segment, segments before the last one are only read for series.
+		if (w.startSegment >= 0 || currentSegment >= lastSegment) && int64(currentSegment) > w.segment.Load() {
+			w.segment.Store(int64(currentSegment))
+		}
 
 		// On start, after reading the existing WAL for series records, we have a pointer to what is the latest segment.
 		// On subsequent calls to this function, currentSegment will have been incremented and we should open that segment.
 		w.logger.Debug("Processing segment", "currentSegment", currentSegment)
-		if err := w.watch(currentSegment, currentSegment >= lastSegment); err != nil && !errors.Is(err, ErrIgnorable) {
+		err := w.watch(currentSegment, currentSegment < lastSegment)
+		if err != nil && !errors.Is(err, ErrIgnorable) {
 			return err
 		}
 
@@ -366,11 +411,12 @@ func (w *Watcher) findSegmentForIndex(index int) (int, error) {
 	return -1, errors.New("failed to find segment for index")
 }
 
-func (w *Watcher) readAndHandleError(r *LiveReader, segmentNum int, tail bool, size int64) error {
-	err := w.readSegment(r, segmentNum, tail)
+func (w *Watcher) readAndHandleError(r *LiveReader, segmentNum int, onlySeries bool, size int64) error {
+	// Only called for WAL segments, never checkpoints.
+	err := w.readSegment(r, segmentNum, onlySeries, false)
 
 	// Ignore all errors reading to end of segment whilst replaying the WAL.
-	if !tail {
+	if onlySeries {
 		if err != nil && !errors.Is(err, io.EOF) {
 			w.logger.Warn("Ignoring error reading to end of segment, may have dropped data", "segment", segmentNum, "err", err)
 		} else if r.Offset() != size {
@@ -386,10 +432,10 @@ func (w *Watcher) readAndHandleError(r *LiveReader, segmentNum int, tail bool, s
 	return nil
 }
 
-// Use tail true to indicate that the reader is currently on a segment that is
-// actively being written to. If false, assume it's a full segment and we're
+// Use onlySeries false to indicate that the reader is currently on a segment that is
+// actively being written to. If true, assume it's a full segment and we're
 // replaying it on start to cache the series records.
-func (w *Watcher) watch(segmentNum int, tail bool) error {
+func (w *Watcher) watch(segmentNum int, onlySeries bool) error {
 	segment, err := OpenReadSegment(SegmentName(w.walDir, segmentNum))
 	if err != nil {
 		return err
@@ -399,14 +445,14 @@ func (w *Watcher) watch(segmentNum int, tail bool) error {
 	reader := NewLiveReader(w.logger, w.readerMetrics, segment)
 
 	size := int64(math.MaxInt64)
-	if !tail {
+	if onlySeries {
 		var err error
 		size, err = getSegmentSize(w.walDir, segmentNum)
 		if err != nil {
 			return fmt.Errorf("getSegmentSize: %w", err)
 		}
 
-		return w.readAndHandleError(reader, segmentNum, tail, size)
+		return w.readAndHandleError(reader, segmentNum, onlySeries, size)
 	}
 
 	checkpointTicker := time.NewTicker(checkpointPeriod)
@@ -452,14 +498,14 @@ func (w *Watcher) watch(segmentNum int, tail bool) error {
 			}
 
 			if last > segmentNum {
-				return w.readAndHandleError(reader, segmentNum, tail, size)
+				return w.readAndHandleError(reader, segmentNum, onlySeries, size)
 			}
 			continue
 
 		// we haven't read due to a notification in quite some time, try reading anyways
 		case <-readTicker.C:
 			w.logger.Debug("Watcher is reading the WAL due to timeout, haven't received any write notifications recently", "timeout", readTimeout)
-			err := w.readAndHandleError(reader, segmentNum, tail, size)
+			err := w.readAndHandleError(reader, segmentNum, onlySeries, size)
 			if err != nil {
 				return err
 			}
@@ -467,7 +513,7 @@ func (w *Watcher) watch(segmentNum int, tail bool) error {
 			readTicker.Reset(readTimeout)
 
 		case <-w.readNotify:
-			err := w.readAndHandleError(reader, segmentNum, tail, size)
+			err := w.readAndHandleError(reader, segmentNum, onlySeries, size)
 			if err != nil {
 				return err
 			}
@@ -486,7 +532,6 @@ func (w *Watcher) garbageCollectSeries(segmentNum int) error {
 	if dir == "" || dir == w.lastCheckpoint {
 		return nil
 	}
-	w.lastCheckpoint = dir
 
 	index, err := checkpointNum(dir)
 	if err != nil {
@@ -503,6 +548,7 @@ func (w *Watcher) garbageCollectSeries(segmentNum int) error {
 	if err = w.readCheckpoint(dir, (*Watcher).readSegmentForGC); err != nil {
 		return fmt.Errorf("readCheckpoint: %w", err)
 	}
+	w.lastCheckpoint = dir
 
 	// Clear series with a checkpoint or segment index # lower than the checkpoint we just read.
 	w.writer.SeriesReset(index)
@@ -511,8 +557,14 @@ func (w *Watcher) garbageCollectSeries(segmentNum int) error {
 
 // Read from a segment and pass the details to w.writer.
 // Also used with readCheckpoint - implements segmentReadFn.
-// TODO(bwplotka): Rename tail to !onlySeries; extremely confusing and easy to miss.
-func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
+func (w *Watcher) readSegment(r *LiveReader, segmentNum int, onlySeries, isCheckpoint bool) error {
+	// When replaying from a start segment: send samples from the start segment onwards.
+	// Segments before it are read in "series only" mode to populate the QueueManager's series cache.
+	//
+	// Checkpoint samples are never sent: they restore in-memory state rather than
+	// data to deliver. The checkpoint index shares the WAL segment number space, so
+	// a start segment at or behind it would otherwise resend the whole compacted range.
+	fromStartSegment := !isCheckpoint && w.startSegment >= 0 && segmentNum >= w.startSegment
 	series := w.recordBuf.GetRefSeries(512)
 	samples := w.recordBuf.GetSamples(512)
 	exemplars := w.recordBuf.GetExemplars(512)
@@ -544,9 +596,9 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 			w.writer.StoreSeries(series, segmentNum)
 
 		case record.Samples, record.SamplesV2:
-			// If we're not tailing a segment we can ignore any samples records we see.
+			// When only caching series we can ignore any samples records we see.
 			// This speeds up replay of the WAL by > 10x.
-			if !tail {
+			if onlySeries && !fromStartSegment {
 				break
 			}
 			samples, err = dec.Samples(rec, samples[:0])
@@ -558,8 +610,8 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 			// It's valid to do, because we override elements that we no longer need to read when filtering.
 			samplesToSend := samples[:0]
 			for _, s := range samples {
-				if s.T > w.startTimestamp {
-					if !w.sendSamples {
+				if fromStartSegment || s.T > w.startTimestamp {
+					if !w.sendSamples && !onlySeries {
 						w.sendSamples = true
 						duration := time.Since(w.startTime)
 						w.logger.Info("Done replaying WAL", "duration", duration)
@@ -568,6 +620,9 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 				}
 			}
 			if len(samplesToSend) > 0 {
+				if onlySeries {
+					w.samplesSentPreTailing.Add(float64(len(samplesToSend)))
+				}
 				w.writer.Append(samplesToSend)
 			}
 
@@ -576,9 +631,9 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 			if !w.sendExemplars {
 				break
 			}
-			// If we're not tailing a segment we can ignore any exemplars records we see.
+			// When only caching series we can ignore any exemplars records we see.
 			// This speeds up replay of the WAL significantly.
-			if !tail {
+			if onlySeries && !fromStartSegment {
 				break
 			}
 			exemplars, err = dec.Exemplars(rec, exemplars[:0])
@@ -593,7 +648,7 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 			if !w.sendHistograms {
 				break
 			}
-			if !tail {
+			if onlySeries && !fromStartSegment {
 				break
 			}
 			histograms, err = dec.HistogramSamples(rec, histograms[:0])
@@ -605,8 +660,8 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 			// It's valid to do, because we override elements that we no longer need to read when filtering.
 			histogramsToSend := histograms[:0]
 			for _, h := range histograms {
-				if h.T > w.startTimestamp {
-					if !w.sendSamples {
+				if fromStartSegment || h.T > w.startTimestamp {
+					if !w.sendSamples && !onlySeries {
 						w.sendSamples = true
 						duration := time.Since(w.startTime)
 						w.logger.Info("Done replaying WAL", "duration", duration)
@@ -615,6 +670,9 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 				}
 			}
 			if len(histogramsToSend) > 0 {
+				if onlySeries {
+					w.samplesSentPreTailing.Add(float64(len(histogramsToSend)))
+				}
 				w.writer.AppendHistograms(histogramsToSend)
 			}
 
@@ -623,7 +681,7 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 			if !w.sendHistograms {
 				break
 			}
-			if !tail {
+			if onlySeries && !fromStartSegment {
 				break
 			}
 			floatHistograms, err = dec.FloatHistogramSamples(rec, floatHistograms[:0])
@@ -635,8 +693,8 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 			// It's valid to do, because we override elements that we no longer need to read when filtering.
 			floatHistogramsToSend := floatHistograms[:0]
 			for _, fh := range floatHistograms {
-				if fh.T > w.startTimestamp {
-					if !w.sendSamples {
+				if fromStartSegment || fh.T > w.startTimestamp {
+					if !w.sendSamples && !onlySeries {
 						w.sendSamples = true
 						duration := time.Since(w.startTime)
 						w.logger.Info("Done replaying WAL", "duration", duration)
@@ -645,6 +703,9 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 				}
 			}
 			if len(floatHistogramsToSend) > 0 {
+				if onlySeries {
+					w.samplesSentPreTailing.Add(float64(len(floatHistogramsToSend)))
+				}
 				w.writer.AppendFloatHistograms(floatHistogramsToSend)
 			}
 
@@ -674,7 +735,7 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, tail bool) error {
 
 // Go through all series in a segment updating the segmentNum, so we can delete older series.
 // Used with readCheckpoint - implements segmentReadFn.
-func (w *Watcher) readSegmentForGC(r *LiveReader, segmentNum int, _ bool) error {
+func (w *Watcher) readSegmentForGC(r *LiveReader, segmentNum int, _, _ bool) error {
 	series := w.recordBuf.GetRefSeries(512)
 	defer w.recordBuf.PutRefSeries(series)
 
@@ -710,7 +771,15 @@ func (w *Watcher) SetStartTime(t time.Time) {
 	w.startTimestamp = timestamp.FromTime(t)
 }
 
-type segmentReadFn func(w *Watcher, r *LiveReader, segmentNum int, tail bool) error
+// LastProcessedSegment returns the highest WAL segment the watcher has begun
+// sending samples from. It only increases, except that Run lowers it to the last
+// segment when the WAL has been reset. Before Run advances it, it returns the
+// startSegment passed to NewWatcher.
+func (w *Watcher) LastProcessedSegment() int {
+	return int(w.segment.Load())
+}
+
+type segmentReadFn func(w *Watcher, r *LiveReader, segmentNum int, onlySeries, isCheckpoint bool) error
 
 // Read all the series records from a Checkpoint directory.
 func (w *Watcher) readCheckpoint(checkpointDir string, readFn segmentReadFn) error {
@@ -737,7 +806,7 @@ func (w *Watcher) readCheckpoint(checkpointDir string, readFn segmentReadFn) err
 		}
 
 		r := NewLiveReader(w.logger, w.readerMetrics, sr)
-		err = readFn(w, r, index, false)
+		err = readFn(w, r, index, true, true)
 		sr.Close()
 		if err != nil && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("readSegment %d: %w", index, err)

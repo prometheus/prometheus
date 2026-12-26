@@ -14,19 +14,28 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/snappy"
+	"github.com/klauspost/compress/zstd"
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -39,28 +48,82 @@ import (
 )
 
 type writeHandler struct {
-	logger     *slog.Logger
-	appendable storage.Appendable
+	logger       *slog.Logger
+	appendableV2 storage.AppendableV2
 
 	samplesWithInvalidLabelsTotal  prometheus.Counter
 	samplesAppendedWithoutMetadata prometheus.Counter
 
-	ingestSTZeroSample      bool
 	enableTypeAndUnitLabels bool
 	appendMetadata          bool
 }
 
-const maxAheadTime = 10 * time.Minute
+const (
+	maxAheadTime = 10 * time.Minute
+
+	// maxRemoteWriteDecodedSize limits compressed and decompressed remote write request bodies.
+	// Matches client_golang/exp/api/remote's maxDecodedSize to protect against decompression bombs.
+	maxRemoteWriteDecodedSize = 32 * 1024 * 1024
+	// rwZstdMaxWindowSize bounds zstd decoder window allocation per RFC 8878/9659.
+	rwZstdMaxWindowSize = 8 << 20
+	// maxLoggedEncodingLen bounds untrusted Content-Encoding text echoed in logs and 415 bodies.
+	maxLoggedEncodingLen = 64
+
+	// TODO(bwplotka): Move gzip and zstd compression constants into client_golang/exp/api/remote.
+	gzipCompression remoteapi.Compression = "gzip"
+	zstdCompression remoteapi.Compression = "zstd"
+
+	rw1AcceptEncodingHeader = string(remoteapi.SnappyBlockCompression)
+	rw2AcceptEncodingHeader = string(remoteapi.SnappyBlockCompression) + ", " + string(gzipCompression) + ", " + string(zstdCompression)
+)
+
+type pooledGzipReader struct {
+	br bytes.Reader
+	gr gzip.Reader
+}
+
+type pooledZstdReader struct {
+	br  bytes.Reader
+	dec *zstd.Decoder
+}
+
+var (
+	rwGzipReaderPool = sync.Pool{
+		New: func() any {
+			return &pooledGzipReader{}
+		},
+	}
+	rwZstdDecoderPool = sync.Pool{
+		New: func() any {
+			// RW2 2.0-rc.7 forbids zstd dictionaries; omitting WithDecoderDicts rejects dictionary frames.
+			// WithDecoderConcurrency(1) keeps Reset on *bytes.Reader synchronous with no background goroutines.
+			dec, err := zstd.NewReader(
+				nil,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxWindow(rwZstdMaxWindowSize),
+				zstd.WithDecoderMaxMemory(maxRemoteWriteDecodedSize),
+			)
+			if err != nil {
+				panic(err)
+			}
+			return &pooledZstdReader{dec: dec}
+		},
+	}
+)
 
 // NewWriteHandler creates a http.Handler that accepts remote write requests with
-// the given message in acceptedMsgs and writes them to the provided appendable.
+// the given message in acceptedMsgs and writes them to the provided appendableV2.
+// The appendableV2's AppenderV2 must also implement storage.ExemplarAppenderV2.
 //
 // NOTE(bwplotka): When accepting v2 proto and spec, partial writes are possible
 // as per https://prometheus.io/docs/specs/remote_write_spec_2_0/#partial-write.
-func NewWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appendable storage.Appendable, acceptedMsgs remoteapi.MessageTypes, ingestSTZeroSample, enableTypeAndUnitLabels, appendMetadata bool) http.Handler {
+func NewWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appendableV2 storage.AppendableV2, acceptedMsgs remoteapi.MessageTypes, enableTypeAndUnitLabels, appendMetadata bool) http.Handler {
+	if logger == nil {
+		logger = promslog.NewNopLogger()
+	}
 	h := &writeHandler{
-		logger:     logger,
-		appendable: appendable,
+		logger:       logger,
+		appendableV2: appendableV2,
 		samplesWithInvalidLabelsTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Namespace: "prometheus",
 			Subsystem: "api",
@@ -74,11 +137,232 @@ func NewWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appendable 
 			Help:      "The total number of received remote write samples (and histogram samples) which were ingested without corresponding metadata.",
 		}),
 
-		ingestSTZeroSample:      ingestSTZeroSample,
 		enableTypeAndUnitLabels: enableTypeAndUnitLabels,
 		appendMetadata:          appendMetadata,
 	}
-	return remoteapi.NewWriteHandler(h, acceptedMsgs, remoteapi.WithWriteHandlerLogger(logger))
+	return remoteapi.NewWriteHandler(
+		h,
+		acceptedMsgs,
+		remoteapi.WithWriteHandlerLogger(logger),
+		remoteapi.WithWriteHandlerMiddlewares(remoteWriteDecodeMiddleware(logger, acceptedMsgs)),
+	)
+}
+
+// parseContentEncoding extracts a single RFC 9110 Section 8.4 content-coding token,
+// trimming optional whitespace and ignoring empty list elements per RFC 9110 Section 5.6.1.2.
+// It stops as soon as a second non-empty token is encountered to avoid unbounded buffering.
+func parseContentEncoding(values []string) (first, second string, multiple bool) {
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			enc := strings.Trim(part, " \t")
+			if enc == "" {
+				continue
+			}
+			if first == "" {
+				first = enc
+				continue
+			}
+			return first, enc, true
+		}
+	}
+	return first, "", false
+}
+
+// asciiLower lowercases an ASCII token and reports false if s contains any non-ASCII byte.
+func asciiLower(s string) (string, bool) {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
+
+func truncateEncoding(s string) string {
+	if len(s) <= maxLoggedEncodingLen {
+		return s
+	}
+	n := maxLoggedEncodingLen
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
+
+// remoteWriteDecodeMiddleware validates Content-Encoding and decompresses remote write request bodies.
+// For Remote-Write 1.0 (prometheus.WriteRequest), only snappy block compression is accepted.
+// For Remote-Write 2.0-rc.7 (io.prometheus.write.v2.Request), snappy, gzip, and zstd are accepted.
+func remoteWriteDecodeMiddleware(logger *slog.Logger, acceptedMsgs remoteapi.MessageTypes) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// Validate Content-Type before Content-Encoding so unsupported Content-Type
+			// responses carry Accept (and never Accept-Encoding) per RW2 2.0-rc.7, and
+			// avoid decompressing requests that will be rejected anyway.
+			contentType := r.Header.Get("Content-Type")
+			if contentType == "" {
+				contentType = appProtoContentType
+			}
+			msgType, _, err := remoteapi.ParseContentType(contentType)
+			if err != nil || !acceptedMsgs.Contains(msgType) {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// Default to snappy when Content-Encoding is absent or a single empty header value,
+			// preserving remoteapi.SnappyDecodeMiddleware compatibility for zero-value clients.
+			rawEncodings := r.Header.Values("Content-Encoding")
+			enc := remoteapi.SnappyBlockCompression
+			var firstEnc string
+			if len(rawEncodings) > 0 && (len(rawEncodings) != 1 || rawEncodings[0] != "") {
+				var secondEnc string
+				var multiple bool
+				firstEnc, secondEnc, multiple = parseContentEncoding(rawEncodings)
+				if multiple {
+					writeUnsupportedEncoding(w, logger, msgType, truncateEncoding(firstEnc)+", "+truncateEncoding(secondEnc))
+					return
+				}
+				if firstEnc == "" {
+					writeUnsupportedEncoding(w, logger, msgType, "empty")
+					return
+				}
+				lower, ok := asciiLower(firstEnc)
+				if !ok {
+					writeUnsupportedEncoding(w, logger, msgType, firstEnc)
+					return
+				}
+				enc = remoteapi.Compression(lower)
+			}
+
+			switch enc {
+			case remoteapi.SnappyBlockCompression:
+			case gzipCompression, zstdCompression:
+				if msgType != remoteapi.WriteV2MessageType {
+					writeUnsupportedEncoding(w, logger, msgType, firstEnc)
+					return
+				}
+			default:
+				writeUnsupportedEncoding(w, logger, msgType, firstEnc)
+				return
+			}
+
+			bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxRemoteWriteDecodedSize+1))
+			if err != nil {
+				logger.Error("Error reading request body", "err", err)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if len(bodyBytes) > maxRemoteWriteDecodedSize {
+				logger.Error("Request body exceeds the limit", "limitBytes", maxRemoteWriteDecodedSize)
+				http.Error(w, fmt.Sprintf("request body exceeds the %d bytes limit", maxRemoteWriteDecodedSize), http.StatusRequestEntityTooLarge)
+				return
+			}
+
+			var decompressed []byte
+			switch enc {
+			case remoteapi.SnappyBlockCompression:
+				decompressed, err = decodeSnappyBody(bodyBytes, maxRemoteWriteDecodedSize)
+			case gzipCompression:
+				decompressed, err = decodeGzipBody(bodyBytes, maxRemoteWriteDecodedSize)
+			case zstdCompression:
+				decompressed, err = decodeZstdBody(bodyBytes, maxRemoteWriteDecodedSize)
+			}
+			if err != nil {
+				logger.Error("Error decoding remote write request body", "encoding", enc, "err", err)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+
+			r.Body = io.NopCloser(bytes.NewReader(decompressed))
+			r.ContentLength = int64(len(decompressed))
+			r.Header.Del("Content-Encoding")
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func writeUnsupportedEncoding(w http.ResponseWriter, logger *slog.Logger, msgType remoteapi.WriteMessageType, got string) {
+	acceptEnc := rw2AcceptEncodingHeader
+	if msgType == remoteapi.WriteV1MessageType {
+		acceptEnc = rw1AcceptEncodingHeader
+	}
+	err := fmt.Errorf("%s encoding (compression) is not accepted by this server; accepted encodings: %s", truncateEncoding(got), acceptEnc)
+	logger.Error("Error decoding remote write request", "err", err)
+	w.Header().Set("Accept-Encoding", acceptEnc)
+	http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
+}
+
+func decodeSnappyBody(src []byte, maxSize int) ([]byte, error) {
+	decodedSize, err := snappy.DecodedLen(src)
+	if err != nil {
+		return nil, err
+	}
+	if decodedSize > maxSize {
+		return nil, fmt.Errorf("decoded size exceeds the %d bytes limit", maxSize)
+	}
+	return snappy.Decode(nil, src)
+}
+
+func readLimited(r io.Reader, maxSize int) ([]byte, error) {
+	decompressed, err := io.ReadAll(io.LimitReader(r, int64(maxSize)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(decompressed) > maxSize {
+		return nil, fmt.Errorf("decoded size exceeds the %d bytes limit", maxSize)
+	}
+	return decompressed, nil
+}
+
+func decodeGzipBody(src []byte, maxSize int) ([]byte, error) {
+	entry := rwGzipReaderPool.Get().(*pooledGzipReader)
+	entry.br.Reset(src)
+	defer func() {
+		// Release src before returning to pool so large request buffers are not pinned.
+		entry.br.Reset(nil)
+		rwGzipReaderPool.Put(entry)
+	}()
+
+	if err := entry.gr.Reset(&entry.br); err != nil {
+		return nil, err
+	}
+
+	decompressed, err := readLimited(&entry.gr, maxSize)
+	if err != nil {
+		_ = entry.gr.Close()
+		return nil, err
+	}
+	if err := entry.gr.Close(); err != nil {
+		return nil, err
+	}
+	return decompressed, nil
+}
+
+// decodeZstdBody decodes zstd input via the synchronous streaming Reader path rather than
+// DecodeAll, which enforces WithDecoderMaxMemory per frame when Frame_Content_Size is omitted.
+func decodeZstdBody(src []byte, maxSize int) (_ []byte, err error) {
+	if len(src) == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	entry := rwZstdDecoderPool.Get().(*pooledZstdReader)
+	entry.br.Reset(src)
+	defer func() {
+		// Release src before pooling, and drop decoders after errors so oversized window rings are not retained.
+		_ = entry.dec.Reset(nil)
+		entry.br.Reset(nil)
+		if err == nil {
+			rwZstdDecoderPool.Put(entry)
+		}
+	}()
+
+	if err = entry.dec.Reset(&entry.br); err != nil {
+		return nil, err
+	}
+	return readLimited(entry.dec, maxSize)
 }
 
 // isHistogramValidationError checks if the error is a native histogram validation error.
@@ -88,11 +372,14 @@ func isHistogramValidationError(err error) bool {
 }
 
 // Store implements remoteapi.writeStorage interface.
+// WriteMode is currently ignored because the receiver accepts all modes and avoids the overhead of validating
+// sender-side mode constraints.
+// TODO(bwplotka): Consider optimizing ingestion when stateless or stateless-st mode is specified.
 // TODO(bwplotka): Improve remoteapi.Store API. Right now it's confusing if PRWv1 flows should use WriteResponse or not.
 // If it's not filled, it will be "confirmed zero" which caused partial error reporting on client side in the past.
 // Temporary fix was done to only care about WriteResponse stats for PRW2 (see https://github.com/prometheus/client_golang/pull/1927
 // but better approach would be to only confirm if explicit stats were injected.
-func (h *writeHandler) Store(r *http.Request, msgType remoteapi.WriteMessageType) (*remoteapi.WriteResponse, error) {
+func (h *writeHandler) Store(r *http.Request, msgType remoteapi.WriteMessageType, _ remoteapi.WriteMode) (*remoteapi.WriteResponse, error) {
 	// Store receives request with decompressed content in body.
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -143,6 +430,8 @@ func (h *writeHandler) Store(r *http.Request, msgType remoteapi.WriteMessageType
 		wr.SetStatusCode(errHTTPCode)
 		return wr, err
 	}
+	// Advertise supported Content-Encoding values on 2xx RW2 responses per 2.0-rc.7.
+	wr.SetExtraHeader("Accept-Encoding", rw2AcceptEncodingHeader)
 	return wr, nil
 }
 
@@ -151,23 +440,26 @@ func (h *writeHandler) write(ctx context.Context, req *prompb.WriteRequest) (err
 	samplesWithInvalidLabels := 0
 	samplesAppended := 0
 
-	app := &remoteWriteAppender{
-		Appender: h.appendable.Appender(ctx),
-		maxTime:  timestamp.FromTime(time.Now().Add(maxAheadTime)),
-	}
-
+	appV2 := h.appendableV2.AppenderV2(ctx)
 	defer func() {
 		if err != nil {
-			_ = app.Rollback()
+			_ = appV2.Rollback()
 			return
 		}
-		err = app.Commit()
-		if err != nil {
+		err = appV2.Commit()
+		if err == nil {
 			h.samplesAppendedWithoutMetadata.Add(float64(samplesAppended))
 		}
 	}()
 
+	exemplarApp, ok := appV2.(storage.ExemplarAppenderV2)
+	if !ok {
+		return fmt.Errorf("remote write 1.0 receiver requires a storage.ExemplarAppenderV2, got %T", appV2)
+	}
+	app := newTimeLimitExemplarAppenderV2(exemplarApp, timestamp.FromTime(time.Now().Add(maxAheadTime)))
+
 	b := labels.NewScratchBuilder(0)
+	exemplars := make([]exemplar.Exemplar, 0, 1)
 	for _, ts := range req.Timeseries {
 		ls := ts.ToLabels(&b, nil)
 
@@ -183,29 +475,37 @@ func (h *writeHandler) write(ctx context.Context, req *prompb.WriteRequest) (err
 			continue
 		}
 
-		if err := h.appendV1Samples(app, ts.Samples, ls); err != nil {
+		ref, err := h.appendV1Samples(app, ts.Samples, ls)
+		if err != nil {
 			return err
 		}
 		samplesAppended += len(ts.Samples)
 
-		for _, ep := range ts.Exemplars {
-			e := ep.ToExemplar(&b, nil)
-			if _, err := app.AppendExemplar(0, ls, e); err != nil {
-				switch {
-				case errors.Is(err, storage.ErrOutOfOrderExemplar):
-					outOfOrderExemplarErrs++
-					h.logger.Debug("Out of order exemplar", "series", ls.String(), "exemplar", fmt.Sprintf("%+v", e))
-				default:
-					// Since exemplar storage is still experimental, we don't fail the request on ingestion errors
-					h.logger.Debug("Error while adding exemplar in AppendExemplar", "series", ls.String(), "exemplar", fmt.Sprintf("%+v", e), "err", err)
-				}
-			}
-		}
-
-		if err = h.appendV1Histograms(app, ts.Histograms, ls); err != nil {
+		ref, err = h.appendV1Histograms(app, ts.Histograms, ls, ref)
+		if err != nil {
 			return err
 		}
 		samplesAppended += len(ts.Histograms)
+
+		if len(ts.Exemplars) > 0 {
+			exemplars = exemplars[:0]
+			for _, ep := range ts.Exemplars {
+				exemplars = append(exemplars, ep.ToExemplar(&b, nil))
+			}
+			// AppendExemplars requires exemplars sorted by timestamp.
+			slices.SortFunc(exemplars, exemplar.Compare)
+			if _, err := app.AppendExemplars(ref, ls, exemplars); err != nil {
+				if pErr, ok := errors.AsType[*storage.AppendPartialError](err); ok {
+					for _, eErr := range pErr.ExemplarErrors {
+						if errors.Is(eErr, storage.ErrOutOfOrderExemplar) {
+							outOfOrderExemplarErrs++
+						}
+					}
+				}
+				// Since exemplar storage is still experimental, we don't fail the request on ingestion errors.
+				h.logger.Debug("Error while adding exemplars", "series", ls.String(), "exemplars", fmt.Sprintf("%+v", exemplars), "err", err)
+			}
+		}
 	}
 
 	if outOfOrderExemplarErrs > 0 {
@@ -217,45 +517,42 @@ func (h *writeHandler) write(ctx context.Context, req *prompb.WriteRequest) (err
 	return nil
 }
 
-func (h *writeHandler) appendV1Samples(app storage.Appender, ss []prompb.Sample, labels labels.Labels) error {
-	var ref storage.SeriesRef
-	var err error
+func (h *writeHandler) appendV1Samples(app storage.AppenderV2, ss []prompb.Sample, ls labels.Labels) (ref storage.SeriesRef, err error) {
 	for _, s := range ss {
-		ref, err = app.Append(ref, labels, s.GetTimestamp(), s.GetValue())
-		if err != nil {
+		ref, err = app.Append(ref, ls, 0, s.GetTimestamp(), s.GetValue(), nil, nil, storage.AOptions{})
+		if err != nil && !errors.Is(err, (*storage.AppendPartialError)(nil)) {
 			if errors.Is(err, storage.ErrOutOfOrderSample) ||
 				errors.Is(err, storage.ErrOutOfBounds) ||
 				errors.Is(err, storage.ErrDuplicateSampleForTimestamp) ||
 				errors.Is(err, storage.ErrTooOldSample) {
-				h.logger.Error("Out of order sample from remote write", "err", err.Error(), "series", labels.String(), "timestamp", s.Timestamp)
+				h.logger.Error("Out of order sample from remote write", "err", err.Error(), "series", ls.String(), "timestamp", s.Timestamp)
 			}
-			return err
+			return ref, err
 		}
 	}
-	return nil
+	return ref, nil
 }
 
-func (h *writeHandler) appendV1Histograms(app storage.Appender, hh []prompb.Histogram, labels labels.Labels) error {
-	var err error
+func (h *writeHandler) appendV1Histograms(app storage.AppenderV2, hh []prompb.Histogram, ls labels.Labels, ref storage.SeriesRef) (_ storage.SeriesRef, err error) {
 	for _, hp := range hh {
 		if hp.IsFloatHistogram() {
-			_, err = app.AppendHistogram(0, labels, hp.Timestamp, nil, hp.ToFloatHistogram())
+			ref, err = app.Append(ref, ls, 0, hp.Timestamp, 0, nil, hp.ToFloatHistogram(), storage.AOptions{})
 		} else {
-			_, err = app.AppendHistogram(0, labels, hp.Timestamp, hp.ToIntHistogram(), nil)
+			ref, err = app.Append(ref, ls, 0, hp.Timestamp, 0, hp.ToIntHistogram(), nil, storage.AOptions{})
 		}
-		if err != nil {
-			// Although AppendHistogram does not currently return ErrDuplicateSampleForTimestamp there is
+		if err != nil && !errors.Is(err, (*storage.AppendPartialError)(nil)) {
+			// Although Append does not currently return ErrDuplicateSampleForTimestamp for histograms there is
 			// a note indicating its inclusion in the future.
 			if errors.Is(err, storage.ErrOutOfOrderSample) ||
 				errors.Is(err, storage.ErrOutOfBounds) ||
 				errors.Is(err, storage.ErrDuplicateSampleForTimestamp) ||
 				errors.Is(err, storage.ErrTooOldSample) {
-				h.logger.Error("Out of order histogram from remote write", "err", err.Error(), "series", labels.String(), "timestamp", hp.Timestamp)
+				h.logger.Error("Out of order histogram from remote write", "err", err.Error(), "series", ls.String(), "timestamp", hp.Timestamp)
 			}
-			return err
+			return ref, err
 		}
 	}
-	return nil
+	return ref, nil
 }
 
 // writeV2 is similar to write, but it works with v2 proto message,
@@ -268,10 +565,13 @@ func (h *writeHandler) appendV1Histograms(app storage.Appender, hh []prompb.Hist
 // NOTE(bwplotka): TSDB storage is NOT idempotent, so we don't allow "partial retry-able" errors.
 // Once we have 5xx type of error, we immediately stop and rollback all appends.
 func (h *writeHandler) writeV2(ctx context.Context, req *writev2.Request) (_ remoteapi.WriteResponseStats, errHTTPCode int, _ error) {
-	app := &remoteWriteAppender{
-		Appender: h.appendable.Appender(ctx),
-		maxTime:  timestamp.FromTime(time.Now().Add(maxAheadTime)),
+	appV2 := h.appendableV2.AppenderV2(ctx)
+	exemplarApp, ok := appV2.(storage.ExemplarAppenderV2)
+	if !ok {
+		_ = appV2.Rollback()
+		return remoteapi.WriteResponseStats{}, http.StatusInternalServerError, fmt.Errorf("remote write 2.x receiver requires a storage.ExemplarAppenderV2, got %T", appV2)
 	}
+	app := newTimeLimitExemplarAppenderV2(exemplarApp, timestamp.FromTime(time.Now().Add(maxAheadTime)))
 
 	s := remoteapi.WriteResponseStats{}
 	samplesWithoutMetadata, errHTTPCode, err := h.appendV2(app, req, &s)
@@ -304,12 +604,13 @@ func (h *writeHandler) writeV2(ctx context.Context, req *writev2.Request) (_ rem
 	return s, 0, nil
 }
 
-func (h *writeHandler) appendV2(app storage.Appender, req *writev2.Request, rs *remoteapi.WriteResponseStats) (samplesWithoutMetadata, errHTTPCode int, err error) {
+func (h *writeHandler) appendV2(app *timeLimitExemplarAppenderV2, req *writev2.Request, rs *remoteapi.WriteResponseStats) (samplesWithoutMetadata, errHTTPCode int, err error) {
 	var (
 		badRequestErrs                                   []error
 		outOfOrderExemplarErrs, samplesWithInvalidLabels int
 
-		b = labels.NewScratchBuilder(0)
+		b         = labels.NewScratchBuilder(0)
+		exemplars = make([]exemplar.Exemplar, 0, 1)
 	)
 	for _, ts := range req.Timeseries {
 		ls, err := ts.ToLabels(&b, req.Symbols)
@@ -359,23 +660,20 @@ func (h *writeHandler) appendV2(app storage.Appender, req *writev2.Request, rs *
 
 		allSamplesSoFar := rs.AllSamples()
 		var ref storage.SeriesRef
+		// Only attach metadata if the metadata-wal-records feature is enabled; without it,
+		// metadata is not persisted to WAL. It's attached to every sample/histogram append
+		// of the series; implementations only persist a metadata WAL record when it changed.
+		opts := storage.AOptions{}
+		if h.appendMetadata {
+			opts.Metadata = m
+		}
 		for _, s := range ts.Samples {
-			if h.ingestSTZeroSample && s.StartTimestamp != 0 && s.Timestamp != 0 {
-				ref, err = app.AppendSTZeroSample(ref, ls, s.Timestamp, s.StartTimestamp)
-				// We treat OOO errors specially as it's a common scenario given:
-				// * We can't tell if ST was already ingested in a previous request.
-				// * We don't check if ST changed for stream of samples (we typically have one though),
-				// as it's checked in the AppendSTZeroSample reliably.
-				if err != nil && !errors.Is(err, storage.ErrOutOfOrderST) {
-					h.logger.Debug("Error when appending ST from remote write request", "err", err, "series", ls.String(), "start_timestamp", s.StartTimestamp, "timestamp", s.Timestamp)
-				}
-			}
-
-			ref, err = app.Append(ref, ls, s.GetTimestamp(), s.GetValue())
-			if err == nil {
+			ref, err = app.Append(ref, ls, s.StartTimestamp, s.GetTimestamp(), s.GetValue(), nil, nil, opts)
+			if _, err = h.handleV2PartialErr(err, ls, &outOfOrderExemplarErrs, &badRequestErrs); err == nil {
 				rs.Samples++
 				continue
 			}
+
 			// Handle append error.
 			if errors.Is(err, storage.ErrOutOfOrderSample) ||
 				errors.Is(err, storage.ErrOutOfBounds) ||
@@ -391,27 +689,17 @@ func (h *writeHandler) appendV2(app storage.Appender, req *writev2.Request, rs *
 
 		// Native Histograms.
 		for _, hp := range ts.Histograms {
-			if h.ingestSTZeroSample && hp.StartTimestamp != 0 && hp.Timestamp != 0 {
-				ref, err = h.handleHistogramZeroSample(app, ref, ls, hp, hp.StartTimestamp)
-				// We treat OOO errors specially as it's a common scenario given:
-				// * We can't tell if ST was already ingested in a previous request.
-				// * We don't check if ST changed for stream of samples (we typically have one though),
-				// as it's checked in the ingestSTZeroSample reliably.
-				if err != nil && !errors.Is(err, storage.ErrOutOfOrderST) {
-					h.logger.Debug("Error when appending ST from remote write request", "err", err, "series", ls.String(), "start_timestamp", hp.StartTimestamp, "timestamp", hp.Timestamp)
-				}
-			}
 			if hp.IsFloatHistogram() {
-				ref, err = app.AppendHistogram(ref, ls, hp.Timestamp, nil, hp.ToFloatHistogram())
+				ref, err = app.Append(ref, ls, hp.StartTimestamp, hp.Timestamp, 0, nil, hp.ToFloatHistogram(), opts)
 			} else {
-				ref, err = app.AppendHistogram(ref, ls, hp.Timestamp, hp.ToIntHistogram(), nil)
+				ref, err = app.Append(ref, ls, hp.StartTimestamp, hp.Timestamp, 0, hp.ToIntHistogram(), nil, opts)
 			}
-			if err == nil {
+			if _, err = h.handleV2PartialErr(err, ls, &outOfOrderExemplarErrs, &badRequestErrs); err == nil {
 				rs.Histograms++
 				continue
 			}
 			// Handle append error.
-			// Although AppendHistogram does not currently return ErrDuplicateSampleForTimestamp there is
+			// Although Append does not currently return ErrDuplicateSampleForTimestamp for histograms there is
 			// a note indicating its inclusion in the future.
 			if errors.Is(err, storage.ErrOutOfOrderSample) ||
 				errors.Is(err, storage.ErrOutOfBounds) ||
@@ -430,38 +718,32 @@ func (h *writeHandler) appendV2(app storage.Appender, req *writev2.Request, rs *
 			return 0, http.StatusInternalServerError, err
 		}
 
-		// Exemplars.
-		for _, ep := range ts.Exemplars {
-			e, err := ep.ToExemplar(&b, req.Symbols)
-			if err != nil {
-				badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing exemplar for series %v: %w", ls.String(), err))
-				continue
-			}
-			ref, err = app.AppendExemplar(ref, ls, e)
-			if err == nil {
-				rs.Exemplars++
-				continue
-			}
-			// Handle append error.
-			if errors.Is(err, storage.ErrOutOfOrderExemplar) {
-				outOfOrderExemplarErrs++ // Maintain old metrics, but technically not needed, given we fail here.
-				h.logger.Error("Out of order exemplar", "err", err.Error(), "series", ls.String(), "exemplar", fmt.Sprintf("%+v", e))
-				badRequestErrs = append(badRequestErrs, fmt.Errorf("%w for series %v", err, ls.String()))
-				continue
-			}
-			// TODO(bwplotka): Add strict mode which would trigger rollback of everything if needed.
-			// For now we keep the previously released flow (just error not debug level) of dropping them without rollback and 5xx.
-			h.logger.Error("failed to ingest exemplar, emitting error log, but no error for PRW caller", "err", err.Error(), "series", ls.String(), "exemplar", fmt.Sprintf("%+v", e))
+		if m.IsEmpty() {
+			samplesWithoutMetadata += rs.AllSamples() - allSamplesSoFar
 		}
 
-		// Only update metadata in WAL if the metadata-wal-records feature is enabled.
-		// Without this feature, metadata is not persisted to WAL.
-		if h.appendMetadata {
-			if _, err = app.UpdateMetadata(ref, ls, m); err != nil {
-				h.logger.Debug("error while updating metadata from remote write", "err", err)
-				// Metadata is attached to each series, so since Prometheus does not reject sample without metadata information,
-				// we don't report remote write error either. We increment metric instead.
-				samplesWithoutMetadata += rs.AllSamples() - allSamplesSoFar
+		// Exemplars.
+		if len(ts.Exemplars) > 0 {
+			exemplars = exemplars[:0]
+			for _, ep := range ts.Exemplars {
+				e, err := ep.ToExemplar(&b, req.Symbols)
+				if err != nil {
+					badRequestErrs = append(badRequestErrs, fmt.Errorf("parsing exemplar for series %v: %w", ls.String(), err))
+					continue
+				}
+				exemplars = append(exemplars, e)
+			}
+			if len(exemplars) > 0 {
+				// AppendExemplars requires exemplars sorted by timestamp.
+				slices.SortFunc(exemplars, exemplar.Compare)
+
+				_, err := app.AppendExemplars(ref, ls, exemplars)
+				failedExemplars, err := h.handleV2PartialErr(err, ls, &outOfOrderExemplarErrs, &badRequestErrs)
+				if err != nil {
+					h.logger.Error("failed to ingest exemplars, emitting error log, but no error for PRW caller", "err", err.Error(), "series", ls.String())
+				} else {
+					rs.Exemplars += max(0, len(exemplars)-failedExemplars)
+				}
 			}
 		}
 	}
@@ -478,80 +760,39 @@ func (h *writeHandler) appendV2(app storage.Appender, req *writev2.Request, rs *
 	return samplesWithoutMetadata, http.StatusBadRequest, errors.Join(badRequestErrs...)
 }
 
-// handleHistogramZeroSample appends ST as a zero-value sample with st value as the sample timestamp.
-// It doesn't return errors in case of out of order ST.
-func (*writeHandler) handleHistogramZeroSample(app storage.Appender, ref storage.SeriesRef, l labels.Labels, hist writev2.Histogram, st int64) (storage.SeriesRef, error) {
-	var err error
-	if hist.IsFloatHistogram() {
-		ref, err = app.AppendHistogramSTZeroSample(ref, l, hist.Timestamp, st, nil, hist.ToFloatHistogram())
-	} else {
-		ref, err = app.AppendHistogramSTZeroSample(ref, l, hist.Timestamp, st, hist.ToIntHistogram(), nil)
-	}
-	return ref, err
-}
-
-// TODO(bwplotka): Consider exposing timeLimitAppender and bucketLimitAppender appenders from scrape/target.go
-// to DRY, they do the same.
-type remoteWriteAppender struct {
-	storage.Appender
-
-	maxTime int64
-}
-
-func (app *remoteWriteAppender) Append(ref storage.SeriesRef, lset labels.Labels, t int64, v float64) (storage.SeriesRef, error) {
-	if t > app.maxTime {
-		return 0, fmt.Errorf("%w: timestamp is too far in the future", storage.ErrOutOfBounds)
-	}
-
-	ref, err := app.Appender.Append(ref, lset, t, v)
-	if err != nil {
+// handleV2PartialErr checks if err is a storage.AppendPartialError. If so, it logs
+// and records any exemplar errors, and returns the number of failed exemplars
+// along with a nil error (since a partial error indicates the sample or histogram
+// itself was appended). Otherwise, it returns 0 and the original err.
+func (h *writeHandler) handleV2PartialErr(err error, ls labels.Labels, outOfOrderExemplarErrs *int, badRequestErrs *[]error) (failedExemplars int, _ error) {
+	if err == nil || !errors.Is(err, (*storage.AppendPartialError)(nil)) {
 		return 0, err
 	}
-	return ref, nil
-}
-
-func (app *remoteWriteAppender) AppendHistogram(ref storage.SeriesRef, l labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (storage.SeriesRef, error) {
-	var err error
-	if t > app.maxTime {
-		return 0, fmt.Errorf("%w: timestamp is too far in the future", storage.ErrOutOfBounds)
+	pErr, ok := errors.AsType[*storage.AppendPartialError](err)
+	if !ok {
+		return 0, err
 	}
-
-	if h != nil && histogram.IsExponentialSchemaReserved(h.Schema) && h.Schema > histogram.ExponentialSchemaMax {
-		if err = h.ReduceResolution(histogram.ExponentialSchemaMax); err != nil {
-			return 0, err
+	for _, eErr := range pErr.ExemplarErrors {
+		if errors.Is(eErr, storage.ErrOutOfOrderExemplar) {
+			*outOfOrderExemplarErrs++
+			*badRequestErrs = append(*badRequestErrs, fmt.Errorf("%w for series %v", eErr, ls.String()))
+			continue
 		}
+		// TODO(bwplotka): Add strict mode which would trigger rollback of everything if needed.
+		// For now we keep the previously released flow (just error not debug level) of dropping them without rollback and 5xx.
+		h.logger.Error("failed to ingest exemplar, emitting error log, but no error for PRW caller", "err", eErr.Error(), "series", ls.String())
 	}
-	if fh != nil && histogram.IsExponentialSchemaReserved(fh.Schema) && fh.Schema > histogram.ExponentialSchemaMax {
-		if err = fh.ReduceResolution(histogram.ExponentialSchemaMax); err != nil {
-			return 0, err
-		}
-	}
-
-	if ref, err = app.Appender.AppendHistogram(ref, l, t, h, fh); err != nil {
-		return 0, err
-	}
-	return ref, nil
+	return len(pErr.ExemplarErrors), nil
 }
 
-func (app *remoteWriteAppender) AppendExemplar(ref storage.SeriesRef, l labels.Labels, e exemplar.Exemplar) (storage.SeriesRef, error) {
-	if e.Ts > app.maxTime {
-		return 0, fmt.Errorf("%w: timestamp is too far in the future", storage.ErrOutOfBounds)
-	}
-
-	ref, err := app.Appender.AppendExemplar(ref, l, e)
-	if err != nil {
-		return 0, err
-	}
-	return ref, nil
-}
-
-type remoteWriteAppenderV2 struct {
+// timeLimitAppenderV2 ensures maxTime on appended samples, histograms and inlined exemplars.
+type timeLimitAppenderV2 struct {
 	storage.AppenderV2
 
 	maxTime int64
 }
 
-func (app *remoteWriteAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (storage.SeriesRef, error) {
+func (app *timeLimitAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (storage.SeriesRef, error) {
 	if t > app.maxTime {
 		return 0, fmt.Errorf("%w: timestamp is too far in the future", storage.ErrOutOfBounds)
 	}
@@ -566,5 +807,74 @@ func (app *remoteWriteAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels
 			return 0, err
 		}
 	}
-	return app.AppenderV2.Append(ref, ls, st, t, v, h, fh, opts)
+
+	var partialErr *storage.AppendPartialError
+	if len(opts.Exemplars) > 0 {
+		opts.Exemplars, partialErr = app.limitExemplars(opts.Exemplars)
+	}
+	ref, err := app.AppenderV2.Append(ref, ls, st, t, v, h, fh, opts)
+	partialErr, err = partialErr.Handle(err)
+	if err != nil {
+		return ref, err
+	}
+	return ref, partialErr.ToError()
+}
+
+// limitExemplars returns the exemplars that are not too far in the future, and
+// reports the index of each one it drops. Exemplars are sorted by timestamp, so the
+// dropped ones come last and the kept ones keep their indexes.
+func (app *timeLimitAppenderV2) limitExemplars(exemplars []exemplar.Exemplar) ([]exemplar.Exemplar, *storage.AppendPartialError) {
+	var (
+		futureErrs []storage.ExemplarError
+		valid      = exemplars
+	)
+	for i, e := range exemplars {
+		if e.Ts > app.maxTime {
+			if futureErrs == nil {
+				valid = make([]exemplar.Exemplar, 0, len(exemplars)-1)
+				valid = append(valid, exemplars[:i]...)
+			}
+			futureErrs = append(futureErrs, storage.ExemplarError{
+				Index: i,
+				Err:   fmt.Errorf("%w: timestamp is too far in the future", storage.ErrOutOfBounds),
+			})
+			continue
+		}
+		if futureErrs != nil {
+			valid = append(valid, e)
+		}
+	}
+	if len(futureErrs) == 0 {
+		return valid, nil
+	}
+	return valid, &storage.AppendPartialError{ExemplarErrors: futureErrs}
+}
+
+// timeLimitExemplarAppenderV2 ensures maxTime on appended samples, histograms and exemplars.
+type timeLimitExemplarAppenderV2 struct {
+	timeLimitAppenderV2
+	exApp storage.ExemplarAppenderV2
+}
+
+func newTimeLimitExemplarAppenderV2(app storage.ExemplarAppenderV2, maxTime int64) *timeLimitExemplarAppenderV2 {
+	return &timeLimitExemplarAppenderV2{
+		timeLimitAppenderV2: timeLimitAppenderV2{AppenderV2: app, maxTime: maxTime},
+		exApp:               app,
+	}
+}
+
+// AppendExemplars rejects exemplars that are too far in the future, same as Append does
+// for samples, before delegating the rest to the wrapped ExemplarAppenderV2.
+func (app *timeLimitExemplarAppenderV2) AppendExemplars(ref storage.SeriesRef, ls labels.Labels, exemplars []exemplar.Exemplar) (storage.SeriesRef, error) {
+	valid, partialErr := app.limitExemplars(exemplars)
+	if len(valid) == 0 {
+		return ref, partialErr.ToError()
+	}
+
+	ref, err := app.exApp.AppendExemplars(ref, ls, valid)
+	partialErr, err = partialErr.Handle(err)
+	if err != nil {
+		return ref, err
+	}
+	return ref, partialErr.ToError()
 }

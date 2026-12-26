@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unique"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/atomic"
@@ -78,7 +79,7 @@ func counterAddNonZero(v *prometheus.CounterVec, value float64, lvs ...string) {
 	}
 }
 
-func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk) (err error) {
+func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
 	// Track number of missing series records that were referenced by other records.
 	unknownSeriesRefs := &seriesRefSet{refs: make(map[chunks.HeadSeriesRef]struct{}), mtx: sync.Mutex{}}
 	// Track number of different records that referenced a series we don't know about
@@ -96,7 +97,9 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 		wg             sync.WaitGroup
 		concurrency    = h.opts.WALReplayConcurrency
 		processors     = make([]walSubsetProcessor, concurrency)
-		exemplarsInput chan record.RefExemplar
+		exemplarsInput chan exemplarReplayItem
+		// Closed when the exemplar worker exits.
+		exemplarsDone = make(chan struct{})
 
 		shards          = make([][]record.RefSample, concurrency)
 		histogramShards = make([][]histogramRecord, concurrency)
@@ -106,13 +109,15 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 	)
 
 	defer func() {
-		// For CorruptionErr ensure to terminate all workers before exiting.
-		_, ok := err.(*wlog.CorruptionErr)
+		// For WLCorruptionErr ensure to terminate all workers before exiting.
+		_, ok := err.(*wlog.WLCorruptionErr)
 		if ok || seriesCreationErr != nil {
+			// The exemplar worker forwards deletions to the processors, so it must exit first.
+			close(exemplarsInput)
+			<-exemplarsDone
 			for i := range concurrency {
 				processors[i].closeAndDrain()
 			}
-			close(exemplarsInput)
 			wg.Wait()
 		}
 	}()
@@ -122,7 +127,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 		processors[i].setup()
 
 		go func(wp *walSubsetProcessor) {
-			missingSeries, unknownSamples, unknownHistograms, overlapping := wp.processWALSamples(h, mmappedChunks, oooMmappedChunks)
+			missingSeries, unknownSamples, unknownHistograms, overlapping := wp.processWALSamples(h, mmappedChunks, oooMmappedChunks, lastMmapRef)
 			unknownSeriesRefs.merge(missingSeries)
 			unknownSampleRefs.Add(unknownSamples)
 			mmapOverlappingChunks.Add(overlapping)
@@ -131,13 +136,19 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 		}(&processors[i])
 	}
 
-	wg.Add(1)
-	exemplarsInput = make(chan record.RefExemplar, 300)
-	go func(input <-chan record.RefExemplar) {
+	exemplarsInput = make(chan exemplarReplayItem, 300)
+	go func(input <-chan exemplarReplayItem) {
 		missingSeries := make(map[chunks.HeadSeriesRef]struct{})
 		var err error
-		defer wg.Done()
-		for e := range input {
+		defer close(exemplarsDone)
+		for in := range input {
+			if len(in.deletedSeriesRefs) > 0 {
+				// The exemplars preceding the tombstone have been processed, so the
+				// processor owning the series can delete them.
+				processors[in.shard].input <- walSubsetProcessorInputItem{deletedSeriesRefs: in.deletedSeriesRefs}
+				continue
+			}
+			e := in.exemplar
 			ms := h.series.getByID(e.Ref)
 			if ms == nil {
 				unknownExemplarRefs.Inc()
@@ -147,6 +158,9 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 			// At the moment the only possible error here is out of order exemplars, which we shouldn't see when
 			// replaying the WAL, so lets just log the error if it's not that type.
 			err = h.exemplars.AddExemplar(ms.labels(), exemplar.Exemplar{Ts: e.T, Value: e.V, Labels: e.Labels})
+			if err == nil {
+				ms.updateExemplarTimestamp(e.T)
+			}
 			if err != nil && errors.Is(err, storage.ErrOutOfOrderExemplar) {
 				h.logger.Warn("Unexpected error when replaying WAL on exemplar record", "err", err)
 			}
@@ -164,7 +178,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				series := h.wlReplaySeriesPool.Get()[:0]
 				series, err = dec.Series(r.Record(), series)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode series: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -176,7 +190,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				samples := h.wlReplaySamplesPool.Get()[:0]
 				samples, err = dec.Samples(r.Record(), samples)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -188,7 +202,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				tstones := h.wlReplaytStonesPool.Get()[:0]
 				tstones, err = dec.Tombstones(r.Record(), tstones)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode tombstones: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -200,7 +214,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				exemplars := h.wlReplayExemplarsPool.Get()[:0]
 				exemplars, err = dec.Exemplars(r.Record(), exemplars)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode exemplars: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -212,7 +226,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayHistogramsPool.Get()[:0]
 				hists, err = dec.HistogramSamples(r.Record(), hists)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode histograms: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -224,7 +238,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayFloatHistogramsPool.Get()[:0]
 				hists, err = dec.FloatHistogramSamples(r.Record(), hists)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode float histograms: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -236,7 +250,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				meta := h.wlReplayMetadataPool.Get()[:0]
 				meta, err := dec.Metadata(r.Record(), meta)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode metadata: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -245,7 +259,8 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				}
 				decoded <- meta
 			default:
-				// Noop.
+				// Unknown records are ignored, enabling users to roll back.
+				// If this behaviour changes, update both server and agent replay.
 			}
 		}
 	}()
@@ -331,8 +346,8 @@ Outer:
 					if series := h.series.getByID(ref); series != nil {
 						// Remove the series from the hash index so that a later series
 						// record with the same labels creates a fresh series instead of
-						// mapping onto this one. It stays in the by-ref map so
-						// already-queued samples still resolve until the deletion applies.
+						// mapping onto this one. It stays in the by-ref map so already-queued
+						// samples and exemplars still resolve until the deletion applies.
 						h.series.unlinkHash(series.lset.Hash(), ref)
 						mod := uint64(ref) % uint64(concurrency)
 						deleteSeriesShards[mod] = append(deleteSeriesShards[mod], ref)
@@ -359,7 +374,12 @@ Outer:
 
 			for i := range concurrency {
 				if len(deleteSeriesShards[i]) > 0 {
-					processors[i].input <- walSubsetProcessorInputItem{deletedSeriesRefs: deleteSeriesShards[i]}
+					// Exemplars are replayed by a separate worker. Route the deletion
+					// through it, so that the exemplars preceding the tombstone still
+					// find their series. Records following the tombstone for the same
+					// series, which are not expected, may still be applied to the
+					// series before its deletion.
+					exemplarsInput <- exemplarReplayItem{deletedSeriesRefs: deleteSeriesShards[i], shard: i}
 					deleteSeriesShards[i] = nil
 				}
 			}
@@ -376,7 +396,7 @@ Outer:
 					h.updateWALExpiry(e.Ref, e.T)
 					e.Ref = r
 				}
-				exemplarsInput <- e
+				exemplarsInput <- exemplarReplayItem{exemplar: e}
 			}
 			for i := range v { // Zero out to avoid retaining label data.
 				v[i].Labels = labels.EmptyLabels()
@@ -465,11 +485,11 @@ Outer:
 					missingSeries[m.Ref] = struct{}{}
 					continue
 				}
-				s.meta = &metadata.Metadata{
+				s.meta = unique.Make(metadata.Metadata{
 					Type: record.ToMetricType(m.Type),
 					Unit: m.Unit,
 					Help: m.Help,
-				}
+				})
 			}
 			clear(v) // Zero out to avoid retaining metadata strings.
 			h.wlReplayMetadataPool.Put(v[:0])
@@ -490,10 +510,12 @@ Outer:
 	}
 
 	// Signal termination to each worker and wait for it to close its output channel.
+	// The exemplar worker forwards deletions to the processors, so it must exit first.
+	close(exemplarsInput)
+	<-exemplarsDone
 	for i := range concurrency {
 		processors[i].closeAndDrain()
 	}
-	close(exemplarsInput)
 	wg.Wait()
 
 	if err := r.Err(); err != nil {
@@ -525,7 +547,7 @@ Outer:
 }
 
 // resetSeriesWithMMappedChunks is only used during the WAL replay.
-func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*mmappedChunk, walSeriesRef chunks.HeadSeriesRef) (overlapped bool) {
+func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*mmappedChunk, walSeriesRef chunks.HeadSeriesRef, lastMmapRef chunks.ChunkDiskMapperRef) (overlapped bool) {
 	if mSeries.ref != walSeriesRef {
 		// Checking if the new m-mapped chunks overlap with the already existing ones.
 		if len(mSeries.mmappedChunks) > 0 && len(mmc) > 0 {
@@ -548,6 +570,14 @@ func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*m
 				overlapped = true
 			}
 		}
+	}
+
+	// Preserve chunks that were already on disk at startup, including those
+	// attached through another WAL reference. Chunks written during this replay
+	// belong to the obsolete generation and must still be discarded.
+	mmc = mergeReplayMmappedChunks(mSeries.mmappedChunks, mmc, lastMmapRef, false)
+	if mSeries.ooo != nil {
+		oooMmc = mergeReplayMmappedChunks(mSeries.ooo.oooMmappedChunks, oooMmc, lastMmapRef, true)
 	}
 
 	h.metrics.chunksCreated.Add(float64(len(mmc) + len(oooMmc)))
@@ -599,10 +629,44 @@ func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*m
 	return overlapped
 }
 
+// mergeReplayMmappedChunks merges persisted chunks without modifying the replay
+// inventories. In-order chunks are sorted by time; OOO chunks by disk reference,
+// which is the order expected by OOO truncation.
+func mergeReplayMmappedChunks(existing, incoming []*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef, ooo bool) []*mmappedChunk {
+	if len(existing) == 0 {
+		return incoming
+	}
+	merged := make([]*mmappedChunk, 0, len(existing)+len(incoming))
+	for _, c := range existing {
+		if c.ref.GreaterThan(lastMmapRef) {
+			continue
+		}
+		for len(incoming) > 0 && (ooo && incoming[0].ref < c.ref || !ooo && incoming[0].maxTime < c.minTime) {
+			merged = append(merged, incoming[0])
+			incoming = incoming[1:]
+		}
+		if len(incoming) > 0 && (c.ref == incoming[0].ref || !ooo && c.maxTime >= incoming[0].minTime) {
+			// Deduplicate disk references. For different in-order chunks with
+			// overlapping ranges, retain the preference for the later WAL definition.
+			continue
+		}
+		merged = append(merged, c)
+	}
+	return append(merged, incoming...)
+}
+
 type walSubsetProcessor struct {
 	input            chan walSubsetProcessorInputItem
 	output           chan []record.RefSample
 	histogramsOutput chan []histogramRecord
+}
+
+// exemplarReplayItem is either an exemplar, or series deleted by tombstones that the
+// exemplar worker forwards to the processor of the given shard.
+type exemplarReplayItem struct {
+	exemplar          record.RefExemplar
+	deletedSeriesRefs []chunks.HeadSeriesRef
+	shard             int
 }
 
 type walSubsetProcessorInputItem struct {
@@ -772,7 +836,7 @@ func (h *Head) appendWALHistogram(ms *memSeries, st, t int64, hist *histogram.Hi
 // processWALSamples adds the samples it receives to the head and passes
 // the buffer received to an output channel for reuse.
 // Samples before the minValidTime timestamp are discarded.
-func (wp *walSubsetProcessor) processWALSamples(h *Head, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk) (map[chunks.HeadSeriesRef]struct{}, uint64, uint64, uint64) {
+func (wp *walSubsetProcessor) processWALSamples(h *Head, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (map[chunks.HeadSeriesRef]struct{}, uint64, uint64, uint64) {
 	defer close(wp.output)
 	defer close(wp.histogramsOutput)
 
@@ -798,7 +862,7 @@ func (wp *walSubsetProcessor) processWALSamples(h *Head, mmappedChunks, oooMmapp
 		if in.existingSeries != nil {
 			mmc := mmappedChunks[in.walSeriesRef]
 			oooMmc := oooMmappedChunks[in.walSeriesRef]
-			if h.resetSeriesWithMMappedChunks(in.existingSeries, mmc, oooMmc, in.walSeriesRef) {
+			if h.resetSeriesWithMMappedChunks(in.existingSeries, mmc, oooMmc, in.walSeriesRef, lastMmapRef) {
 				mmapOverlappingChunks++
 			}
 			continue
@@ -892,7 +956,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 	defer func() {
 		// For CorruptionErr ensure to terminate all workers before exiting.
 		// We also wrap it to identify OOO WBL corruption.
-		_, ok := err.(*wlog.CorruptionErr)
+		_, ok := err.(*wlog.WLCorruptionErr)
 		if ok {
 			err = &errLoadWbl{err: err}
 			for i := range concurrency {
@@ -926,7 +990,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				samples := h.wlReplaySamplesPool.Get()[:0]
 				samples, err = dec.Samples(rec, samples)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode samples: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -938,7 +1002,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				markers := h.wlReplayMmapMarkersPool.Get()[:0]
 				markers, err = dec.MmapMarkers(rec, markers)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode mmap markers: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -950,7 +1014,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayHistogramsPool.Get()[:0]
 				hists, err = dec.HistogramSamples(rec, hists)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode histograms: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -962,7 +1026,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				hists := h.wlReplayFloatHistogramsPool.Get()[:0]
 				hists, err = dec.FloatHistogramSamples(rec, hists)
 				if err != nil {
-					decodeErr = &wlog.CorruptionErr{
+					decodeErr = &wlog.WLCorruptionErr{
 						Err:     fmt.Errorf("decode float histograms: %w", err),
 						Segment: r.Segment(),
 						Offset:  r.Offset(),
@@ -978,6 +1042,9 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 
 	// The records are always replayed from the oldest to the newest.
 	missingSeries := make(map[chunks.HeadSeriesRef]struct{})
+	// References that this WBL resolves through multiRef. Their series records
+	// must stay in the WAL after the next checkpoint. See pinWBLSeriesRefs.
+	pinnedSeries := make(map[chunks.HeadSeriesRef]struct{})
 	for d := range decodedCh {
 		switch v := d.(type) {
 		case []record.RefSample:
@@ -995,6 +1062,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				}
 				for _, sam := range samples[:m] {
 					if r, ok := multiRef[sam.Ref]; ok {
+						pinnedSeries[sam.Ref] = struct{}{}
 						sam.Ref = r
 					}
 					mod := uint64(sam.Ref) % uint64(concurrency)
@@ -1021,6 +1089,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				}
 
 				if r, ok := multiRef[rm.Ref]; ok {
+					pinnedSeries[rm.Ref] = struct{}{}
 					rm.Ref = r
 				}
 
@@ -1048,6 +1117,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				}
 				for _, sam := range samples[:m] {
 					if r, ok := multiRef[sam.Ref]; ok {
+						pinnedSeries[sam.Ref] = struct{}{}
 						sam.Ref = r
 					}
 					mod := uint64(sam.Ref) % uint64(concurrency)
@@ -1078,6 +1148,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 				}
 				for _, sam := range samples[:m] {
 					if r, ok := multiRef[sam.Ref]; ok {
+						pinnedSeries[sam.Ref] = struct{}{}
 						sam.Ref = r
 					}
 					mod := uint64(sam.Ref) % uint64(concurrency)
@@ -1098,6 +1169,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 		}
 	}
 	unknownSeriesRefs.merge(missingSeries)
+	h.pinWBLSeriesRefs(pinnedSeries)
 
 	if decodeErr != nil {
 		return decodeErr
@@ -1880,6 +1952,7 @@ Outer:
 					loopErr = fmt.Errorf("add exemplar: %w", err)
 					break Outer
 				}
+				ms.updateExemplarTimestamp(e.T)
 			}
 
 		default:

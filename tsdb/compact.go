@@ -88,6 +88,7 @@ type LeveledCompactor struct {
 	mergeFunc                   storage.VerticalChunkSeriesMergeFunc
 	blockExcludeFunc            BlockExcludeFilterFunc
 	postingsEncoder             index.PostingsEncoder
+	indexFormatVersion          int
 	postingsDecoderFactory      PostingsDecoderFactory
 	enableOverlappingCompaction bool
 }
@@ -157,6 +158,9 @@ func NewCompactorMetrics(r prometheus.Registerer) *CompactorMetrics {
 }
 
 type LeveledCompactorOptions struct {
+	// IndexFormatVersion selects the output index format. Zero writes V2.
+	IndexFormatVersion int
+
 	// PE specifies the postings encoder. It is called when compactor is writing out the postings for a label name/value pair during compaction.
 	// If it is nil then the default encoder is used. At the moment that is the "raw" encoder. See index.EncodePostingsRaw for more.
 	PE index.PostingsEncoder
@@ -223,6 +227,9 @@ func NewLeveledCompactorWithOptions(ctx context.Context, r prometheus.Registerer
 	if maxBlockChunkSegmentSize == 0 {
 		maxBlockChunkSegmentSize = chunks.DefaultChunkSegmentSize
 	}
+	if opts.IndexFormatVersion != 0 && opts.IndexFormatVersion != index.FormatV2 && opts.IndexFormatVersion != index.FormatV4 {
+		return nil, fmt.Errorf("unsupported index write version %d", opts.IndexFormatVersion)
+	}
 	pe := opts.PE
 	if pe == nil {
 		pe = index.EncodePostingsRaw
@@ -240,6 +247,7 @@ func NewLeveledCompactorWithOptions(ctx context.Context, r prometheus.Registerer
 		useUncachedIO:               opts.UseUncachedIO,
 		mergeFunc:                   mergeFunc,
 		postingsEncoder:             pe,
+		indexFormatVersion:          opts.IndexFormatVersion,
 		postingsDecoderFactory:      opts.PD,
 		enableOverlappingCompaction: opts.EnableOverlappingCompaction,
 		blockExcludeFunc:            opts.BlockExcludeFilter,
@@ -483,7 +491,7 @@ func splitByRange(ds []dirMeta, tr int64) [][]dirMeta {
 		} else {
 			t0 = tr * ((m.MinTime - tr + 1) / tr)
 		}
-		// Skip blocks that don't fall into the range. This can happen via mis-alignment or
+		// Skip blocks that don't fall into the range. This can happen via misalignment or
 		// by being a multiple of the intended range.
 		if m.MaxTime > t0+tr {
 			i++
@@ -799,11 +807,17 @@ func (c *LeveledCompactor) write(dest string, meta *BlockMeta, blockPopulator Bl
 		}
 	}
 
-	indexw, err := index.NewWriterWithEncoder(c.ctx, filepath.Join(tmp, indexFilename), c.postingsEncoder)
+	indexw, err := index.NewWriterWithOptions(c.ctx, filepath.Join(tmp, indexFilename), index.WriterOptions{FormatVersion: c.indexFormatVersion, PostingsEncoder: c.postingsEncoder})
 	if err != nil {
 		return fmt.Errorf("open index writer: %w", err)
 	}
-	closers = append(closers, indexw)
+	// Abort before the outer defer removes tmp, so failed or empty compactions
+	// release mappings and files without building postings or syncing.
+	defer func() {
+		if indexw != nil {
+			err = errors.Join(err, indexw.Abort())
+		}
+	}()
 
 	if err := blockPopulator.PopulateBlock(c.ctx, c.metrics, c.logger, c.chunkPool, c.mergeFunc, blocks, meta, indexw, chunkw, AllSortedPostings); err != nil {
 		return fmt.Errorf("populate block: %w", err)
@@ -815,22 +829,24 @@ func (c *LeveledCompactor) write(dest string, meta *BlockMeta, blockPopulator Bl
 	default:
 	}
 
+	// Populated block is empty, so exit early and let defers abort and clean up tmp.
+	if meta.Stats.NumSamples == 0 {
+		return nil
+	}
+
 	// We are explicitly closing them here to check for error even
 	// though these are covered under defer. This is because in Windows,
 	// you cannot delete these unless they are closed and the defer is to
 	// make sure they are closed if the function exits due to an error above.
-	var errs []error
-	for _, w := range closers {
-		errs = append(errs, w.Close())
-	}
+	chunkErr := closeAll(closers)
 	closers = closers[:0] // Avoid closing the writers twice in the defer.
-	if err := errors.Join(errs...); err != nil {
-		return err
+	if chunkErr != nil {
+		return chunkErr
 	}
-
-	// Populated block is empty, so exit early.
-	if meta.Stats.NumSamples == 0 {
-		return nil
+	indexErr := indexw.Close()
+	indexw = nil
+	if indexErr != nil {
+		return indexErr
 	}
 
 	if _, err = writeMetaFile(c.logger, tmp, meta); err != nil {
@@ -884,7 +900,7 @@ func AllSortedPostings(ctx context.Context, reader IndexReader) index.Postings {
 	if err != nil {
 		return index.ErrPostings(err)
 	}
-	return reader.SortedPostings(all)
+	return reader.SortedPostings(ctx, all)
 }
 
 type DefaultBlockPopulator struct{}

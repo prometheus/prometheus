@@ -732,3 +732,21 @@ region: us-west-1
 		})
 	})
 }
+
+func TestSDConfigNullFilter(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		cfg any
+		in  string
+	}{
+		"ec2_sd_configs":          {cfg: &EC2SDConfig{}, in: "filters: [null]"},
+		"rds_sd_configs":          {cfg: &RDSSDConfig{}, in: "filters: [null]"},
+		"aws_sd_configs role ec2": {cfg: &SDConfig{}, in: "role: ec2\nfilters: [null]"},
+		"aws_sd_configs role rds": {cfg: &SDConfig{}, in: "role: rds\nfilters: [null]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.ErrorContains(t, yaml.Unmarshal([]byte(tc.in), tc.cfg), "empty or null")
+		})
+	}
+}

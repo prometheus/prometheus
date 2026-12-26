@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/exemplar"
@@ -75,6 +76,14 @@ func TestValidateExemplar(t *testing.T) {
 		Ts:     2,
 	}
 	require.Equal(t, storage.ErrExemplarLabelLength, es.ValidateExemplar(l, e4))
+
+	e5 := exemplar.Exemplar{
+		Labels: labels.FromStrings("trace_id", "aaaa", "trace_id", "bbbb"),
+		Value:  0.1,
+		Ts:     4,
+	}
+	require.ErrorIs(t, es.ValidateExemplar(l, e5), ErrInvalidExemplar, "error is expected when the exemplar label names are not unique")
+	require.ErrorIs(t, es.AddExemplar(l, e5), ErrInvalidExemplar, "error is expected when the exemplar label names are not unique")
 }
 
 func TestCircularExemplarStorage_AddExemplar(t *testing.T) {
@@ -468,7 +477,7 @@ func TestCircularExemplarStorage_Resize(t *testing.T) {
 			exemplars:     []exemplar.Exemplar{},
 			resize:        10,
 			wantExemplars: []exemplar.Exemplar{},
-			wantNextIndex: 3,
+			wantNextIndex: 0,
 		},
 		{
 			name:          "empty input, shrink",
@@ -751,7 +760,8 @@ func TestStorageOverflow(t *testing.T) {
 	// Test that circular buffer index and assignment
 	// works properly, adding more exemplars than can
 	// be stored and then querying for them.
-	exs, err := NewCircularExemplarStorage(5, eMetrics, 0)
+	const maxExemplars = 5
+	exs, err := NewCircularExemplarStorage(maxExemplars, eMetrics, 0)
 	require.NoError(t, err)
 	es := exs.(*CircularExemplarStorage)
 
@@ -759,7 +769,7 @@ func TestStorageOverflow(t *testing.T) {
 	l := labels.FromStrings(lName, lValue)
 
 	var eList []exemplar.Exemplar
-	for i := 0; i < len(es.exemplars)+1; i++ {
+	for i := range maxExemplars + 1 {
 		e := exemplar.Exemplar{
 			Labels: labels.FromStrings("trace_id", "a"),
 			Value:  float64(i+1) / 10,
@@ -807,7 +817,8 @@ func TestSelectExemplar(t *testing.T) {
 }
 
 func TestSelectExemplar_MultiSeries(t *testing.T) {
-	exs, err := NewCircularExemplarStorage(5, eMetrics, 0)
+	const maxExemplars = 5
+	exs, err := NewCircularExemplarStorage(maxExemplars, eMetrics, 0)
 	require.NoError(t, err)
 	es := exs.(*CircularExemplarStorage)
 
@@ -816,7 +827,7 @@ func TestSelectExemplar_MultiSeries(t *testing.T) {
 	l2Name := "test_metric2"
 	l2 := labels.FromStrings(labels.MetricName, l2Name, "service", "qwer")
 
-	for i := 0; i < len(es.exemplars); i++ {
+	for i := range maxExemplars {
 		e1 := exemplar.Exemplar{
 			Labels: labels.FromStrings("trace_id", "a"),
 			Value:  float64(i+1) / 10,
@@ -1046,6 +1057,85 @@ func TestResize(t *testing.T) {
 	}
 }
 
+func TestCircularExemplarStorage_LazyAllocation(t *testing.T) {
+	m := NewExemplarMetrics(prometheus.NewRegistry())
+	exs, err := NewCircularExemplarStorage(100000, m, 100)
+	require.NoError(t, err)
+	es := exs.(*CircularExemplarStorage)
+
+	// Unallocated on construction while advertising configured max_exemplars.
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+	require.Equal(t, float64(100000), testutil.ToFloat64(m.maxExemplars))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.exemplarsInStorage))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.seriesWithExemplarsInStorage))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.lastExemplarsTs))
+
+	// Queries and iteration on unallocated storage return empty without allocating.
+	q, err := es.Querier(t.Context())
+	require.NoError(t, err)
+	l0 := labels.FromStrings("service", "0")
+	m0 := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "service", "0")}
+	got, err := q.Select(0, math.MaxInt64, m0)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NoError(t, es.IterateExemplars(func(labels.Labels, exemplar.Exemplar) error {
+		t.Fatal("unexpected exemplar in empty storage")
+		return nil
+	}))
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+
+	// Validation and rejected appends while unallocated must not allocate storage.
+	validEx := exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "ok"), Value: 1, Ts: 1000}
+	require.NoError(t, es.ValidateExemplar(l0, validEx))
+	tooLongEx := exemplar.Exemplar{Labels: labels.FromStrings("trace_id", strings.Repeat("a", exemplar.ExemplarMaxLabelSetLength)), Value: 1, Ts: 1000}
+	require.ErrorIs(t, es.AddExemplar(l0, tooLongEx), storage.ErrExemplarLabelLength)
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+
+	// Raising and lowering requestedSize while unallocated updates max_exemplars
+	// without allocating or reporting phantom stored exemplars.
+	require.Equal(t, 0, es.Resize(200000))
+	require.Equal(t, float64(200000), testutil.ToFloat64(m.maxExemplars))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.exemplarsInStorage))
+	require.Equal(t, 0, es.Resize(5))
+	require.Equal(t, float64(5), testutil.ToFloat64(m.maxExemplars))
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+
+	// First valid append allocates the buffer at the latest requestedSize and stores the exemplar.
+	require.NoError(t, es.AddExemplar(l0, validEx))
+	require.Len(t, es.exemplars, 5)
+	require.NotNil(t, es.index)
+	require.Equal(t, float64(1), testutil.ToFloat64(m.exemplarsInStorage))
+	require.Equal(t, float64(1), testutil.ToFloat64(m.seriesWithExemplarsInStorage))
+	require.Equal(t, float64(1), testutil.ToFloat64(m.lastExemplarsTs))
+	got, err = q.Select(0, math.MaxInt64, m0)
+	require.NoError(t, err)
+	require.Equal(t, []exemplar.QueryResult{{SeriesLabels: l0, Exemplars: []exemplar.Exemplar{validEx}}}, got)
+
+	// Resizing to 0 releases both the slice and the index map, and disables appends.
+	require.Equal(t, 0, es.Resize(0))
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+	require.Equal(t, float64(0), testutil.ToFloat64(m.maxExemplars))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.exemplarsInStorage))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.seriesWithExemplarsInStorage))
+	require.Equal(t, float64(0), testutil.ToFloat64(m.lastExemplarsTs))
+	require.ErrorIs(t, es.ValidateExemplar(l0, validEx), storage.ErrExemplarsDisabled)
+	require.ErrorIs(t, es.AddExemplar(l0, validEx), storage.ErrExemplarsDisabled)
+
+	// Re-enabling via Resize stays lazy until the next valid append.
+	require.Equal(t, 0, es.Resize(3))
+	require.Equal(t, float64(3), testutil.ToFloat64(m.maxExemplars))
+	require.Nil(t, es.exemplars)
+	require.Nil(t, es.index)
+	require.NoError(t, es.AddExemplar(l0, validEx))
+	require.Len(t, es.exemplars, 3)
+	require.Equal(t, float64(1), testutil.ToFloat64(m.exemplarsInStorage))
+}
+
 func BenchmarkAddExemplar(b *testing.B) {
 	// We need to include these labels since we do length calculation
 	// before adding.
@@ -1217,6 +1307,46 @@ func BenchmarkResizeExemplars(b *testing.B) {
 				b.StartTimer()
 				es.Resize(tc.endSize)
 			}
+		})
+	}
+}
+
+var benchExemplarStorage ExemplarStorage
+
+func BenchmarkCircularExemplarStorage_Lifecycle(b *testing.B) {
+	const (
+		maxExemplars = 100000
+		numSeries    = 1000
+	)
+	exLabels := labels.FromStrings("trace_id", "89620921")
+	seriesLabels := make([]labels.Labels, numSeries)
+	for i := range seriesLabels {
+		seriesLabels[i] = labels.FromStrings("service", strconv.Itoa(i))
+	}
+
+	for _, appends := range []int{0, 100, maxExemplars} {
+		b.Run("appends="+strconv.Itoa(appends), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				exs, err := NewCircularExemplarStorage(maxExemplars, eMetrics, 0)
+				if err != nil {
+					b.Fatal(err)
+				}
+				// Retain the storage in a package-level sink so escape analysis
+				// cannot stack-allocate it when appends == 0.
+				benchExemplarStorage = exs
+				for i := range appends {
+					err = exs.AddExemplar(seriesLabels[i%numSeries], exemplar.Exemplar{
+						Labels: exLabels,
+						Value:  float64(i),
+						Ts:     int64(i),
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			require.NotNil(b, benchExemplarStorage)
 		})
 	}
 }

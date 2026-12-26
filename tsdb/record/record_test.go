@@ -17,8 +17,13 @@ package record
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
@@ -29,6 +34,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/encoding"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
+	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
@@ -48,9 +54,42 @@ func TestRecord_EncodeDecode(t *testing.T) {
 			Labels: labels.FromStrings("xyz", "def", "foo", "bar"),
 		},
 	}
-	decSeries, err := dec.Series(enc.Series(series, nil), nil)
-	require.NoError(t, err)
-	testutil.RequireEqual(t, series, decSeries)
+	for _, tc := range []struct {
+		name   string
+		series []RefSeries
+	}{
+		{name: "empty"},
+		{name: "empty_labels", series: []RefSeries{{Ref: 0, Labels: labels.EmptyLabels()}}},
+		{name: "multiple", series: series},
+		{name: "large_record", series: []RefSeries{{Ref: math.MaxUint64, Labels: labels.FromStrings("name", strings.Repeat("x", 4096))}}},
+	} {
+		t.Run("series/"+tc.name, func(t *testing.T) {
+			for _, prefix := range [][]byte{nil, {0xaa, 0xbb, 0xcc}} {
+				for _, extraCapacity := range []int{0, 8192} {
+					t.Run(fmt.Sprintf("prefix=%d/capacity=%d", len(prefix), extraCapacity), func(t *testing.T) {
+						buf := make([]byte, len(prefix), len(prefix)+extraCapacity)
+						copy(buf, prefix)
+						calls := 0
+						got := enc.SeriesFromFunc(len(tc.series), func(i int) RefSeries {
+							require.Equal(t, calls, i, "the function must be called in order")
+							calls++
+							return tc.series[i]
+						}, buf)
+						require.Equal(t, len(tc.series), calls)
+						want := enc.Series(tc.series, append([]byte(nil), prefix...))
+						require.Equal(t, want, got, "both encoders must produce identical WAL bytes")
+						decoded, err := dec.Series(got[len(prefix):], nil)
+						require.NoError(t, err)
+						require.Len(t, decoded, len(tc.series))
+						for i, s := range tc.series {
+							require.Equal(t, s.Ref, decoded[i].Ref)
+							require.True(t, labels.Equal(s.Labels, decoded[i].Labels))
+						}
+					})
+				}
+			}
+		})
+	}
 
 	metadata := []RefMetadata{
 		{
@@ -398,11 +437,33 @@ func TestRecord_EncodeDecode(t *testing.T) {
 	})
 }
 
+func TestRecord_MinValidTime(t *testing.T) {
+	var enc Encoder
+	var dec Decoder
+
+	for _, mint := range []int64{0, 1, -1, 12345, math.MinInt64, math.MaxInt64} {
+		encoded := enc.MinValidTime(mint, nil)
+		require.Equal(t, MinValidTime, dec.Type(encoded))
+
+		decoded, err := dec.MinValidTime(encoded)
+		require.NoError(t, err)
+		require.Equal(t, mint, decoded)
+	}
+}
+
+func TestRecord_MinValidTimeDecodeWrongType(t *testing.T) {
+	var enc Encoder
+	var dec Decoder
+
+	_, err := dec.MinValidTime(enc.Series(nil, nil))
+	require.Error(t, err)
+}
+
 // TestRecord_V1MixedRegularAndCustomBucketHistogramPermutations verifies that
 // V1 encoding correctly splits mixed regular and custom-bucket histograms into
 // separate records regardless of input ordering. The split is only meaningful
 // for V1, which keeps the two record types distinct for backwards
-// compatibility. See TestRecord_V2MixedRegularAndCustomBucketHistogram for the
+// compatibility. See TestRecord_V2HistogramRoundTrip for the
 // V2 behaviour.
 func TestRecord_V1MixedRegularAndCustomBucketHistogramPermutations(t *testing.T) {
 	dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
@@ -570,7 +631,7 @@ func TestRecord_V1MixedRegularAndCustomBucketHistogramPermutations(t *testing.T)
 	}
 }
 
-// TestRecord_V2MixedRegularAndCustomBucketHistogram verifies that V2 encodes
+// TestRecord_V2HistogramRoundTrip verifies that V2 encodes
 // regular and custom-bucket histograms into a single HistogramSamplesV2 /
 // FloatHistogramSamplesV2 record. V2 drops the V1 split because the on-wire
 // format has no need to preserve backwards compatibility with readers that
@@ -655,6 +716,119 @@ func TestRecord_V2HistogramRoundTrip(t *testing.T) {
 	require.Equal(t, floatSamples, gotFloat)
 }
 
+// TestRecord_DecodeHistogramSamplesAcrossCalls verifies that every decode call
+// returns exactly what was encoded, and that histograms returned by earlier
+// calls stay valid as Decoder.ReuseHistograms guarantees, whatever the caller
+// leaves in the slice it passes back.
+func TestRecord_DecodeHistogramSamplesAcrossCalls(t *testing.T) {
+	gen := func(custom bool, from, to int) []RefHistogramSample {
+		var out []RefHistogramSample
+		for i := from; i < to; i++ {
+			h := tsdbutil.GenerateTestHistogram(int64(i))
+			if custom {
+				h = tsdbutil.GenerateTestCustomBucketsHistogram(int64(i))
+				// Distinct bounds, so a decode writing into earlier bounds is detected.
+				for j := range h.CustomValues {
+					h.CustomValues[j] += float64(i)
+				}
+			}
+			out = append(out, RefHistogramSample{Ref: chunks.HeadSeriesRef(i), T: int64(i), H: h})
+		}
+		return out
+	}
+	// Consecutive records differ in schema, bounds or length, so a reused
+	// object must be overwritten completely.
+	intRecords := [][]RefHistogramSample{gen(false, 0, 3), gen(true, 3, 6), gen(true, 6, 8), gen(false, 8, 12)}
+	floatRecords := make([][]RefFloatHistogramSample, len(intRecords))
+	for i, rec := range intRecords {
+		for _, s := range rec {
+			floatRecords[i] = append(floatRecords[i], RefFloatHistogramSample{Ref: s.Ref, T: s.T, FH: s.H.ToFloat(nil)})
+		}
+	}
+
+	for _, enableSTStorage := range []bool{false, true} {
+		for _, reuse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stStorage=%v,reuse=%v", enableSTStorage, reuse), func(t *testing.T) {
+				enc := Encoder{EnableSTStorage: enableSTStorage}
+
+				t.Run("int histograms", func(t *testing.T) {
+					dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+					dec.ReuseHistograms = reuse
+					var got, retained, want []RefHistogramSample
+					var prev []*histogram.Histogram
+					for _, rec := range intRecords {
+						b, leftover := enc.HistogramSamples(rec, nil)
+						if rec[0].H.UsesCustomBuckets() {
+							b = enc.CustomBucketsHistogramSamples(rec, nil)
+						} else {
+							require.Empty(t, leftover)
+						}
+						var err error
+						got, err = dec.HistogramSamples(b, got[:0])
+						require.NoError(t, err)
+						require.Equal(t, rec, got)
+
+						for i := range min(len(prev), len(got)) {
+							if reuse {
+								require.Same(t, prev[i], got[i].H, "histogram objects must be reused")
+							}
+						}
+						prev = prev[:0]
+						for _, s := range got {
+							prev = append(prev, s.H)
+							if reuse {
+								s.H = s.H.Copy()
+							}
+							retained = append(retained, s)
+						}
+						want = append(want, rec...)
+						// Filter in place, leaving duplicate pointers past len(got).
+						got = append(got[:0], got[1:]...)
+					}
+					require.Equal(t, want, retained, "a decode call modified histograms returned by an earlier one")
+				})
+
+				t.Run("float histograms", func(t *testing.T) {
+					dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+					dec.ReuseHistograms = reuse
+					var got, retained, want []RefFloatHistogramSample
+					var prev []*histogram.FloatHistogram
+					for _, rec := range floatRecords {
+						b, leftover := enc.FloatHistogramSamples(rec, nil)
+						if rec[0].FH.UsesCustomBuckets() {
+							b = enc.CustomBucketsFloatHistogramSamples(rec, nil)
+						} else {
+							require.Empty(t, leftover)
+						}
+						var err error
+						got, err = dec.FloatHistogramSamples(b, got[:0])
+						require.NoError(t, err)
+						require.Equal(t, rec, got)
+
+						for i := range min(len(prev), len(got)) {
+							if reuse {
+								require.Same(t, prev[i], got[i].FH, "histogram objects must be reused")
+							}
+						}
+						prev = prev[:0]
+						for _, s := range got {
+							prev = append(prev, s.FH)
+							if reuse {
+								s.FH = s.FH.Copy()
+							}
+							retained = append(retained, s)
+						}
+						want = append(want, rec...)
+						// Filter in place, leaving duplicate pointers past len(got).
+						got = append(got[:0], got[1:]...)
+					}
+					require.Equal(t, want, retained, "a decode call modified histograms returned by an earlier one")
+				})
+			})
+		}
+	}
+}
+
 func TestRecord_DecodeInvalidHistogramSchema(t *testing.T) {
 	for _, enableSTStorage := range []bool{false, true} {
 		for _, schema := range []int32{-100, 100} {
@@ -727,6 +901,150 @@ func TestRecord_DecodeInvalidFloatHistogramSchema(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestRecord_DecodeHistogramCorruptLengthsDoNotPanic verifies that decoding a
+// histogram whose span or bucket count overflows an int is handled gracefully.
+// The counts are read as Uvarints, so a corrupt record can produce a negative
+// length; replaying or checkpointing a WAL must not panic on it.
+func TestRecord_DecodeHistogramCorruptLengthsDoNotPanic(t *testing.T) {
+	// A Uvarint above MaxInt64 decodes into a negative int.
+	const overflow = uint64(1) << 63
+
+	// zeroFixedFields writes the fields preceding the length fields. They are
+	// all zero — schema 0 is a valid exponential schema, so no custom values
+	// follow — which lets a correct decode be compared against the zero value
+	// of the histogram type.
+	zeroFixedFields := func(e *encoding.Encbuf, float bool) {
+		e.PutByte(byte(histogram.UnknownCounterReset))
+		e.PutVarint64(0) // Schema: exponential, so no custom values follow.
+		if float {
+			e.PutBEFloat64(0) // ZeroThreshold
+			e.PutBEFloat64(0) // ZeroCount
+			e.PutBEFloat64(0) // Count
+			e.PutBEFloat64(0) // Sum
+			return
+		}
+		e.PutBE64(0)      // ZeroThreshold
+		e.PutUvarint64(0) // ZeroCount
+		e.PutUvarint64(0) // Count
+		e.PutBEFloat64(0) // Sum
+	}
+
+	// corruptPayload returns a complete histogram payload whose field-th length
+	// is an overflowing count and whose other lengths are zero.
+	corruptPayload := func(field int, float bool) []byte {
+		var e encoding.Encbuf
+		zeroFixedFields(&e, float)
+		for i := range 4 {
+			if i == field {
+				e.PutUvarint64(overflow)
+				continue
+			}
+			e.PutUvarint64(0)
+		}
+		return e.Get()
+	}
+
+	// truncatedPayload returns a histogram payload that ends right after an
+	// overflowing count, so nothing follows the malformed length.
+	truncatedPayload := func(float bool) []byte {
+		var e encoding.Encbuf
+		zeroFixedFields(&e, float)
+		e.PutUvarint64(overflow)
+		return e.Get()
+	}
+
+	// withFraming wraps a histogram payload in a samples record of type typ.
+	withFraming := func(typ Type, payload []byte) []byte {
+		var e encoding.Encbuf
+		e.PutByte(byte(typ))
+		if typ == HistogramSamplesV2 || typ == FloatHistogramSamplesV2 {
+			e.PutVarint64(1) // firstRef
+			e.PutVarint64(2) // firstT
+			e.PutVarint64(3) // firstST
+		} else {
+			e.PutBE64(1)      // baseRef
+			e.PutBE64int64(2) // baseTime
+			e.PutVarint64(0)  // ref delta
+			e.PutVarint64(0)  // time delta
+		}
+		e.PutBytes(payload)
+		return e.Get()
+	}
+
+	for field, name := range []string{"positive spans", "negative spans", "positive buckets", "negative buckets"} {
+		t.Run("DecodeHistogram/"+name, func(t *testing.T) {
+			h := &histogram.Histogram{}
+			dec := encoding.Decbuf{B: corruptPayload(field, false)}
+			require.NotPanics(t, func() {
+				DecodeHistogram(&dec, h)
+			})
+			require.Equal(t, histogram.Histogram{}, *h, "an overflowing count must not decode into buckets")
+		})
+		t.Run("DecodeFloatHistogram/"+name, func(t *testing.T) {
+			fh := &histogram.FloatHistogram{}
+			dec := encoding.Decbuf{B: corruptPayload(field, true)}
+			require.NotPanics(t, func() {
+				DecodeFloatHistogram(&dec, fh)
+			})
+			require.Equal(t, histogram.FloatHistogram{}, *fh, "an overflowing count must not decode into buckets")
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		typ    Type
+		float  bool
+		decode func(dec *Decoder, rec []byte) (int, error)
+	}{
+		{"HistogramSamples", HistogramSamples, false, func(dec *Decoder, rec []byte) (int, error) {
+			out, err := dec.HistogramSamples(rec, nil)
+			return len(out), err
+		}},
+		{"HistogramSamplesV2", HistogramSamplesV2, false, func(dec *Decoder, rec []byte) (int, error) {
+			out, err := dec.HistogramSamples(rec, nil)
+			return len(out), err
+		}},
+		{"FloatHistogramSamples", FloatHistogramSamples, true, func(dec *Decoder, rec []byte) (int, error) {
+			out, err := dec.FloatHistogramSamples(rec, nil)
+			return len(out), err
+		}},
+		{"FloatHistogramSamplesV2", FloatHistogramSamplesV2, true, func(dec *Decoder, rec []byte) (int, error) {
+			out, err := dec.FloatHistogramSamples(rec, nil)
+			return len(out), err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+			rec := withFraming(tc.typ, truncatedPayload(tc.float))
+			var n int
+			var err error
+			require.NotPanics(t, func() {
+				n, err = tc.decode(&dec, rec)
+			})
+			require.True(t, err != nil || n == 0, "truncated record must not decode into samples")
+		})
+	}
+
+	// Control: the framing used above is otherwise well-formed.
+	t.Run("valid record still decodes", func(t *testing.T) {
+		valid := &histogram.Histogram{
+			Count:           2,
+			Sum:             3,
+			Schema:          1,
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+			PositiveBuckets: []int64{2},
+		}
+		var buf encoding.Encbuf
+		EncodeHistogram(&buf, valid)
+
+		dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+		out, err := dec.HistogramSamples(withFraming(HistogramSamplesV2, buf.Get()), nil)
+		require.NoError(t, err)
+		require.Len(t, out, 1)
+		require.Equal(t, valid, out[0].H)
+	})
 }
 
 func TestRecord_DecodeV2UnknownFirstHistogramSchema(t *testing.T) {
@@ -1192,11 +1510,77 @@ func TestRecord_MetadataDecodeUnknownExtraFields(t *testing.T) {
 	require.Equal(t, expectedMetadata, decMetadata)
 }
 
+func TestRecord_MetadataInternsStrings(t *testing.T) {
+	var enc Encoder
+	dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+
+	input := []RefMetadata{
+		{Ref: 1, Type: uint8(Counter), Unit: "seconds", Help: "Total CPU time spent in seconds."},
+		{Ref: 2, Type: uint8(Counter), Unit: "seconds", Help: "Total CPU time spent in seconds."},
+	}
+	raw1 := enc.Metadata(input, nil)
+
+	out1, err := dec.Metadata(raw1, nil)
+	require.NoError(t, err)
+	require.Len(t, out1, 2)
+	require.Equal(t, unsafe.StringData(out1[0].Unit), unsafe.StringData(out1[1].Unit))
+	require.Equal(t, unsafe.StringData(out1[0].Help), unsafe.StringData(out1[1].Help))
+
+	// Mutating the input byte buffer must not mutate the decoded strings.
+	for i := range raw1 {
+		raw1[i] = 'X'
+	}
+	require.Equal(t, "seconds", out1[0].Unit)
+	require.Equal(t, "Total CPU time spent in seconds.", out1[0].Help)
+
+	// Interned strings on the same Decoder survive across GC cycles.
+	runtime.GC()
+	raw2 := enc.Metadata(input, nil)
+	out2, err := dec.Metadata(raw2, nil)
+	require.NoError(t, err)
+	require.Equal(t, unsafe.StringData(out1[0].Unit), unsafe.StringData(out2[0].Unit))
+	require.Equal(t, unsafe.StringData(out1[0].Help), unsafe.StringData(out2[0].Help))
+}
+
 type refsCreateFn func(labelCount, histograms, buckets int) ([]RefSeries, []RefSample, []RefHistogramSample)
 
 type recordsMaker struct {
 	name string
 	make refsCreateFn
+}
+
+// BenchmarkSeriesEncoding compares encoding from a slice or function using a reused output buffer.
+func BenchmarkSeriesEncoding(b *testing.B) {
+	for _, tc := range []struct{ series, extraLabelBytes int }{{1, 0}, {100, 0}, {1000, 0}, {1, 4096}} {
+		b.Run(fmt.Sprintf("series=%d/extra_label_bytes=%d", tc.series, tc.extraLabelBytes), func(b *testing.B) {
+			series := make([]RefSeries, tc.series)
+			for i := range series {
+				series[i] = RefSeries{
+					Ref:    chunks.HeadSeriesRef(i + 1),
+					Labels: labels.FromStrings("__name__", "requests_total", "instance", strconv.Itoa(i), "padding", strings.Repeat("x", tc.extraLabelBytes)),
+				}
+			}
+			b.Run("slice", func(b *testing.B) {
+				enc := Encoder{}
+				buf := enc.Series(series, nil)
+				b.ReportAllocs()
+				b.SetBytes(int64(len(buf)))
+				for b.Loop() {
+					buf = enc.Series(series, buf[:0])
+				}
+			})
+			b.Run("func", func(b *testing.B) {
+				enc := Encoder{}
+				seriesAt := func(i int) RefSeries { return series[i] }
+				buf := enc.SeriesFromFunc(len(series), seriesAt, nil)
+				b.ReportAllocs()
+				b.SetBytes(int64(len(buf)))
+				for b.Loop() {
+					buf = enc.SeriesFromFunc(len(series), seriesAt, buf[:0])
+				}
+			})
+		})
+	}
 }
 
 // BenchmarkWAL_HistogramEncoding measures efficiency of encoding classic
@@ -1380,6 +1764,71 @@ func BenchmarkDecodeHistogramSamples(b *testing.B) {
 					buf, _ = dec.HistogramSamples(raw, buf[:0])
 				}
 				_ = buf
+			})
+		}
+	}
+}
+
+// Recommended CLI invocation:
+//
+//	export bench=decode_metadata && go test ./tsdb/record -run '^$' -bench '^BenchmarkDecodeMetadata' -benchtime 1s -count 6 -cpu 1,2,4 -timeout 999m -benchmem | tee ${bench}.txt
+func BenchmarkDecodeMetadata(b *testing.B) {
+	const numSeries = 1000
+
+	for _, numFamilies := range []int{10, 100} {
+		meta := make([]RefMetadata, numSeries)
+		for i := range meta {
+			fam := i % numFamilies
+			unit := ""
+			if fam%2 == 0 {
+				unit = "seconds"
+			}
+			meta[i] = RefMetadata{
+				Ref:  chunks.HeadSeriesRef(i + 1),
+				Type: uint8(Counter),
+				Unit: unit,
+				Help: fmt.Sprintf("Total time spent in subsystem %d across all worker goroutines in seconds.", fam),
+			}
+		}
+
+		var enc Encoder
+		raw := enc.Metadata(meta, nil)
+
+		b.Run(fmt.Sprintf("series=%d/families=%d", numSeries, numFamilies), func(b *testing.B) {
+			dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+			buf := make([]RefMetadata, 0, numSeries)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var err error
+				buf, err = dec.Metadata(raw, buf[:0])
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+
+		for _, gcPressure := range []bool{false, true} {
+			b.Run(fmt.Sprintf("parallel/series=%d/families=%d/gc=%t", numSeries, numFamilies, gcPressure), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				b.RunParallel(func(pb *testing.PB) {
+					dec := NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+					buf := make([]RefMetadata, 0, numSeries)
+					var sink []byte
+					for pb.Next() {
+						if gcPressure {
+							sink = make([]byte, 256*1024)
+						}
+						var err error
+						buf, err = dec.Metadata(raw, buf[:0])
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
+					runtime.KeepAlive(sink)
+				})
 			})
 		}
 	}

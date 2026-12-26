@@ -16,6 +16,7 @@ package tsdb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"unicode/utf8"
@@ -38,6 +39,7 @@ const (
 type CircularExemplarStorage struct {
 	lock                sync.RWMutex
 	exemplars           []circularBufferEntry
+	requestedSize       int64
 	nextIndex           int
 	metrics             *ExemplarMetrics
 	oooTimeWindowMillis int64
@@ -114,6 +116,7 @@ func NewExemplarMetrics(reg prometheus.Registerer) *ExemplarMetrics {
 }
 
 // NewCircularExemplarStorage creates a circular in memory exemplar storage.
+// The backing buffer and index are allocated lazily on the first valid exemplar append.
 // If we assume the average case 95 bytes per exemplar we can fit 5651272 exemplars in
 // 1GB of extra memory, accounting for the fact that this is heap allocated space.
 // If len <= 0, then the exemplar storage is essentially a noop storage but can later be
@@ -126,8 +129,7 @@ func NewCircularExemplarStorage(length int64, m *ExemplarMetrics, oooTimeWindowM
 		oooTimeWindowMillis = 0
 	}
 	c := &CircularExemplarStorage{
-		exemplars:           make([]circularBufferEntry, length),
-		index:               make(map[string]*indexEntry, length/estimatedExemplarsPerSeries),
+		requestedSize:       length,
 		metrics:             m,
 		oooTimeWindowMillis: oooTimeWindowMillis,
 	}
@@ -229,8 +231,12 @@ func (ce *CircularExemplarStorage) ValidateExemplar(l labels.Labels, e exemplar.
 // Not thread safe. The appended parameters tells us whether this is an external validation, or internal
 // as a result of an AddExemplar call, in which case we should update any relevant metrics.
 func (ce *CircularExemplarStorage) validateExemplar(idx *indexEntry, e exemplar.Exemplar, appended bool) error {
-	if len(ce.exemplars) == 0 {
+	if ce.requestedSize <= 0 {
 		return storage.ErrExemplarsDisabled
+	}
+
+	if l, dup := e.Labels.HasDuplicateLabelNames(); dup {
+		return fmt.Errorf("label name %q is not unique: %w", l, ErrInvalidExemplar)
 	}
 
 	// Exemplar label length does not include chars involved in text rendering such as quotes
@@ -288,9 +294,10 @@ func (ce *CircularExemplarStorage) SetOutOfOrderTimeWindow(d int64) {
 }
 
 // Resize changes the size of exemplar buffer by allocating a new buffer and
-// migrating data to it. Exemplars are kept when possible. Shrinking will discard
-// old data (in order of ingestion) as needed. Returns the number of migrated
-// exemplars.
+// migrating data to it. If no exemplars have been appended yet, it updates the
+// configured limit without allocating. Exemplars are kept when possible.
+// Shrinking will discard old data (in order of ingestion) as needed. Returns
+// the number of migrated exemplars.
 func (ce *CircularExemplarStorage) Resize(l int64) int {
 	// Accept negative values as just 0 size.
 	if l <= 0 {
@@ -300,12 +307,21 @@ func (ce *CircularExemplarStorage) Resize(l int64) int {
 	ce.lock.Lock()
 	defer ce.lock.Unlock()
 
+	if l == ce.requestedSize {
+		// NOOP.
+		return 0
+	}
+
 	oldSize := int64(len(ce.exemplars))
+	ce.requestedSize = l
 	migrated := 0
 	switch {
-	case l == oldSize:
-		// NOOP.
-		return migrated
+	case oldSize == 0:
+		// Buffer has not been allocated yet; defer allocation until the first valid append.
+	case l == 0:
+		ce.exemplars = nil
+		ce.index = nil
+		ce.nextIndex = 0
 	case l > oldSize:
 		migrated = ce.grow(l)
 	case l < oldSize:
@@ -387,7 +403,7 @@ func (ce *CircularExemplarStorage) AddExemplar(l labels.Labels, e exemplar.Exemp
 	ce.lock.Lock()
 	defer ce.lock.Unlock()
 
-	if len(ce.exemplars) == 0 {
+	if ce.requestedSize <= 0 {
 		return storage.ErrExemplarsDisabled
 	}
 
@@ -402,6 +418,12 @@ func (ce *CircularExemplarStorage) AddExemplar(l labels.Labels, e exemplar.Exemp
 			return nil
 		}
 		return err
+	}
+
+	// Lazily allocate the backing buffer and index on the first valid append.
+	if len(ce.exemplars) == 0 {
+		ce.exemplars = make([]circularBufferEntry, ce.requestedSize)
+		ce.index = make(map[string]*indexEntry, ce.requestedSize/estimatedExemplarsPerSeries)
 	}
 
 	// If we insert an out-of-order exemplar, we preemptively find the insertion

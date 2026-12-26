@@ -195,7 +195,7 @@ func ReadTombstones(dir string) (Reader, int64, error) {
 		return nil, 0, err
 	}
 
-	if len(b) < tombstonesHeaderSize {
+	if len(b) < tombstonesHeaderSize+tombstonesCRCSize {
 		return nil, 0, fmt.Errorf("tombstones header: %w", encoding.ErrInvalidSize)
 	}
 
@@ -362,7 +362,7 @@ func (in Intervals) Add(n Interval) Intervals {
 		}
 	}
 
-	maxi := len(in)
+	maxi := len(in) - mini
 	if n.Maxt != math.MaxInt64 { // Avoid overflow.
 		maxi = sort.Search(len(in)-mini, func(i int) bool { return in[mini+i].Mint > n.Maxt+1 })
 		if maxi == 0 {

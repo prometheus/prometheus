@@ -45,10 +45,10 @@ When enabled, passing `stats=all` in a query request returns per-step
 statistics. The following sample statistics are included:
 
 - **totalQueryableSamples** / **totalQueryableSamplesPerStep**: Total number of samples *loaded* during the query. For range-vector functions (e.g. `rate`, `sum_over_time`) evaluated over multiple steps, each step counts the full window (the same point may be counted in multiple steps).
-- **samplesRead** / **samplesReadPerStep**: Total number of samples *read* (I/O). For range-vector functions in range queries, only *new* points per step are counted (step 0: full window; later steps: points not seen in the previous step). For other query types, this equals totalQueryableSamples.
+- **samplesRead** / **samplesReadPerStep**: Total number of samples *read* by the evaluator (its input, not physical storage I/O). For range-vector functions in range queries, only *new* points per step are counted (step 0: full window; later steps: points not seen in the previous step). See [Query statistics](querying/api.md#query-statistics) for the exact semantics.
 - **peakSamples**: Peak number of samples in memory during evaluation (used for the `query.max-samples` limit).
 
-The Prometheus server exposes two counters for observability: `prometheus_engine_query_samples_total` (samples loaded, full window per step) and `prometheus_engine_query_samples_read_total` (samples read, delta per step for range-vector).
+The Prometheus server exposes two counters for observability: `prometheus_engine_query_samples_total` (logical underlying sample consumption, full window per step) and `prometheus_engine_query_samples_read_total` (samples read, delta per step for range-vector).
 
 When disabled in either the engine or the query, per-step statistics are not
 computed at all.
@@ -112,7 +112,7 @@ Besides enabling this feature in Prometheus, start timestamps need to be exposed
 
 `--enable-feature=use-start-timestamps`
 
-Enables the use of start timestamps (ST) in PromQL functions such as `rate()`, `irate()`, `increase()` and `start_timestamp()`. This feature doesn't currently work with extended range selectors (`promql-extended-range-selectors`). 
+Enables the use of start timestamps (ST) in PromQL functions such as `rate()`, `irate()`, `increase()` and `start_timestamp()`. This feature doesn't currently work with [extended range selectors](querying/basics.md#extended-range-selectors).
 
 ## Start timestamp (ST) synthesis
 
@@ -149,10 +149,39 @@ Fall back to serving the old (Prometheus 2.x) web UI instead of the new UI. The 
 
 `--enable-feature=metadata-wal-records`
 
-When enabled, Prometheus will store metadata in-memory and keep track of
-metadata changes as WAL records on a per-series basis.
+When enabled, Prometheus (both in server and agent modes) will store metadata in-memory and keep track of
+metadata changes as WAL records on a per-series basis. Rule evaluation also appends metric metadata (`type`, `unit`, `help`) configured on recording rules, and automatically deduced recording rule metadata when [`auto-recording-metadata`](#automatic-recording-rule-metadata) is enabled.
 
 This must be used if you would like to send metadata using the new remote write 2.0.
+
+## Remote Write Savepoint
+
+`--enable-feature=remote-write-savepoint`
+
+When enabled, Prometheus periodically writes the WAL segment position of each remote write queue to disk. On restart, remote write resumes reading from the last written segment rather than starting from `time.Now()`, reducing loss of samples that were written to the WAL but not yet sent to the remote destination. When a config reload recreates a queue without changing its remote write config, for example because external labels changed, the new queue resumes from the old queue's current segment.
+
+Since replay starts at a segment boundary, some already-delivered samples may be re-sent. The remote write destination must handle duplicate or out-of-order samples gracefully.
+
+Current limitations:
+
+- Positions are keyed by the full remote write config. Changing any of its fields, including `queue_config`, drops that queue's saved position. The old queue still flushes what it had queued, but the new queue starts from `time.Now()` and skips the rest of its backlog.
+- Positions aren't keyed by external labels. When external labels change, on reload or across a restart, the queue still resumes from its position and sends those segments with the new labels, so samples written before the change can show up under the new series.
+- Savepoints don't hold back WAL truncation. Samples in segments truncated before they were read are not sent.
+- Savepoints record the WAL segment read by the watcher rather than confirmed remote delivery. Samples already buffered in memory can still be lost on an ungraceful crash or if shutdown exceeds `--storage.remote.flush-deadline`.
+- After a long outage, replay can send samples older than the remote destination accepts. Setting `queue_config.sample_age_limit` is recommended to skip them.
+
+## Automatic recording rule metadata
+
+`--enable-feature=auto-recording-metadata`
+
+When enabled together with [`metadata-wal-records`](#metadata-wal-records) or [`type-and-unit-labels`](#type-and-unit-labels), [recording rule](configuration/recording_rules.md#rule) evaluation automatically deduces per-sample metric metadata (`type`, `unit`, `help`) as designed in the [PROM-103 proposal](https://github.com/prometheus/proposals/pull/103):
+
+* Explicit `help`, `type`, and `unit` fields configured under `metadata:` on the recording rule take precedence when compatible with the evaluated sample encoding (`unknown` is treated as unset, and native histogram samples require `histogram` or `gaugehistogram`, whereas float samples accept any valid metric type including classic `histogram` and `summary`).
+* When the expression is known to preserve the input schema and `__name__` survives PromQL evaluation, compatible preserved `__type__` and `__unit__` labels or standard `_total` (`counter`), `_bucket` (`histogram`), and `_info` (`info`) naming suffixes are used.
+* Schema preservation is inferred conservatively for selectors, sorting, sample-selecting aggregations (`topk`, `bottomk`, `limitk`, `limit_ratio`), scalar comparison filters, set operators, and `label_replace()` or `label_join()` calls that do not write `__name__`, `__type__`, or `__unit__`. Their output-producing input expressions must also preserve the schema: the left side of `and` or `unless`, and both sides of `or`, must qualify. Other expressions use the fallback below even if they retain or recreate a metric name. Configured metadata still takes precedence.
+* Otherwise, native histogram samples use `CounterResetHint` (`gaugehistogram` vs `histogram`), and float samples default to `gauge`.
+
+When disabled, recording rules only emit the static `help`, `type`, and `unit` fields explicitly configured under `metadata:`.
 
 ## Delay compaction start time
 
@@ -194,6 +223,8 @@ It is possible to craft a query that aggregates by `__name__` and puts samples w
 
 `--enable-feature=otlp-deltatocumulative`
 
+> **Note:** This feature flag is deprecated and will be removed in a future major version. Use `--enable-feature=otlp-native-delta-ingestion` for native delta ingestion instead.
+
 When enabled, Prometheus will convert OTLP metrics from delta temporality to their
 cumulative equivalent, instead of dropping them. This cannot be enabled in conjunction with `otlp-native-delta-ingestion`.
 
@@ -216,17 +247,17 @@ state is mutex guarded. Cumulative-only OTLP requests are not affected.
 
 `--enable-feature=otlp-native-delta-ingestion`
 
-When enabled, allows for the native ingestion of delta OTLP metrics, storing the raw sample values without conversion. This cannot be enabled in conjunction with `otlp-deltatocumulative`.
+This is the recommended feature flag for ingesting OTLP metrics with delta temporality. When enabled, Prometheus stores the raw sample values without conversion. This cannot be enabled in conjunction with the deprecated `otlp-deltatocumulative` flag.
 
-Currently, the StartTimeUnixNano field is ignored, and deltas are given the unknown metric metadata type.
+To retain the OTLP `StartTimeUnixNano` field, also enable [`st-storage`](#start-timestamp-st-native-storage). To use the retained start timestamps in PromQL functions such as `rate()` and `increase()`, enable [`use-start-timestamps`](#start-timestamp-st-usage-in-promql-functions). Delta metrics are currently given the unknown metric metadata type.
 
-Delta support is in a very early stage of development and the ingestion and querying process my change over time. For the open proposal see [prometheus/proposals#48](https://github.com/prometheus/proposals/pull/48).
+Native delta support remains experimental, and the ingestion and querying process may change over time. Ongoing work is tracked in [prometheus/prometheus#17649](https://github.com/prometheus/prometheus/issues/17649).
 
 ### Querying
 
-We encourage users to experiment with deltas and existing PromQL functions; we will collect feedback and likely build features to improve the experience around querying deltas.
+When `st-storage` and `use-start-timestamps` are also enabled and incoming delta samples have valid start timestamps, PromQL functions such as `rate()` and `increase()` use those timestamps to account for the interval represented by each delta.
 
-Note that standard PromQL counter functions like `rate()` and `increase()` are designed for cumulative metrics and will produce incorrect results when used with delta metrics. This may change in the future, but for now, to get similar results for delta metrics, you need `sum_over_time()`:
+Without start-timestamp storage and processing, use `sum_over_time()` to query delta metrics:
 
 * `sum_over_time(delta_metric[<range>])`: Calculates the sum of delta values over the specified time range.
 * `sum_over_time(delta_metric[<range>]) / <range>`: Calculates the per-second rate of the delta metric.
@@ -241,6 +272,24 @@ These may not work well if the `<range>` is not a multiple of the collection int
 
 * If there are multiple samples being ingested at the same timestamp, only one of the points is kept - the samples are **not** summed together (this is how Prometheus works in general - duplicate timestamp samples are rejected). Any aggregation will have to be done before sending samples to Prometheus.
 
+## OTLP OpenMetrics float label formatting
+
+`--enable-feature=otlp-openmetrics-float-labels`
+
+Formats classic histogram `le` and summary `quantile` labels ingested via the OTLP receiver using OpenMetrics canonical float formatting (for example, `le="1.0"`, `le="1e-05"`, `quantile="0.0"`, `quantile="1.0"`) instead of Go's decimal `strconv.FormatFloat` formatting (`le="1"`, `le="0.00001"`, `quantile="0"`, `quantile="1"`).
+
+This matches [Prometheus 3.0's scrape normalization](migration.md#le-and-quantile-label-values) and NHCB-to-classic conversion, keeping series identity consistent between scraped and OTLP-ingested metrics. Because enabling this flag changes `le` and `quantile` label values for existing OTLP-ingested classic histograms and summaries, it is opt-in in Prometheus 3.x and planned to be enabled by default in Prometheus 4.0.
+
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features), where it is reported as `openmetrics_float_labels` in the `otlp_receiver` category.
+
+## Metadata Relabeling
+
+`--enable-feature=metadata-relabeling`
+
+When enabled, Prometheus exposes metric metadata (`type`, `unit`, and `help`) as reserved virtual labels `__type__`, `__unit__`, and `__help__` during `metric_relabel_configs`, as designed in the [PROM-104 proposal](https://github.com/prometheus/proposals/pull/104).
+
+This allows relabeling rules to filter series based on their metadata (for example, dropping untyped metrics) and to set, modify, or clear a metric's type, unit, or help text.
+
 ## Type and Unit Labels
 
 `--enable-feature=type-and-unit-labels`
@@ -249,8 +298,11 @@ When enabled, Prometheus will start injecting additional, reserved `__type__`
 and `__unit__` labels as designed in the [PROM-39 proposal](https://github.com/prometheus/proposals/pull/39).
 
 Those labels are sourced from the metadata structures of the existing scrape and ingestion formats
-like OpenMetrics Text, Prometheus Text, Prometheus Proto, Remote Write 2 and OTLP. All the user provided labels with
-`__type__` and `__unit__` will be overridden.
+like OpenMetrics Text, Prometheus Text, Prometheus Proto, Remote Write 2 and OTLP, as well as configured or deduced (when [`auto-recording-metadata`](#automatic-recording-rule-metadata) is enabled) metadata on recording rules. All the user provided labels with
+`__type__` and `__unit__` will be overridden. Note that when `--enable-feature=metadata-relabeling` is enabled,
+`__type__`, `__unit__`, and `__help__` are available in `metric_relabel_configs`
+for reading and modifying metric metadata regardless of whether `--enable-feature=type-and-unit-labels` is enabled;
+`--enable-feature=type-and-unit-labels` controls whether `__type__` and `__unit__` are kept as series labels in TSDB and PromQL.
 
 PromQL layer will handle those labels the same way `__name__` is handled, e.g. dropped
 on certain operations like `-` or `+` and affected by `promql-delayed-name-removal` feature.
@@ -271,6 +323,7 @@ when wrong types are used on wrong functions, automatic renames, delta types and
 When this feature is enabled and the metadata WAL records exists, in an unlikely situation when type or unit are different across those,
 the Prometheus outputs intends to prefer the `__type__` and `__unit__` labels values. For example on Remote Write 2.0,
 if  the metadata record somehow (e.g. due to bug) says "counter", but `__type__="gauge"` the remote time series will be set to a gauge.
+If either `__type__` or `__unit__` is missing on the series, for example when dropped via relabeling, Remote Write 2.0 falls back to the corresponding value from the metadata record.
 
 ## Use Uncached IO
 
@@ -309,42 +362,9 @@ The [`st-storage`](#start-timestamp-st-native-storage) feature automatically ena
 
 ## Extended Range Selectors
 
-`--enable-feature=promql-extended-range-selectors`
-
-Enables experimental `anchored` and `smoothed` modifiers for PromQL range and instant selectors. These modifiers provide more control over how range boundaries are handled in functions like `rate` and `increase`, especially with missing or irregular data.
-
-Native Histograms are not yet supported by the extended range selectors.
-
-### `anchored`
-
-Uses the most recent sample (within the lookback delta) at the beginning of the range, or alternatively the first sample within the range if there is no sample within the lookback delta. The last sample within the range is also used at the end of the range. No extrapolation or interpolation is applied, so this is useful to get the direct difference between sample values.
-
-Anchored range selector work with: `resets`, `changes`, `rate`, `increase`, and `delta`.
-
-Example query:
-`increase(http_requests_total[5m] anchored)`
-
-**Note**: When using the anchored modifier with the increase function, the results returned are integers.
-
-### `smoothed`
-
-In range selectors, linearly interpolates values at the range boundaries, using the sample values before and after the boundaries for an improved estimation that is robust against irregular scrapes and missing samples. However, it requires a sample after the evaluation interval to work properly, see note below.
-
-For instant selectors, values are linearly interpolated at the evaluation timestamp using the samples immediately before and after that point.
-
-Smoothed range selectors work with: `rate`, `increase`, and `delta`.
-
-Example query:
-`rate(http_requests_total[step()] smoothed)`
-
-> **Note for alerting and recording rules:**
-> The `smoothed` modifier requires samples after the evaluation interval, so using it directly in alerting or recording rules will typically *under-estimate* the result, as future samples are not available at evaluation time.
-> To use `smoothed` safely in rules, you **must** apply a `query_offset` to the rule group (see [documentation](https://prometheus.io/docs/prometheus/latest/configuration/recording_rules/#rule_group)) to ensure the calculation window is fully in the past and all needed samples are available.
-> For critical alerting, set the offset to at least one scrape interval; for less critical or more resilient use cases, consider a larger offset (multiple scrape intervals) to tolerate missed scrapes.
-
-For more details, see the [design doc](https://github.com/prometheus/proposals/blob/main/proposals/2025-04-04_extended-range-selectors-semantics.md).
-
-**Note**: Extended Range Selectors are not supported for subqueries.
+The `--enable-feature=promql-extended-range-selectors` flag is now a no-op.
+The `anchored` and `smoothed` modifiers are enabled by default. See
+[extended range selectors](querying/basics.md#extended-range-selectors).
 
 ## Binary operator fill modifiers
 
@@ -385,8 +405,10 @@ single client can then request the entire index in one response.
 `--enable-feature=openmetrics2`
 
 Enables scraping targets that expose the [OpenMetrics 2.0](https://prometheus.io/docs/specs/om/open_metrics_spec_2_0/)
-text format, advertised with the `application/openmetrics-text; version=2.0.0`
-content type.
+text format, advertised with the `application/openmetrics-text; version=2.0.0` or
+`application/openmetrics-text; version=2.0.0-rc` content type. To negotiate OpenMetrics 2.0
+with scrape targets, add `OpenMetricsText2.0.0` and `OpenMetricsText2.0.0-rc` to
+`scrape_protocols` in the configuration.
 
 OpenMetrics 2.0 support is **experimental**. The parser is not stable
 yet, so expositions that Prometheus accepts today may be rejected by a later release.
@@ -408,3 +430,143 @@ instead.
 When enabled, Prometheus advertises support for Zstandard-compressed scrape responses in addition to gzip. The uncompressed response remains subject to the configured `body_size_limit`.
 
 When the flag is disabled, Prometheus does not advertise `zstd`. A target that answers with `Content-Encoding: zstd` regardless fails the scrape, because Prometheus cannot decode the body.
+
+## Native histograms as classic histograms in PromQL
+
+`--enable-feature=promql-native-histograms-as-classic`
+
+When enabled, PromQL queries for classic histogram series (e.g. `_bucket`, `_count`, `_sum`) will
+automatically convert native histograms into classic histogram series. Currently only Native
+Histograms with Custom Buckets (NHCB) are converted.
+
+For example, if `request_duration_seconds` is stored as an NHCB native histogram:
+
+```promql
+# Querying with a classic histogram suffix triggers the conversion:
+histogram_quantile(0.95, rate(request_duration_seconds_bucket[5m]))
+
+# Querying without a suffix returns the regular NHCB native histogram:
+rate(request_duration_seconds[5m])
+```
+
+This feature only affects PromQL query evaluation (e.g. the query APIs and rule evaluation). The
+conversion is applied on top of all data the query engine reads, including series fetched from
+`remote_read` endpoints. It does not apply to remote write (NHCB series are not converted when being
+forwarded to remote endpoints), the remote read API, federation, or the series API (the
+`/api/v1/series` endpoint will not return the converted classic series). Note that remote write has its
+own `convert_nhcb_to_classic` setting, see the [`remote_write`](configuration/configuration.md#remote_write)
+configuration.
+
+Known limitations:
+
+* The conversion only triggers on exact metric name matchers (e.g. `request_duration_seconds_bucket`), not on
+  regex or negative name matchers.
+* Handling of collisions and transitions between stored classic series and converted NHCB series is not
+  implemented yet, so results may contain duplicates.
+* Native histograms with exponential buckets are not converted yet; support may be added later.
+* There is no control label yet; one will be added to disable and debug the conversion.
+* There is no metric counting the converted series yet; one will be added to help track the progress of
+  a migration from classic histograms to NHCB.
+
+## Query cost
+
+`--enable-feature=query-cost`
+
+Enables query cost estimation and enforcement. When set, Prometheus exposes the
+[`/api/v1/query_cost` and `/api/v1/query_range_cost`](querying/api.md#query-cost)
+endpoints, which provide a pre-execution *estimate* of the resource cost of a
+query (series touched and samples read) without executing it, and the instant
+and range query endpoints accept a `cost=true` boolean parameter that adds an
+estimated-versus-actual cost comparison to the response. Estimation enumerates matching index entries and samples a bounded amount of
+chunk data. Both values can overestimate or underestimate actual cost; the
+estimate is informational only and is never used to reject a query. Queries
+using `info()` return a warning because its runtime-dependent additional reads
+are omitted from the estimate.
+
+This flag also activates enforcement of the reloadable cost limits configured
+under the `global:` section of the
+[configuration file](configuration/configuration.md#configuration-file):
+`query_max_series`, `query_max_samples_read`, and `query_max_duration`. These
+limits are enforced *during* query execution against the query's actual running
+cost: a query is rejected as soon as the number of series it loads or the number
+of samples it reads exceeds the configured limit, and `query_max_duration`
+surfaces as a query timeout. The limits are reloaded together with the rest of
+the configuration and have no effect when the feature flag is not set.
+
+These limits apply to every query the engine evaluates, not only to API
+requests. Recording and alerting rules are subject to them too: a rule whose
+query exceeds a limit fails to evaluate like any other query error, and
+`query_max_duration` replaces `--query.timeout` as the timeout of rule queries.
+
+A client may lower any of these ceilings for a single request with the
+`max_series`, `max_samples_read` and `max_query_duration` query parameters. A
+request asking for a value above the operator-set ceiling is rejected with HTTP
+400 (`bad_data`) rather than silently clamped. For `max_query_duration`, the
+ceiling is `--query.timeout` while `query_max_duration` is unset. A `timeout`
+parameter above the effective duration ceiling is capped at that ceiling.
+
+`query_max_duration` overrides `--query.timeout` only while this feature flag is
+enabled. The command-line flag remains supported and controls the timeout when
+the feature is disabled or `query_max_duration` is unset.
+
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features),
+where it is reported as `query_cost` in the `api` category.
+
+## Unquoted UTF-8 name printing
+
+`--enable-feature=promql-unquoted-utf8-names`
+
+Print Unicode letters and dots in metric and label names without quotes where
+allowed by PromQL. By default, the printer quotes names outside the traditional
+ASCII syntax for compatibility with earlier Prometheus 3.x releases. Unquoted
+input is accepted regardless of this flag.
+
+## Metadata default time range
+
+`--enable-feature=metadata-default-time-range`
+
+By default, the [`/api/v1/series`](querying/api.md#finding-series-by-label-matchers),
+[`/api/v1/labels`](querying/api.md#getting-label-names) and
+[`/api/v1/label/<label_name>/values`](querying/api.md#querying-label-values)
+endpoints query all data when a request omits `start` or `end`. This can cause
+high load. With this feature enabled, these endpoints and the
+[search API](querying/api.md#searching-metric-names-label-names-and-label-values)
+endpoints apply a default time range instead:
+
+| Request                 | Time range used          |
+|-------------------------|--------------------------|
+| No `start` and no `end` | `now - <range>` to `now` |
+| `end` only              | `end - <range>` to `end` |
+| `start` only            | `start` to `now`         |
+| `start` and `end`       | unchanged                |
+
+The `--web.metadata.default-time-range` flag sets `<range>`. The default is `1h`.
+When Prometheus applies the default time range, the response contains a warning
+with the time range that it used.
+
+The Prometheus web UI does not send `start` or `end` when it loads the metric
+names list and the metrics explorer. With this feature enabled, these views show
+only the names and series from the last `<range>`.
+
+Without this feature, the search API endpoints keep their fixed default of the
+last hour and do not return a warning.
+
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features),
+where it is reported as `metadata_default_time_range` in the `api` category.
+
+## V4 index writing
+
+`--enable-feature=index-v4`
+
+Write newly compacted blocks with experimental index format V4. V4 uses paged
+postings-offset tables and 64-bit symbol-table lengths, allowing either table
+to exceed 4 GiB, and removes the 64 GiB total-index file-size limit. Each
+series entry must still start at or before 64 GiB − 16 bytes (due to 32-bit
+aligned series references), and symbol-ID limits remain unchanged. Readers
+support V4 regardless of this writing flag. Without the flag, new blocks
+continue to use V2.
+
+Every reader of the resulting blocks must support V4 before enabling this flag.
+Older Prometheus releases reject V4 blocks. Disabling the flag does not convert
+existing blocks; oversized tables or indexes exceeding 64 GiB cannot be
+rewritten as V2 without splitting the data. See the [V4 format description](https://github.com/prometheus/prometheus/blob/main/tsdb/docs/format/index.md#version-4).

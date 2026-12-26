@@ -129,9 +129,6 @@ func (r *Reader) nextNew() (err error) {
 		}
 		r.total += int64(n)
 
-		if n != int(length) {
-			return fmt.Errorf("invalid size: expected %d, got %d", length, n)
-		}
 		if c := crc32.Checksum(buf[:length], castagnoliTable); c != crc {
 			return fmt.Errorf("unexpected checksum %x, expected %x", c, crc)
 		}
@@ -159,14 +156,14 @@ func (r *Reader) Err() error {
 		return nil
 	}
 	if b, ok := r.rdr.(*segmentBufReader); ok {
-		return &CorruptionErr{
+		return &WLCorruptionErr{
 			Err:     r.err,
 			Dir:     b.segs[b.cur].Dir(),
 			Segment: b.segs[b.cur].Index(),
 			Offset:  int64(b.off),
 		}
 	}
-	return &CorruptionErr{
+	return &WLCorruptionErr{
 		Err:     r.err,
 		Segment: -1,
 		Offset:  r.total,

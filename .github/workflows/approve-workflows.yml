@@ -5,6 +5,7 @@
 name: Approve pending workflows
 
 on:
+  # The pinned action requires triage access or higher and only calls GitHub APIs.
   issue_comment:
     types: [created]
 

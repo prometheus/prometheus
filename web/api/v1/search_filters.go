@@ -92,6 +92,21 @@ func isASCII(s string) bool {
 	return true
 }
 
+// containsFilter accepts values that contain query. Every accepted value
+// scores 1.0, whatever the match position. It serves algorithm=substring and
+// negated search terms, whose score the compiler ignores.
+type containsFilter struct {
+	query string
+}
+
+// Accept returns true with a score of 1.0 if the value contains the query.
+func (f *containsFilter) Accept(value string) (bool, float64) {
+	if !strings.Contains(value, f.query) {
+		return false, 0.0
+	}
+	return true, 1.0
+}
+
 // FuzzyFilter implements Jaro-Winkler fuzzy matching against a query.
 type FuzzyFilter struct {
 	query     string
@@ -258,38 +273,6 @@ func (f *ChainFilter) Accept(value string) (bool, float64) {
 	}
 
 	return true, maxScore
-}
-
-// orSearchesFilter combines multiple per-term filters with OR logic.
-// Returns true if any term filter accepts the value.
-// The returned score is the maximum score from all accepting filters.
-type orSearchesFilter struct {
-	filters []storage.Filter
-}
-
-func newOrSearchesFilter(filters ...storage.Filter) *orSearchesFilter {
-	return &orSearchesFilter{filters: filters}
-}
-
-// Accept returns true if any of the per-term filters accepts the value.
-// Stops iterating once a perfect (1.0) score is found.
-func (f *orSearchesFilter) Accept(value string) (bool, float64) {
-	var maxScore float64
-	accepted := false
-	for _, filter := range f.filters {
-		ok, score := filter.Accept(value)
-		if !ok {
-			continue
-		}
-		accepted = true
-		if score > maxScore {
-			maxScore = score
-		}
-		if maxScore >= 1.0 {
-			return true, maxScore
-		}
-	}
-	return accepted, maxScore
 }
 
 // orFilter combines substring and fuzzy filters with OR logic.

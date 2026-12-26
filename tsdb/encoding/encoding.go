@@ -117,18 +117,21 @@ type Decbuf struct {
 // after offset to hold the big endian encoded content length, followed by the contents and the expected
 // checksum.
 func NewDecbufAt(bs ByteSlice, off int, castagnoliTable *crc32.Table) Decbuf {
-	if bs.Len() < off+4 {
+	bsLen := bs.Len()
+	// Need at least a 4-byte length prefix and a 4-byte trailing checksum.
+	if off < 0 || bsLen < 8 || off > bsLen-8 {
 		return Decbuf{E: ErrInvalidSize}
 	}
 	b := bs.Range(off, off+4)
-	l := int(binary.BigEndian.Uint32(b))
+	l := binary.BigEndian.Uint32(b)
 
-	if bs.Len() < off+4+l+4 {
+	maxLen := bsLen - off - 8
+	if uint64(l) > uint64(maxLen) {
 		return Decbuf{E: ErrInvalidSize}
 	}
 
 	// Load bytes holding the contents plus a CRC32 checksum.
-	b = bs.Range(off+4, off+4+l+4)
+	b = bs.Range(off+4, off+4+int(l)+4)
 	dec := Decbuf{B: b[:len(b)-4]}
 
 	if castagnoliTable != nil {
@@ -145,7 +148,8 @@ func NewDecbufAt(bs ByteSlice, off int, castagnoliTable *crc32.Table) Decbuf {
 func NewDecbufUvarintAt(bs ByteSlice, off int, castagnoliTable *crc32.Table) Decbuf {
 	// We never have to access this method at the far end of the byte slice. Thus just checking
 	// against the MaxVarintLen32 is sufficient.
-	if bs.Len() < off+binary.MaxVarintLen32 {
+	bsLen := bs.Len()
+	if off < 0 || bsLen < binary.MaxVarintLen32 || off > bsLen-binary.MaxVarintLen32 {
 		return Decbuf{E: ErrInvalidSize}
 	}
 	b := bs.Range(off, off+binary.MaxVarintLen32)
@@ -155,7 +159,8 @@ func NewDecbufUvarintAt(bs ByteSlice, off int, castagnoliTable *crc32.Table) Dec
 		return Decbuf{E: fmt.Errorf("invalid uvarint %d", n)}
 	}
 
-	if bs.Len() < off+n+int(l)+4 {
+	maxLen := bsLen - off - n - 4
+	if maxLen < 0 || l > uint64(maxLen) {
 		return Decbuf{E: ErrInvalidSize}
 	}
 
@@ -171,16 +176,24 @@ func NewDecbufUvarintAt(bs ByteSlice, off int, castagnoliTable *crc32.Table) Dec
 
 // NewDecbufRaw returns a new decoding buffer of the given length.
 func NewDecbufRaw(bs ByteSlice, length int) Decbuf {
-	if bs.Len() < length {
+	if length < 0 || bs.Len() < length {
 		return Decbuf{E: ErrInvalidSize}
 	}
 	return Decbuf{B: bs.Range(0, length)}
 }
 
-func (d *Decbuf) Uvarint() int      { return int(d.Uvarint64()) }
-func (d *Decbuf) Uvarint32() uint32 { return uint32(d.Uvarint64()) }
-func (d *Decbuf) Be32int() int      { return int(d.Be32()) }
-func (d *Decbuf) Be64int64() int64  { return int64(d.Be64()) }
+func (d *Decbuf) Uvarint() int     { return int(d.Uvarint64()) }
+func (d *Decbuf) Be32int() int     { return int(d.Be32()) }
+func (d *Decbuf) Be64int64() int64 { return int64(d.Be64()) }
+
+func (d *Decbuf) Uvarint32() uint32 {
+	v := d.Uvarint64()
+	if v > math.MaxUint32 {
+		d.E = ErrInvalidSize
+		return 0
+	}
+	return uint32(v)
+}
 
 // Crc32 returns a CRC32 checksum over the remaining bytes.
 func (d *Decbuf) Crc32(castagnoliTable *crc32.Table) uint32 {
@@ -188,7 +201,10 @@ func (d *Decbuf) Crc32(castagnoliTable *crc32.Table) uint32 {
 }
 
 func (d *Decbuf) Skip(l int) {
-	if len(d.B) < l {
+	if d.E != nil {
+		return
+	}
+	if l < 0 || len(d.B) < l {
 		d.E = ErrInvalidSize
 		return
 	}
@@ -207,7 +223,7 @@ func (d *Decbuf) UvarintBytes() []byte {
 	if d.E != nil {
 		return []byte{}
 	}
-	if len(d.B) < int(l) {
+	if l > uint64(len(d.B)) {
 		d.E = ErrInvalidSize
 		return []byte{}
 	}

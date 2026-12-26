@@ -64,6 +64,9 @@ const (
 	HistogramSamplesV2 Type = 12
 	// FloatHistogramSamplesV2 is an enhanced float histogram record that supports start time per sample.
 	FloatHistogramSamplesV2 Type = 13
+	// MinValidTime is used to match checkpoint records that carry the mint a WAL truncation
+	// used. It is only ever written into checkpoints, never into a live WAL segment.
+	MinValidTime Type = 14
 )
 
 func (rt Type) String() string {
@@ -94,6 +97,8 @@ func (rt Type) String() string {
 		return "mmapmarkers"
 	case Metadata:
 		return "metadata"
+	case MinValidTime:
+		return "min_valid_time"
 	default:
 		return "unknown"
 	}
@@ -213,16 +218,60 @@ type RefMmapMarker struct {
 	MmapRef chunks.ChunkDiskMapperRef
 }
 
+// maxMetadataInternEntries caps the per-Decoder metadata string cache so a long-lived
+// Decoder cannot grow unboundedly if metric help/unit strings churn.
+const maxMetadataInternEntries = 8192
+
 // Decoder decodes series, sample, metadata and tombstone records.
+// Decoder is not safe for concurrent use.
 type Decoder struct {
-	builder labels.ScratchBuilder
-	logger  *slog.Logger
+	// ReuseHistograms makes HistogramSamples and FloatHistogramSamples decode
+	// into histogram objects owned by the Decoder and reused across calls. A
+	// returned H or FH is then valid only until the next call of the same
+	// method; use Copy to retain it longer. When false, every call returns
+	// new histogram objects owned by the caller.
+	ReuseHistograms bool
+
+	builder         labels.ScratchBuilder
+	logger          *slog.Logger
+	metaStrings     map[string]string
+	histograms      spares[histogram.Histogram]
+	floatHistograms spares[histogram.FloatHistogram]
 }
 
 func NewDecoder(_ *labels.SymbolTable, logger *slog.Logger) Decoder { // FIXME remove t (or use scratch builder with symbols)
 	b := labels.NewScratchBuilder(0)
 	b.SetUnsafeAdd(true)
 	return Decoder{builder: b, logger: logger}
+}
+
+// spares holds objects reused across decode calls. get returns the same
+// object for the same index, so distinct indexes never alias.
+type spares[T any] []*T
+
+func (s *spares[T]) get(i int) *T {
+	for len(*s) <= i {
+		*s = append(*s, new(T))
+	}
+	return (*s)[i]
+}
+
+// histogramAt returns the object to decode the i-th histogram of the current
+// call into.
+func (d *Decoder) histogramAt(i int) *histogram.Histogram {
+	if !d.ReuseHistograms {
+		return &histogram.Histogram{}
+	}
+	return d.histograms.get(i)
+}
+
+// floatHistogramAt returns the object to decode the i-th float histogram of
+// the current call into.
+func (d *Decoder) floatHistogramAt(i int) *histogram.FloatHistogram {
+	if !d.ReuseHistograms {
+		return &histogram.FloatHistogram{}
+	}
+	return d.floatHistograms.get(i)
 }
 
 // Type returns the type of the record.
@@ -234,7 +283,7 @@ func (*Decoder) Type(rec []byte) Type {
 	switch t := Type(rec[0]); t {
 	case Series, Samples, SamplesV2, Tombstones, Exemplars, MmapMarkers, Metadata,
 		HistogramSamples, FloatHistogramSamples, CustomBucketsHistogramSamples, CustomBucketsFloatHistogramSamples,
-		HistogramSamplesV2, FloatHistogramSamplesV2:
+		HistogramSamplesV2, FloatHistogramSamplesV2, MinValidTime:
 		return t
 	}
 	return Unknown
@@ -265,8 +314,25 @@ func (d *Decoder) Series(rec []byte, series []RefSeries) ([]RefSeries, error) {
 	return series, nil
 }
 
+// MinValidTime decodes a min valid time record.
+func (*Decoder) MinValidTime(rec []byte) (int64, error) {
+	dec := encoding.Decbuf{B: rec}
+
+	if Type(dec.Byte()) != MinValidTime {
+		return 0, errors.New("invalid record type")
+	}
+	mint := dec.Be64int64()
+	if dec.Err() != nil {
+		return 0, dec.Err()
+	}
+	if len(dec.B) > 0 {
+		return 0, fmt.Errorf("unexpected %d bytes left in entry", len(dec.B))
+	}
+	return mint, nil
+}
+
 // Metadata appends metadata in rec to the given slice.
-func (*Decoder) Metadata(rec []byte, metadata []RefMetadata) ([]RefMetadata, error) {
+func (d *Decoder) Metadata(rec []byte, metadata []RefMetadata) ([]RefMetadata, error) {
 	dec := encoding.Decbuf{B: rec}
 
 	if Type(dec.Byte()) != Metadata {
@@ -282,13 +348,17 @@ func (*Decoder) Metadata(rec []byte, metadata []RefMetadata) ([]RefMetadata, err
 		// so we can correctly align with the start with the next metadata record.
 		var unit, help string
 		for range numFields {
-			fieldName := dec.UvarintStr()
-			fieldValue := dec.UvarintStr()
+			fieldName := yoloString(dec.UvarintBytes())
+			fieldValue := dec.UvarintBytes()
+			if len(fieldValue) == 0 {
+				continue
+			}
+			// Intern unit and help strings across series sharing a metric family.
 			switch fieldName {
 			case unitMetaName:
-				unit = fieldValue
+				unit = d.internMetadataString(fieldValue)
 			case helpMetaName:
-				help = fieldValue
+				help = d.internMetadataString(fieldValue)
 			}
 		}
 
@@ -306,6 +376,20 @@ func (*Decoder) Metadata(rec []byte, metadata []RefMetadata) ([]RefMetadata, err
 		return nil, fmt.Errorf("unexpected %d bytes left in entry", len(dec.B))
 	}
 	return metadata, nil
+}
+
+func (d *Decoder) internMetadataString(b []byte) string {
+	if s, ok := d.metaStrings[string(b)]; ok {
+		return s
+	}
+	if d.metaStrings == nil {
+		d.metaStrings = make(map[string]string, 64)
+	} else if len(d.metaStrings) >= maxMetadataInternEntries {
+		clear(d.metaStrings)
+	}
+	s := string(b)
+	d.metaStrings[s] = s
+	return s
 }
 
 func yoloString(b []byte) string {
@@ -544,6 +628,7 @@ func (d *Decoder) histogramSamplesV1(dec *encoding.Decbuf, histograms []RefHisto
 	if dec.Len() == 0 {
 		return histograms, nil
 	}
+	start := len(histograms)
 	var (
 		baseRef  = dec.Be64()
 		baseTime = dec.Be64int64()
@@ -555,7 +640,7 @@ func (d *Decoder) histogramSamplesV1(dec *encoding.Decbuf, histograms []RefHisto
 		rh := RefHistogramSample{
 			Ref: chunks.HeadSeriesRef(baseRef + uint64(dref)),
 			T:   baseTime + dtime,
-			H:   &histogram.Histogram{},
+			H:   d.histogramAt(len(histograms) - start),
 		}
 
 		DecodeHistogram(dec, rh.H)
@@ -590,6 +675,7 @@ func (d *Decoder) histogramSamplesV2(dec *encoding.Decbuf, histograms []RefHisto
 	if dec.Len() == 0 {
 		return histograms, nil
 	}
+	start := len(histograms)
 	firstRef := chunks.HeadSeriesRef(dec.Varint64())
 	firstT := dec.Varint64()
 	firstST := dec.Varint64()
@@ -614,7 +700,7 @@ func (d *Decoder) histogramSamplesV2(dec *encoding.Decbuf, histograms []RefHisto
 			Ref: chunks.HeadSeriesRef(ref),
 			ST:  st,
 			T:   t,
-			H:   &histogram.Histogram{},
+			H:   d.histogramAt(len(histograms) - start),
 		}
 		prevRef, prevST = rh.Ref, rh.ST
 		DecodeHistogram(dec, rh.H)
@@ -643,7 +729,8 @@ func (d *Decoder) histogramSamplesV2(dec *encoding.Decbuf, histograms []RefHisto
 	return histograms, nil
 }
 
-// DecodeHistogram decodes a Histogram from buf.
+// DecodeHistogram decodes a Histogram from buf into h, overwriting every field.
+// It reuses the backing arrays of h's spans and buckets, never of CustomValues.
 func DecodeHistogram(buf *encoding.Decbuf, h *histogram.Histogram) {
 	h.CounterResetHint = histogram.CounterResetHint(buf.Byte())
 
@@ -655,48 +742,57 @@ func DecodeHistogram(buf *encoding.Decbuf, h *histogram.Histogram) {
 	h.Sum = math.Float64frombits(buf.Be64())
 
 	l := buf.Uvarint()
-	if l > 0 {
-		h.PositiveSpans = make([]histogram.Span, l)
-	}
+	h.PositiveSpans = reuseSlice(h.PositiveSpans, l)
 	for i := range h.PositiveSpans {
 		h.PositiveSpans[i].Offset = int32(buf.Varint64())
 		h.PositiveSpans[i].Length = buf.Uvarint32()
 	}
 
 	l = buf.Uvarint()
-	if l > 0 {
-		h.NegativeSpans = make([]histogram.Span, l)
-	}
+	h.NegativeSpans = reuseSlice(h.NegativeSpans, l)
 	for i := range h.NegativeSpans {
 		h.NegativeSpans[i].Offset = int32(buf.Varint64())
 		h.NegativeSpans[i].Length = buf.Uvarint32()
 	}
 
 	l = buf.Uvarint()
-	if l > 0 {
-		h.PositiveBuckets = make([]int64, l)
-	}
+	h.PositiveBuckets = reuseSlice(h.PositiveBuckets, l)
 	for i := range h.PositiveBuckets {
 		h.PositiveBuckets[i] = buf.Varint64()
 	}
 
 	l = buf.Uvarint()
-	if l > 0 {
-		h.NegativeBuckets = make([]int64, l)
-	}
+	h.NegativeBuckets = reuseSlice(h.NegativeBuckets, l)
 	for i := range h.NegativeBuckets {
 		h.NegativeBuckets[i] = buf.Varint64()
 	}
 
+	h.CustomValues = nil
 	if histogram.IsCustomBucketsSchema(h.Schema) {
 		l = buf.Uvarint()
 		if l > 0 {
+			// Never reused: copies share CustomValues, assuming they never change.
 			h.CustomValues = make([]float64, l)
 		}
 		for i := range h.CustomValues {
 			h.CustomValues[i] = buf.Be64Float64()
 		}
 	}
+}
+
+// reuseSlice returns s resized to n elements, reusing its backing array when
+// large enough. It returns nil for n <= 0, as decoding into a new object does,
+// so a count overflowed by a corrupt record leaves the decoder to report it.
+func reuseSlice[T any](s []T, n int) []T {
+	if n <= 0 {
+		return nil
+	}
+	if n <= cap(s) {
+		return s[:n]
+	}
+	// Not slices.Grow: it would copy elements the caller overwrites, and it is
+	// slower than make even when there is nothing to copy.
+	return make([]T, n)
 }
 
 // FloatHistogramSamples appends float histogram samples in rec to the given
@@ -718,6 +814,7 @@ func (d *Decoder) floatHistogramSamplesV1(dec *encoding.Decbuf, histograms []Ref
 	if dec.Len() == 0 {
 		return histograms, nil
 	}
+	start := len(histograms)
 	var (
 		baseRef  = dec.Be64()
 		baseTime = dec.Be64int64()
@@ -729,7 +826,7 @@ func (d *Decoder) floatHistogramSamplesV1(dec *encoding.Decbuf, histograms []Ref
 		rh := RefFloatHistogramSample{
 			Ref: chunks.HeadSeriesRef(baseRef + uint64(dref)),
 			T:   baseTime + dtime,
-			FH:  &histogram.FloatHistogram{},
+			FH:  d.floatHistogramAt(len(histograms) - start),
 		}
 
 		DecodeFloatHistogram(dec, rh.FH)
@@ -764,6 +861,7 @@ func (d *Decoder) floatHistogramSamplesV2(dec *encoding.Decbuf, histograms []Ref
 	if dec.Len() == 0 {
 		return histograms, nil
 	}
+	start := len(histograms)
 	firstRef := chunks.HeadSeriesRef(dec.Varint64())
 	firstT := dec.Varint64()
 	firstST := dec.Varint64()
@@ -786,7 +884,7 @@ func (d *Decoder) floatHistogramSamplesV2(dec *encoding.Decbuf, histograms []Ref
 			Ref: chunks.HeadSeriesRef(ref),
 			ST:  st,
 			T:   t,
-			FH:  &histogram.FloatHistogram{},
+			FH:  d.floatHistogramAt(len(histograms) - start),
 		}
 		prevRef, prevST = rfh.Ref, rfh.ST
 		DecodeFloatHistogram(dec, rfh.FH)
@@ -816,7 +914,9 @@ func (d *Decoder) floatHistogramSamplesV2(dec *encoding.Decbuf, histograms []Ref
 	return histograms, nil
 }
 
-// DecodeFloatHistogram decodes a FloatHistogram from buf.
+// DecodeFloatHistogram decodes a FloatHistogram from buf into fh, overwriting
+// every field. It reuses the backing arrays of fh's spans and buckets, never of
+// CustomValues.
 func DecodeFloatHistogram(buf *encoding.Decbuf, fh *histogram.FloatHistogram) {
 	fh.CounterResetHint = histogram.CounterResetHint(buf.Byte())
 
@@ -828,42 +928,36 @@ func DecodeFloatHistogram(buf *encoding.Decbuf, fh *histogram.FloatHistogram) {
 	fh.Sum = buf.Be64Float64()
 
 	l := buf.Uvarint()
-	if l > 0 {
-		fh.PositiveSpans = make([]histogram.Span, l)
-	}
+	fh.PositiveSpans = reuseSlice(fh.PositiveSpans, l)
 	for i := range fh.PositiveSpans {
 		fh.PositiveSpans[i].Offset = int32(buf.Varint64())
 		fh.PositiveSpans[i].Length = buf.Uvarint32()
 	}
 
 	l = buf.Uvarint()
-	if l > 0 {
-		fh.NegativeSpans = make([]histogram.Span, l)
-	}
+	fh.NegativeSpans = reuseSlice(fh.NegativeSpans, l)
 	for i := range fh.NegativeSpans {
 		fh.NegativeSpans[i].Offset = int32(buf.Varint64())
 		fh.NegativeSpans[i].Length = buf.Uvarint32()
 	}
 
 	l = buf.Uvarint()
-	if l > 0 {
-		fh.PositiveBuckets = make([]float64, l)
-	}
+	fh.PositiveBuckets = reuseSlice(fh.PositiveBuckets, l)
 	for i := range fh.PositiveBuckets {
 		fh.PositiveBuckets[i] = buf.Be64Float64()
 	}
 
 	l = buf.Uvarint()
-	if l > 0 {
-		fh.NegativeBuckets = make([]float64, l)
-	}
+	fh.NegativeBuckets = reuseSlice(fh.NegativeBuckets, l)
 	for i := range fh.NegativeBuckets {
 		fh.NegativeBuckets[i] = buf.Be64Float64()
 	}
 
+	fh.CustomValues = nil
 	if histogram.IsCustomBucketsSchema(fh.Schema) {
 		l = buf.Uvarint()
 		if l > 0 {
+			// Never reused: copies share CustomValues, assuming they never change.
 			fh.CustomValues = make([]float64, l)
 		}
 		for i := range fh.CustomValues {
@@ -889,6 +983,31 @@ func (*Encoder) Series(series []RefSeries, b []byte) []byte {
 		buf.PutBE64(uint64(s.Ref))
 		EncodeLabels(&buf, s.Labels)
 	}
+	return buf.Get()
+}
+
+// SeriesFromFunc appends a single WAL record of type Series to b and returns the
+// resulting slice. The record contains n entries, each with a series reference
+// and labels supplied by seriesAt(i), called once per index in order from 0 to n-1.
+// The function and returned labels are not retained.
+func (*Encoder) SeriesFromFunc(n int, seriesAt func(int) RefSeries, b []byte) []byte {
+	buf := encoding.Encbuf{B: b}
+	buf.PutByte(byte(Series))
+
+	for i := range n {
+		s := seriesAt(i)
+		buf.PutBE64(uint64(s.Ref))
+		EncodeLabels(&buf, s.Labels)
+	}
+	return buf.Get()
+}
+
+// MinValidTime appends the encoded min valid time record to b and returns the resulting
+// slice. It is only ever written into checkpoints, never into a live WAL segment.
+func (*Encoder) MinValidTime(mint int64, b []byte) []byte {
+	buf := encoding.Encbuf{B: b}
+	buf.PutByte(byte(MinValidTime))
+	buf.PutBE64int64(mint)
 	return buf.Get()
 }
 

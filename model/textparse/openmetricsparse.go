@@ -11,7 +11,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:generate go get -u modernc.org/golex
 //go:generate golex -o=openmetricslex.l.go openmetricslex.l
 
 package textparse
@@ -105,6 +104,11 @@ type OpenMetricsParser struct {
 	// Start timestamp parsing state.
 	st        int64
 	stHashSet uint64
+	// stBuf is reused across StartTimestamp calls when hashing series labels.
+	stBuf []byte
+	// mfHasNoST is true when a lookahead scan reached the end of the current
+	// metric family without finding any _created series.
+	mfHasNoST bool
 	// ignoreExemplar instructs the parser to not overwrite exemplars (to keep them while peeking ahead).
 	ignoreExemplar bool
 	// visitedMFName is the metric family name of the last visited metric when peeking ahead
@@ -274,7 +278,7 @@ func (p *OpenMetricsParser) Exemplar(e *exemplar.Exemplar) bool {
 		c := p.eOffsets[i+2] - p.start
 		d := p.eOffsets[i+3] - p.start
 
-		p.builder.Add(s[a:b], s[c:d])
+		p.builder.Add(unreplace(s[a:b]), unreplace(s[c:d]))
 	}
 
 	p.builder.Sort()
@@ -293,11 +297,11 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		p.stHashSet = 0 // Use stHashSet as a single way of telling "empty cache"
 		return 0
 	}
+	if p.mfHasNoST {
+		return 0
+	}
 
-	var (
-		buf      []byte
-		currName []byte
-	)
+	var currName []byte
 	if len(p.series) > 1 && p.series[0] == '{' && p.series[1] == '"' {
 		// special case for UTF-8 encoded metric family names.
 		currName = p.series[p.offsets[0]-p.start : p.mfNameLen+2]
@@ -305,27 +309,21 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		currName = p.series[p.offsets[0]-p.start : p.mfNameLen]
 	}
 
-	currHash := p.seriesHash(&buf, currName)
+	currHash := p.seriesHash(&p.stBuf, currName)
 	// Check cache, perhaps we fetched something already.
-	if currHash == p.stHashSet && p.st > 0 {
+	if p.stHashSet != 0 && currHash == p.stHashSet {
 		return p.st
 	}
 
-	// Create a new lexer and other core state details to reset the parser once this function is done executing.
-	resetLexer := &openMetricsLexer{
-		b:     p.l.b,
-		i:     p.l.i,
-		start: p.l.start,
-		err:   p.l.err,
-		state: p.l.state,
-	}
+	// Save lexer and other core state details to reset the parser once this function is done executing.
+	savedLexer := *p.l
 	resetStart := p.start
 	resetMType := p.mtype
 
 	p.skipSTSeries = false
 	p.ignoreExemplar = true
 	defer func() {
-		p.l = resetLexer
+		*p.l = savedLexer
 		p.start = resetStart
 		p.mtype = resetMType
 		p.ignoreExemplar = false
@@ -338,11 +336,13 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 			// This might result in partial scrape with wrong/missing ST, but only
 			// spec improvement would help.
 			// TODO: Make sure OM 1.1/2.0 pass ST via metadata or exemplar-like to avoid this.
+			p.mfHasNoST = true
 			p.resetSTParseValues()
 			return 0
 		}
 		if eType != EntrySeries {
 			// Assume we hit different family, no ST line found.
+			p.mfHasNoST = true
 			p.resetSTParseValues()
 			return 0
 		}
@@ -354,10 +354,10 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		}
 
 		// Remove _created suffix.
-		peekedHash := p.seriesHash(&buf, peekedName[:len(peekedName)-8])
+		peekedHash := p.seriesHash(&p.stBuf, peekedName[:len(peekedName)-8])
 		if peekedHash != currHash {
 			// Found ST line for a different series, for our series no ST.
-			p.resetSTParseValues()
+			p.setSTParseValues(0, currHash, currName, true)
 			return 0
 		}
 
@@ -378,6 +378,7 @@ var (
 // of label names and values from the parsed OpenMetrics data. It skips quantile
 // and le labels for summaries and histograms respectively.
 func (p *OpenMetricsParser) seriesHash(offsetsArr *[]byte, metricFamilyName []byte) uint64 {
+	*offsetsArr = (*offsetsArr)[:0]
 	// Iterate through p.offsets to find the label names and values.
 	for i := 2; i < len(p.offsets); i += 4 {
 		lStart := p.offsets[i] - p.start
@@ -464,6 +465,10 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 		case tEOF:
 			return EntryInvalid, errors.New("data does not end with # EOF")
 		case tHelp, tType, tUnit:
+			if !p.ignoreExemplar {
+				p.mfHasNoST = false
+				p.stHashSet = 0
+			}
 			switch t2 := p.nextToken(); t2 {
 			case tMName:
 				mStart := p.l.start

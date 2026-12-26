@@ -234,15 +234,24 @@ func StreamChunkedReadResponses(
 	marshalPool *sync.Pool,
 ) (annotations.Annotations, error) {
 	var (
-		chks []prompb.Chunk
+		chks       []prompb.Chunk
+		seriesLbls []prompb.Label
+		iter       chunks.Iterator
+
+		// lbls is reused across series, so every frame referencing it
+		// must be marshalled before the next iteration.
 		lbls []prompb.Label
-		iter chunks.Iterator
 	)
 
 	for ss.Next() {
 		series := ss.At()
 		iter = series.Iterator(iter)
-		lbls = MergeLabels(prompb.FromLabels(series.Labels(), lbls), sortedExternalLabels)
+		if len(sortedExternalLabels) > 0 {
+			seriesLbls = prompb.FromLabels(series.Labels(), seriesLbls)
+			lbls = mergedLabelsInto(lbls, seriesLbls, sortedExternalLabels)
+		} else {
+			lbls = prompb.FromLabels(series.Labels(), lbls)
+		}
 
 		maxDataLength := maxBytesInFrame
 		for _, lbl := range lbls {
@@ -306,7 +315,13 @@ func StreamChunkedReadResponses(
 // MergeLabels merges two sets of sorted proto labels, preferring those in
 // primary to those in secondary when there is an overlap.
 func MergeLabels(primary, secondary []prompb.Label) []prompb.Label {
-	result := make([]prompb.Label, 0, len(primary)+len(secondary))
+	return mergedLabelsInto(make([]prompb.Label, 0, len(primary)+len(secondary)), primary, secondary)
+}
+
+// mergedLabelsInto is like MergeLabels but appends the result to dst[:0],
+// reusing its array. dst must not alias primary or secondary.
+func mergedLabelsInto(dst, primary, secondary []prompb.Label) []prompb.Label {
+	result := slices.Grow(dst[:0], len(primary)+len(secondary))
 	i, j := 0, 0
 	for i < len(primary) && j < len(secondary) {
 		switch {
@@ -426,12 +441,6 @@ func (c *concreteSeriesIterator) Seek(t int64) chunkenc.ValueType {
 	if c.err != nil {
 		return chunkenc.ValNone
 	}
-	if c.floatsCur == -1 {
-		c.floatsCur = 0
-	}
-	if c.histogramsCur == -1 {
-		c.histogramsCur = 0
-	}
 	if c.floatsCur >= len(c.series.floats) && c.histogramsCur >= len(c.series.histograms) {
 		return chunkenc.ValNone
 	}
@@ -445,6 +454,8 @@ func (c *concreteSeriesIterator) Seek(t int64) chunkenc.ValueType {
 	c.curValType = chunkenc.ValNone
 
 	// Binary search between current position and end for both float and histograms samples.
+	c.floatsCur = max(c.floatsCur, 0)
+	c.histogramsCur = max(c.histogramsCur, 0)
 	c.floatsCur += sort.Search(len(c.series.floats)-c.floatsCur, func(n int) bool {
 		return c.series.floats[n+c.floatsCur].Timestamp >= t
 	})
@@ -662,6 +673,9 @@ func (s *chunkedSeriesSet) Next() bool {
 	res := &prompb.ChunkedReadResponse{}
 
 	err := s.chunkedReader.NextProto(res)
+	if err == nil && len(res.ChunkedSeries) == 0 {
+		err = errors.New("remote read response contains no chunked series")
+	}
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			s.err = err

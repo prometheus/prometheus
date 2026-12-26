@@ -51,6 +51,9 @@ type OTLPOptions struct {
 	LookbackDelta time.Duration
 	// Add type and unit labels to the metrics.
 	EnableTypeAndUnitLabels bool
+	// EnableOpenMetricsFloatLabels formats classic histogram le and summary
+	// quantile labels as OpenMetrics canonical floats.
+	EnableOpenMetricsFloatLabels bool
 }
 
 // NewOTLPWriteHandler creates a http.Handler that accepts OTLP write requests and
@@ -62,12 +65,13 @@ func NewOTLPWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appenda
 	}
 
 	ex := &rwExporter{
-		logger:                  logger,
-		appendable:              newOTLPInstrumentedAppendable(reg, appendable),
-		config:                  configFunc,
-		allowDeltaTemporality:   opts.NativeDelta,
-		lookbackDelta:           opts.LookbackDelta,
-		enableTypeAndUnitLabels: opts.EnableTypeAndUnitLabels,
+		logger:                       logger,
+		appendable:                   newOTLPInstrumentedAppendable(reg, appendable),
+		config:                       configFunc,
+		allowDeltaTemporality:        opts.NativeDelta,
+		lookbackDelta:                opts.LookbackDelta,
+		enableTypeAndUnitLabels:      opts.EnableTypeAndUnitLabels,
+		enableOpenMetricsFloatLabels: opts.EnableOpenMetricsFloatLabels,
 		converterPool: sync.Pool{
 			New: func() any {
 				return otlptranslator.NewPrometheusConverter(nil)
@@ -112,22 +116,20 @@ func NewOTLPWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appenda
 }
 
 type rwExporter struct {
-	logger                  *slog.Logger
-	appendable              storage.AppendableV2
-	config                  func() config.Config
-	allowDeltaTemporality   bool
-	lookbackDelta           time.Duration
-	enableTypeAndUnitLabels bool
-	translationWarnings     *prometheus.CounterVec
-	converterPool           sync.Pool
+	logger                       *slog.Logger
+	appendable                   storage.AppendableV2
+	config                       func() config.Config
+	allowDeltaTemporality        bool
+	lookbackDelta                time.Duration
+	enableTypeAndUnitLabels      bool
+	enableOpenMetricsFloatLabels bool
+	translationWarnings          *prometheus.CounterVec
+	converterPool                sync.Pool
 }
 
-func (rw *rwExporter) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) error {
+func (rw *rwExporter) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) (err error) {
 	otlpCfg := rw.config().OTLPConfig
-	app := &remoteWriteAppenderV2{
-		AppenderV2: rw.appendable.AppenderV2(ctx),
-		maxTime:    timestamp.FromTime(time.Now().Add(maxAheadTime)),
-	}
+	app := rw.appendable.AppenderV2(ctx)
 	converter := rw.converterPool.Get().(*otlptranslator.PrometheusConverter)
 	converter.Reset(app)
 	annots, err := converter.FromMetrics(ctx, md, otlptranslator.Settings{
@@ -142,6 +144,7 @@ func (rw *rwExporter) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) er
 		EnableTypeAndUnitLabels:              rw.enableTypeAndUnitLabels,
 		LabelNameUnderscoreSanitization:      otlpCfg.LabelNameUnderscoreSanitization,
 		LabelNamePreserveMultipleUnderscores: otlpCfg.LabelNamePreserveMultipleUnderscores,
+		EnableOpenMetricsFloatLabels:         rw.enableOpenMetricsFloatLabels,
 	})
 
 	defer func() {
@@ -263,7 +266,10 @@ func newOTLPInstrumentedAppendable(reg prometheus.Registerer, app storage.Append
 
 func (a *otlpInstrumentedAppendable) AppenderV2(ctx context.Context) storage.AppenderV2 {
 	return &otlpInstrumentedAppender{
-		AppenderV2: a.AppendableV2.AppenderV2(ctx),
+		AppenderV2: &timeLimitAppenderV2{
+			AppenderV2: a.AppendableV2.AppenderV2(ctx),
+			maxTime:    timestamp.FromTime(time.Now().Add(maxAheadTime)),
+		},
 
 		samplesAppendedWithoutMetadata: a.samplesAppendedWithoutMetadata,
 		outOfOrderExemplars:            a.outOfOrderExemplars,
@@ -286,7 +292,11 @@ func (app *otlpInstrumentedAppender) Append(ref storage.SeriesRef, ls labels.Lab
 			// Not a partial error, return err.
 			return 0, err
 		}
-		app.outOfOrderExemplars.Add(float64(len(partialErr.ExemplarErrors)))
+		for _, eErr := range partialErr.ExemplarErrors {
+			if errors.Is(eErr, storage.ErrOutOfOrderExemplar) {
+				app.outOfOrderExemplars.Inc()
+			}
+		}
 		// Hide the partial error as otlp converter does not handle it.
 	}
 	if opts.Metadata.IsEmpty() {

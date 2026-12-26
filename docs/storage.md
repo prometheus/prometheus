@@ -152,6 +152,23 @@ extra space required by in-progress compactions (see [Compaction](#compaction)),
 which keep both the source blocks and the newly compacted block on disk at the
 same time before the old blocks are removed.
 
+### Monitoring WAL disk usage
+
+Track `prometheus_tsdb_wal_storage_size_bytes`, which measures the WAL directory
+including checkpoints, alongside free space on the filesystem that holds
+`storage.tsdb.path`.
+
+If the WAL keeps growing across compaction cycles, check for increases in the
+following counters and inspect the Prometheus logs for the corresponding errors:
+
+- `prometheus_tsdb_compactions_failed_total`: failed head compactions prevent WAL
+  truncation from running.
+- `prometheus_tsdb_checkpoint_creations_failed_total`: failed checkpoint creation.
+- `prometheus_tsdb_checkpoint_deletions_failed_total`: failed deletion of old
+  checkpoints leaves leftover checkpoints that continue to increase
+  `prometheus_tsdb_wal_storage_size_bytes`.
+- `prometheus_tsdb_wal_truncations_failed_total`: failed WAL truncation.
+
 ## Remote storage integrations
 
 Prometheus's local storage is limited to a single node's scalability and durability.
@@ -170,7 +187,8 @@ Prometheus integrates with remote storage systems in four ways:
 ![Remote read and write architecture](images/remote_integrations.png)
 
 The remote read and write protocols both use a snappy-compressed protocol buffer encoding over
-HTTP. The read protocol is not yet considered as stable API.
+HTTP. The Remote Write 2.0 receiver also accepts `gzip` and `zstd` `Content-Encoding` values.
+The read protocol is not yet considered as stable API.
 
 The write protocol has a [stable specification for 1.0 version](https://prometheus.io/docs/specs/remote_write_spec/)
 and [experimental specification for 2.0 version](https://prometheus.io/docs/specs/remote_write_spec_2_0/),
@@ -244,6 +262,11 @@ the block duration to backfill faster and prevent additional compactions by TSDB
 
 The `--max-block-duration` flag allows the user to configure a maximum duration of blocks.
 The backfilling tool will pick a suitable block duration no larger than this.
+
+To use `--max-block-duration` as is, rather than rounding it down to a duration Prometheus typically
+compacts to, also set `--allow-incompatible-block-duration`. For example,
+`--max-block-duration=24h --allow-incompatible-block-duration` creates the daily blocks
+that other TSDB systems, such as Cortex, Mimir and Thanos, expect.
 
 While larger blocks may improve the performance of backfilling large datasets,
 drawbacks exist as well. Time-based retention policies must keep the entire block

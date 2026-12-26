@@ -43,6 +43,7 @@ package chunkenc
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 )
 
@@ -101,21 +102,9 @@ func (b *bstream) writeByte(byt byte) {
 
 // writeBits writes the nbits right-most bits of u to the stream
 // in left-to-right order.
-// TODO: Once XOR2 stabilizes, replace writeBits with the writeBitsFast implementation and remove writeBitsFast.
+// TODO: Once XOR2 stabilizes, move the writeBitsFast implementation here and remove writeBitsFast.
 func (b *bstream) writeBits(u uint64, nbits int) {
-	u <<= 64 - uint(nbits)
-	for nbits >= 8 {
-		byt := byte(u >> 56)
-		b.writeByte(byt)
-		u <<= 8
-		nbits -= 8
-	}
-
-	for nbits > 0 {
-		b.writeBit((u >> 63) == 1)
-		u <<= 1
-		nbits--
-	}
+	b.writeBitsFast(u, nbits)
 }
 
 // writeBitsFast is like writeBits but handles the partial last byte inline to
@@ -368,6 +357,10 @@ func (b *bstreamReader) readXOR2Control() (uint8, error) {
 	return 5, nil
 }
 
+// errUvarintOverflow matches encoding/binary: a varint longer than 10 bytes,
+// or a 10-byte varint whose last byte exceeds 1, does not fit in a uint64.
+var errUvarintOverflow = errors.New("bstream: varint overflows a 64-bit integer")
+
 // readUvarint decodes a varint-encoded uint64 using direct method calls,
 // avoiding the io.ByteReader interface dispatch used by binary.ReadUvarint,
 // which causes the receiver to escape to the heap.
@@ -380,12 +373,18 @@ func (b *bstreamReader) readUvarint() (uint64, error) {
 			return x, err
 		}
 		if byt < 0x80 {
+			// Tenth byte may only be 0 or 1. A larger value overflows uint64:
+			// the shift is 63 and bits above bit 0 are discarded.
+			if s == 63 && byt > 1 {
+				return x, errUvarintOverflow
+			}
 			return x | uint64(byt)<<s, nil
 		}
 		x |= uint64(byt&0x7f) << s
 		s += 7
 	}
-	return x, io.ErrUnexpectedEOF
+	// More than ten bytes: overflows, like the tenth-byte case above.
+	return x, errUvarintOverflow
 }
 
 // readVarint decodes a varint-encoded int64 using direct method calls,

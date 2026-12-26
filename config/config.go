@@ -498,11 +498,23 @@ type GlobalConfig struct {
 	RuleQueryOffset model.Duration `yaml:"rule_query_offset,omitempty"`
 	// File to which PromQL queries are logged.
 	QueryLogFile string `yaml:"query_log_file,omitempty"`
+	// QueryMaxSeries is the maximum number of series a query may touch before it
+	// is rejected. It is only enforced when the query-cost feature is enabled.
+	// Zero means no limit.
+	QueryMaxSeries uint64 `yaml:"query_max_series,omitempty"`
+	// QueryMaxSamplesRead is the maximum number of samples a query may read
+	// before it is rejected. It is only enforced when the query-cost feature is
+	// enabled. Zero means no limit.
+	QueryMaxSamplesRead uint64 `yaml:"query_max_samples_read,omitempty"`
+	// QueryMaxDuration is the maximum wall-clock duration a query may take before
+	// it is rejected. It is only enforced when the query-cost feature is enabled.
+	// Zero falls back to the --query.timeout flag.
+	QueryMaxDuration model.Duration `yaml:"query_max_duration,omitempty"`
 	// File to which scrape failures are logged.
 	ScrapeFailureLogFile string `yaml:"scrape_failure_log_file,omitempty"`
 	// The labels to add to any timeseries that this Prometheus instance scrapes.
 	ExternalLabels labels.Labels `yaml:"external_labels,omitempty"`
-	// An uncompressed response body larger than this many bytes will cause the
+	// An uncompressed response body of this many bytes or larger will cause the
 	// scrape to fail. 0 means no limit.
 	BodySizeLimit units.Base2Bytes `yaml:"body_size_limit,omitempty"`
 	// More than this many samples post metric-relabeling will cause the scrape to
@@ -578,16 +590,19 @@ var (
 	PrometheusText1_0_0  ScrapeProtocol = "PrometheusText1.0.0"
 	OpenMetricsText0_0_1 ScrapeProtocol = "OpenMetricsText0.0.1"
 	OpenMetricsText1_0_0 ScrapeProtocol = "OpenMetricsText1.0.0"
-	OpenMetricsText2_0_0 ScrapeProtocol = "OpenMetricsText2.0.0"
-	UTF8NamesHeader      string         = model.EscapingKey + "=" + model.AllowUTF8
+	//nolint:revive // Allow for underscores.
+	OpenMetricsText2_0_0_rc ScrapeProtocol = "OpenMetricsText2.0.0-rc"
+	OpenMetricsText2_0_0    ScrapeProtocol = "OpenMetricsText2.0.0"
+	UTF8NamesHeader         string         = model.EscapingKey + "=" + model.AllowUTF8
 
 	ScrapeProtocolsHeaders = map[ScrapeProtocol]string{
-		PrometheusProto:      "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited",
-		PrometheusText0_0_4:  "text/plain;version=0.0.4",
-		PrometheusText1_0_0:  "text/plain;version=1.0.0",
-		OpenMetricsText0_0_1: "application/openmetrics-text;version=0.0.1",
-		OpenMetricsText1_0_0: "application/openmetrics-text;version=1.0.0",
-		OpenMetricsText2_0_0: "application/openmetrics-text;version=2.0.0",
+		PrometheusProto:         "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited",
+		PrometheusText0_0_4:     "text/plain;version=0.0.4",
+		PrometheusText1_0_0:     "text/plain;version=1.0.0",
+		OpenMetricsText0_0_1:    "application/openmetrics-text;version=0.0.1",
+		OpenMetricsText1_0_0:    "application/openmetrics-text;version=1.0.0",
+		OpenMetricsText2_0_0_rc: "application/openmetrics-text;version=2.0.0-rc",
+		OpenMetricsText2_0_0:    "application/openmetrics-text;version=2.0.0",
 	}
 
 	// DefaultScrapeProtocols is the set of scrape protocols that will be proposed
@@ -715,6 +730,9 @@ func (c *GlobalConfig) isZero() bool {
 		c.EvaluationInterval == 0 &&
 		c.RuleQueryOffset == 0 &&
 		c.QueryLogFile == "" &&
+		c.QueryMaxSeries == 0 &&
+		c.QueryMaxSamplesRead == 0 &&
+		c.QueryMaxDuration == 0 &&
 		c.ScrapeFailureLogFile == "" &&
 		c.ScrapeProtocols == nil &&
 		c.ScrapeNativeHistograms == nil &&
@@ -795,6 +813,11 @@ type ScrapeConfig struct {
 	ScrapeInterval model.Duration `yaml:"scrape_interval,omitempty"`
 	// The timeout for scraping targets of this config.
 	ScrapeTimeout model.Duration `yaml:"scrape_timeout,omitempty"`
+
+	// globalScrapeTimeout keeps the uncapped global timeout when ScrapeTimeout
+	// was inherited. ScrapeTimeout itself remains capped for configuration
+	// output and jobs whose targets do not override the interval.
+	globalScrapeTimeout model.Duration
 	// The protocols to negotiate during a scrape. It tells clients what
 	// protocol are accepted by Prometheus and with what preference (most wanted is first).
 	// Supported values (case sensitive): PrometheusProto, OpenMetricsText0.0.1,
@@ -819,7 +842,7 @@ type ScrapeConfig struct {
 	Scheme string `yaml:"scheme,omitempty"`
 	// Indicator whether to request compressed response from the target.
 	EnableCompression bool `yaml:"enable_compression"`
-	// An uncompressed response body larger than this many bytes will cause the
+	// An uncompressed response body of this many bytes or larger will cause the
 	// scrape to fail. 0 means no limit.
 	BodySizeLimit units.Base2Bytes `yaml:"body_size_limit,omitempty"`
 	// More than this many samples post metric-relabeling will cause the scrape to
@@ -930,6 +953,7 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 		return fmt.Errorf("scrape timeout greater than scrape interval for scrape config with job name %q", c.JobName)
 	}
 	if c.ScrapeTimeout == 0 {
+		c.globalScrapeTimeout = globalConfig.ScrapeTimeout
 		c.ScrapeTimeout = min(globalConfig.ScrapeTimeout, c.ScrapeInterval)
 	}
 	if c.BodySizeLimit == 0 {
@@ -1069,6 +1093,21 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 	}
 
 	return nil
+}
+
+// ScrapeTimeoutForInterval returns the timeout for a target interval.
+// An inherited global timeout is resolved against an interval overridden per target.
+func (c *ScrapeConfig) ScrapeTimeoutForInterval(interval model.Duration) model.Duration {
+	if c.globalScrapeTimeout > 0 && interval > 0 {
+		return min(c.globalScrapeTimeout, interval)
+	}
+	return c.ScrapeTimeout
+}
+
+// ClearScrapeTimeout unsets the timeout, including one inherited from the global config.
+func (c *ScrapeConfig) ClearScrapeTimeout() {
+	c.ScrapeTimeout = 0
+	c.globalScrapeTimeout = 0
 }
 
 // MarshalYAML implements the yaml.Marshaler interface.
@@ -1510,6 +1549,9 @@ type RemoteWriteConfig struct {
 	// ProtobufMessage specifies the protobuf message to use against the remote
 	// receiver as specified in https://prometheus.io/docs/specs/remote_write_spec_2_0/
 	ProtobufMessage remoteapi.WriteMessageType `yaml:"protobuf_message,omitempty"`
+	// Mode specifies the optional Remote-Write 2.0 mode (e.g. "stateless", "stateless-st")
+	// as specified in https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
+	Mode remoteapi.WriteMode `yaml:"mode,omitempty"`
 	// FailedRequestLogging enables debug logging of remote write V2 request on send error.
 	FailedRequestLogging bool `yaml:"failed_request_logging,omitempty"`
 
@@ -1521,6 +1563,13 @@ type RemoteWriteConfig struct {
 	SigV4Config      *sigv4.SigV4Config      `yaml:"sigv4,omitempty"`
 	AzureADConfig    *azuread.AzureADConfig  `yaml:"azuread,omitempty"`
 	GoogleIAMConfig  *googleiam.Config       `yaml:"google_iam,omitempty"`
+
+	// EXPERIMENTAL: Converts native histograms with custom buckets (NHCB) to classic histograms
+	// after applying write_relabel_configs. This enables using NHCB locally (for cheaper storage
+	// and histogram atomicity) while sending classic histograms to external systems that do not
+	// support native histograms yet. Useful for migration scenarios and external system support
+	// without sacrificing local storage efficiency.
+	ConvertNHCBToClassic bool `yaml:"convert_nhcb_to_classic,omitempty"`
 }
 
 // SetDirectory joins any relative file paths with dir.
@@ -1538,6 +1587,9 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	if c.URL == nil {
 		return errors.New("url for remote_write is empty")
 	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_write must be positive")
+	}
 	for _, rlcfg := range c.WriteRelabelConfigs {
 		if rlcfg == nil {
 			return errors.New("empty or null relabeling rule in remote write config")
@@ -1549,6 +1601,23 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 
 	if err := c.ProtobufMessage.Validate(); err != nil {
 		return fmt.Errorf("invalid protobuf_message value: %w", err)
+	}
+	c.Mode = c.Mode.Normalize()
+	if err := c.Mode.Validate(c.ProtobufMessage); err != nil {
+		return err
+	}
+	if c.Mode != remoteapi.WriteModeNone {
+		if c.ConvertNHCBToClassic {
+			return fmt.Errorf("convert_nhcb_to_classic cannot be enabled when remote_write mode is %q", c.Mode)
+		}
+		var raw map[string]any
+		if err := unmarshal(&raw); err != nil {
+			return err
+		}
+		if _, set := raw["send_native_histograms"]; set && !c.SendNativeHistograms {
+			return fmt.Errorf("send_native_histograms cannot be false when remote_write mode is %q", c.Mode)
+		}
+		c.SendNativeHistograms = true
 	}
 
 	// The UnmarshalYAML method of HTTPClientConfig is not being called because it's not a pointer.
@@ -1569,6 +1638,14 @@ func (c *RemoteWriteConfig) Validate(nameValidationScheme model.ValidationScheme
 	for _, rc := range c.WriteRelabelConfigs {
 		if err := rc.Validate(nameValidationScheme); err != nil {
 			return err
+		}
+	}
+	if nameValidationScheme == model.UnsetValidation {
+		nameValidationScheme = DefaultGlobalConfig.MetricNameValidationScheme
+	}
+	for _, ln := range c.QueueConfig.ShardByLabels {
+		if !nameValidationScheme.IsValidLabelName(string(ln)) {
+			return fmt.Errorf("invalid label name %q in remote write queue shard_by_labels", ln)
 		}
 	}
 
@@ -1652,6 +1729,16 @@ type QueueConfig struct {
 
 	// Samples older than the limit will be dropped.
 	SampleAgeLimit model.Duration `yaml:"sample_age_limit,omitempty"`
+
+	// EXPERIMENTAL: Optional list of label names used to assign series to shards
+	// instead of hashing by internal series reference ID. Series sharing the same
+	// values for these labels are grouped into buckets of up to
+	// max_samples_per_send series, improving batch locality and Remote Write 2.0
+	// symbol-table deduplication while striping large groups across shards. Series
+	// with only a subset of the specified labels are grouped by whichever
+	// specified labels are present; series with none of them fall back to sharding
+	// by series reference ID.
+	ShardByLabels model.LabelNames `yaml:"shard_by_labels,flow,omitempty"`
 }
 
 // Validate checks QueueConfig fields for invalid values.
@@ -1671,8 +1758,21 @@ func (c *QueueConfig) Validate() error {
 	if c.Capacity <= 0 {
 		return errors.New("remote write queue capacity must be positive")
 	}
+	if c.BatchSendDeadline <= 0 {
+		return errors.New("remote write queue batch_send_deadline must be positive")
+	}
 	if c.MaxBackoff < c.MinBackoff {
 		return errors.New("remote write queue max_backoff must not be less than min_backoff")
+	}
+	seenShardLabels := make(map[model.LabelName]struct{}, len(c.ShardByLabels))
+	for _, ln := range c.ShardByLabels {
+		if ln == "" {
+			return errors.New("remote write queue shard_by_labels must not contain empty label names")
+		}
+		if _, ok := seenShardLabels[ln]; ok {
+			return fmt.Errorf("duplicate label name %q in remote write queue shard_by_labels", ln)
+		}
+		seenShardLabels[ln] = struct{}{}
 	}
 	return nil
 }
@@ -1729,6 +1829,9 @@ func (c *RemoteReadConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	if c.URL == nil {
 		return errors.New("url for remote_read is empty")
+	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_read must be positive")
 	}
 	if err := validateHeaders(c.Headers); err != nil {
 		return err

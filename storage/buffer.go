@@ -338,7 +338,7 @@ func (r *sampleRing) reset() {
 	r.iBuf = r.iBuf[:0]
 }
 
-// Resets and returns the iterator. Invalidates previously returned iterators.
+// iterator resets and returns the iterator, invalidating previously returned iterators.
 func (r *sampleRing) iterator() *SampleRingIterator {
 	r.it.reset(r)
 	return &r.it

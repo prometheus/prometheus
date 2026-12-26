@@ -21,33 +21,46 @@ package v1
 //     array and an optional "warnings" array. The first batch always emits
 //     even when "results" is empty so clients can observe warnings reliably.
 //   - The stream then terminates with EITHER a searchTrailer line (status
-//     "success", optional "warnings" delta, "has_more" indicator) OR a
-//     searchErrorResponse line (status "error", "errorType", "error") if the
-//     storage backend errored mid-stream after the first batch was sent.
+//     "success", optional "warnings" delta, "has_more" indicator, "returned"
+//     record count) OR a searchErrorResponse line (status "error",
+//     "errorType", "error") if the storage backend errored mid-stream after
+//     the first batch was sent.
 //   - Errors that occur before the first batch is written are reported as the
 //     usual non-streaming JSON error object with a 4xx/5xx status code.
 //   - Clients MUST tolerate an abrupt EOF without a trailer (e.g. transport
 //     failures or server shutdown) and MUST ignore unknown fields in the
 //     trailer for forward compatibility.
 //
-// Pagination scope: this version of the API has no cursor mechanism. The
-// "has_more" flag in the trailer is informational only; clients that need
-// more results should re-issue the request with a higher "limit"
-// (subject to --web.search.max-limit) or narrow the "match[]" series selectors.
-// A future version may introduce a cursor field in the trailer.
+// Pagination: when "has_more" is true, the trailer carries a "next_cursor".
+// The client sends it back as the "cursor" parameter, without the other search
+// parameters, to get the next page. Unknown parameters are ignored with a
+// warning in the first batch (or appended to HTTP 400 errors). The cursor holds
+// every parameter of the search that produced it, so it is only valid for that
+// search. It is unsigned: the server parses every field again with the same
+// validation as a fresh request. For sort_by=score, the
+// cursor also holds the score of the last result. The trailer carries a
+// warning instead of a cursor when the cursor would exceed
+// maxSearchCursorBytes, holds invalid UTF-8, or would resume after an empty
+// value.
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	jsoniter "github.com/json-iterator/go"
+	"github.com/prometheus/common/model"
 	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -55,10 +68,11 @@ import (
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/httputil"
+	"github.com/prometheus/prometheus/util/searchexpr"
 )
 
-// defaultFuzzAlg is the algorithm assumed when fuzz_alg is not specified.
-const defaultFuzzAlg = "subsequence"
+// defaultSearchAlgorithm is the algorithm assumed when algorithm is not specified.
+const defaultSearchAlgorithm = "subsequence"
 
 // defaultSearchLimit is the default value for the limit parameter when the client omits it.
 const defaultSearchLimit = 100
@@ -66,39 +80,82 @@ const defaultSearchLimit = 100
 // defaultSearchBatchSize is the default value for the batch_size parameter when the client omits it.
 const defaultSearchBatchSize = 100
 
-// maxSearchTermsPerRequest caps the number of search[] query parameters
-// accepted in one request. Per-value filter cost grows with the number of
-// terms (each term adds at least one substring filter, optionally a fuzzy
-// filter), so an unbounded count is a DoS surface. 32 is comfortably above
-// realistic autocomplete usage (typically 1–3 terms) and tight enough that
-// worst-case per-value evaluation stays bounded.
-const maxSearchTermsPerRequest = 32
+// maxSearchBatchSize bounds batch allocations even when the result limit is uncapped.
+const maxSearchBatchSize = 1000
 
-// fuzzAlgorithms is the canonical list of supported fuzzy matching algorithms,
+// searchCursorVersion is the version of the cursor payload. A server rejects
+// any other version. decodeSearchCursor also rejects unknown fields, so a
+// renamed or removed field fails an old cursor without a bump. A new field
+// whose zero value changes the search, or a field whose meaning changes, must
+// bump it.
+const searchCursorVersion = 1
+
+// maxSearchCursorBytes caps the encoded cursor, which bounds the work to
+// decode one. The cursor holds every match[] selector and the search
+// expression of the request, so the server omits next_cursor for a request
+// whose cursor would be longer. The cap is far below the 1 MB default header
+// limit of net/http, so a GET request to the Prometheus server can carry the
+// cursor.
+const maxSearchCursorBytes = 16 << 10
+
+// searchRequestParams lists every parameter that the search endpoints read. A
+// cursor stands for all of them, so a cursor request must not carry any of
+// them. Any other parameter is ignored with a warning in the first batch (or
+// appended to HTTP 400 errors).
+var searchRequestParams = []string{
+	"start",
+	"end",
+	"match[]",
+	"search",
+	"threshold",
+	"algorithm",
+	"case_sensitive",
+	"sort_by",
+	"sort_dir",
+	"include_score",
+	"include_metadata",
+	"limit",
+	"batch_size",
+	"label",
+}
+
+var (
+	errSearchCursorTooLarge   = fmt.Errorf("next_cursor omitted: the cursor for this search exceeds %d bytes; narrow match[] or search to paginate", maxSearchCursorBytes)
+	errSearchCursorNotUTF8    = errors.New("next_cursor omitted: a matcher, search expression, label or result of this search is not valid UTF-8")
+	errSearchCursorEmptyValue = errors.New("next_cursor omitted: the last result of this page is an empty string")
+)
+
+// searchAlgorithms is the canonical list of supported matching algorithms,
 // used by validation, feature registration, and API documentation. It is kept
-// unexported so it cannot be mutated by external packages; use FuzzAlgorithms()
+// unexported so it cannot be mutated by external packages; use SearchAlgorithms()
 // to obtain a defensive copy.
-var fuzzAlgorithms = []string{defaultFuzzAlg, "jarowinkler"}
+var searchAlgorithms = []string{defaultSearchAlgorithm, "jarowinkler", "substring", "substring_left"}
 
-// FuzzAlgorithms returns the canonical list of supported fuzzy matching
+// SearchAlgorithms returns the canonical list of supported matching
 // algorithms. The returned slice is a copy and may be modified safely.
-func FuzzAlgorithms() []string {
-	return slices.Clone(fuzzAlgorithms)
+func SearchAlgorithms() []string {
+	return slices.Clone(searchAlgorithms)
 }
 
 // searchParams holds the common parsed parameters for all search endpoints.
 type searchParams struct {
 	matcherSets   [][]*labels.Matcher
-	searches      []string
-	fuzzThreshold int    // 0-100, default 0 (lowest fuzzy threshold).
-	fuzzAlg       string // "subsequence" (default) or "jarowinkler".
-	caseSensitive bool   // Default true.
+	filter        storage.Filter // The compiled search. Nil when search is absent or empty.
+	threshold     int            // 0-100, default 0 (lowest fuzzy threshold).
+	algorithm     string         // "subsequence" (default), "jarowinkler", "substring" or "substring_left".
+	caseSensitive bool           // Default true.
 	sortBy        string
 	sortDir       string // "asc" (default) or "dsc".
 	includeScore  bool   // Include relevance score in each result record.
 	start, end    time.Time
-	limit         int // Default 100.
-	batchSize     int // Default 100.
+	rangeWarning  error
+	// unknownParams names the request parameters that the search endpoints
+	// do not read. It is nil when there are none.
+	unknownParams error
+	limit         int     // Default 100.
+	batchSize     int     // Default 100.
+	resumeAfter   string  // Set only from a cursor.
+	scoreAfter    float64 // Set only from a sort_by=score cursor.
 }
 
 // searchMetricNameResult is a single result record for the metric_names endpoint.
@@ -130,9 +187,13 @@ type searchBatch[T any] struct {
 
 // searchTrailer is the final NDJSON line indicating completion status.
 type searchTrailer struct {
-	Status   string   `json:"status"`
-	HasMore  bool     `json:"has_more"`
-	Warnings []string `json:"warnings,omitempty"`
+	Status  string `json:"status"`
+	HasMore bool   `json:"has_more"`
+	// Returned is the number of records in the response, across all batches.
+	// It excludes the record read past the limit to set HasMore.
+	Returned   int      `json:"returned"`
+	NextCursor string   `json:"next_cursor,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
 // searchErrorResponse is an NDJSON error line.
@@ -180,6 +241,7 @@ func (nw *ndjsonWriter) writeLine(v any) error {
 }
 
 // parseSearchParams parses the common query parameters for search endpoints.
+// It also compiles search into sp.filter.
 func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 	var sp searchParams
 
@@ -195,6 +257,7 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 		return sp, &apiError{errorBadData, err}
 	}
 	sp.end = end
+	sp.start, sp.end, sp.rangeWarning = api.applyMetadataDefaultTimeRange(r, sp.start, sp.end)
 	// end == start is permitted: it represents a zero-duration "snapshot at
 	// this instant" search. Only strictly inverted ranges are rejected, so
 	// a client that accidentally sets end < start gets an immediate error
@@ -211,30 +274,30 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 		sp.matcherSets = matcherSets
 	}
 
-	sp.searches = r.Form["search[]"]
-	if len(sp.searches) > maxSearchTermsPerRequest {
-		return sp, &apiError{errorBadData, fmt.Errorf(
-			"too many search[] terms: got %d, maximum is %d",
-			len(sp.searches), maxSearchTermsPerRequest,
-		)}
+	var expr searchexpr.Expr
+	if v := r.FormValue("search"); v != "" {
+		expr, err = searchexpr.Parse(v)
+		if err != nil {
+			return sp, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}
+		}
 	}
 
-	sp.fuzzThreshold = 0
-	if v := r.FormValue("fuzz_threshold"); v != "" {
-		ft, err := strconv.Atoi(v)
-		if err != nil || ft < 0 || ft > 100 {
-			return sp, &apiError{errorBadData, fmt.Errorf("invalid fuzz_threshold %q: must be 0-100", v)}
+	sp.threshold = 0
+	if v := r.FormValue("threshold"); v != "" {
+		threshold, err := strconv.Atoi(v)
+		if err != nil || threshold < 0 || threshold > 100 {
+			return sp, &apiError{errorBadData, fmt.Errorf("invalid threshold %q: must be 0-100", v)}
 		}
-		sp.fuzzThreshold = ft
+		sp.threshold = threshold
 	}
 
-	// Validate fuzz_alg if provided; fuzzAlgorithms lists all supported values.
-	sp.fuzzAlg = defaultFuzzAlg
-	if v := r.FormValue("fuzz_alg"); v != "" {
-		if !slices.Contains(fuzzAlgorithms, v) {
-			return sp, &apiError{errorBadData, fmt.Errorf("unsupported fuzz_alg %q: must be one of %v", v, fuzzAlgorithms)}
+	// Validate algorithm if provided; searchAlgorithms lists all supported values.
+	sp.algorithm = defaultSearchAlgorithm
+	if v := r.FormValue("algorithm"); v != "" {
+		if !slices.Contains(searchAlgorithms, v) {
+			return sp, &apiError{errorBadData, fmt.Errorf("unsupported algorithm %q: must be one of %v", v, searchAlgorithms)}
 		}
-		sp.fuzzAlg = v
+		sp.algorithm = v
 	}
 
 	caseSensitive, apiErr := parseSearchBoolParam(r, "case_sensitive", true)
@@ -242,6 +305,15 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 		return sp, apiErr
 	}
 	sp.caseSensitive = caseSensitive
+
+	// The filter needs threshold, algorithm and case_sensitive. A search that
+	// parses can still fail to compile, for example "NOT go".
+	if expr != nil {
+		sp.filter, err = buildSearchFilter(expr, sp.threshold, sp.algorithm, sp.caseSensitive)
+		if err != nil {
+			return sp, &apiError{errorBadData, fmt.Errorf("invalid search: %w", err)}
+		}
+	}
 
 	includeScore, apiErr := parseSearchBoolParam(r, "include_score", false)
 	if apiErr != nil {
@@ -263,8 +335,8 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 	if sp.sortDir != "asc" && sp.sortDir != "dsc" {
 		return sp, &apiError{errorBadData, fmt.Errorf("invalid sort_dir %q: must be \"asc\" or \"dsc\"", sp.sortDir)}
 	}
-	if sp.sortBy == "score" && len(sp.searches) == 0 {
-		return sp, &apiError{errorBadData, errors.New("sort_by=score requires search[] to be set")}
+	if sp.sortBy == "score" && sp.filter == nil {
+		return sp, &apiError{errorBadData, errors.New("sort_by=score requires search to be set")}
 	}
 
 	// Default limit is shrunk to maxSearchLimit when the operator configured
@@ -293,6 +365,7 @@ func (api *API) parseSearchParams(r *http.Request) (searchParams, *apiError) {
 		}
 		sp.batchSize = bs
 	}
+	sp.batchSize = min(sp.batchSize, sp.limit, maxSearchBatchSize)
 
 	return sp, nil
 }
@@ -307,6 +380,206 @@ func searchHintsLimit(spLimit int) int {
 		return math.MaxInt
 	}
 	return spLimit + 1
+}
+
+// searchCursor is the JSON payload of the opaque cursor parameter. It holds
+// every parameter of the search that issued it, so that a cursor cannot
+// resume a different search. An empty SortBy means sort_by=alpha, so a cursor
+// from a server without score cursors still decodes.
+type searchCursor struct {
+	Version         int      `json:"v"`
+	Endpoint        string   `json:"endpoint"`
+	Match           []string `json:"match,omitempty"`
+	Search          string   `json:"search,omitempty"`
+	Threshold       int      `json:"threshold"`
+	Algorithm       string   `json:"algorithm"`
+	CaseSensitive   bool     `json:"case_sensitive"`
+	SortBy          string   `json:"sort_by,omitempty"` // Empty or "score".
+	SortDir         string   `json:"sort_dir"`          // Empty for sort_by=score.
+	IncludeScore    bool     `json:"include_score"`
+	IncludeMetadata bool     `json:"include_metadata,omitempty"`
+	Label           string   `json:"label,omitempty"`
+	// Start and End are pointers so that a cursor without them fails: the
+	// request parser does not see them, so a zero value would pass.
+	Start       *int64 `json:"start"`
+	End         *int64 `json:"end"`
+	Limit       int    `json:"limit"`
+	BatchSize   int    `json:"batch_size"`
+	ResumeAfter string `json:"resume_after"`
+	// ScoreAfter is set only for sort_by=score. encoding/json writes the
+	// shortest text that parses back to the same float64, so the score
+	// survives the cursor exactly.
+	ScoreAfter *float64 `json:"score_after,omitempty"`
+}
+
+// decodeSearchCursor decodes the cursor parameter of form and checks the
+// fields that the request parser does not see. The cursor is unsigned, so the
+// caller must also parse formValues with the same validation as a fresh
+// request. Parameters that are not in searchRequestParams are ignored.
+func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error) {
+	for _, name := range searchRequestParams {
+		if _, ok := form[name]; ok {
+			return nil, errors.New("cursor and other search parameters are mutually exclusive")
+		}
+	}
+	values := form["cursor"]
+	if len(values) != 1 {
+		return nil, errors.New("invalid cursor: cursor must be given once")
+	}
+	raw := values[0]
+	if len(raw) > maxSearchCursorBytes {
+		return nil, fmt.Errorf("invalid cursor: length %d exceeds maximum of %d bytes", len(raw), maxSearchCursorBytes)
+	}
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid cursor: %w", err)
+	}
+	var c searchCursor
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("invalid cursor: %w", err)
+	}
+	if c.Start == nil || c.End == nil {
+		return nil, errors.New("invalid cursor: start and end must be set")
+	}
+	if c.Version != searchCursorVersion {
+		return nil, fmt.Errorf("invalid cursor: unsupported version %d", c.Version)
+	}
+	if c.Endpoint != endpoint {
+		return nil, fmt.Errorf("invalid cursor: issued by %q, not %q", c.Endpoint, endpoint)
+	}
+	if c.ResumeAfter == "" {
+		return nil, errors.New("invalid cursor: resume_after must not be empty")
+	}
+	switch c.SortBy {
+	case "":
+		if c.ScoreAfter != nil {
+			return nil, errors.New("invalid cursor: score_after is only valid with sort_by score")
+		}
+	case "score":
+		if c.ScoreAfter == nil {
+			return nil, errors.New("invalid cursor: score_after must be set with sort_by score")
+		}
+		if c.SortDir != "" {
+			return nil, errors.New("invalid cursor: sort_dir is not supported for sort_by score")
+		}
+		// JSON has no NaN, so the decoder already rejected it.
+		if *c.ScoreAfter < 0 || *c.ScoreAfter > 1 {
+			return nil, fmt.Errorf("invalid cursor: score_after %v is not in [0, 1]", *c.ScoreAfter)
+		}
+	default:
+		return nil, fmt.Errorf("invalid cursor: unsupported sort_by %q", c.SortBy)
+	}
+	return &c, nil
+}
+
+// formValues returns the request parameters that the cursor stands for,
+// except start and end, which the caller sets from the exact millisecond
+// values.
+func (c *searchCursor) formValues() url.Values {
+	v := url.Values{
+		"threshold":      {strconv.Itoa(c.Threshold)},
+		"algorithm":      {c.Algorithm},
+		"case_sensitive": {strconv.FormatBool(c.CaseSensitive)},
+		"include_score":  {strconv.FormatBool(c.IncludeScore)},
+		"limit":          {strconv.Itoa(c.Limit)},
+		"batch_size":     {strconv.Itoa(c.BatchSize)},
+	}
+	if c.SortBy == "score" {
+		v["sort_by"] = []string{"score"}
+	} else {
+		v["sort_by"] = []string{"alpha"}
+		v["sort_dir"] = []string{c.SortDir}
+	}
+	if len(c.Match) > 0 {
+		v["match[]"] = c.Match
+	}
+	if c.Search != "" {
+		v["search"] = []string{c.Search}
+	}
+	if c.IncludeMetadata {
+		v["include_metadata"] = []string{"true"}
+	}
+	if c.Label != "" {
+		v["label"] = []string{c.Label}
+	}
+	return v
+}
+
+// encodeSearchCursor returns the next_cursor that resumes the search of c
+// after the result (resumeAfter, scoreAfter). Only a sort_by=score cursor
+// keeps scoreAfter. The JSON encoder replaces invalid UTF-8, which would
+// change the search, so such a search gets no cursor. An empty resumeAfter
+// means "no resume point", so it gets no cursor either.
+func encodeSearchCursor(c searchCursor, resumeAfter string, scoreAfter float64) (string, error) {
+	if resumeAfter == "" {
+		return "", errSearchCursorEmptyValue
+	}
+	c.ResumeAfter = resumeAfter
+	if c.SortBy == "score" {
+		c.ScoreAfter = &scoreAfter
+	}
+	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.Search) || !allValidUTF8(c.Match) {
+		return "", errSearchCursorNotUTF8
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	// HTML escaping writes each of <, > and & as six bytes.
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(c); err != nil {
+		return "", err
+	}
+	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if base64.RawURLEncoding.EncodedLen(len(data)) > maxSearchCursorBytes {
+		return "", errSearchCursorTooLarge
+	}
+	return base64.RawURLEncoding.EncodeToString(data), nil
+}
+
+// unknownSearchParamsWarning returns a warning that names each parameter in
+// form that is not in searchRequestParams and is not cursor, or nil if there
+// is none. The endpoints do not reject these parameters, because some clients
+// add their own parameters to every request.
+func unknownSearchParamsWarning(form url.Values) error {
+	var unknown []string
+	for name := range form {
+		if name != "cursor" && !slices.Contains(searchRequestParams, name) {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	// Map order changes between requests.
+	slices.Sort(unknown)
+	names := []byte("ignored unknown parameters: ")
+	for i, name := range unknown {
+		if i > 0 {
+			names = append(names, ", "...)
+		}
+		names = strconv.AppendQuote(names, name)
+	}
+	return errors.New(string(names))
+}
+
+// respondSearchRequestError writes apiErr for a request that the endpoint
+// rejects. The response has no warnings, and a misspelled parameter can cause
+// the error, so the error also names the unknown parameters.
+func (api *API) respondSearchRequestError(w http.ResponseWriter, apiErr *apiError, unknownParams error) {
+	if unknownParams != nil {
+		apiErr = &apiError{apiErr.typ, fmt.Errorf("%w; %w", apiErr.err, unknownParams)}
+	}
+	api.respondError(w, apiErr, nil)
+}
+
+func allValidUTF8(ss []string) bool {
+	for _, s := range ss {
+		if !utf8.ValidString(s) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseSearchBoolParam(r *http.Request, name string, defaultValue bool) (bool, *apiError) {
@@ -333,7 +606,7 @@ const metricMetadataCacheTTL = 5 * time.Second
 // non-nil entry can read built and data without further synchronisation.
 type metadataCacheEntry struct {
 	built time.Time
-	data  map[string]scrape.MetricMetadata
+	data  map[string][]scrape.MetricMetadata
 }
 
 // searchMetadataCache caches the metric metadata map produced by
@@ -347,7 +620,8 @@ type searchMetadataCache struct {
 }
 
 // buildMetricMetadataMap snapshots metric metadata across all active targets
-// into a single map keyed by metric family name. It is intended to be called
+// into a single map keyed by metric family name. Each family holds the first
+// metadata seen for every distinct type. It is intended to be called
 // once per request when include_metadata=true so that per-result metadata
 // lookups are O(1) and we acquire the scrape manager lock only once instead
 // of once per emitted result.
@@ -362,15 +636,18 @@ type searchMetadataCache struct {
 // is shared across concurrent requests, and any mutation would race with
 // every other reader holding the same reference.
 //
-// Iteration order over active targets is non-deterministic; for a metric name
-// that appears on multiple targets we keep the first metadata seen, matching
-// the prior per-result fallthrough behaviour.
+// Iteration order over active targets is non-deterministic; for a metric
+// family that appears on multiple targets with the same type we keep the
+// first metadata seen, matching the prior per-result fallthrough behaviour.
+// Distinct types are all kept so that whether metadataForMetric finds a
+// suffix match does not depend on which target was seen first. If multiple
+// types allow the suffix, the first compatible metadata entry wins.
 //
 // The traversal aborts as soon as ctx is done so a request that the client
 // has already abandoned (or one that has run past its deadline) does not
 // keep accumulating per-target locks. Callers tolerate a partial map: a
 // missing entry just means the result is emitted without metadata.
-func (api *API) buildMetricMetadataMap(ctx context.Context) map[string]scrape.MetricMetadata {
+func (api *API) buildMetricMetadataMap(ctx context.Context) map[string][]scrape.MetricMetadata {
 	if c := api.metaCache; c != nil {
 		if e := c.entry.Load(); e != nil && api.now().Sub(e.built) < metricMetadataCacheTTL {
 			return e.data
@@ -381,7 +658,7 @@ func (api *API) buildMetricMetadataMap(ctx context.Context) map[string]scrape.Me
 	if tr == nil {
 		return nil
 	}
-	out := map[string]scrape.MetricMetadata{}
+	out := map[string][]scrape.MetricMetadata{}
 	for _, targets := range tr.TargetsActive() {
 		if ctx.Err() != nil {
 			return out
@@ -394,8 +671,9 @@ func (api *API) buildMetricMetadataMap(ctx context.Context) map[string]scrape.Me
 				if ctx.Err() != nil {
 					return out
 				}
-				if _, exists := out[md.MetricFamily]; !exists {
-					out[md.MetricFamily] = md
+				mds := out[md.MetricFamily]
+				if !slices.ContainsFunc(mds, func(m scrape.MetricMetadata) bool { return m.Type == md.Type }) {
+					out[md.MetricFamily] = append(mds, md)
 				}
 			}
 		}
@@ -405,6 +683,58 @@ func (api *API) buildMetricMetadataMap(ctx context.Context) map[string]scrape.Me
 		api.metaCache.entry.Store(&metadataCacheEntry{built: api.now(), data: out})
 	}
 	return out
+}
+
+// metadataForMetric returns the metadata of the metric family a metric name
+// belongs to. An exact match on the family name wins. Otherwise the last
+// suffix is stripped and the metadata is returned if the family type allows
+// that suffix.
+//
+// A family name that already ends with _total or _info is in the Prometheus
+// text style, where the series has the family name, so it is not matched for
+// the same suffix again: x_total_total is not a series of the x_total family.
+// This follows isSeriesPartOfFamily in scrape/scrape.go.
+func metadataForMetric(metaMap map[string][]scrape.MetricMetadata, name string) (scrape.MetricMetadata, bool) {
+	if mds := metaMap[name]; len(mds) > 0 {
+		return mds[0], true
+	}
+	i := strings.LastIndexByte(name, '_')
+	if i < 0 {
+		return scrape.MetricMetadata{}, false
+	}
+	family, suffix := name[:i], name[i:]
+	if (suffix == "_total" || suffix == "_info") && strings.HasSuffix(family, suffix) {
+		return scrape.MetricMetadata{}, false
+	}
+	for _, md := range metaMap[family] {
+		if typeAllowsSuffix(md.Type, suffix) {
+			return md, true
+		}
+	}
+	return scrape.MetricMetadata{}, false
+}
+
+// typeAllowsSuffix reports whether series of a metric family with the given
+// type can be named with the given suffix. It follows isSeriesPartOfFamily in
+// scrape/scrape.go (see #17900) and additionally accepts _sum and _count for
+// gauge histograms, which is how the protobuf parser names them. The _created
+// suffix is not accepted because that series holds a timestamp, not a value of
+// the family type.
+func typeAllowsSuffix(typ model.MetricType, suffix string) bool {
+	switch suffix {
+	case "_total":
+		return typ == model.MetricTypeCounter
+	case "_bucket":
+		return typ == model.MetricTypeHistogram || typ == model.MetricTypeGaugeHistogram
+	case "_sum", "_count":
+		return typ == model.MetricTypeHistogram || typ == model.MetricTypeGaugeHistogram || typ == model.MetricTypeSummary
+	case "_gsum", "_gcount":
+		return typ == model.MetricTypeGaugeHistogram
+	case "_info":
+		return typ == model.MetricTypeInfo
+	default:
+		return false
+	}
 }
 
 // sortOrdering maps sort_by and sort_dir parameters to a storage.Ordering.
@@ -421,6 +751,9 @@ func sortOrdering(sortBy, sortDir string) storage.Ordering {
 }
 
 func searchAPIError(err error) *apiError {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &apiError{errorTimeout, err}
+	}
 	result := setUnavailStatusOnTSDBNotReady(apiFuncResult{err: returnAPIError(err)})
 	return result.err
 }
@@ -436,6 +769,19 @@ func writeStreamSearchError(nw *ndjsonWriter, err error) {
 
 func writeStreamInternalError(nw *ndjsonWriter, err error) {
 	_ = nw.writeLine(searchErrorResponse{Status: "error", ErrorType: errorInternal.str, Error: err.Error()})
+}
+
+// streamContextDone reports whether ctx is done, ending the stream with a timeout
+// record on deadline expiry and writing nothing for a canceled request.
+func streamContextDone(ctx context.Context, nw *ndjsonWriter) bool {
+	err := ctx.Err()
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeStreamSearchError(nw, err)
+	}
+	return true
 }
 
 func searchWarnings(rs storage.SearchResultSet) []string {
@@ -454,6 +800,8 @@ type searchResultStreamer[T any] struct {
 	batchSize int
 	emitted   int
 	hasMore   bool
+	lastValue string
+	lastScore float64
 	toResult  func(storage.SearchResult) T
 }
 
@@ -461,7 +809,11 @@ func (s *searchResultStreamer[T]) nextBatch() ([]T, error) {
 	if s.hasMore {
 		return nil, nil
 	}
-	batch := make([]T, 0, s.batchSize)
+	capacity := s.batchSize
+	if s.limit > 0 {
+		capacity = min(capacity, s.limit-s.emitted)
+	}
+	batch := make([]T, 0, capacity)
 	for len(batch) < s.batchSize {
 		if s.limit > 0 && s.emitted >= s.limit {
 			if s.rs.Next() {
@@ -473,12 +825,16 @@ func (s *searchResultStreamer[T]) nextBatch() ([]T, error) {
 			return batch, s.rs.Err()
 		}
 		s.emitted++
-		batch = append(batch, s.toResult(s.rs.At()))
+		r := s.rs.At()
+		s.lastValue, s.lastScore = r.Value, r.Score
+		batch = append(batch, s.toResult(r))
 	}
 	return batch, nil
 }
 
-func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWriter, rs storage.SearchResultSet, sp searchParams, toResult func(storage.SearchResult) T) {
+// streamSearchResults streams rs to w. cursor is the search to resume in
+// next_cursor when the limit truncates the results.
+func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWriter, rs storage.SearchResultSet, sp searchParams, cursor *searchCursor, toResult func(storage.SearchResult) T) {
 	defer func() { _ = rs.Close() }()
 
 	streamer := &searchResultStreamer[T]{
@@ -489,6 +845,10 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 	}
 
 	firstBatch, firstErr := streamer.nextBatch()
+	if err := ctx.Err(); errors.Is(err, context.DeadlineExceeded) {
+		api.respondPreStreamSearchError(w, err)
+		return
+	}
 	// A non-nil firstErr with zero results means the underlying iterator
 	// could not produce anything; respond with the standard JSON error so
 	// clients see a well-formed failure. When firstErr arrives alongside
@@ -511,9 +871,28 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 		return
 	}
 
+	// The range and unknown parameter warnings go in the first batch only,
+	// not in the trailer. A stream can end with an error line or an abrupt
+	// EOF and no trailer, but the client still has results of this request.
+	// The trailer carries only storage warnings that appear during
+	// iteration, and these warnings are known before iteration starts. They
+	// are not part of firstWarnings, because the trailer dedup below
+	// compares against the storage warnings only.
+	batchWarnings := firstWarnings
+	if sp.rangeWarning != nil || sp.unknownParams != nil {
+		batchWarnings = slices.Clone(firstWarnings)
+		if sp.rangeWarning != nil {
+			batchWarnings = append(batchWarnings, sp.rangeWarning.Error())
+		}
+		if sp.unknownParams != nil {
+			batchWarnings = append(batchWarnings, sp.unknownParams.Error())
+		}
+		slices.Sort(batchWarnings)
+	}
+
 	// Always emit a first batch line so warnings are observable before any
 	// trailer or error line, even when there are no results.
-	if writeErr := nw.writeLine(searchBatch[T]{Results: firstBatch, Warnings: firstWarnings}); writeErr != nil {
+	if writeErr := nw.writeLine(searchBatch[T]{Results: firstBatch, Warnings: batchWarnings}); writeErr != nil {
 		writeStreamInternalError(nw, writeErr)
 		return
 	}
@@ -524,7 +903,7 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 	}
 
 	if len(firstBatch) == 0 {
-		_ = nw.writeLine(searchTrailer{Status: "success", HasMore: streamer.hasMore})
+		_ = nw.writeLine(searchTrailer{Status: "success", HasMore: streamer.hasMore, Returned: streamer.emitted})
 		return
 	}
 
@@ -532,12 +911,13 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 		// Stop pulling from storage as soon as the client goes away.
 		// Without this check, an abandoned request keeps iterating the
 		// underlying SearchResultSet (which may itself be doing real I/O).
-		select {
-		case <-ctx.Done():
+		if streamContextDone(ctx, nw) {
 			return
-		default:
 		}
 		batch, err := streamer.nextBatch()
+		if streamContextDone(ctx, nw) {
+			return
+		}
 		if len(batch) > 0 {
 			if writeErr := nw.writeLine(searchBatch[T]{Results: batch}); writeErr != nil {
 				writeStreamInternalError(nw, writeErr)
@@ -563,7 +943,16 @@ func streamSearchResults[T any](ctx context.Context, api *API, w http.ResponseWr
 	if slices.Equal(trailerWarnings, firstWarnings) {
 		trailerWarnings = nil
 	}
-	_ = nw.writeLine(searchTrailer{Status: "success", HasMore: streamer.hasMore, Warnings: trailerWarnings})
+	trailer := searchTrailer{Status: "success", HasMore: streamer.hasMore, Returned: streamer.emitted, Warnings: trailerWarnings}
+	if streamer.hasMore {
+		next, err := encodeSearchCursor(*cursor, streamer.lastValue, streamer.lastScore)
+		if err != nil {
+			trailer.Warnings = append(trailer.Warnings, err.Error())
+		} else {
+			trailer.NextCursor = next
+		}
+	}
+	_ = nw.writeLine(trailer)
 }
 
 // searchLabelValues retrieves label values using the Searcher interface.
@@ -614,75 +1003,78 @@ func searchLabelNames(ctx context.Context, searcher storage.Searcher, matcherSet
 	return searcher.SearchLabelNames(ctx, hints, matchers...)
 }
 
-// buildSearchFilter builds a Filter for the given search terms and fuzzy settings.
-// When multiple search terms are given, results matching any term are accepted (OR logic).
-// Empty search terms are skipped. Returns nil when no usable search terms remain.
-// For case-insensitive search, the query is lowercased here and the chain is wrapped
-// with caseFoldingFilter so values are lowercased once at the top of the chain.
-// When the chain contains an expensive matcher (subsequence, or Jaro-Winkler with a
-// non-zero threshold) it is wrapped with memoizingFilter so values that reach the
-// chain multiple times in one search (e.g. once per TSDB block) are scored once.
-// Substring-only chains skip the memo: substring scoring is already O(L) and
-// the cache lookup would only add overhead.
-func buildSearchFilter(searches []string, fuzzThreshold int, fuzzAlg string, caseSensitive bool) storage.Filter {
-	terms := make([]string, 0, len(searches))
-	for _, s := range searches {
-		if s == "" {
-			continue
-		}
+// buildSearchFilter compiles a search expression. Positive terms use the
+// matching algorithm. Negated terms use a literal substring match, because a
+// fuzzy match would also exclude values that do not contain the term. Compile
+// ignores the score of a negated term, so the negated filter does not compute
+// one.
+// For case-insensitive search, the terms are lowercased here and the chain is
+// wrapped with caseFoldingFilter so values are lowercased once at the top of
+// the chain.
+// When the chain contains an expensive matcher (subsequence, or Jaro-Winkler
+// with a non-zero threshold) it is wrapped with memoizingFilter so values that
+// reach the chain multiple times in one search (e.g. once per TSDB block) are
+// scored once. Substring-only chains skip the memo: substring scoring is
+// already O(L) and the cache lookup would only add overhead.
+func buildSearchFilter(expr searchexpr.Expr, threshold int, algorithm string, caseSensitive bool) (storage.Filter, error) {
+	filter, err := searchexpr.Compile(expr, func(term string, negated bool) (storage.Filter, error) {
 		if !caseSensitive {
-			s = strings.ToLower(s)
+			term = strings.ToLower(term)
 		}
-		terms = append(terms, s)
-	}
-	if len(terms) == 0 {
-		return nil
-	}
-	threshold := float64(fuzzThreshold) / 100.0
-	filters := make([]storage.Filter, 0, len(terms))
-	for _, s := range terms {
-		var f storage.Filter
-		if fuzzAlg == "subsequence" {
-			f = NewSubsequenceFilter(s, threshold)
-		} else {
-			// Jaro-Winkler: substring OR Jaro-Winkler fuzzy.
-			substringFilter := NewSubstringFilter(s)
-			var fuzzyFilter *FuzzyFilter
-			if fuzzThreshold > 0 {
-				fuzzyFilter = NewFuzzyFilter(s, threshold)
-			}
-			f = &orFilter{
-				substringFilter: substringFilter,
-				fuzzyFilter:     fuzzyFilter,
-			}
+		if negated {
+			return &containsFilter{query: term}, nil
 		}
-		filters = append(filters, f)
-	}
-	var combined storage.Filter
-	if len(filters) == 1 {
-		combined = filters[0]
-	} else {
-		combined = newOrSearchesFilter(filters...)
+		return newSearchTermFilter(term, threshold, algorithm), nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if !caseSensitive {
-		combined = newCaseFoldingFilter(combined)
+		filter = newCaseFoldingFilter(filter)
 	}
-	if filterChainHasExpensiveScoring(fuzzThreshold, fuzzAlg) {
-		combined = newMemoizingFilter(combined)
+	if filterChainHasExpensiveScoring(threshold, algorithm) {
+		filter = newMemoizingFilter(filter)
 	}
-	return combined
+	return filter, nil
+}
+
+// newSearchTermFilter returns the filter for one search term. The term must
+// already be lowercased for a case-insensitive search.
+func newSearchTermFilter(term string, threshold int, algorithm string) storage.Filter {
+	ratio := float64(threshold) / 100.0
+	switch algorithm {
+	case "subsequence":
+		return NewSubsequenceFilter(term, ratio)
+	case "substring":
+		return &containsFilter{query: term}
+	case "substring_left":
+		return NewSubstringFilter(term)
+	}
+	// Jaro-Winkler: substring OR Jaro-Winkler fuzzy.
+	var fuzzyFilter *FuzzyFilter
+	if threshold > 0 {
+		fuzzyFilter = NewFuzzyFilter(term, ratio)
+	}
+	return &orFilter{
+		substringFilter: NewSubstringFilter(term),
+		fuzzyFilter:     fuzzyFilter,
+	}
 }
 
 // filterChainHasExpensiveScoring reports whether the search filter chain built
 // by buildSearchFilter will exercise a non-trivial scoring path that justifies
 // memoization across blocks.
-func filterChainHasExpensiveScoring(fuzzThreshold int, fuzzAlg string) bool {
-	if fuzzAlg == "subsequence" {
+func filterChainHasExpensiveScoring(threshold int, algorithm string) bool {
+	switch algorithm {
+	case "subsequence":
 		return true
+	case "substring", "substring_left":
+		// These ignore threshold and build no fuzzy matcher.
+		return false
 	}
-	// Jaro-Winkler is only constructed when fuzzThreshold > 0; below that the
+	// Jaro-Winkler is only constructed when threshold > 0; below that the
 	// chain is substring-only and memoization is not worth its overhead.
-	return fuzzThreshold > 0
+	return threshold > 0
 }
 
 // searchRequest holds the common objects prepared by newSearchRequest for a search request.
@@ -691,6 +1083,9 @@ type searchRequest struct {
 	hints    *storage.SearchHints
 	searcher storage.Searcher
 	q        storage.Querier
+	// cursor is the search that next_cursor resumes. Handlers set the
+	// endpoint-specific fields.
+	cursor *searchCursor
 }
 
 // newSearchRequest handles the setup shared by all search endpoints: CORS headers,
@@ -716,14 +1111,54 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 		return nil
 	}
 
+	// The cursor replaces r.Form, so check the parameters of the request first.
+	unknownParams := unknownSearchParamsWarning(r.Form)
+
+	var cursor *searchCursor
+	if _, ok := r.Form["cursor"]; ok {
+		c, err := decodeSearchCursor(r.Form, endpoint)
+		if err != nil {
+			api.respondSearchRequestError(w, &apiError{errorBadData, err}, unknownParams)
+			return nil
+		}
+		// The handlers and parseSearchParams read r.Form, so replacing it
+		// gives the cursor the same validation as a fresh request.
+		r.Form = c.formValues()
+		cursor = c
+	}
+
 	sp, apiErr := api.parseSearchParams(r)
+	// Without a search, metric_names and label_names list every name, so a
+	// misspelled search parameter would look like a search that matches
+	// everything.
+	if apiErr == nil && sp.filter == nil && endpoint != "label_values" {
+		apiErr = &apiError{errorBadData, errors.New("missing required parameter \"search\"")}
+	}
 	if apiErr != nil {
-		api.respondError(w, apiErr, nil)
+		if cursor != nil {
+			apiErr = &apiError{errorBadData, fmt.Errorf("invalid cursor: %w", apiErr.err)}
+		}
+		api.respondSearchRequestError(w, apiErr, unknownParams)
 		return nil
+	}
+	sp.unknownParams = unknownParams
+	if cursor != nil {
+		sp.start, sp.end = timestamp.Time(*cursor.Start), timestamp.Time(*cursor.End)
+		// formValues omits start and end, so the parser reports a default
+		// range that this request does not use.
+		sp.rangeWarning = nil
+		if sp.end.Before(sp.start) {
+			api.respondSearchRequestError(w, &apiError{errorBadData, errors.New("invalid cursor: end timestamp must not be before start timestamp")}, unknownParams)
+			return nil
+		}
+		sp.resumeAfter = cursor.ResumeAfter
+		if cursor.ScoreAfter != nil {
+			sp.scoreAfter = *cursor.ScoreAfter
+		}
 	}
 
 	if sp.sortBy != "" && sp.sortBy != "alpha" && sp.sortBy != "score" {
-		api.respondError(w, &apiError{errorBadData, fmt.Errorf("invalid sort_by %q for %s: must be \"alpha\" or \"score\"", sp.sortBy, endpoint)}, nil)
+		api.respondSearchRequestError(w, &apiError{errorBadData, fmt.Errorf("invalid sort_by %q for %s: must be \"alpha\" or \"score\"", sp.sortBy, endpoint)}, unknownParams)
 		return nil
 	}
 
@@ -736,17 +1171,41 @@ func (api *API) newSearchRequest(w http.ResponseWriter, r *http.Request, endpoin
 	searcher, ok := q.(storage.Searcher)
 	if !ok {
 		_ = q.Close()
-		api.respondError(w, &apiError{errorInternal, errors.New("search not supported by storage")}, nil)
+		api.respondError(w, &apiError{errorUnavailable, errors.New("search not supported by storage")}, nil)
 		return nil
 	}
 
 	hints := &storage.SearchHints{
-		Filter: buildSearchFilter(sp.searches, sp.fuzzThreshold, sp.fuzzAlg, sp.caseSensitive),
+		Filter: sp.filter,
 		Limit:  searchHintsLimit(sp.limit), // Fetch one extra to detect has_more (with saturation guard).
 	}
 	hints.OrderBy = sortOrdering(sp.sortBy, sp.sortDir)
+	hints.ResumeAfter = sp.resumeAfter
+	hints.ScoreAfter = sp.scoreAfter
 
-	return &searchRequest{sp: sp, hints: hints, searcher: searcher, q: q}
+	start, end := timestamp.FromTime(sp.start), timestamp.FromTime(sp.end)
+	next := &searchCursor{
+		Version:       searchCursorVersion,
+		Endpoint:      endpoint,
+		Match:         r.Form["match[]"],
+		Search:        r.FormValue("search"),
+		Threshold:     sp.threshold,
+		Algorithm:     sp.algorithm,
+		CaseSensitive: sp.caseSensitive,
+		SortDir:       sp.sortDir,
+		IncludeScore:  sp.includeScore,
+		Start:         &start,
+		End:           &end,
+		Limit:         sp.limit,
+		BatchSize:     sp.batchSize,
+	}
+	if hints.OrderBy == storage.OrderByScoreDesc {
+		next.SortBy = "score"
+		// parseSearchParams defaults sort_dir to "asc", which sort_by=score
+		// does not use.
+		next.SortDir = ""
+	}
+	return &searchRequest{sp: sp, hints: hints, searcher: searcher, q: q, cursor: next}
 }
 
 // searchMetricNames handles GET/POST /api/v1/search/metric_names.
@@ -759,7 +1218,7 @@ func (api *API) searchMetricNames(w http.ResponseWriter, r *http.Request) {
 
 	includeMetadata, apiErr := parseSearchBoolParam(r, "include_metadata", false)
 	if apiErr != nil {
-		api.respondError(w, apiErr, nil)
+		api.respondSearchRequestError(w, apiErr, req.sp.unknownParams)
 		return
 	}
 
@@ -770,12 +1229,13 @@ func (api *API) searchMetricNames(w http.ResponseWriter, r *http.Request) {
 	// cost. The streamer drives toResult from a single goroutine, so the
 	// captured flag does not need a lock.
 	var (
-		metaMap     map[string]scrape.MetricMetadata
+		metaMap     map[string][]scrape.MetricMetadata
 		metaMapDone bool
 	)
 
+	req.cursor.IncludeMetadata = includeMetadata
 	searchResults := searchLabelValues(ctx, req.searcher, labels.MetricName, req.sp.matcherSets, req.hints)
-	streamSearchResults(ctx, api, w, searchResults, req.sp, func(sr storage.SearchResult) searchMetricNameResult {
+	streamSearchResults(ctx, api, w, searchResults, req.sp, req.cursor, func(sr storage.SearchResult) searchMetricNameResult {
 		result := searchMetricNameResult{Name: sr.Value}
 		if req.sp.includeScore {
 			score := sr.Score
@@ -786,7 +1246,7 @@ func (api *API) searchMetricNames(w http.ResponseWriter, r *http.Request) {
 				metaMap = api.buildMetricMetadataMap(ctx)
 				metaMapDone = true
 			}
-			if md, ok := metaMap[sr.Value]; ok {
+			if md, ok := metadataForMetric(metaMap, sr.Value); ok {
 				result.Type = string(md.Type)
 				result.Help = md.Help
 				result.Unit = md.Unit
@@ -806,7 +1266,7 @@ func (api *API) searchLabelNames(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	searchResults := searchLabelNames(ctx, req.searcher, req.sp.matcherSets, req.hints)
-	streamSearchResults(ctx, api, w, searchResults, req.sp, func(sr storage.SearchResult) searchLabelNameResult {
+	streamSearchResults(ctx, api, w, searchResults, req.sp, req.cursor, func(sr storage.SearchResult) searchLabelNameResult {
 		result := searchLabelNameResult{Name: sr.Value}
 		if req.sp.includeScore {
 			score := sr.Score
@@ -826,13 +1286,14 @@ func (api *API) searchLabelValues(w http.ResponseWriter, r *http.Request) {
 
 	labelName := r.FormValue("label")
 	if labelName == "" {
-		api.respondError(w, &apiError{errorBadData, errors.New("missing required parameter \"label\"")}, nil)
+		api.respondSearchRequestError(w, &apiError{errorBadData, errors.New("missing required parameter \"label\"")}, req.sp.unknownParams)
 		return
 	}
 
+	req.cursor.Label = labelName
 	ctx := r.Context()
 	searchResults := searchLabelValues(ctx, req.searcher, labelName, req.sp.matcherSets, req.hints)
-	streamSearchResults(ctx, api, w, searchResults, req.sp, func(sr storage.SearchResult) searchLabelValueResult {
+	streamSearchResults(ctx, api, w, searchResults, req.sp, req.cursor, func(sr storage.SearchResult) searchLabelValueResult {
 		result := searchLabelValueResult{Value: sr.Value}
 		if req.sp.includeScore {
 			score := sr.Score

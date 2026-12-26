@@ -100,18 +100,18 @@ func (ref ChunkDiskMapperRef) GreaterThan(r ChunkDiskMapperRef) bool {
 	return s1 > s2 || (s1 == s2 && o1 > o2)
 }
 
-// CorruptionErr is an error that's returned when corruption is encountered.
-type CorruptionErr struct {
+// ChunkCorruptionErr is an error that's returned when chunk corruption is encountered.
+type ChunkCorruptionErr struct {
 	Dir       string
 	FileIndex int
 	Err       error
 }
 
-func (e *CorruptionErr) Error() string {
+func (e *ChunkCorruptionErr) Error() string {
 	return fmt.Errorf("corruption in head chunk file %s: %w", segmentFile(e.Dir, e.FileIndex), e.Err).Error()
 }
 
-func (e *CorruptionErr) Unwrap() error {
+func (e *ChunkCorruptionErr) Unwrap() error {
 	return e.Err
 }
 
@@ -437,12 +437,9 @@ func repairLastChunkFile(files map[int]string) (_ map[int]string, returnErr erro
 	}
 
 	buf := make([]byte, MagicChunksSize)
-	size, err := f.Read(buf)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return files, fmt.Errorf("failed to read magic number during last head chunk file repair: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return files, fmt.Errorf("close file during last head chunk file repair: %w", err)
+	size, err := readChunkHeaderAndClose(f, buf)
+	if err != nil {
+		return files, err
 	}
 
 	// We either don't have enough bytes for the magic number or the magic number is 0.
@@ -451,13 +448,25 @@ func repairLastChunkFile(files map[int]string) (_ map[int]string, returnErr erro
 	// for proper repair mechanism to happen in the Head.
 	if size < MagicChunksSize || binary.BigEndian.Uint32(buf) == 0 {
 		// Corrupt file, hence remove it.
-		if err := os.RemoveAll(files[lastFile]); err != nil {
+		if err := removeChunkFile(files[lastFile]); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return files, fmt.Errorf("delete corrupted, empty head chunk file during last file repair: %w", err)
 		}
 		delete(files, lastFile)
 	}
 
 	return files, nil
+}
+
+func readChunkHeaderAndClose(f io.ReadCloser, buf []byte) (int, error) {
+	size, err := f.Read(buf)
+	closeErr := f.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return size, fmt.Errorf("failed to read magic number during last head chunk file repair: %w", errors.Join(err, closeErr))
+	}
+	if closeErr != nil {
+		return size, fmt.Errorf("close file during last head chunk file repair: %w", closeErr)
+	}
+	return size, nil
 }
 
 // WriteChunk writes the chunk to disk.
@@ -588,31 +597,36 @@ func (cdm *ChunkDiskMapper) IsQueueEmpty() bool {
 	return cdm.writeQueue.queueIsEmpty()
 }
 
-// cutAndExpectRef creates a new m-mapped file.
+// cutAndExpectRef creates a new m-mapped file, named after the sequence of the given chunk reference.
 // The write lock should be held before calling this.
 // It ensures that the position in the new file matches the given chunk reference, if not then it errors.
 func (cdm *ChunkDiskMapper) cutAndExpectRef(chkRef ChunkDiskMapperRef) (err error) {
-	seq, offset, err := cdm.cut()
+	expSeq, expOffset := chkRef.Unpack()
+	seq, offset, err := cdm.cut(expSeq)
 	if err != nil {
 		return err
 	}
 
-	if expSeq, expOffset := chkRef.Unpack(); seq != expSeq || offset != expOffset {
+	if seq != expSeq || offset != expOffset {
 		return fmt.Errorf("expected newly cut file to have sequence:offset %d:%d, got %d:%d", expSeq, expOffset, seq, offset)
 	}
 
 	return nil
 }
 
-// cut creates a new m-mapped file. The write lock should be held before calling this.
+// cut creates a new m-mapped file with the given sequence. The write lock should be held before calling this.
 // It returns the file sequence and the offset in that file to start writing chunks.
-func (cdm *ChunkDiskMapper) cut() (seq, offset int, returnErr error) {
+func (cdm *ChunkDiskMapper) cut(fileSeq int) (seq, offset int, returnErr error) {
 	// Sync current tail to disk and close.
 	if err := cdm.finalizeCurFile(); err != nil {
 		return 0, 0, err
 	}
 
-	offset, newFile, seq, err := cutSegmentFile(cdm.dir, MagicHeadChunks, headChunksFormatV1, HeadChunkFilePreallocationSize)
+	// Use the sequence carried by the chunk reference instead of deriving it
+	// from the files on disk or the shared position: with the async write queue
+	// the position may already have advanced, and after Truncate deleted every
+	// file the disk no longer records the highest sequence ever used.
+	offset, newFile, seq, err := cutSegmentFileWithSeq(cdm.dir, MagicHeadChunks, headChunksFormatV1, HeadChunkFilePreallocationSize, fileSeq)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -736,13 +750,13 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 	mmapFile, ok := cdm.mmappedChunkFiles[sgmIndex]
 	if !ok {
 		if sgmIndex > cdm.curFileSequence {
-			return nil, &CorruptionErr{
+			return nil, &ChunkCorruptionErr{
 				Dir:       cdm.dir.Name(),
 				FileIndex: -1,
 				Err:       fmt.Errorf("head chunk file index %d more than current open file", sgmIndex),
 			}
 		}
-		return nil, &CorruptionErr{
+		return nil, &ChunkCorruptionErr{
 			Dir:       cdm.dir.Name(),
 			FileIndex: sgmIndex,
 			Err:       fmt.Errorf("head chunk file index %d does not exist on disk", sgmIndex),
@@ -750,7 +764,7 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 	}
 
 	if chkStart+MaxChunkLengthFieldSize > mmapFile.byteSlice.Len() {
-		return nil, &CorruptionErr{
+		return nil, &ChunkCorruptionErr{
 			Dir:       cdm.dir.Name(),
 			FileIndex: sgmIndex,
 			Err:       fmt.Errorf("head chunk file doesn't include enough bytes to read the chunk size data field - required:%v, available:%v", chkStart+MaxChunkLengthFieldSize, mmapFile.byteSlice.Len()),
@@ -769,7 +783,7 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 	c := mmapFile.byteSlice.Range(chkDataLenStart, chkDataLenStart+MaxChunkLengthFieldSize)
 	chkDataLen, n := binary.Uvarint(c)
 	if n <= 0 {
-		return nil, &CorruptionErr{
+		return nil, &ChunkCorruptionErr{
 			Dir:       cdm.dir.Name(),
 			FileIndex: sgmIndex,
 			Err:       fmt.Errorf("reading chunk length failed with %d", n),
@@ -777,7 +791,7 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 	}
 
 	if chkDataLen > uint64(math.MaxInt) {
-		return nil, &CorruptionErr{
+		return nil, &ChunkCorruptionErr{
 			Dir:       cdm.dir.Name(),
 			FileIndex: sgmIndex,
 			Err:       fmt.Errorf("chunk length %d exceeds supported size", chkDataLen),
@@ -786,7 +800,7 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 
 	chkDataLenInt := int(chkDataLen)
 	if chkDataLenStart > math.MaxInt-n-chkDataLenInt {
-		return nil, &CorruptionErr{
+		return nil, &ChunkCorruptionErr{
 			Dir:       cdm.dir.Name(),
 			FileIndex: sgmIndex,
 			Err:       fmt.Errorf("chunk data end overflows supported size (start=%d, len=%d, n=%d)", chkDataLenStart, chkDataLenInt, n),
@@ -796,7 +810,7 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 	// Verify the chunk data end.
 	chkDataEnd := chkDataLenStart + n + chkDataLenInt
 	if chkDataEnd > mmapFile.byteSlice.Len() {
-		return nil, &CorruptionErr{
+		return nil, &ChunkCorruptionErr{
 			Dir:       cdm.dir.Name(),
 			FileIndex: sgmIndex,
 			Err:       fmt.Errorf("head chunk file doesn't include enough bytes to read the chunk - required:%v, available:%v", chkDataEnd, mmapFile.byteSlice.Len()),
@@ -806,7 +820,7 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 	// Check the CRC.
 	sum := mmapFile.byteSlice.Range(chkDataEnd, chkDataEnd+CRCSize)
 	if err := checkCRC32(mmapFile.byteSlice.Range(chkStart-(SeriesRefSize+2*MintMaxtSize), chkDataEnd), sum); err != nil {
-		return nil, &CorruptionErr{
+		return nil, &ChunkCorruptionErr{
 			Dir:       cdm.dir.Name(),
 			FileIndex: sgmIndex,
 			Err:       err,
@@ -821,7 +835,7 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 	// function returns but while the chunk is still in use.
 	chk, err := cdm.pool.Get(chunkenc.Encoding(chkEnc), bytes.Clone(chkData))
 	if err != nil {
-		return nil, &CorruptionErr{
+		return nil, &ChunkCorruptionErr{
 			Dir:       cdm.dir.Name(),
 			FileIndex: sgmIndex,
 			Err:       err,
@@ -869,7 +883,7 @@ func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chu
 					// End of segment chunk file content.
 					break
 				}
-				return &CorruptionErr{
+				return &ChunkCorruptionErr{
 					Dir:       cdm.dir.Name(),
 					FileIndex: segID,
 					Err: fmt.Errorf("head chunk file has some unread data, but doesn't include enough bytes to read the chunk header"+
@@ -905,7 +919,7 @@ func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chu
 			// In the beginning we only checked for the chunk meta size.
 			// Now that we have added the chunk data length, we check for sufficient bytes again.
 			if idx+CRCSize > fileEnd {
-				return &CorruptionErr{
+				return &ChunkCorruptionErr{
 					Dir:       cdm.dir.Name(),
 					FileIndex: segID,
 					Err:       fmt.Errorf("head chunk file doesn't include enough bytes to read the chunk header - required:%v, available:%v, file:%d", idx+CRCSize, fileEnd, segID),
@@ -915,7 +929,7 @@ func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chu
 			// Check CRC.
 			sum := mmapFile.byteSlice.Range(idx, idx+CRCSize)
 			if err := checkCRC32(mmapFile.byteSlice.Range(startIdx, idx), sum); err != nil {
-				return &CorruptionErr{
+				return &ChunkCorruptionErr{
 					Dir:       cdm.dir.Name(),
 					FileIndex: segID,
 					Err:       err,
@@ -930,7 +944,7 @@ func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chu
 			// Extract the encoding from the byte. ChunkDiskMapper uses only the last 7 bits for the encoding.
 			chkEnc = cdm.RemoveMasks(chkEnc)
 			if err := f(seriesRef, chunkRef, mint, maxt, numSamples, chkEnc, isOOO); err != nil {
-				if cerr, ok := errors.AsType[*CorruptionErr](err); ok {
+				if cerr, ok := errors.AsType[*ChunkCorruptionErr](err); ok {
 					cerr.Dir = cdm.dir.Name()
 					cerr.FileIndex = segID
 					return cerr
@@ -941,7 +955,7 @@ func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chu
 
 		if idx > fileEnd {
 			// It should be equal to the slice length.
-			return &CorruptionErr{
+			return &ChunkCorruptionErr{
 				Dir:       cdm.dir.Name(),
 				FileIndex: segID,
 				Err:       fmt.Errorf("head chunk file doesn't include enough bytes to read the last chunk data - required:%v, available:%v, file:%d", idx, fileEnd, segID),
@@ -981,30 +995,15 @@ func (cdm *ChunkDiskMapper) Truncate(fileNo uint32) error {
 		// won't do any harm.
 		cdm.CutNewFile()
 	}
-	pendingDeletes, err := cdm.deleteFiles(removedFiles)
+	_, err := cdm.deleteFiles(removedFiles)
 	errs = append(errs, err)
 
-	if len(chkFileIndices) == len(removedFiles) {
-		// All files were deleted. Reset the current sequence.
-		cdm.evtlPosMtx.Lock()
-
-		// We can safely reset the sequence only if the write queue is empty. If it's not empty,
-		// then there may be a job in the queue that will create a new segment file with an ID
-		// generated before the sequence reset.
-		//
-		// The queueIsEmpty() function must be called while holding the cdm.evtlPosMtx to avoid
-		// a race condition with WriteChunk().
-		if cdm.writeQueue == nil || cdm.writeQueue.queueIsEmpty() {
-			if err == nil {
-				cdm.evtlPos.setSeq(0)
-			} else {
-				// In case of error, set it to the last file number on the disk that was not deleted.
-				cdm.evtlPos.setSeq(uint64(pendingDeletes[len(pendingDeletes)-1]))
-			}
-		}
-
-		cdm.evtlPosMtx.Unlock()
-	}
+	// Do not reset cdm.evtlPos.seq when every file was deleted: chunk refs must
+	// stay monotonic. The OOO bookmarks (lastGarbageCollectedMmapRef and
+	// minOOOMmapRef) assume refs only grow, so reusing a sequence that is still
+	// referenced hides the new chunks from queries and then drops them in head
+	// GC. New files are named after the sequence carried by their chunk ref,
+	// which keeps that ordering even when no files are left on disk.
 
 	return errors.Join(errs...)
 }
@@ -1037,7 +1036,7 @@ func (cdm *ChunkDiskMapper) deleteFiles(removedFiles []int) ([]int, error) {
 // DeleteCorrupted deletes all the head chunk files after the one which had the corruption
 // (including the corrupt file).
 func (cdm *ChunkDiskMapper) DeleteCorrupted(originalErr error) error {
-	var cerr *CorruptionErr
+	var cerr *ChunkCorruptionErr
 	if !errors.As(originalErr, &cerr) {
 		return fmt.Errorf("cannot handle error: %w", originalErr)
 	}

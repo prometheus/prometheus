@@ -26,6 +26,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/annotations"
 )
@@ -278,7 +279,8 @@ func (ev *evaluator) fetchInfoSeries(ctx context.Context, mat Matrix, ignoreSeri
 		matchers = append(matchers, effectiveNameMatchers...)
 
 		infoIt := ev.querier.Select(ctx, false, &selectHints, matchers...)
-		series, ws, err := expandSeriesSet(ctx, infoIt)
+		// Account for each info series in the shared query cost budget.
+		series, ws, err := ev.expandSeriesSet(ctx, infoIt)
 		warnings.Merge(ws)
 		if err != nil {
 			return nil, warnings, err
@@ -404,8 +406,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 
 	infoMetrics := map[string]struct{}{}
 	for _, is := range infoMat {
-		lblMap := is.Metric.Map()
-		infoMetrics[lblMap[model.MetricNameLabel]] = struct{}{}
+		infoMetrics[is.Metric.Get(model.MetricNameLabel)] = struct{}{}
 	}
 	sigfs := make(map[string]func(labels.Labels) string, len(infoMetrics))
 	for name := range infoMetrics {
@@ -450,7 +451,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 
 	infoSigs := make(map[uint64]string, len(infoMat))
 	for _, s := range infoMat {
-		name := s.Metric.Map()[model.MetricNameLabel]
+		name := s.Metric.Get(model.MetricNameLabel)
 		infoSigs[s.Metric.Hash()] = sigfs[name](s.Metric)
 	}
 
@@ -589,7 +590,7 @@ func (ev *evaluator) combineWithInfoVector(base, info Vector, ignoreSeries map[u
 			}
 
 			err := is.Metric.Validate(func(l labels.Label) error {
-				if l.Name == model.MetricNameLabel {
+				if schema.IsMetadataLabel(l.Name) {
 					return nil
 				}
 				if _, exists := dataLabelMatchers[l.Name]; len(dataLabelMatchers) > 0 && !exists {

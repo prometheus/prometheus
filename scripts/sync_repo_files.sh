@@ -8,8 +8,8 @@ set -uo pipefail
 git_mail="prometheus-team@googlegroups.com"
 git_user="prombot"
 branch="repo_sync"
-commit_msg="Update common Prometheus files"
-pr_title="Synchronize common files from prometheus/prometheus"
+commit_msg="chore: Update common Prometheus files"
+pr_title="chore: Synchronize common files from prometheus/prometheus"
 pr_msg="Propagating changes from prometheus/prometheus default branch.\n\n*Source can be found [here](https://github.com/prometheus/prometheus/blob/main/scripts/sync_repo_files.sh).*"
 orgs="prometheus prometheus-community"
 
@@ -66,10 +66,18 @@ done
 # List of files that should be synced.
 SYNC_FILES="CODE_OF_CONDUCT.md LICENSE Makefile.common SECURITY.md .dockerignore .yamllint scripts/dependabot.yml scripts/golangci-lint.yml .github/workflows/approve-workflows.yml .github/workflows/govulncheck.yml .github/workflows/scorecards.yml .github/workflows/container_description.yml .github/workflows/stale.yml"
 
-# Go to the root of the repo
-cd "$(git rev-parse --show-cdup)" || exit 1
+# List of files to remove.
+REMOVE_FILES=".github/workflows/zizmor.yml"
 
-source_dir="$(pwd)"
+source_dir="$(git rev-parse --show-toplevel)"
+
+if [[ ! -f "${source_dir}/LICENSE" ]] ; then
+  echo_red "Failed to find source top level dir (${source_dir})"
+  exit 1
+fi
+
+# Go to the root of the repo
+cd "${source_dir}" || exit 1
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
@@ -205,6 +213,7 @@ process_repo() {
   repo_log "Default branch: ${default_branch}"
 
   local needs_update=()
+  local needs_remove=()
   for source_file in ${SYNC_FILES}; do
     source_checksum="$(sha256sum "${source_dir}/${source_file}" | cut -d' ' -f1)"
     if ! check_go "${org_repo}" "${default_branch}" ; then
@@ -262,7 +271,19 @@ process_repo() {
     needs_update+=("${source_file}")
   done
 
-  if [[ "${#needs_update[@]}" -eq 0 ]] ; then
+  for remove_file in ${REMOVE_FILES}; do
+    if ! target_file="$(curl -sL --fail "https://raw.githubusercontent.com/${org_repo}/${default_branch}/${remove_file}")"; then
+      continue
+    fi
+    if check_no_sync "${target_file}" ; then
+      repo_log "${remove_file} is marked as do not sync, skipping removal."
+      continue
+    fi
+    repo_log_yellow "${remove_file} needs removing."
+    needs_remove+=("${remove_file}")
+  done
+
+  if [[ "${#needs_update[@]}" -eq 0 ]] && [[ "${#needs_remove[@]}" -eq 0 ]] ; then
     repo_log_green "No files need sync."
     return
   fi
@@ -293,9 +314,18 @@ process_repo() {
 
   repo_log "File sync complete"
 
+  for remove_file in "${needs_remove[@]}"; do
+    git rm "${remove_file}"
+    synced_paths+=("${remove_file}")
+  done
+
+  repo_log "File remove complete"
+
   if [[ -n "$(git status --porcelain)" ]]; then
     git config user.email "${git_mail}"
     git config user.name "${git_user}"
+
+    git add .
 
     if [[ -n "${force_fork}" ]]; then
       # An open, bot-only PR already exists. The branch is rebuilt from the
@@ -306,14 +336,13 @@ process_repo() {
         repo_log_red "Can't fetch '${branch}' from fork ${force_fork}."
         return 1
       fi
-      if git diff --quiet FETCH_HEAD -- "${synced_paths[@]}"; then
+      if git diff --cached --quiet FETCH_HEAD -- "${synced_paths[@]}"; then
         repo_log_green "Open PR is already up to date, not force-pushing."
         return
       fi
       repo_log_yellow "Open PR is stale, force-updating the branch."
     fi
 
-    git add .
     git commit -s -m "${commit_msg}"
     repo_log "Commit created"
     local fork_org_repo

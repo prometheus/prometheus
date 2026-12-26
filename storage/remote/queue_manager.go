@@ -15,14 +15,17 @@ package remote
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unique"
 
 	"github.com/gogo/protobuf/proto"
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
@@ -41,6 +44,7 @@ import (
 	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/model/timestamp"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/prompb"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
 	"github.com/prometheus/prometheus/schema"
@@ -64,6 +68,11 @@ const (
 	reasonDroppedSeries              = "dropped_series"
 	reasonUnintentionalDroppedSeries = "unintentionally_dropped_series"
 	reasonNHCBNotSupported           = "nhcb_in_rw1_not_supported"
+	reasonNHCBConversionError        = "nhcb_to_classic_conversion_error"
+	reasonClassicHistogramNotAllowed = "classic_histogram_not_allowed"
+	reasonDetachedExemplarNotAllowed = "detached_exemplar_not_allowed"
+	reasonMissingMetadataType        = "missing_metadata_type"
+	reasonMissingStartTimestamp      = "missing_start_timestamp"
 )
 
 type queueManagerMetrics struct {
@@ -99,6 +108,15 @@ type queueManagerMetrics struct {
 	sentBytesTotal         prometheus.Counter
 	metadataBytesTotal     prometheus.Counter
 	maxSamplesPerSend      prometheus.Gauge
+
+	samplesMetadataTotal    *prometheus.CounterVec
+	histogramsMetadataTotal *prometheus.CounterVec
+	samplesMetadataType     prometheus.Counter
+	samplesMetadataUnit     prometheus.Counter
+	samplesMetadataHelp     prometheus.Counter
+	histogramsMetadataType  prometheus.Counter
+	histogramsMetadataUnit  prometheus.Counter
+	histogramsMetadataHelp  prometheus.Counter
 }
 
 func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManagerMetrics {
@@ -117,6 +135,13 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 		Help:        "Total number of samples sent to remote storage.",
 		ConstLabels: constLabels,
 	})
+	m.samplesMetadataTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   namespace,
+		Subsystem:   subsystem,
+		Name:        "samples_metadata_total",
+		Help:        "Total number of samples sent to remote storage using Remote Write 2.0 with the specified metadata field set.",
+		ConstLabels: constLabels,
+	}, []string{"field"})
 	m.exemplarsTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace:   namespace,
 		Subsystem:   subsystem,
@@ -131,11 +156,24 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 		Help:        "Total number of histograms sent to remote storage.",
 		ConstLabels: constLabels,
 	})
+	m.histogramsMetadataTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   namespace,
+		Subsystem:   subsystem,
+		Name:        "histograms_metadata_total",
+		Help:        "Total number of histograms sent to remote storage using Remote Write 2.0 with the specified metadata field set.",
+		ConstLabels: constLabels,
+	}, []string{"field"})
+	m.samplesMetadataType = m.samplesMetadataTotal.WithLabelValues(metadataFieldType)
+	m.samplesMetadataUnit = m.samplesMetadataTotal.WithLabelValues(metadataFieldUnit)
+	m.samplesMetadataHelp = m.samplesMetadataTotal.WithLabelValues(metadataFieldHelp)
+	m.histogramsMetadataType = m.histogramsMetadataTotal.WithLabelValues(metadataFieldType)
+	m.histogramsMetadataUnit = m.histogramsMetadataTotal.WithLabelValues(metadataFieldUnit)
+	m.histogramsMetadataHelp = m.histogramsMetadataTotal.WithLabelValues(metadataFieldHelp)
 	m.metadataTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "metadata_total",
-		Help:        "Total number of metadata entries sent to remote storage.",
+		Help:        "Total number of metadata entries sent to remote storage. Deprecated: This metric only applies to Remote Write 1.0.",
 		ConstLabels: constLabels,
 	})
 	m.failedSamplesTotal = prometheus.NewCounter(prometheus.CounterOpts{
@@ -163,7 +201,7 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "metadata_failed_total",
-		Help:        "Total number of metadata entries which failed on send to remote storage, non-recoverable errors.",
+		Help:        "Total number of metadata entries which failed on send to remote storage, non-recoverable errors. Deprecated: This metric only applies to Remote Write 1.0.",
 		ConstLabels: constLabels,
 	})
 	m.retriedSamplesTotal = prometheus.NewCounter(prometheus.CounterOpts{
@@ -191,7 +229,7 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "metadata_retried_total",
-		Help:        "Total number of metadata entries which failed on send to remote storage but were retried because the send error was recoverable.",
+		Help:        "Total number of metadata entries which failed on send to remote storage but were retried because the send error was recoverable. Deprecated: This metric only applies to Remote Write 1.0.",
 		ConstLabels: constLabels,
 	})
 	m.droppedSamplesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -247,7 +285,7 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 			Namespace:   namespace,
 			Subsystem:   subsystem,
 			Name:        "queue_highest_sent_timestamp_seconds",
-			Help:        "Highest timestamp successfully sent by this queue, in seconds since epoch. Initialized to 0 when no data has been sent yet.",
+			Help:        "Highest timestamp sent by this queue, in seconds since epoch, including batches that failed with a non-recoverable error or were dropped by sample_age_limit. Initialized to 0 when no data has been sent yet.",
 			ConstLabels: constLabels,
 		}),
 	}
@@ -311,14 +349,14 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "bytes_total",
-		Help:        "The total number of bytes of data (not metadata) sent by the queue after compression. Note that when exemplars over remote write is enabled the exemplars included in a remote write request count towards this metric.",
+		Help:        "The total number of bytes of data sent by the queue after compression. For Remote Write 2.0, this includes metadata. Note that when exemplars over remote write is enabled the exemplars included in a remote write request count towards this metric.",
 		ConstLabels: constLabels,
 	})
 	m.metadataBytesTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace:   namespace,
 		Subsystem:   subsystem,
 		Name:        "metadata_bytes_total",
-		Help:        "The total number of bytes of metadata sent by the queue after compression.",
+		Help:        "The total number of bytes of metadata sent by the queue after compression. Deprecated: This metric only applies to Remote Write 1.0.",
 		ConstLabels: constLabels,
 	})
 	m.maxSamplesPerSend = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -332,21 +370,18 @@ func newQueueManagerMetrics(r prometheus.Registerer, rn, e string) *queueManager
 	return m
 }
 
-func (m *queueManagerMetrics) register() {
+func (m *queueManagerMetrics) register(protoMsg remoteapi.WriteMessageType) {
 	if m.reg != nil {
 		m.reg.MustRegister(
 			m.samplesTotal,
 			m.exemplarsTotal,
 			m.histogramsTotal,
-			m.metadataTotal,
 			m.failedSamplesTotal,
 			m.failedExemplarsTotal,
 			m.failedHistogramsTotal,
-			m.failedMetadataTotal,
 			m.retriedSamplesTotal,
 			m.retriedExemplarsTotal,
 			m.retriedHistogramsTotal,
-			m.retriedMetadataTotal,
 			m.droppedSamplesTotal,
 			m.droppedExemplarsTotal,
 			m.droppedHistogramsTotal,
@@ -363,26 +398,35 @@ func (m *queueManagerMetrics) register() {
 			m.minNumShards,
 			m.desiredNumShards,
 			m.sentBytesTotal,
-			m.metadataBytesTotal,
 			m.maxSamplesPerSend,
 		)
+		if protoMsg == remoteapi.WriteV1MessageType {
+			m.reg.MustRegister(
+				m.metadataTotal,
+				m.failedMetadataTotal,
+				m.retriedMetadataTotal,
+				m.metadataBytesTotal,
+			)
+		} else {
+			m.reg.MustRegister(
+				m.samplesMetadataTotal,
+				m.histogramsMetadataTotal,
+			)
+		}
 	}
 }
 
-func (m *queueManagerMetrics) unregister() {
+func (m *queueManagerMetrics) unregister(protoMsg remoteapi.WriteMessageType) {
 	if m.reg != nil {
 		m.reg.Unregister(m.samplesTotal)
 		m.reg.Unregister(m.exemplarsTotal)
 		m.reg.Unregister(m.histogramsTotal)
-		m.reg.Unregister(m.metadataTotal)
 		m.reg.Unregister(m.failedSamplesTotal)
 		m.reg.Unregister(m.failedExemplarsTotal)
 		m.reg.Unregister(m.failedHistogramsTotal)
-		m.reg.Unregister(m.failedMetadataTotal)
 		m.reg.Unregister(m.retriedSamplesTotal)
 		m.reg.Unregister(m.retriedExemplarsTotal)
 		m.reg.Unregister(m.retriedHistogramsTotal)
-		m.reg.Unregister(m.retriedMetadataTotal)
 		m.reg.Unregister(m.droppedSamplesTotal)
 		m.reg.Unregister(m.droppedExemplarsTotal)
 		m.reg.Unregister(m.droppedHistogramsTotal)
@@ -399,8 +443,16 @@ func (m *queueManagerMetrics) unregister() {
 		m.reg.Unregister(m.minNumShards)
 		m.reg.Unregister(m.desiredNumShards)
 		m.reg.Unregister(m.sentBytesTotal)
-		m.reg.Unregister(m.metadataBytesTotal)
 		m.reg.Unregister(m.maxSamplesPerSend)
+		if protoMsg == remoteapi.WriteV1MessageType {
+			m.reg.Unregister(m.metadataTotal)
+			m.reg.Unregister(m.failedMetadataTotal)
+			m.reg.Unregister(m.retriedMetadataTotal)
+			m.reg.Unregister(m.metadataBytesTotal)
+		} else {
+			m.reg.Unregister(m.samplesMetadataTotal)
+			m.reg.Unregister(m.histogramsMetadataTotal)
+		}
 	}
 }
 
@@ -420,9 +472,9 @@ type WriteClient interface {
 // used by WAL Watcher.
 type QueueManager struct {
 	lastSendTimestamp            atomic.Int64
-	buildRequestLimitTimestamp   atomic.Int64
 	reshardDisableStartTimestamp atomic.Int64 // Time that reshard was disabled.
 	reshardDisableEndTimestamp   atomic.Int64 // Time that reshard is disabled until.
+	activeNHCBSeries             atomic.Int64
 
 	logger                  *slog.Logger
 	flushDeadline           time.Duration
@@ -434,22 +486,32 @@ type QueueManager struct {
 	sendNativeHistograms    bool
 	enableTypeAndUnitLabels bool
 	failedRequestLogging    bool
+	convertNHCBToClassic    bool
 	watcher                 *wlog.Watcher
 	metadataWatcher         *MetadataWatcher
 
 	clientMtx   sync.RWMutex
 	storeClient WriteClient
 	protoMsg    remoteapi.WriteMessageType
+	mode        remoteapi.WriteMode
 	compr       compression.Type
 
-	seriesMtx      sync.Mutex // Covers seriesLabels, seriesMetadata, droppedSeries and builder.
-	seriesLabels   map[chunks.HeadSeriesRef]labels.Labels
-	seriesMetadata map[chunks.HeadSeriesRef]*metadata.Metadata
-	droppedSeries  map[chunks.HeadSeriesRef]struct{}
-	builder        *labels.Builder
+	shardByLabels   []string                        // Sorted, deduplicated label names for custom sharding; empty uses series ref.
+	shardBucketSize int                             // Maximum series per label-group bucket before striping to a new bucket.
+	shardKeyMtx     sync.RWMutex                    // Covers seriesShardKeys, shardGroups, and shardHashBuf.
+	seriesShardKeys map[chunks.HeadSeriesRef]uint64 // Nil when shardByLabels is empty.
+	shardGroups     map[uint64]shardGroup           // Nil when shardByLabels is empty; keyed by Labels.HashForLabels.
+	shardHashBuf    []byte                          // Scratch space for Labels.HashForLabels.
 
-	seriesSegmentMtx     sync.Mutex // Covers seriesSegmentIndexes - if you also lock seriesMtx, take seriesMtx first.
-	seriesSegmentIndexes map[chunks.HeadSeriesRef]int
+	// Lock order when multiple mutexes are held: nhcbMtx -> seriesStore stripe mutex -> shardKeyMtx.
+	series seriesStore
+
+	nhcbMtx          sync.Mutex                           // Covers the NHCB fields and nhcbBuilder; never hold a seriesStore stripe lock while acquiring nhcbMtx.
+	nhcbSeriesBounds map[chunks.HeadSeriesRef]*nhcbLayout // Layout of each converted NHCB series.
+	nhcbLayouts      map[string]*nhcbLayout               // Keyed by the encoded bounds.
+	nhcbLayoutKey    []byte                               // Scratch space for layout keys.
+	nhcbCounts       []float64                            // Scratch space for bucket counts.
+	nhcbBuilder      *labels.Builder
 
 	shards      *shards
 	numShards   int
@@ -457,7 +519,7 @@ type QueueManager struct {
 	quit        chan struct{}
 	wg          sync.WaitGroup
 
-	dataIn, dataDropped, dataOut, dataOutDuration *ewmaRate
+	dataIn, dataInExpanded, dataDropped, dataOut, dataOutDuration *ewmaRate
 
 	metrics              *queueManagerMetrics
 	interner             *pool
@@ -489,8 +551,12 @@ func NewQueueManager(
 	enableNativeHistogramRemoteWrite bool,
 	enableTypeAndUnitLabels bool,
 	protoMsg remoteapi.WriteMessageType,
+	mode remoteapi.WriteMode,
 	recordBuf *record.BuffersPool,
 	failedRequestLogging bool,
+	convertNHCBToClassic bool,
+	startSegment int,
+	enableSavepoint bool,
 ) *QueueManager {
 	if logger == nil {
 		logger = promslog.NewNopLogger()
@@ -501,6 +567,28 @@ func NewQueueManager(
 	externalLabels.Range(func(l labels.Label) {
 		extLabelsSlice = append(extLabelsSlice, l)
 	})
+
+	var (
+		shardByLabels   []string
+		shardBucketSize int
+		seriesShardKeys map[chunks.HeadSeriesRef]uint64
+		shardGroups     map[uint64]shardGroup
+	)
+	if len(cfg.ShardByLabels) > 0 {
+		shardByLabels = make([]string, len(cfg.ShardByLabels))
+		for i, ln := range cfg.ShardByLabels {
+			shardByLabels[i] = string(ln)
+		}
+		// Labels.HashForLabels requires label names to be sorted in ascending order.
+		slices.Sort(shardByLabels)
+		shardByLabels = slices.Compact(shardByLabels)
+		shardBucketSize = cfg.MaxSamplesPerSend
+		if shardBucketSize <= 0 {
+			shardBucketSize = config.DefaultQueueConfig.MaxSamplesPerSend
+		}
+		seriesShardKeys = make(map[chunks.HeadSeriesRef]uint64)
+		shardGroups = make(map[uint64]shardGroup)
+	}
 
 	logger = logger.With(remoteName, client.Name(), endpoint, client.Endpoint())
 	t := &QueueManager{
@@ -515,18 +603,21 @@ func NewQueueManager(
 		sendNativeHistograms:    enableNativeHistogramRemoteWrite,
 		enableTypeAndUnitLabels: enableTypeAndUnitLabels,
 		failedRequestLogging:    failedRequestLogging,
+		shardByLabels:           shardByLabels,
+		shardBucketSize:         shardBucketSize,
 
-		seriesLabels:         make(map[chunks.HeadSeriesRef]labels.Labels),
-		seriesMetadata:       make(map[chunks.HeadSeriesRef]*metadata.Metadata),
-		seriesSegmentIndexes: make(map[chunks.HeadSeriesRef]int),
-		droppedSeries:        make(map[chunks.HeadSeriesRef]struct{}),
-		builder:              labels.NewBuilder(labels.EmptyLabels()),
+		seriesShardKeys:  seriesShardKeys,
+		shardGroups:      shardGroups,
+		nhcbSeriesBounds: make(map[chunks.HeadSeriesRef]*nhcbLayout),
+		nhcbLayouts:      make(map[string]*nhcbLayout),
+		nhcbBuilder:      labels.NewBuilder(labels.EmptyLabels()),
 
 		numShards:   cfg.MinShards,
 		reshardChan: make(chan int),
 		quit:        make(chan struct{}),
 
 		dataIn:          samplesIn,
+		dataInExpanded:  newEWMARate(ewmaWeight, shardUpdateDuration),
 		dataDropped:     newEWMARate(ewmaWeight, shardUpdateDuration),
 		dataOut:         newEWMARate(ewmaWeight, shardUpdateDuration),
 		dataOutDuration: newEWMARate(ewmaWeight, shardUpdateDuration),
@@ -536,19 +627,22 @@ func NewQueueManager(
 		highestRecvTimestamp: highestRecvTimestamp,
 
 		protoMsg: protoMsg,
+		mode:     mode,
 		compr:    compression.Snappy, // Hardcoded for now, but scaffolding exists for likely future use.
+
+		convertNHCBToClassic: convertNHCBToClassic,
 	}
 
 	walMetadata := t.protoMsg != remoteapi.WriteV1MessageType
 
-	t.watcher = wlog.NewWatcher(watcherMetrics, readerMetrics, logger, client.Name(), t, dir, enableExemplarRemoteWrite, enableNativeHistogramRemoteWrite, walMetadata, recordBuf)
+	t.watcher = wlog.NewWatcher(watcherMetrics, readerMetrics, logger, client.Name(), t, dir, enableExemplarRemoteWrite, enableNativeHistogramRemoteWrite || convertNHCBToClassic, walMetadata, recordBuf, startSegment, enableSavepoint)
 
 	// The current MetadataWatcher implementation is mutually exclusive
 	// with the new approach, which stores metadata as WAL records and
 	// ships them alongside series. If both mechanisms are set, the new one
 	// takes precedence by implicitly disabling the older one.
 	if t.mcfg.Send && t.protoMsg != remoteapi.WriteV1MessageType {
-		logger.Warn("usage of 'metadata_config.send' is redundant when using remote write v2 (or higher) as metadata will always be gathered from the WAL and included for every series within each write request")
+		logger.Warn("'metadata_config.send' is ignored when using Remote Write 2.0; metadata is sent when --enable-feature=metadata-wal-records or --enable-feature=type-and-unit-labels is enabled")
 		t.mcfg.Send = false
 	}
 
@@ -593,7 +687,7 @@ func (t *QueueManager) AppendWatcherMetadata(ctx context.Context, metadata []scr
 
 func (t *QueueManager) sendMetadataWithBackoff(ctx context.Context, metadata []prompb.MetricMetadata, pBuf *proto.Buffer) error {
 	// Build the WriteRequest with no samples (v1 flow).
-	req, _, _, err := buildWriteRequest(t.logger, nil, metadata, pBuf, nil, nil, t.compr)
+	req, _, _, err := buildWriteRequest(nil, metadata, pBuf, nil, t.compr)
 	if err != nil {
 		return err
 	}
@@ -601,24 +695,26 @@ func (t *QueueManager) sendMetadataWithBackoff(ctx context.Context, metadata []p
 	metadataCount := len(metadata)
 
 	attemptStore := func(try int) error {
+		cl := t.client()
 		ctx, span := otel.Tracer("").Start(ctx, "Remote Metadata Send Batch")
 		defer span.End()
 
 		span.SetAttributes(
 			attribute.Int("metadata", metadataCount),
 			attribute.Int("try", try),
-			attribute.String("remote_name", t.storeClient.Name()),
-			attribute.String("remote_url", t.storeClient.Endpoint()),
+			attribute.String("remote_name", cl.Name()),
+			attribute.String("remote_url", cl.Endpoint()),
 		)
 		// Attributes defined by OpenTelemetry semantic conventions.
 		if try > 0 {
 			span.SetAttributes(semconv.HTTPResendCount(try))
+			t.metrics.retriedMetadataTotal.Add(float64(metadataCount))
 		}
 
 		begin := time.Now()
 		// Ignoring WriteResponseStats, because there is nothing for metadata, since it's
 		// embedded in v2 calls now, and we do v1 here.
-		_, err := t.storeClient.Store(ctx, req, try)
+		_, err := cl.Store(ctx, req, try)
 		t.metrics.sentBatchDuration.Observe(time.Since(begin).Seconds())
 
 		if err != nil {
@@ -628,10 +724,7 @@ func (t *QueueManager) sendMetadataWithBackoff(ctx context.Context, metadata []p
 		return nil
 	}
 
-	retry := func() {
-		t.metrics.retriedMetadataTotal.Add(float64(len(metadata)))
-	}
-	err = t.sendWriteRequestWithBackoff(ctx, attemptStore, retry)
+	err = t.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if err != nil {
 		return err
 	}
@@ -703,24 +796,217 @@ func isTimeSeriesOldFilter(metrics *queueManagerMetrics, baseTime time.Time, sam
 	}
 }
 
-func isV2TimeSeriesOldFilter(metrics *queueManagerMetrics, baseTime time.Time, sampleAgeLimit time.Duration) func(ts writev2.TimeSeries) bool {
+func isV2TimeSeriesOldFilter(metrics *queueManagerMetrics, baseTime time.Time, sampleAgeLimit time.Duration, mode remoteapi.WriteMode) func(ts *writev2.TimeSeries) bool {
 	checker := &timeSeriesAgeChecker{
 		metrics:        metrics,
 		baseTime:       baseTime,
 		sampleAgeLimit: sampleAgeLimit,
 	}
 
-	return func(ts writev2.TimeSeries) bool {
-		// Only the first element should be set in the series, therefore we only check the first element.
-		switch {
-		case len(ts.Samples) > 0:
-			return checker.checkAndRecordIfOld(ts.Samples[0].Timestamp, "sample")
-		case len(ts.Histograms) > 0:
-			return checker.checkAndRecordIfOld(ts.Histograms[0].Timestamp, "histogram")
-		case len(ts.Exemplars) > 0:
-			return checker.checkAndRecordIfOld(ts.Exemplars[0].Timestamp, "exemplar")
-		default:
+	return func(ts *writev2.TimeSeries) bool {
+		// Samples and histograms have at most one element per TimeSeries due to how populateV2TimeSeries builds the request; exemplars may be coalesced onto it.
+		if len(ts.Samples) > 0 && checker.checkAndRecordIfOld(ts.Samples[0].Timestamp, "sample") {
+			ts.Samples = ts.Samples[:0]
+		}
+		if len(ts.Histograms) > 0 && checker.checkAndRecordIfOld(ts.Histograms[0].Timestamp, "histogram") {
+			ts.Histograms = ts.Histograms[:0]
+		}
+		if len(ts.Exemplars) > 0 {
+			ts.Exemplars = slices.DeleteFunc(ts.Exemplars, func(e writev2.Exemplar) bool {
+				return checker.checkAndRecordIfOld(e.Timestamp, "exemplar")
+			})
+		}
+
+		if len(ts.Samples) > 0 || len(ts.Histograms) > 0 {
 			return false
+		}
+		if len(ts.Exemplars) == 0 {
+			return true
+		}
+		if mode == remoteapi.WriteModeNone {
+			return false
+		}
+
+		if metrics != nil {
+			metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed).Add(float64(len(ts.Exemplars)))
+		}
+		ts.Exemplars = ts.Exemplars[:0]
+		return true
+	}
+}
+
+// seriesMetricType returns the effective MetricType for a series from type-and-unit labels or cached WAL metadata.
+func (t *QueueManager) seriesMetricType(lbls labels.Labels, meta unique.Handle[metadata.Metadata]) model.MetricType {
+	if t.enableTypeAndUnitLabels {
+		if mType := schema.NewMetadataFromLabels(lbls).Type; mType != model.MetricTypeUnknown {
+			return mType
+		}
+	}
+	if !metadata.IsZeroHandle(meta) {
+		return meta.Value().Type
+	}
+	return model.MetricTypeUnknown
+}
+
+// shouldDropFloatSampleForMode checks whether a float sample violates the configured Remote-Write 2.0 mode.
+func (t *QueueManager) shouldDropFloatSampleForMode(ref chunks.HeadSeriesRef, st int64, isStale bool, lbls labels.Labels, meta unique.Handle[metadata.Metadata]) bool {
+	if t.mode != remoteapi.WriteModeStateless && t.mode != remoteapi.WriteModeStatelessST {
+		return false
+	}
+	mType := t.seriesMetricType(lbls, meta)
+	// NOTE(bwplotka): Separate scrape transactions log native histogram staleness markers to the WAL as float RefSample
+	// records with StaleNaN before converting them in memory. Exempt isStale here so native histogram staleness markers
+	// are not dropped. We accept that this also allows staleness markers for classic histograms; in practice we expect
+	// this to be rare as users with classic histograms will notice their regular samples being dropped and should
+	// either enable convert_classic_histograms_to_nhcb or drop them via write_relabel_configs.
+	if !isStale && (mType == model.MetricTypeHistogram || mType == model.MetricTypeGaugeHistogram) {
+		t.dataDropped.incr(1)
+		t.metrics.droppedSamplesTotal.WithLabelValues(reasonClassicHistogramNotAllowed).Inc()
+		t.logger.Debug("Dropped classic histogram float sample; remote_write mode requires structured native histograms; enable convert_classic_histograms_to_nhcb in scrape_config or drop the series via write_relabel_configs", "mode", t.mode, "ref", ref, "series", lbls, "type", mType)
+		return true
+	}
+	// TODO(bwplotka): Consider inferring metric type from the metric name as recommended by
+	// https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#stateless-mode.
+	if writev2.FromMetadataType(mType) == writev2.Metadata_METRIC_TYPE_UNSPECIFIED {
+		t.dataDropped.incr(1)
+		t.metrics.droppedSamplesTotal.WithLabelValues(reasonMissingMetadataType).Inc()
+		t.logger.Debug("Dropped sample with unknown metric type; remote_write mode does not allow untyped series; ensure the target exposes TYPE metadata, set __type__ via write_relabel_configs with --enable-feature=type-and-unit-labels, or drop the series via write_relabel_configs", "mode", t.mode, "ref", ref, "series", lbls, "type", mType)
+		return true
+	}
+	// Staleness markers (isStale) are exempt from the start-timestamp check because scrape and recording rules emit StaleNaN with st=0.
+	if t.mode == remoteapi.WriteModeStatelessST && st == 0 && !isStale {
+		name := lbls.Get(model.MetricNameLabel)
+		if mType == model.MetricTypeCounter || (mType == model.MetricTypeSummary && (strings.HasSuffix(name, "_sum") || strings.HasSuffix(name, "_count"))) {
+			t.dataDropped.incr(1)
+			t.metrics.droppedSamplesTotal.WithLabelValues(reasonMissingStartTimestamp).Inc()
+			t.logger.Debug("Dropped sample without start timestamp; remote_write stateless-st mode requires start_timestamp for cumulative metrics; ensure the target exposes created timestamps, enable --enable-feature=st-synthesis, switch to stateless mode, or drop the series via write_relabel_configs", "mode", t.mode, "ref", ref, "series", lbls, "type", mType)
+			return true
+		}
+	}
+	return false
+}
+
+// shouldDropHistogramForMode checks whether a histogram sample violates the configured Remote-Write 2.0 mode.
+// Staleness markers (isStale) are exempt from the start-timestamp check because staleness markers are emitted with st=0.
+func (t *QueueManager) shouldDropHistogramForMode(ref chunks.HeadSeriesRef, st int64, isStale bool, lbls labels.Labels, meta unique.Handle[metadata.Metadata]) bool {
+	if t.mode != remoteapi.WriteModeStateless && t.mode != remoteapi.WriteModeStatelessST {
+		return false
+	}
+	mType := t.seriesMetricType(lbls, meta)
+	// TODO(bwplotka): Consider inferring histogram or gaugehistogram type from the metric name or the native histogram's
+	// counter reset hint (https://prometheus.io/docs/specs/native_histograms/#flavors) as recommended by
+	// https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#stateless-mode.
+	if mType != model.MetricTypeHistogram && mType != model.MetricTypeGaugeHistogram {
+		t.dataDropped.incr(1)
+		t.metrics.droppedHistogramsTotal.WithLabelValues(reasonMissingMetadataType).Inc()
+		t.logger.Debug("Dropped histogram with missing or non-histogram metadata type; remote_write mode requires histogram or gaugehistogram metadata type; ensure the target exposes histogram TYPE metadata or set __type__ via write_relabel_configs with --enable-feature=type-and-unit-labels", "mode", t.mode, "ref", ref, "series", lbls, "type", mType)
+		return true
+	}
+	if t.mode == remoteapi.WriteModeStatelessST && st == 0 && !isStale && mType == model.MetricTypeHistogram {
+		t.dataDropped.incr(1)
+		t.metrics.droppedHistogramsTotal.WithLabelValues(reasonMissingStartTimestamp).Inc()
+		t.logger.Debug("Dropped histogram without start timestamp; remote_write stateless-st mode requires start_timestamp for cumulative histograms; ensure the target exposes created timestamps, enable --enable-feature=st-synthesis, switch to stateless mode, or drop the series via write_relabel_configs", "mode", t.mode, "ref", ref, "series", lbls, "type", mType)
+		return true
+	}
+	return false
+}
+
+type shardedItem struct {
+	shardKey uint64
+	ts       timeSeries
+}
+
+type appendScratch struct {
+	entries [lookupChunkSize]seriesEntry
+	// usedEntries and usedItems track high-water marks written into entries and items
+	// during a checkout so reset clears only touched slots before re-pooling.
+	usedEntries int
+	items       []shardedItem
+	usedItems   int
+	order       []int
+	counts      []int
+	offsets     []int
+	cursors     []int
+	timer       *time.Timer
+}
+
+// resetItems resets items to length zero while recording the high-water mark
+// so reset clears every slot written during this checkout.
+func (sc *appendScratch) resetItems() {
+	sc.usedItems = max(sc.usedItems, len(sc.items))
+	sc.items = sc.items[:0]
+}
+
+// reset clears only the entries and items slots written during this checkout.
+func (sc *appendScratch) reset() {
+	if sc.usedEntries > 0 {
+		clear(sc.entries[:sc.usedEntries])
+		sc.usedEntries = 0
+	}
+	if n := max(sc.usedItems, len(sc.items)); n > 0 {
+		clear(sc.items[:n])
+		sc.usedItems = 0
+	}
+	sc.items = sc.items[:0]
+}
+
+// release clears all written scratch slots and returns sc to appendScratchPool.
+func (sc *appendScratch) release() {
+	sc.reset()
+	appendScratchPool.Put(sc)
+}
+
+func getAppendScratch() *appendScratch {
+	return appendScratchPool.Get().(*appendScratch)
+}
+
+var (
+	appendScratchPool = sync.Pool{
+		New: func() any {
+			return &appendScratch{
+				items:   make([]shardedItem, 0, lookupChunkSize),
+				order:   make([]int, lookupChunkSize),
+				counts:  make([]int, 64),
+				offsets: make([]int, 65),
+				cursors: make([]int, 64),
+			}
+		},
+	}
+	lookupShardKeysPool = sync.Pool{
+		New: func() any {
+			return new([lookupChunkSize]uint64)
+		},
+	}
+)
+
+// dropCounts accumulates per-reason drops across a batch so metric label lookups
+// and EWMA updates run once per chunk instead of per sample.
+type dropCounts struct {
+	tooOld           int
+	nhcbNotSupported int
+	dropped          int
+	unintentional    int
+}
+
+func (t *QueueManager) flushDrops(metric *prometheus.CounterVec, c *dropCounts) {
+	if c.tooOld > 0 {
+		metric.WithLabelValues(reasonTooOld).Add(float64(c.tooOld))
+		c.tooOld = 0
+	}
+	if c.nhcbNotSupported > 0 {
+		metric.WithLabelValues(reasonNHCBNotSupported).Add(float64(c.nhcbNotSupported))
+		c.nhcbNotSupported = 0
+	}
+	if droppedTotal := c.dropped + c.unintentional; droppedTotal > 0 {
+		// Track dropped samples, exemplars, and histograms in the same EWMA for sharding calc.
+		t.dataDropped.incr(int64(droppedTotal))
+		if c.dropped > 0 {
+			metric.WithLabelValues(reasonDroppedSeries).Add(float64(c.dropped))
+			c.dropped = 0
+		}
+		if c.unintentional > 0 {
+			metric.WithLabelValues(reasonUnintentionalDroppedSeries).Add(float64(c.unintentional))
+			c.unintentional = 0
 		}
 	}
 }
@@ -728,59 +1014,120 @@ func isV2TimeSeriesOldFilter(metrics *queueManagerMetrics, baseTime time.Time, s
 // Append queues a sample to be sent to the remote storage. Blocks until all samples are
 // enqueued on their shards or a shutdown signal is received.
 func (t *QueueManager) Append(samples []record.RefSample) bool {
-	currentTime := time.Now()
-outer:
-	for _, s := range samples {
-		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), s.T) {
-			t.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld).Inc()
-			continue
-		}
-		t.seriesMtx.Lock()
-		lbls, ok := t.seriesLabels[s.Ref]
-		if !ok {
-			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[s.Ref]; !ok {
-				t.logger.Info("Dropped sample for series that was not explicitly dropped via relabelling", "ref", s.Ref)
-				t.metrics.droppedSamplesTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
-			} else {
-				t.metrics.droppedSamplesTotal.WithLabelValues(reasonDroppedSeries).Inc()
-			}
-			t.seriesMtx.Unlock()
-			continue
-		}
-		// TODO(cstyan): Handle or at least log an error if no metadata is found.
-		// See https://github.com/prometheus/prometheus/issues/14405
-		meta := t.seriesMetadata[s.Ref]
-		t.seriesMtx.Unlock()
-		// Start with a very small backoff. This should not be t.cfg.MinBackoff
-		// as it can happen without errors, and we want to pickup work after
-		// filling a queue/resharding as quickly as possible.
-		// TODO: Consider using the average duration of a request as the backoff.
-		backoff := model.Duration(5 * time.Millisecond)
-		for {
-			select {
-			case <-t.quit:
-				return false
-			default:
-			}
-			if t.shards.enqueue(s.Ref, timeSeries{
-				seriesLabels:   lbls,
-				metadata:       meta,
-				startTimestamp: s.ST,
-				timestamp:      s.T,
-				value:          s.V,
-				sType:          tSample,
-			}) {
-				continue outer
-			}
+	if len(samples) == 0 {
+		return true
+	}
 
-			t.metrics.enqueueRetriesTotal.Inc()
-			time.Sleep(time.Duration(backoff))
-			backoff *= 2
-			// It is reasonable to use t.cfg.MaxBackoff here, as if we have hit
-			// the full backoff we are likely waiting for external resources.
-			if backoff > t.cfg.MaxBackoff {
-				backoff = t.cfg.MaxBackoff
+	var (
+		ageLimit  = time.Duration(t.cfg.SampleAgeLimit)
+		checkAge  = ageLimit > 0
+		limitTime time.Time
+	)
+	if checkAge {
+		limitTime = time.Now().Add(-ageLimit)
+	}
+
+	sc := getAppendScratch()
+	sc.usedEntries = min(len(samples), lookupChunkSize)
+	defer sc.release()
+
+	var shardKeys []uint64
+	if t.seriesShardKeys != nil {
+		shardKeysBuf := lookupShardKeysPool.Get().(*[lookupChunkSize]uint64)
+		defer lookupShardKeysPool.Put(shardKeysBuf)
+		shardKeys = shardKeysBuf[:]
+	}
+
+	var drops dropCounts
+
+	for off := 0; off < len(samples); off += lookupChunkSize {
+		chunk := samples[off:min(off+lookupChunkSize, len(samples))]
+		t.series.lookupSamples(chunk, sc.entries[:len(chunk)], shardKeys, &t.shardKeyMtx, t.seriesShardKeys)
+
+		sc.resetItems()
+		var maxTS int64 = math.MinInt64
+		checkNHCB := t.convertNHCBToClassic && t.activeNHCBSeries.Load() > 0
+
+		for i, s := range chunk {
+			if checkAge && timestamp.Time(s.T).Before(limitTime) {
+				drops.tooOld++
+				continue
+			}
+			entry := sc.entries[i]
+			if entry.state != seriesStateActive {
+				if entry.state == seriesStateDropped {
+					drops.dropped++
+				} else {
+					t.logger.Info("Dropped sample for series that was not explicitly dropped via relabelling", "ref", s.Ref)
+					drops.unintentional++
+				}
+				continue
+			}
+			// TODO(cstyan): Handle or at least log an error if no metadata is found.
+			// See https://github.com/prometheus/prometheus/issues/14405
+			lbls := entry.labels
+			meta := entry.metadata
+			shardKey := uint64(s.Ref)
+			if shardKeys != nil {
+				shardKey = shardKeys[i]
+			}
+			if checkNHCB {
+				t.nhcbMtx.Lock()
+				_, isTrackedNHCB := t.nhcbSeriesBounds[s.Ref]
+				if isTrackedNHCB && len(sc.items) > 0 {
+					t.nhcbMtx.Unlock()
+					// Flush any preceding normal samples first so per-series ordering is preserved.
+					t.flushDrops(t.metrics.droppedSamplesTotal, &drops)
+					if !t.enqueueBatch(sc, tSample, maxTS, 5*time.Millisecond) {
+						return false
+					}
+					sc.resetItems()
+					maxTS = math.MinInt64
+					t.nhcbMtx.Lock()
+					_, isTrackedNHCB = t.nhcbSeriesBounds[s.Ref]
+				}
+				if isTrackedNHCB {
+					t.flushDrops(t.metrics.droppedSamplesTotal, &drops)
+					// A float sample for a converted NHCB series is either its stale marker or
+					// a change of sample type. Both retire the classic series; a type change
+					// also forwards the float, whose start time stays off the retired series.
+					st := s.ST
+					var replacement *timeSeries
+					if !value.IsStaleNaN(s.V) {
+						st = 0
+						replacement = &timeSeries{seriesLabels: lbls, metadata: meta, startTimestamp: s.ST, timestamp: s.T, value: s.V, sType: tSample}
+					}
+					if !t.convertAndEnqueueNHCB(s.Ref, shardKey, st, s.T, nil, nil, true, lbls, meta, replacement) {
+						return false
+					}
+					checkNHCB = t.activeNHCBSeries.Load() > 0
+					continue
+				}
+				t.nhcbMtx.Unlock()
+			}
+			if t.mode != remoteapi.WriteModeNone && t.shouldDropFloatSampleForMode(s.Ref, s.ST, value.IsStaleNaN(s.V), lbls, meta) {
+				continue
+			}
+			if s.T > maxTS {
+				maxTS = s.T
+			}
+			sc.items = append(sc.items, shardedItem{
+				shardKey: shardKey,
+				ts: timeSeries{
+					seriesLabels:   lbls,
+					metadata:       meta,
+					startTimestamp: s.ST,
+					timestamp:      s.T,
+					value:          s.V,
+					sType:          tSample,
+				},
+			})
+		}
+
+		t.flushDrops(t.metrics.droppedSamplesTotal, &drops)
+		if len(sc.items) > 0 {
+			if !t.enqueueBatch(sc, tSample, maxTS, 5*time.Millisecond) {
+				return false
 			}
 		}
 	}
@@ -788,182 +1135,496 @@ outer:
 }
 
 func (t *QueueManager) AppendExemplars(exemplars []record.RefExemplar) bool {
-	if !t.sendExemplars {
+	if !t.sendExemplars || len(exemplars) == 0 {
 		return true
 	}
 	currentTime := time.Now()
-outer:
+	sc := getAppendScratch()
+	defer sc.release()
+
+	var drops dropCounts
+	var maxTS int64 = math.MinInt64
+
 	for _, e := range exemplars {
 		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), e.T) {
-			t.metrics.droppedExemplarsTotal.WithLabelValues(reasonTooOld).Inc()
+			drops.tooOld++
 			continue
 		}
-		t.seriesMtx.Lock()
-		lbls, ok := t.seriesLabels[e.Ref]
-		if !ok {
-			// Track dropped exemplars in the same EWMA for sharding calc.
-			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[e.Ref]; !ok {
-				t.logger.Info("Dropped exemplar for series that was not explicitly dropped via relabelling", "ref", e.Ref)
-				t.metrics.droppedExemplarsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
+		entry, shardKey := t.series.lookupWithShardKey(e.Ref, &t.shardKeyMtx, t.seriesShardKeys)
+		if entry.state != seriesStateActive {
+			if entry.state == seriesStateDropped {
+				drops.dropped++
 			} else {
-				t.metrics.droppedExemplarsTotal.WithLabelValues(reasonDroppedSeries).Inc()
+				t.logger.Info("Dropped exemplar for series that was not explicitly dropped via relabelling", "ref", e.Ref)
+				drops.unintentional++
 			}
-			t.seriesMtx.Unlock()
 			continue
 		}
-		meta := t.seriesMetadata[e.Ref]
-		t.seriesMtx.Unlock()
-		// This will only loop if the queues are being resharded.
-		backoff := t.cfg.MinBackoff
-		for {
-			select {
-			case <-t.quit:
-				return false
-			default:
+		lbls := entry.labels
+		meta := entry.metadata
+		if t.convertNHCBToClassic && t.activeNHCBSeries.Load() > 0 {
+			t.nhcbMtx.Lock()
+			if layout, ok := t.nhcbSeriesBounds[e.Ref]; ok {
+				if baseName := lbls.Get(model.MetricNameLabel); baseName != "" {
+					le := layout.le[len(layout.bounds)] // +Inf, for values above every bound.
+					for i, b := range layout.bounds {
+						if e.V <= b {
+							le = layout.le[i]
+							break
+						}
+					}
+					t.nhcbBuilder.Reset(lbls)
+					t.nhcbBuilder.Set(model.MetricNameLabel, baseName+"_bucket")
+					t.nhcbBuilder.Set(model.BucketLabel, le)
+					lbls = t.nhcbBuilder.Labels()
+				}
 			}
-			if t.shards.enqueue(e.Ref, timeSeries{
+			t.nhcbMtx.Unlock()
+		}
+		if e.T > maxTS {
+			maxTS = e.T
+		}
+		sc.items = append(sc.items, shardedItem{
+			shardKey: shardKey,
+			ts: timeSeries{
 				seriesLabels:   lbls,
 				metadata:       meta,
 				timestamp:      e.T,
 				value:          e.V,
 				exemplarLabels: e.Labels,
 				sType:          tExemplar,
-			}) {
-				continue outer
-			}
+			},
+		})
+	}
 
-			t.metrics.enqueueRetriesTotal.Inc()
-			time.Sleep(time.Duration(backoff))
-			backoff *= 2
-			if backoff > t.cfg.MaxBackoff {
-				backoff = t.cfg.MaxBackoff
+	t.flushDrops(t.metrics.droppedExemplarsTotal, &drops)
+	if len(sc.items) > 0 {
+		return t.enqueueBatch(sc, tExemplar, maxTS, time.Duration(t.cfg.MinBackoff))
+	}
+	return true
+}
+
+// nhcbLayout is a bucket layout shared by the NHCB series that use it.
+type nhcbLayout struct {
+	bounds []float64
+	le     []string // Formatted bounds, followed by +Inf.
+	key    string
+	refs   int // Series sharing the layout.
+}
+
+// acquireNHCBLayout requires nhcbMtx and returns a new reference to the shared layout for bounds.
+// Each reference must be released with releaseNHCBLayout.
+func (t *QueueManager) acquireNHCBLayout(bounds []float64) *nhcbLayout {
+	// The key is the bounds' exact bit patterns. Converting it inside the map index avoids an allocation.
+	t.nhcbLayoutKey = t.nhcbLayoutKey[:0]
+	for _, b := range bounds {
+		t.nhcbLayoutKey = binary.LittleEndian.AppendUint64(t.nhcbLayoutKey, math.Float64bits(b))
+	}
+	layout, ok := t.nhcbLayouts[string(t.nhcbLayoutKey)]
+	if !ok {
+		// Copy the bounds, which belong to the caller's histogram.
+		layout = &nhcbLayout{bounds: slices.Clone(bounds), le: make([]string, 0, len(bounds)+1), key: string(t.nhcbLayoutKey)}
+		for _, b := range bounds {
+			layout.le = append(layout.le, labels.FormatOpenMetricsFloat(b))
+		}
+		layout.le = append(layout.le, labels.FormatOpenMetricsFloat(math.Inf(1)))
+		t.nhcbLayouts[layout.key] = layout
+	}
+	layout.refs++
+	return layout
+}
+
+// releaseNHCBLayout requires nhcbMtx and drops a reference, forgetting the layout once unused.
+func (t *QueueManager) releaseNHCBLayout(layout *nhcbLayout) {
+	layout.refs--
+	if layout.refs == 0 {
+		delete(t.nhcbLayouts, layout.key)
+	}
+}
+
+// convertAndEnqueueNHCB converts an NHCB histogram (using the already-relabeled seriesLabels)
+// into classic _bucket, _count, and _sum samples while holding nhcbMtx, then enqueues them
+// after releasing the lock. Caller must hold t.nhcbMtx on entry; this method unlocks it.
+// A replacement follows the converted stale markers when changing sample type.
+func (t *QueueManager) convertAndEnqueueNHCB(ref chunks.HeadSeriesRef, shardKey uint64, st, ts int64, nhcb any, customValues []float64, isStale bool, lbls labels.Labels, meta unique.Handle[metadata.Metadata], replacement *timeSeries) bool {
+	prev, wasActive := t.nhcbSeriesBounds[ref]
+	var prevBounds []float64
+	if wasActive {
+		prevBounds = prev.bounds
+	}
+	if nhcb == nil {
+		customValues = prevBounds
+		nhcb = &histogram.Histogram{
+			Schema:       histogram.CustomBucketsSchema,
+			CustomValues: prevBounds,
+			Sum:          math.Float64frombits(value.StaleNaN),
+		}
+	}
+
+	sameBounds := wasActive && slices.Equal(prevBounds, customValues)
+	capacity := len(customValues) + 3
+	if wasActive && !sameBounds {
+		capacity += len(prevBounds)
+	}
+	if replacement != nil {
+		capacity++
+	}
+	sc := getAppendScratch()
+	defer sc.release()
+	if cap(sc.items) < capacity {
+		sc.items = make([]shardedItem, 0, capacity)
+	}
+
+	emit := func(bucketLabels labels.Labels, value float64) {
+		sc.items = append(sc.items, shardedItem{
+			shardKey: shardKey,
+			ts: timeSeries{
+				seriesLabels:   bucketLabels,
+				metadata:       meta,
+				startTimestamp: st,
+				timestamp:      ts,
+				value:          value,
+				sType:          tSample,
+			},
+		})
+	}
+	baseName := lbls.Get(model.MetricNameLabel)
+	var (
+		count, sum float64
+		err        error
+	)
+	if baseName == "" {
+		err = errors.New("metric name label '__name__' is missing")
+	} else {
+		t.nhcbCounts, count, sum, err = histogram.ClassicBucketCounts(nhcb, t.nhcbCounts)
+	}
+	layout := prev
+	if err == nil {
+		if !sameBounds {
+			layout = t.acquireNHCBLayout(customValues)
+		}
+		bucketName := baseName + "_bucket"
+		for i, c := range t.nhcbCounts {
+			t.nhcbBuilder.Reset(lbls)
+			t.nhcbBuilder.Set(model.MetricNameLabel, bucketName)
+			t.nhcbBuilder.Set(model.BucketLabel, layout.le[i])
+			emit(t.nhcbBuilder.Labels(), c)
+		}
+		t.nhcbBuilder.Reset(lbls)
+		t.nhcbBuilder.Set(model.MetricNameLabel, baseName+"_count")
+		emit(t.nhcbBuilder.Labels(), count)
+		t.nhcbBuilder.Reset(lbls)
+		t.nhcbBuilder.Set(model.MetricNameLabel, baseName+"_sum")
+		emit(t.nhcbBuilder.Labels(), sum)
+	}
+	if err == nil && wasActive && !sameBounds {
+		staleVal := math.Float64frombits(value.StaleNaN)
+		for i, prevBound := range prevBounds {
+			if slices.Contains(customValues, prevBound) {
+				continue
 			}
+			t.nhcbBuilder.Reset(lbls)
+			t.nhcbBuilder.Set(model.MetricNameLabel, baseName+"_bucket")
+			t.nhcbBuilder.Set(model.BucketLabel, prev.le[i])
+			// Retired buckets get no start time; st belongs to the new layout.
+			sc.items = append(sc.items, shardedItem{
+				shardKey: shardKey,
+				ts: timeSeries{
+					seriesLabels:   t.nhcbBuilder.Labels(),
+					metadata:       meta,
+					startTimestamp: 0,
+					timestamp:      ts,
+					value:          staleVal,
+					sType:          tSample,
+				},
+			})
+		}
+	}
+	var replacementItem *shardedItem
+	if err == nil {
+		if isStale || t.series.lookup(ref).state != seriesStateActive {
+			if !sameBounds {
+				// A stale marker (or concurrently reset series) needed the new layout only for its labels.
+				t.releaseNHCBLayout(layout)
+			}
+			if wasActive {
+				t.releaseNHCBLayout(prev)
+				delete(t.nhcbSeriesBounds, ref)
+				t.activeNHCBSeries.Dec()
+			}
+		} else if !sameBounds {
+			if wasActive {
+				t.releaseNHCBLayout(prev)
+			} else {
+				t.activeNHCBSeries.Inc()
+			}
+			t.nhcbSeriesBounds[ref] = layout
+		}
+		if replacement != nil {
+			if replacement.sType == tSample {
+				sc.items = append(sc.items, shardedItem{shardKey: shardKey, ts: *replacement})
+			} else {
+				replacementItem = &shardedItem{shardKey: shardKey, ts: *replacement}
+			}
+		}
+	}
+	t.nhcbMtx.Unlock()
+	if err != nil {
+		t.logger.Error("Conversion error", "err", err)
+		t.metrics.droppedHistogramsTotal.WithLabelValues(reasonNHCBConversionError).Inc()
+		t.dataDropped.incr(1)
+		return true
+	}
+	totalProduced := len(sc.items)
+	if replacementItem != nil {
+		totalProduced++
+	}
+	if totalProduced > 1 {
+		// WriteStorage counts the incoming sample as a single item in dataIn;
+		// account for the extra classic series produced by NHCB expansion here.
+		t.dataInExpanded.incr(int64(totalProduced - 1))
+	}
+	if len(sc.items) > 0 {
+		if !t.enqueueBatch(sc, tSample, ts, 5*time.Millisecond) {
+			return false
+		}
+	}
+	if replacementItem != nil {
+		sc.resetItems()
+		sc.items = append(sc.items, *replacementItem)
+		if !t.enqueueBatch(sc, replacementItem.ts.sType, replacementItem.ts.timestamp, 5*time.Millisecond) {
+			return false
 		}
 	}
 	return true
 }
 
 func (t *QueueManager) AppendHistograms(histograms []record.RefHistogramSample) bool {
-	if !t.sendNativeHistograms {
+	if (!t.sendNativeHistograms && !t.convertNHCBToClassic) || len(histograms) == 0 {
 		return true
 	}
 	currentTime := time.Now()
-outer:
-	for _, h := range histograms {
-		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), h.T) {
-			t.metrics.droppedHistogramsTotal.WithLabelValues(reasonTooOld).Inc()
-			continue
-		}
-		if t.protoMsg == remoteapi.WriteV1MessageType && h.H != nil && h.H.Schema == histogram.CustomBucketsSchema {
-			// We cannot send native histograms with custom buckets (NHCB) via remote write v1.
-			t.metrics.droppedHistogramsTotal.WithLabelValues(reasonNHCBNotSupported).Inc()
-			t.logger.Warn("Dropped native histogram with custom buckets (NHCB) as remote write v1 does not support itB", "ref", h.Ref)
-			continue
-		}
-		t.seriesMtx.Lock()
-		lbls, ok := t.seriesLabels[h.Ref]
-		if !ok {
-			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[h.Ref]; !ok {
-				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
-				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
-			} else {
-				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonDroppedSeries).Inc()
-			}
-			t.seriesMtx.Unlock()
-			continue
-		}
-		meta := t.seriesMetadata[h.Ref]
-		t.seriesMtx.Unlock()
+	sc := getAppendScratch()
+	defer sc.release()
 
-		backoff := model.Duration(5 * time.Millisecond)
-		for {
-			select {
-			case <-t.quit:
-				return false
-			default:
+	var drops dropCounts
+	var maxTS int64 = math.MinInt64
+
+	for _, h := range histograms {
+		isNHCB := h.H != nil && h.H.Schema == histogram.CustomBucketsSchema
+		isStale := h.H != nil && value.IsStaleNaN(h.H.Sum)
+		var isTrackedNHCB bool
+		if t.convertNHCBToClassic && !isNHCB && t.activeNHCBSeries.Load() > 0 {
+			t.nhcbMtx.Lock()
+			_, isTrackedNHCB = t.nhcbSeriesBounds[h.Ref]
+			t.nhcbMtx.Unlock()
+		}
+		convertNHCB := t.convertNHCBToClassic && (isNHCB || (isStale && isTrackedNHCB))
+		transition := t.convertNHCBToClassic && isTrackedNHCB && !isNHCB && !isStale
+		if !t.sendNativeHistograms && !convertNHCB && !transition {
+			continue
+		}
+		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), h.T) {
+			drops.tooOld++
+			continue
+		}
+		if !t.convertNHCBToClassic && t.protoMsg == remoteapi.WriteV1MessageType && isNHCB {
+			// We cannot send native histograms with custom buckets (NHCB) via remote write v1.
+			drops.nhcbNotSupported++
+			t.logger.Warn("Dropped native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
+			continue
+		}
+		entry, shardKey := t.series.lookupWithShardKey(h.Ref, &t.shardKeyMtx, t.seriesShardKeys)
+		if entry.state != seriesStateActive {
+			if entry.state == seriesStateDropped {
+				drops.dropped++
+			} else {
+				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
+				drops.unintentional++
 			}
-			if t.shards.enqueue(h.Ref, timeSeries{
+			continue
+		}
+		lbls := entry.labels
+		meta := entry.metadata
+		if transition || convertNHCB {
+			t.flushDrops(t.metrics.droppedHistogramsTotal, &drops)
+			if len(sc.items) > 0 {
+				if !t.enqueueBatch(sc, tHistogram, maxTS, 5*time.Millisecond) {
+					return false
+				}
+				sc.resetItems()
+				maxTS = math.MinInt64
+			}
+			t.nhcbMtx.Lock()
+			if !isNHCB {
+				_, isTrackedNHCB = t.nhcbSeriesBounds[h.Ref]
+				if !isTrackedNHCB {
+					t.nhcbMtx.Unlock()
+					if !t.sendNativeHistograms {
+						continue
+					}
+				}
+			}
+			if isNHCB || isTrackedNHCB {
+				if transition {
+					var replacement *timeSeries
+					if t.sendNativeHistograms {
+						replacement = &timeSeries{seriesLabels: lbls, metadata: meta, startTimestamp: h.ST, timestamp: h.T, histogram: h.H, sType: tHistogram}
+					}
+					if !t.convertAndEnqueueNHCB(h.Ref, shardKey, 0, h.T, nil, nil, true, lbls, meta, replacement) {
+						return false
+					}
+					continue
+				}
+				var nhcb any
+				var customValues []float64
+				if isNHCB {
+					nhcb = h.H
+					customValues = h.H.CustomValues
+				}
+				if !t.convertAndEnqueueNHCB(h.Ref, shardKey, h.ST, h.T, nhcb, customValues, isStale, lbls, meta, nil) {
+					return false
+				}
+				continue
+			}
+		}
+		if t.mode != remoteapi.WriteModeNone && t.shouldDropHistogramForMode(h.Ref, h.ST, isStale, lbls, meta) {
+			continue
+		}
+		if h.T > maxTS {
+			maxTS = h.T
+		}
+		sc.items = append(sc.items, shardedItem{
+			shardKey: shardKey,
+			ts: timeSeries{
 				seriesLabels:   lbls,
 				metadata:       meta,
 				startTimestamp: h.ST,
 				timestamp:      h.T,
 				histogram:      h.H,
 				sType:          tHistogram,
-			}) {
-				continue outer
-			}
+			},
+		})
+	}
 
-			t.metrics.enqueueRetriesTotal.Inc()
-			time.Sleep(time.Duration(backoff))
-			backoff *= 2
-			if backoff > t.cfg.MaxBackoff {
-				backoff = t.cfg.MaxBackoff
-			}
-		}
+	t.flushDrops(t.metrics.droppedHistogramsTotal, &drops)
+	if len(sc.items) > 0 {
+		return t.enqueueBatch(sc, tHistogram, maxTS, 5*time.Millisecond)
 	}
 	return true
 }
 
 func (t *QueueManager) AppendFloatHistograms(floatHistograms []record.RefFloatHistogramSample) bool {
-	if !t.sendNativeHistograms {
+	if (!t.sendNativeHistograms && !t.convertNHCBToClassic) || len(floatHistograms) == 0 {
 		return true
 	}
 	currentTime := time.Now()
-outer:
-	for _, h := range floatHistograms {
-		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), h.T) {
-			t.metrics.droppedHistogramsTotal.WithLabelValues(reasonTooOld).Inc()
-			continue
-		}
-		if t.protoMsg == remoteapi.WriteV1MessageType && h.FH != nil && h.FH.Schema == histogram.CustomBucketsSchema {
-			// We cannot send native histograms with custom buckets (NHCB) via remote write v1.
-			t.metrics.droppedHistogramsTotal.WithLabelValues(reasonNHCBNotSupported).Inc()
-			t.logger.Warn("Dropped float native histogram with custom buckets (NHCB) as remote write v1 does not support itB", "ref", h.Ref)
-			continue
-		}
-		t.seriesMtx.Lock()
-		lbls, ok := t.seriesLabels[h.Ref]
-		if !ok {
-			t.dataDropped.incr(1)
-			if _, ok := t.droppedSeries[h.Ref]; !ok {
-				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
-				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonUnintentionalDroppedSeries).Inc()
-			} else {
-				t.metrics.droppedHistogramsTotal.WithLabelValues(reasonDroppedSeries).Inc()
-			}
-			t.seriesMtx.Unlock()
-			continue
-		}
-		meta := t.seriesMetadata[h.Ref]
-		t.seriesMtx.Unlock()
+	sc := getAppendScratch()
+	defer sc.release()
 
-		backoff := model.Duration(5 * time.Millisecond)
-		for {
-			select {
-			case <-t.quit:
-				return false
-			default:
+	var drops dropCounts
+	var maxTS int64 = math.MinInt64
+
+	for _, h := range floatHistograms {
+		isNHCB := h.FH != nil && h.FH.Schema == histogram.CustomBucketsSchema
+		isStale := h.FH != nil && value.IsStaleNaN(h.FH.Sum)
+		var isTrackedNHCB bool
+		if t.convertNHCBToClassic && !isNHCB && t.activeNHCBSeries.Load() > 0 {
+			t.nhcbMtx.Lock()
+			_, isTrackedNHCB = t.nhcbSeriesBounds[h.Ref]
+			t.nhcbMtx.Unlock()
+		}
+		convertNHCB := t.convertNHCBToClassic && (isNHCB || (isStale && isTrackedNHCB))
+		transition := t.convertNHCBToClassic && isTrackedNHCB && !isNHCB && !isStale
+		if !t.sendNativeHistograms && !convertNHCB && !transition {
+			continue
+		}
+		if isSampleOld(currentTime, time.Duration(t.cfg.SampleAgeLimit), h.T) {
+			drops.tooOld++
+			continue
+		}
+		if !t.convertNHCBToClassic && t.protoMsg == remoteapi.WriteV1MessageType && isNHCB {
+			// We cannot send native histograms with custom buckets (NHCB) via remote write v1.
+			drops.nhcbNotSupported++
+			t.logger.Warn("Dropped float native histogram with custom buckets (NHCB) as remote write v1 does not support it", "ref", h.Ref)
+			continue
+		}
+		entry, shardKey := t.series.lookupWithShardKey(h.Ref, &t.shardKeyMtx, t.seriesShardKeys)
+		if entry.state != seriesStateActive {
+			if entry.state == seriesStateDropped {
+				drops.dropped++
+			} else {
+				t.logger.Info("Dropped histogram for series that was not explicitly dropped via relabelling", "ref", h.Ref)
+				drops.unintentional++
 			}
-			if t.shards.enqueue(h.Ref, timeSeries{
+			continue
+		}
+		lbls := entry.labels
+		meta := entry.metadata
+		if transition || convertNHCB {
+			t.flushDrops(t.metrics.droppedHistogramsTotal, &drops)
+			if len(sc.items) > 0 {
+				if !t.enqueueBatch(sc, tFloatHistogram, maxTS, 5*time.Millisecond) {
+					return false
+				}
+				sc.resetItems()
+				maxTS = math.MinInt64
+			}
+			t.nhcbMtx.Lock()
+			if !isNHCB {
+				_, isTrackedNHCB = t.nhcbSeriesBounds[h.Ref]
+				if !isTrackedNHCB {
+					t.nhcbMtx.Unlock()
+					if !t.sendNativeHistograms {
+						continue
+					}
+				}
+			}
+			if isNHCB || isTrackedNHCB {
+				if transition {
+					var replacement *timeSeries
+					if t.sendNativeHistograms {
+						replacement = &timeSeries{seriesLabels: lbls, metadata: meta, startTimestamp: h.ST, timestamp: h.T, floatHistogram: h.FH, sType: tFloatHistogram}
+					}
+					if !t.convertAndEnqueueNHCB(h.Ref, shardKey, 0, h.T, nil, nil, true, lbls, meta, replacement) {
+						return false
+					}
+					continue
+				}
+				var nhcb any
+				var customValues []float64
+				if isNHCB {
+					nhcb = h.FH
+					customValues = h.FH.CustomValues
+				}
+				if !t.convertAndEnqueueNHCB(h.Ref, shardKey, h.ST, h.T, nhcb, customValues, isStale, lbls, meta, nil) {
+					return false
+				}
+				continue
+			}
+		}
+		if t.mode != remoteapi.WriteModeNone && t.shouldDropHistogramForMode(h.Ref, h.ST, isStale, lbls, meta) {
+			continue
+		}
+		if h.T > maxTS {
+			maxTS = h.T
+		}
+		sc.items = append(sc.items, shardedItem{
+			shardKey: shardKey,
+			ts: timeSeries{
 				seriesLabels:   lbls,
 				metadata:       meta,
 				startTimestamp: h.ST,
 				timestamp:      h.T,
 				floatHistogram: h.FH,
 				sType:          tFloatHistogram,
-			}) {
-				continue outer
-			}
+			},
+		})
+	}
 
-			t.metrics.enqueueRetriesTotal.Inc()
-			time.Sleep(time.Duration(backoff))
-			backoff *= 2
-			if backoff > t.cfg.MaxBackoff {
-				backoff = t.cfg.MaxBackoff
-			}
-		}
+	t.flushDrops(t.metrics.droppedHistogramsTotal, &drops)
+	if len(sc.items) > 0 {
+		return t.enqueueBatch(sc, tFloatHistogram, maxTS, 5*time.Millisecond)
 	}
 	return true
 }
@@ -972,7 +1633,7 @@ outer:
 // Does not block.
 func (t *QueueManager) Start() {
 	// Register and initialise some metrics.
-	t.metrics.register()
+	t.metrics.register(t.protoMsg)
 	t.metrics.shardCapacity.Set(float64(t.cfg.Capacity))
 	t.metrics.maxNumShards.Set(float64(t.cfg.MaxShards))
 	t.metrics.minNumShards.Set(float64(t.cfg.MinShards))
@@ -1006,29 +1667,120 @@ func (t *QueueManager) Stop() {
 	if t.mcfg.Send {
 		t.metadataWatcher.Stop()
 	}
-	t.metrics.unregister()
+	t.metrics.unregister(t.protoMsg)
 }
 
 // StoreSeries keeps track of which series we know about for lookups when sending samples to remote.
 func (t *QueueManager) StoreSeries(series []record.RefSeries, index int) {
-	t.seriesMtx.Lock()
-	defer t.seriesMtx.Unlock()
-	t.seriesSegmentMtx.Lock()
-	defer t.seriesSegmentMtx.Unlock()
-	for _, s := range series {
-		// Just make sure all the Refs of Series will insert into seriesSegmentIndexes map for tracking.
-		t.seriesSegmentIndexes[s.Ref] = index
-
-		t.builder.Reset(s.Labels)
-		processExternalLabels(t.builder, t.externalLabels)
-		keep := relabel.ProcessBuilder(t.builder, t.relabelConfigs...)
-		if !keep {
-			t.droppedSeries[s.Ref] = struct{}{}
-			continue
-		}
-		lbls := t.builder.Labels()
-		t.seriesLabels[s.Ref] = lbls
+	var onKeep, onDelete func(chunks.HeadSeriesRef, labels.Labels)
+	if t.seriesShardKeys != nil {
+		onKeep = t.assignShardKey
+		onDelete = t.deleteShardKey
 	}
+	t.series.storeSeries(series, index, t.externalLabels, t.relabelConfigs, onKeep, onDelete)
+}
+
+// assignShardKey caches the shard bucket for a newly kept series while holding
+// its seriesStore stripe lock.
+func (t *QueueManager) assignShardKey(ref chunks.HeadSeriesRef, lbls labels.Labels) {
+	t.shardKeyMtx.Lock()
+	// Keep an existing ref on its assigned shard bucket so repeated
+	// StoreSeries calls cannot shift a live series mid-flight or
+	// double-count group occupancy. Series matching none of
+	// shardByLabels are omitted and fall back to uint64(ref) in shardKey.
+	if _, ok := t.seriesShardKeys[ref]; !ok {
+		if key, ok := t.computeShardKey(lbls); ok {
+			t.seriesShardKeys[ref] = key
+		}
+	}
+	t.shardKeyMtx.Unlock()
+}
+
+// deleteShardKey removes a reset series' cached shard bucket and updates group
+// occupancy while holding its seriesStore stripe lock.
+func (t *QueueManager) deleteShardKey(ref chunks.HeadSeriesRef, lbls labels.Labels) {
+	t.shardKeyMtx.Lock()
+	if shardKey, ok := t.seriesShardKeys[ref]; ok {
+		t.releaseShardKey(lbls, shardKey)
+		delete(t.seriesShardKeys, ref)
+	}
+	t.shardKeyMtx.Unlock()
+}
+
+// shardGroup tracks bounded bucket assignment for one label-hash group so
+// groups larger than max_samples_per_send stripe across shards.
+type shardGroup struct {
+	bucketID uint64
+	count    int // Series currently assigned to bucketID.
+	active   int // Live series across all buckets of this group, for SeriesReset cleanup.
+}
+
+// computeShardKey assigns a bounded bucket ID for the configured shardByLabels
+// on lbls. New groups start at the label hash so homogeneous targets slightly
+// above shardBucketSize do not align their full and tail buckets on even/odd
+// shards. Once a group fills shardBucketSize series (matching
+// max_samples_per_send, where RW2 per-batch symbol tables already saturate),
+// subsequent series roll over to g.bucketID+1 so large targets spread evenly
+// across shards without losing per-batch locality or per-series ordering.
+// Returns (0, false) when lbls matches none of shardByLabels so callers omit
+// the map entry and fall back to uint64(ref).
+// Caller must hold t.shardKeyMtx.
+func (t *QueueManager) computeShardKey(lbls labels.Labels) (uint64, bool) {
+	var h uint64
+	h, t.shardHashBuf = lbls.HashForLabels(t.shardHashBuf, t.shardByLabels...)
+	if len(t.shardHashBuf) == 0 {
+		return 0, false
+	}
+	g, ok := t.shardGroups[h]
+	if !ok {
+		g.bucketID = h
+	} else if g.count >= t.shardBucketSize {
+		g.bucketID++
+		g.count = 0
+	}
+	g.count++
+	g.active++
+	t.shardGroups[h] = g
+	return g.bucketID, true
+}
+
+// releaseShardKey decrements group occupancy for an evicted series and removes
+// empty groups so ephemeral label sets do not retain memory across checkpoints.
+// Caller must hold t.shardKeyMtx.
+func (t *QueueManager) releaseShardKey(lbls labels.Labels, shardKey uint64) {
+	var h uint64
+	h, t.shardHashBuf = lbls.HashForLabels(t.shardHashBuf, t.shardByLabels...)
+	if len(t.shardHashBuf) == 0 {
+		return
+	}
+	g, ok := t.shardGroups[h]
+	if !ok {
+		return
+	}
+	g.active--
+	if shardKey == g.bucketID && g.count > 0 {
+		g.count--
+	}
+	if g.active <= 0 {
+		delete(t.shardGroups, h)
+		return
+	}
+	t.shardGroups[h] = g
+}
+
+// shardKey returns the cached shard routing key for ref, or ref when custom
+// label-based sharding is disabled or ref matched none of shardByLabels.
+func (t *QueueManager) shardKey(ref chunks.HeadSeriesRef) uint64 {
+	if t.seriesShardKeys == nil {
+		return uint64(ref)
+	}
+	t.shardKeyMtx.RLock()
+	key, ok := t.seriesShardKeys[ref]
+	t.shardKeyMtx.RUnlock()
+	if ok {
+		return key
+	}
+	return uint64(ref)
 }
 
 // StoreMetadata keeps track of known series' metadata for lookups when sending samples to remote.
@@ -1036,46 +1788,38 @@ func (t *QueueManager) StoreMetadata(meta []record.RefMetadata) {
 	if t.protoMsg == remoteapi.WriteV1MessageType {
 		return
 	}
-
-	t.seriesMtx.Lock()
-	defer t.seriesMtx.Unlock()
-	for _, m := range meta {
-		t.seriesMetadata[m.Ref] = &metadata.Metadata{
-			Type: record.ToMetricType(m.Type),
-			Unit: m.Unit,
-			Help: m.Help,
-		}
-	}
+	t.series.storeMetadata(meta)
 }
 
 // UpdateSeriesSegment updates the segment number held against the series,
 // so we can trim older ones in SeriesReset.
 func (t *QueueManager) UpdateSeriesSegment(series []record.RefSeries, index int) {
-	t.seriesSegmentMtx.Lock()
-	defer t.seriesSegmentMtx.Unlock()
-	for _, s := range series {
-		t.seriesSegmentIndexes[s.Ref] = index
-	}
+	t.series.updateSeriesSegment(series, index)
 }
 
 // SeriesReset is used when reading a checkpoint. WAL Watcher should have
 // stored series records with the checkpoints index number, so we can now
-// delete any ref ID's lower than that # from the two maps.
+// delete any ref ID's lower than that # from the series store.
 func (t *QueueManager) SeriesReset(index int) {
-	t.seriesMtx.Lock()
-	defer t.seriesMtx.Unlock()
-	t.seriesSegmentMtx.Lock()
-	defer t.seriesSegmentMtx.Unlock()
-	// Check for series that are in segments older than the checkpoint
-	// that were not also present in the checkpoint.
-	for k, v := range t.seriesSegmentIndexes {
-		if v < index {
-			delete(t.seriesSegmentIndexes, k)
-			delete(t.seriesLabels, k)
-			delete(t.seriesMetadata, k)
-			delete(t.droppedSeries, k)
+	var onDelete func(chunks.HeadSeriesRef, labels.Labels)
+	if t.seriesShardKeys != nil {
+		onDelete = t.deleteShardKey
+	}
+	t.series.reset(index, onDelete)
+	if !t.convertNHCBToClassic {
+		return
+	}
+	// Always serialize with nhcbMtx when NHCB conversion is enabled so a concurrent
+	// 0-to-1 activation cannot insert an already-evicted ref after reading activeNHCBSeries == 0.
+	t.nhcbMtx.Lock()
+	for k, layout := range t.nhcbSeriesBounds {
+		if t.series.lookup(k).state != seriesStateActive {
+			t.releaseNHCBLayout(layout)
+			delete(t.nhcbSeriesBounds, k)
+			t.activeNHCBSeries.Dec()
 		}
 	}
+	t.nhcbMtx.Unlock()
 }
 
 // SetClient updates the client used by a queue. Used when only client specific
@@ -1160,20 +1904,21 @@ func (t *QueueManager) calculateDesiredShards() int {
 	t.dataOut.tick()
 	t.dataDropped.tick()
 	t.dataOutDuration.tick()
+	t.dataInExpanded.tick()
 
 	// We use the number of incoming samples as a prediction of how much work we
 	// will need to do next iteration.  We add to this any pending samples
 	// (received - send) so we can catch up with any backlog. We use the average
 	// outgoing batch latency to work out how many shards we need.
 	var (
-		dataInRate      = t.dataIn.rate()
+		dataInRate      = t.dataIn.rate() + t.dataInExpanded.rate()
 		dataOutRate     = t.dataOut.rate()
 		dataKeptRatio   = dataOutRate / (t.dataDropped.rate() + dataOutRate)
 		dataOutDuration = t.dataOutDuration.rate() / float64(time.Second)
 		dataPendingRate = dataInRate*dataKeptRatio - dataOutRate
 		highestSent     = t.metrics.highestSentTimestamp.Get()
 		highestRecv     = t.highestRecvTimestamp.Get()
-		delay           = highestRecv - highestSent
+		delay           = max(highestRecv-highestSent, 0) // Delay must never be negative.
 		dataPending     = delay * dataInRate * dataKeptRatio
 	)
 
@@ -1189,7 +1934,8 @@ func (t *QueueManager) calculateDesiredShards() int {
 		desiredShards = timePerSample * (dataInRate*dataKeptRatio + backlogCatchup)
 	)
 	t.metrics.desiredNumShards.Set(desiredShards)
-	t.logger.Debug("QueueManager.calculateDesiredShards",
+	t.logger.Debug(
+		"QueueManager.calculateDesiredShards",
 		"dataInRate", dataInRate,
 		"dataOutRate", dataOutRate,
 		"dataKeptRatio", dataKeptRatio,
@@ -1354,39 +2100,203 @@ func (s *shards) stop() {
 	logDroppedError("histograms", s.histogramsDroppedOnHardShutdown)
 }
 
-// enqueue data (sample or exemplar). If the shard is full, shutting down, or
-// resharding, it will return false; in this case, you should back off and
-// retry. A shard is full when its configured capacity has been reached,
-// specifically, when s.queues[shard] has filled its batchQueue channel and the
-// partial batch has also been filled.
-func (s *shards) enqueue(ref chunks.HeadSeriesRef, data timeSeries) bool {
-	s.mtx.RLock()
-	defer s.mtx.RUnlock()
-	shard := uint64(ref) % uint64(len(s.queues))
-	select {
-	case <-s.softShutdown:
-		return false
-	default:
-		appended := s.queues[shard].Append(data)
-		if !appended {
-			return false
+// enqueueBatch enqueues sc.items into their target shards, batching RWMutex, per-shard
+// batchMtx, and pending/timestamp metric updates across the slice. When a shard's queue is
+// full, it waits on that queue's drained notification channel rather than sleeping blindly.
+func (t *QueueManager) enqueueBatch(sc *appendScratch, sType seriesType, maxTS int64, initBackoff time.Duration) bool {
+	backoff := model.Duration(initBackoff)
+	timerActive := false
+	defer func() {
+		if timerActive && !sc.timer.Stop() {
+			select {
+			case <-sc.timer.C:
+			default:
+			}
 		}
-		switch data.sType {
-		case tSample:
-			s.qm.metrics.pendingSamples.Inc()
-			s.enqueuedSamples.Inc()
-		case tExemplar:
-			s.qm.metrics.pendingExemplars.Inc()
-			s.enqueuedExemplars.Inc()
-		case tHistogram, tFloatHistogram:
-			s.qm.metrics.pendingHistograms.Inc()
-			s.enqueuedHistograms.Inc()
+	}()
+
+	for len(sc.items) > 0 {
+		select {
+		case <-t.quit:
+			return false
 		default:
+		}
+
+		blockedQueue, softShutdown := t.shards.tryEnqueueBatch(sc, sType, maxTS)
+		if len(sc.items) == 0 {
 			return true
 		}
-		s.qm.metrics.highestTimestamp.Set(float64(data.timestamp / 1000))
-		return true
+
+		t.metrics.enqueueRetriesTotal.Inc()
+		if backoff > t.cfg.MaxBackoff {
+			backoff = t.cfg.MaxBackoff
+		}
+		if sc.timer == nil {
+			sc.timer = time.NewTimer(time.Duration(backoff))
+		} else {
+			if !sc.timer.Stop() {
+				select {
+				case <-sc.timer.C:
+				default:
+				}
+			}
+			sc.timer.Reset(time.Duration(backoff))
+		}
+		timerActive = true
+
+		if blockedQueue != nil {
+			select {
+			case <-t.quit:
+				return false
+			case <-blockedQueue.drained:
+				// A batch was consumed from the full shard; retry immediately without increasing backoff.
+				continue
+			case <-softShutdown:
+				// Shards are resharding or stopping; wait for timer so reshardLoop can swap queues.
+				select {
+				case <-t.quit:
+					return false
+				case <-sc.timer.C:
+				}
+			case <-sc.timer.C:
+			}
+		} else {
+			// softShutdown was closed before any queue blocked; wait briefly for reshard or quit.
+			select {
+			case <-t.quit:
+				return false
+			case <-sc.timer.C:
+			}
+		}
+		backoff = min(backoff*2, t.cfg.MaxBackoff)
 	}
+	return true
+}
+
+// tryEnqueueBatch attempts to enqueue sc.items under a single RLock and leaves any
+// unaccepted items compacted in sc.items.
+func (s *shards) tryEnqueueBatch(sc *appendScratch, sType seriesType, maxTS int64) (*queue, <-chan struct{}) {
+	s.mtx.RLock()
+	softShutdown := s.softShutdown
+	select {
+	case <-softShutdown:
+		s.mtx.RUnlock()
+		return nil, softShutdown
+	default:
+	}
+
+	nQueues := len(s.queues)
+	items := sc.items
+	sc.usedItems = max(sc.usedItems, len(items))
+
+	var (
+		totalAccepted int
+		blockedQueue  *queue
+		acceptedMaxTS int64 = math.MinInt64
+	)
+
+	if nQueues == 1 {
+		accepted := s.queues[0].appendShardedItems(items)
+		totalAccepted = accepted
+		if accepted == len(items) {
+			acceptedMaxTS = maxTS
+			sc.items = items[:0]
+		} else {
+			blockedQueue = s.queues[0]
+			for i := range accepted {
+				if items[i].ts.timestamp > acceptedMaxTS {
+					acceptedMaxTS = items[i].ts.timestamp
+				}
+			}
+			n := copy(items, items[accepted:])
+			sc.items = items[:n]
+		}
+	} else {
+		if cap(sc.order) < len(items) {
+			sc.order = make([]int, len(items))
+		} else {
+			sc.order = sc.order[:len(items)]
+		}
+		if cap(sc.counts) < nQueues {
+			sc.counts = make([]int, nQueues)
+			sc.offsets = make([]int, nQueues+1)
+			sc.cursors = make([]int, nQueues)
+		} else {
+			sc.counts = sc.counts[:nQueues]
+			sc.offsets = sc.offsets[:nQueues+1]
+			sc.cursors = sc.cursors[:nQueues]
+			clear(sc.counts)
+		}
+
+		nQueuesU64 := uint64(nQueues)
+		for i := range items {
+			sc.counts[items[i].shardKey%nQueuesU64]++
+		}
+		sc.offsets[0] = 0
+		for sh := range nQueues {
+			sc.offsets[sh+1] = sc.offsets[sh] + sc.counts[sh]
+		}
+		copy(sc.cursors, sc.offsets[:nQueues])
+		for i := range items {
+			sh := int(items[i].shardKey % nQueuesU64)
+			pos := sc.cursors[sh]
+			sc.order[pos] = i
+			sc.cursors[sh] = pos + 1
+		}
+
+		for sh := range nQueues {
+			start, end := sc.offsets[sh], sc.offsets[sh+1]
+			if start == end {
+				continue
+			}
+			accepted := s.queues[sh].appendIndexed(items, sc.order[start:end])
+			sc.cursors[sh] = accepted
+			totalAccepted += accepted
+			if accepted < end-start && blockedQueue == nil {
+				blockedQueue = s.queues[sh]
+			}
+		}
+
+		if totalAccepted == len(items) {
+			acceptedMaxTS = maxTS
+			sc.items = items[:0]
+		} else {
+			rem := 0
+			for i := range items {
+				sh := int(items[i].shardKey % nQueuesU64)
+				if sc.cursors[sh] > 0 {
+					sc.cursors[sh]--
+					if items[i].ts.timestamp > acceptedMaxTS {
+						acceptedMaxTS = items[i].ts.timestamp
+					}
+					continue
+				}
+				items[rem] = items[i]
+				rem++
+			}
+			sc.items = items[:rem]
+		}
+	}
+
+	if totalAccepted > 0 {
+		switch sType {
+		case tSample:
+			s.qm.metrics.pendingSamples.Add(float64(totalAccepted))
+			s.enqueuedSamples.Add(int64(totalAccepted))
+		case tExemplar:
+			s.qm.metrics.pendingExemplars.Add(float64(totalAccepted))
+			s.enqueuedExemplars.Add(int64(totalAccepted))
+		case tHistogram, tFloatHistogram:
+			s.qm.metrics.pendingHistograms.Add(float64(totalAccepted))
+			s.enqueuedHistograms.Add(int64(totalAccepted))
+		}
+		if acceptedMaxTS != math.MinInt64 {
+			s.qm.metrics.highestTimestamp.Set(float64(acceptedMaxTS / 1000))
+		}
+	}
+
+	s.mtx.RUnlock()
+	return blockedQueue, softShutdown
 }
 
 type queue struct {
@@ -1394,6 +2304,8 @@ type queue struct {
 	batchMtx   sync.Mutex
 	batch      []timeSeries
 	batchQueue chan []timeSeries
+	// drained signals blocked producers when a batch has been consumed from batchQueue.
+	drained chan struct{}
 
 	// Since we know there are a limited number of batches out, using a stack
 	// is easy and safe so a sync.Pool is not necessary.
@@ -1407,14 +2319,14 @@ type timeSeries struct {
 	value                     float64
 	histogram                 *histogram.Histogram
 	floatHistogram            *histogram.FloatHistogram
-	metadata                  *metadata.Metadata
+	metadata                  unique.Handle[metadata.Metadata]
 	startTimestamp, timestamp int64
 	exemplarLabels            labels.Labels
 	// The type of series: sample, exemplar, or histogram.
 	sType seriesType
 }
 
-type seriesType int
+type seriesType uint8
 
 const (
 	tSample seriesType = iota
@@ -1426,7 +2338,7 @@ const (
 
 func newQueue(batchSize, capacity int) *queue {
 	batches := capacity / batchSize
-	// Always create an unbuffered channel even if capacity is configured to be
+	// Always create a buffered channel even if capacity is configured to be
 	// less than max_samples_per_send.
 	if batches == 0 {
 		batches = 1
@@ -1434,34 +2346,78 @@ func newQueue(batchSize, capacity int) *queue {
 	return &queue{
 		batch:      make([]timeSeries, 0, batchSize),
 		batchQueue: make(chan []timeSeries, batches),
+		drained:    make(chan struct{}, 1),
 		// batchPool should have capacity for everything in the channel + 1 for
 		// the batch being processed.
 		batchPool: make([][]timeSeries, 0, batches+1),
 	}
 }
 
-// Append the timeSeries to the buffered batch. Returns false if it
-// cannot be added and must be retried.
-func (q *queue) Append(datum timeSeries) bool {
-	q.batchMtx.Lock()
-	defer q.batchMtx.Unlock()
-	// TODO(cstyan): Check if metadata now means we've reduced the total # of samples
-	// we can batch together here, and if so find a way to not include metadata
-	// in the batch size calculation.
-	// See https://github.com/prometheus/prometheus/issues/14405
-	q.batch = append(q.batch, datum)
-	if len(q.batch) == cap(q.batch) {
+func (q *queue) flushFullBatchLocked() bool {
+	for {
 		select {
 		case q.batchQueue <- q.batch:
 			q.batch = q.newBatch(cap(q.batch))
 			return true
 		default:
-			// Remove the sample we just appended. It will get retried.
+			// Clear any stale drain notification before unlocking so a blocked caller
+			// waits for the next batch consumed by runShard. If a drain signal was
+			// present, a slot in batchQueue may have opened after the send check above,
+			// so retry sending once more before giving up.
+			select {
+			case <-q.drained:
+				continue
+			default:
+			}
+			// Remove the last sample we just appended so q.batch stays below capacity
+			// and will trigger a flush when retried.
 			q.batch = q.batch[:len(q.batch)-1]
 			return false
 		}
 	}
-	return true
+}
+
+// appendShardedItems appends as many items from src as fit into q without blocking,
+// returning the number of items accepted.
+func (q *queue) appendShardedItems(src []shardedItem) int {
+	q.batchMtx.Lock()
+	batchCap := cap(q.batch)
+	for i := range src {
+		q.batch = append(q.batch, src[i].ts)
+		if len(q.batch) == batchCap && !q.flushFullBatchLocked() {
+			q.batchMtx.Unlock()
+			return i
+		}
+	}
+	q.batchMtx.Unlock()
+	return len(src)
+}
+
+// appendIndexed appends items[indices[0..]] directly into q.batch under a single lock,
+// avoiding an intermediate copy of the 80-byte timeSeries struct.
+func (q *queue) appendIndexed(items []shardedItem, indices []int) int {
+	q.batchMtx.Lock()
+	batchCap := cap(q.batch)
+	for i, idx := range indices {
+		// TODO(cstyan): Check if metadata now means we've reduced the total # of samples
+		// we can batch together here, and if so find a way to not include metadata
+		// in the batch size calculation.
+		// See https://github.com/prometheus/prometheus/issues/14405
+		q.batch = append(q.batch, items[idx].ts)
+		if len(q.batch) == batchCap && !q.flushFullBatchLocked() {
+			q.batchMtx.Unlock()
+			return i
+		}
+	}
+	q.batchMtx.Unlock()
+	return len(indices)
+}
+
+func (q *queue) notifyDrained() {
+	select {
+	case q.drained <- struct{}{}:
+	default:
+	}
 }
 
 func (q *queue) Chan() <-chan []timeSeries {
@@ -1474,6 +2430,7 @@ func (q *queue) Batch() []timeSeries {
 	defer q.batchMtx.Unlock()
 	select {
 	case batch := <-q.batchQueue:
+		q.notifyDrained()
 		return batch
 	default:
 		batch := q.batch
@@ -1485,10 +2442,10 @@ func (q *queue) Batch() []timeSeries {
 // ReturnForReuse adds the batch buffer back to the internal pool.
 func (q *queue) ReturnForReuse(batch []timeSeries) {
 	q.poolMtx.Lock()
-	defer q.poolMtx.Unlock()
 	if len(q.batchPool) < cap(q.batchPool) {
 		q.batchPool = append(q.batchPool, batch[:0])
 	}
+	q.poolMtx.Unlock()
 }
 
 // FlushAndShutdown stops the queue and flushes any samples. No appends can be
@@ -1499,6 +2456,7 @@ loop:
 		select {
 		case <-done:
 			break loop
+		case <-q.drained:
 		case <-time.After(time.Second):
 		}
 	}
@@ -1518,28 +2476,36 @@ func (q *queue) tryEnqueueingBatch(done <-chan struct{}) bool {
 		return false
 	}
 
-	select {
-	case q.batchQueue <- q.batch:
-		return false
-	case <-done:
-		// The shard has been hard shut down, so no more samples can be sent.
-		// No need to try again as we will drop everything left in the queue.
-		return false
-	default:
-		// The batchQueue is full, so we need to try again later.
-		return true
+	for {
+		select {
+		case q.batchQueue <- q.batch:
+			return false
+		case <-done:
+			// The shard has been hard shut down, so no more samples can be sent.
+			// No need to try again as we will drop everything left in the queue.
+			return false
+		default:
+			select {
+			case <-q.drained:
+				continue
+			default:
+			}
+			// The batchQueue is full, so we need to try again later.
+			return true
+		}
 	}
 }
 
 func (q *queue) newBatch(capacity int) []timeSeries {
 	q.poolMtx.Lock()
-	defer q.poolMtx.Unlock()
 	batches := len(q.batchPool)
 	if batches > 0 {
 		batch := q.batchPool[batches-1]
 		q.batchPool = q.batchPool[:batches-1]
+		q.poolMtx.Unlock()
 		return batch
 	}
+	q.poolMtx.Unlock()
 	return make([]timeSeries, 0, capacity)
 }
 
@@ -1551,16 +2517,18 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 	}()
 
 	shardNum := strconv.Itoa(shardID)
-	symbolTable := writev2.NewSymbolTable()
 
 	// Send batches of at most MaxSamplesPerSend samples to the remote storage.
 	// If we have fewer samples than that, flush them out after a deadline anyways.
 	var (
 		maxCount = s.qm.cfg.MaxSamplesPerSend
 
-		pBuf    = proto.NewBuffer(nil)
-		pBufRaw []byte
-		encBuf  = compression.NewSyncEncodeBuffer()
+		pBuf          *proto.Buffer
+		pBufRaw       []byte
+		encBuf        = compression.NewSyncEncodeBuffer()
+		symbolTable   writev2.SymbolsTable
+		pendingData   []prompb.TimeSeries
+		pendingDataV2 []writev2.TimeSeries
 	)
 	// TODO(@tpaschalis) Should we also raise the max if we have WAL metadata?
 	if s.qm.sendExemplars {
@@ -1569,16 +2537,32 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 
 	// TODO: Dry all of this, we should make an interface/generic for the timeseries type.
 	batchQueue := queue.Chan()
-	pendingData := make([]prompb.TimeSeries, maxCount)
-	for i := range pendingData {
-		pendingData[i].Samples = []prompb.Sample{{}}
+	switch s.qm.protoMsg {
+	case remoteapi.WriteV1MessageType:
+		pBuf = proto.NewBuffer(nil)
+		pendingData = make([]prompb.TimeSeries, maxCount)
+		samplesBacking := make([]prompb.Sample, maxCount)
+		var exemplarsBacking []prompb.Exemplar
 		if s.qm.sendExemplars {
-			pendingData[i].Exemplars = []prompb.Exemplar{{}}
+			exemplarsBacking = make([]prompb.Exemplar, maxCount)
+		}
+		for i := range pendingData {
+			pendingData[i].Samples = samplesBacking[i : i : i+1]
+			if s.qm.sendExemplars {
+				pendingData[i].Exemplars = exemplarsBacking[i : i : i+1]
+			}
+		}
+	case remoteapi.WriteV2MessageType:
+		symbolTable = writev2.NewSymbolTable()
+		pendingDataV2 = make([]writev2.TimeSeries, maxCount)
+		samplesBacking := make([]writev2.Sample, maxCount)
+		for i := range pendingDataV2 {
+			pendingDataV2[i].Samples = samplesBacking[i : i : i+1]
 		}
 	}
-	pendingDataV2 := make([]writev2.TimeSeries, maxCount)
-	for i := range pendingDataV2 {
-		pendingDataV2[i].Samples = []writev2.Sample{{}}
+	var seriesIdx map[uint64]exemplarTarget
+	if s.qm.protoMsg == remoteapi.WriteV2MessageType && s.qm.sendExemplars {
+		seriesIdx = make(map[uint64]exemplarTarget)
 	}
 
 	timer := time.NewTimer(time.Duration(s.qm.cfg.BatchSendDeadline))
@@ -1603,12 +2587,20 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 			}
 			_ = s.sendSamples(ctx, pendingData[:n], nPendingSamples, nPendingExemplars, nPendingHistograms, pBuf, encBuf, compr)
 		case remoteapi.WriteV2MessageType:
-			nPendingSamples, nPendingExemplars, nPendingHistograms, nPendingMetadata, nUnexpectedMetadata := populateV2TimeSeries(&symbolTable, batch, pendingDataV2, s.qm.sendExemplars, s.qm.sendNativeHistograms, s.qm.enableTypeAndUnitLabels)
-			n := nPendingSamples + nPendingExemplars + nPendingHistograms
+			nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars := populateV2TimeSeries(&symbolTable, batch, pendingDataV2, seriesIdx, s.qm.sendExemplars, s.qm.sendNativeHistograms, s.qm.enableTypeAndUnitLabels, s.qm.mode)
 			if nUnexpectedMetadata > 0 {
 				s.qm.logger.Warn("unexpected metadata sType in populateV2TimeSeries", "count", nUnexpectedMetadata)
 			}
-			_ = s.sendV2Samples(ctx, pendingDataV2[:n], symbolTable.Symbols(), nPendingSamples, nPendingExemplars, nPendingHistograms, nPendingMetadata, &pBufRaw, encBuf, compr)
+			if nDroppedExemplars > 0 {
+				s.qm.dataDropped.incr(int64(nDroppedExemplars))
+				s.qm.metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed).Add(float64(nDroppedExemplars))
+				s.qm.metrics.pendingExemplars.Sub(float64(nDroppedExemplars))
+				s.enqueuedExemplars.Sub(int64(nDroppedExemplars))
+				s.qm.logger.Debug("Dropped detached exemplars; remote_write mode requires exemplars to be attached to a series with samples or histograms in the same batch", "mode", s.qm.mode, "count", nDroppedExemplars)
+			}
+			if nSeries > 0 {
+				_ = s.sendV2Samples(ctx, pendingDataV2[:nSeries], symbolTable.Symbols(), nPendingSamples, nPendingExemplars, nPendingHistograms, &pBufRaw, encBuf, compr)
+			}
 			symbolTable.Reset()
 		}
 	}
@@ -1636,6 +2628,7 @@ func (s *shards) runShard(ctx context.Context, shardID int, queue *queue) {
 			if !ok {
 				return
 			}
+			queue.notifyDrained()
 
 			sendBatch(batch, s.qm.protoMsg, s.qm.compr, false)
 			// TODO(bwplotka): Previously the return was between popular and send.
@@ -1699,31 +2692,32 @@ func populateTimeSeries(batch []timeSeries, pendingData []prompb.TimeSeries, sen
 
 func (s *shards) sendSamples(ctx context.Context, samples []prompb.TimeSeries, sampleCount, exemplarCount, histogramCount int, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) error {
 	begin := time.Now()
-	rs, err := s.sendSamplesWithBackoff(ctx, samples, sampleCount, exemplarCount, histogramCount, 0, pBuf, buf, compr)
-	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, rs, time.Since(begin))
+	accepted, tooOld, err := s.sendSamplesWithBackoff(ctx, samples, sampleCount, exemplarCount, histogramCount, pBuf, buf, compr)
+	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, accepted, tooOld, time.Since(begin))
 	return err
 }
 
 // TODO(bwplotka): DRY this (have one logic for both v1 and v2).
 // See https://github.com/prometheus/prometheus/issues/14409
-func (s *shards) sendV2Samples(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount, metadataCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) error {
+func (s *shards) sendV2Samples(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) error {
 	begin := time.Now()
-	rs, err := s.sendV2SamplesWithBackoff(ctx, samples, labels, sampleCount, exemplarCount, histogramCount, metadataCount, pBuf, buf, compr)
-	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, rs, time.Since(begin))
+	accepted, tooOld, err := s.sendV2SamplesWithBackoff(ctx, samples, labels, sampleCount, exemplarCount, histogramCount, pBuf, buf, compr)
+	s.updateMetrics(ctx, err, sampleCount, exemplarCount, histogramCount, accepted, tooOld, time.Since(begin))
 	return err
 }
 
-func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exemplarCount, histogramCount int, rs WriteResponseStats, duration time.Duration) {
-	// Partial errors may happen -- account for that.
-	sampleDiff := sampleCount - rs.Samples
+func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exemplarCount, histogramCount int, accepted, tooOld WriteResponseStats, duration time.Duration) {
+	// Partial errors may happen -- account for that. Data sample_age_limit dropped as too old
+	// is already counted as dropped, so it isn't failed either.
+	sampleDiff := sampleCount - accepted.Samples - tooOld.Samples
 	if sampleDiff > 0 {
 		s.qm.metrics.failedSamplesTotal.Add(float64(sampleDiff))
 	}
-	histogramDiff := histogramCount - rs.Histograms
+	histogramDiff := histogramCount - accepted.Histograms - tooOld.Histograms
 	if histogramDiff > 0 {
 		s.qm.metrics.failedHistogramsTotal.Add(float64(histogramDiff))
 	}
-	exemplarDiff := exemplarCount - rs.Exemplars
+	exemplarDiff := exemplarCount - accepted.Exemplars - tooOld.Exemplars
 	if exemplarDiff > 0 {
 		s.qm.metrics.failedExemplarsTotal.Add(float64(exemplarDiff))
 	}
@@ -1740,9 +2734,15 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 	// many times per metadata update, so counting those copies would distort the
 	// per-item send time and backlog estimates. Their actual cost is already
 	// included in dataOutDuration. Remote write v1 sends metadata separately.
-	s.qm.dataOut.incr(int64(sampleCount + exemplarCount + histogramCount))
-	s.qm.dataOutDuration.incr(int64(duration))
-	s.qm.lastSendTimestamp.Store(time.Now().Unix())
+	// Data trimmed by sample_age_limit counts in neither dataOut nor dataDropped, even when
+	// the whole batch is trimmed. A trim suggests the queue is lagging, and counting it as
+	// dropped could keep shards low when we need to scale up to stop further trims.
+	nTooOld := tooOld.Samples + tooOld.Exemplars + tooOld.Histograms
+	if nSent := sampleCount + exemplarCount + histogramCount - nTooOld; nSent > 0 {
+		s.qm.dataOut.incr(int64(nSent))
+		s.qm.dataOutDuration.incr(int64(duration))
+		s.qm.lastSendTimestamp.Store(time.Now().Unix())
+	}
 
 	// Pending samples/exemplars/histograms also should be subtracted, as an error means
 	// they will not be retried.
@@ -1755,14 +2755,13 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 }
 
 // sendSamplesWithBackoff to the remote storage with backoff for recoverable errors.
-func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.TimeSeries, sampleCount, exemplarCount, histogramCount, metadataCount int, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
+func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.TimeSeries, sampleCount, exemplarCount, histogramCount int, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) (accepted, tooOld WriteResponseStats, _ error) {
 	// Build the WriteRequest with no metadata.
-	req, highest, lowest, err := buildWriteRequest(s.qm.logger, samples, nil, pBuf, nil, buf, compr)
-	s.qm.buildRequestLimitTimestamp.Store(lowest)
+	req, highest, lowest, err := buildWriteRequest(samples, nil, pBuf, buf, compr)
 	if err != nil {
 		// Failing to build the write request is non-recoverable, since it will
 		// only error if marshaling the proto to bytes fails.
-		return WriteResponseStats{}, err
+		return WriteResponseStats{}, WriteResponseStats{}, err
 	}
 
 	reqSize := len(req)
@@ -1771,7 +2770,6 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 		sampleCount:    sampleCount,
 		exemplarCount:  exemplarCount,
 		histogramCount: histogramCount,
-		metadataCount:  metadataCount,
 		reqSize:        reqSize,
 	}
 
@@ -1791,36 +2789,52 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
-	// parameters for sendSamplesWithBackoff/3.
+	// parameters for sendSamplesWithBackoff/3. It records what sample_age_limit trims
+	// on retries in trimmedAll and trimmedStats.
+	trimmedAll := false
+	var trimmedStats WriteResponseStats
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
-		lowest := s.qm.buildRequestLimitTimestamp.Load()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
-			// This will filter out old samples during retries.
-			req2, _, lowest, err := buildWriteRequest(
-				s.qm.logger,
-				samples,
-				nil,
-				pBuf,
-				isTimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit)),
-				buf,
-				compr,
-			)
-			s.qm.buildRequestLimitTimestamp.Store(lowest)
+			// This will filter out old samples during retries. Filtering happens in place, so keep
+			// the filtered slice: the rest of the backing array is zeroed and must not be sent again.
+			var stats *timeSeriesStats
+			samples, stats = buildTimeSeries(samples, isTimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit)))
+			trimmedStats = trimmedStats.Add(WriteResponseStats{Samples: stats.droppedSamples, Histograms: stats.droppedHistograms, Exemplars: stats.droppedExemplars})
+			if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
+				s.qm.logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
+			}
+			if len(samples) == 0 {
+				trimmedAll = true
+				return nil
+			}
+			lowest = stats.lowest
+			req2, _, _, err := buildWriteRequest(samples, nil, pBuf, buf, compr)
 			if err != nil {
 				return err
 			}
 			req = req2
+			// Keep the sent and retried metrics to what's left after the trim.
+			reqSize = len(req)
+			sc.reqSize = reqSize
+			sc.sampleCount -= stats.droppedSamples
+			sc.exemplarCount -= stats.droppedExemplars
+			sc.histogramCount -= stats.droppedHistograms
+		}
+		// Record the retry after the trim, so it counts only what is retried.
+		if try > 0 {
+			metricsUpdater.recordRetry(sc)
 		}
 
-		ctx, span := createBatchSpan(sc.ctx, sc, s.qm.storeClient.Name(), s.qm.storeClient.Endpoint(), try)
+		cl := s.qm.client()
+		ctx, span := createBatchSpan(sc.ctx, sc, cl.Name(), cl.Endpoint(), try)
 		defer span.End()
 
 		begin := time.Now()
 		metricsUpdater.recordBatchAttempt(sc)
 		// Technically for v1, we will likely have empty response stats, but for
 		// newer Receivers this might be not, so used it in a best effort.
-		rs, err := s.qm.client().Store(ctx, req, try)
+		rs, err := cl.Store(ctx, req, try)
 		metricsUpdater.recordLatency(begin)
 		// TODO(bwplotka): Revisit this once we have Receivers doing retriable partial error
 		// so far we don't have those, so it's ok to potentially skew statistics.
@@ -1833,41 +2847,38 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 		return err
 	}
 
-	onRetry := func() {
-		metricsUpdater.recordRetry(sc)
-	}
-
-	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, onRetry)
+	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if errors.Is(err, context.Canceled) {
 		// When there is resharding, we cancel the context for this queue, which means the data is not sent.
-		// So we exit early to not update the metrics.
-		return accumulatedStats, err
+		// So we exit early to not update the sent metrics.
+		return accumulatedStats, trimmedStats, err
 	}
 
-	s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	if !trimmedAll {
+		s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	}
 	s.qm.metrics.highestSentTimestamp.Set(float64(highest / 1000))
 
 	if err == nil && !accumulatedStats.Confirmed {
 		// No 2.0 response headers, and we sent v1 message, so likely it's 1.0 Receiver.
 		// Assume success, don't rely on headers.
 		return WriteResponseStats{
-			Samples:    sampleCount,
-			Histograms: histogramCount,
-			Exemplars:  exemplarCount,
-		}, nil
+			Samples:    sampleCount - trimmedStats.Samples,
+			Histograms: histogramCount - trimmedStats.Histograms,
+			Exemplars:  exemplarCount - trimmedStats.Exemplars,
+		}, trimmedStats, nil
 	}
-	return accumulatedStats, err
+	return accumulatedStats, trimmedStats, err
 }
 
 // sendV2SamplesWithBackoff to the remote storage with backoff for recoverable errors.
-func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount, metadataCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (WriteResponseStats, error) {
+func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2.TimeSeries, labels []string, sampleCount, exemplarCount, histogramCount int, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (accepted, tooOld WriteResponseStats, _ error) {
 	// Build the WriteRequest with no metadata.
-	req, v2Req, highest, lowest, err := buildV2WriteRequest(s.qm.logger, samples, labels, pBuf, nil, buf, compr)
-	s.qm.buildRequestLimitTimestamp.Store(lowest)
+	req, v2Req, highest, lowest, err := buildV2WriteRequest(samples, labels, pBuf, buf, compr)
 	if err != nil {
 		// Failing to build the write request is non-recoverable, since it will
 		// only error if marshaling the proto to bytes fails.
-		return WriteResponseStats{}, err
+		return WriteResponseStats{}, WriteResponseStats{}, err
 	}
 
 	reqSize := len(req)
@@ -1876,13 +2887,13 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		sampleCount:    sampleCount,
 		exemplarCount:  exemplarCount,
 		histogramCount: histogramCount,
-		metadataCount:  metadataCount,
 		reqSize:        reqSize,
 	}
 
 	metricsUpdater := batchMetricsUpdater{
 		metrics: s.qm.metrics,
 	}
+	withMetadataCounts := countV2DataWithMetadata(samples)
 
 	// Since we retry writes via attemptStore and sendWriteRequestWithBackoff we need
 	// to track the total amount of accepted data across the various attempts.
@@ -1896,35 +2907,53 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 
 	// An anonymous function allows us to defer the completion of our per-try spans
 	// without causing a memory leak, and it has the nice effect of not propagating any
-	// parameters for sendSamplesWithBackoff/3.
+	// parameters for sendSamplesWithBackoff/3. It records what sample_age_limit trims
+	// on retries in trimmedAll and trimmedStats.
+	trimmedAll := false
+	var trimmedStats WriteResponseStats
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
-		lowest := s.qm.buildRequestLimitTimestamp.Load()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
-			// This will filter out old samples during retries.
-			req2, v2Req2, _, lowest, err := buildV2WriteRequest(
-				s.qm.logger,
-				samples,
-				labels,
-				pBuf,
-				isV2TimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit)),
-				buf,
-				compr,
-			)
-			s.qm.buildRequestLimitTimestamp.Store(lowest)
+			// This will filter out old samples during retries. Filtering happens in place, so keep
+			// the filtered slice.
+			var stats *timeSeriesStats
+			samples, stats = buildV2TimeSeries(samples, isV2TimeSeriesOldFilter(s.qm.metrics, currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), s.qm.mode))
+			trimmedStats = trimmedStats.Add(WriteResponseStats{Samples: stats.droppedSamples, Histograms: stats.droppedHistograms, Exemplars: stats.droppedExemplars})
+			if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
+				s.qm.logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
+			}
+			if len(samples) == 0 {
+				trimmedAll = true
+				return nil
+			}
+			lowest = stats.lowest
+			req2, v2Req2, _, _, err := buildV2WriteRequest(samples, labels, pBuf, buf, compr)
 			if err != nil {
 				return err
 			}
 			req = req2
 			v2Req = v2Req2
+			// Keep the sent and retried metrics to what's left after the trim.
+			reqSize = len(req)
+			sc.reqSize = reqSize
+			sc.sampleCount -= stats.droppedSamples
+			sc.exemplarCount -= stats.droppedExemplars
+			sc.histogramCount -= stats.droppedHistograms
+			withMetadataCounts = countV2DataWithMetadata(samples)
+		}
+		// Record the retry after the trim, so it counts only what is retried.
+		if try > 0 {
+			metricsUpdater.recordRetry(sc)
 		}
 
-		ctx, span := createBatchSpan(sc.ctx, sc, s.qm.storeClient.Name(), s.qm.storeClient.Endpoint(), try)
+		cl := s.qm.client()
+		ctx, span := createBatchSpan(sc.ctx, sc, cl.Name(), cl.Endpoint(), try)
 		defer span.End()
 
 		begin := time.Now()
 		metricsUpdater.recordBatchAttempt(sc)
-		rs, err := s.qm.client().Store(ctx, req, try)
+		metricsUpdater.recordV2WithMetadataAttempt(withMetadataCounts)
+		rs, err := cl.Store(ctx, req, try)
 		metricsUpdater.recordLatency(begin)
 		// TODO(bwplotka): Revisit this once we have Receivers doing retriable partial error
 		// so far we don't have those, so it's ok to potentially skew statistics.
@@ -1933,10 +2962,11 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		if err == nil {
 			// Check the case mentioned in PRW 2.0
 			// https://prometheus.io/docs/specs/remote_write_spec_2_0/#required-written-response-headers.
-			if sampleCount+histogramCount+exemplarCount > 0 && rs.NoDataWritten() {
-				err = fmt.Errorf("sent v2 request with %v samples, %v histograms and %v exemplars; got 2xx, but PRW 2.0 response header statistics indicate %v samples, %v histograms and %v exemplars were accepted;"+
-					" assumining failure e.g. the target only supports PRW 1.0 prometheus.WriteRequest, but does not check the Content-Type header correctly",
-					sampleCount, histogramCount, exemplarCount,
+			if sc.sampleCount+sc.histogramCount+sc.exemplarCount > 0 && rs.NoDataWritten() {
+				err = fmt.Errorf(
+					"sent v2 request with %v samples, %v histograms and %v exemplars; got 2xx, but PRW 2.0 response header statistics indicate %v samples, %v histograms and %v exemplars were accepted;"+
+						" assuming failure e.g. the target only supports PRW 1.0 prometheus.WriteRequest, but does not check the Content-Type header correctly",
+					sc.sampleCount, sc.histogramCount, sc.exemplarCount,
 					rs.Samples, rs.Histograms, rs.Exemplars,
 				)
 				span.RecordError(err)
@@ -1954,90 +2984,244 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 		return err
 	}
 
-	onRetry := func() {
-		metricsUpdater.recordRetry(sc)
-	}
-
-	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, onRetry)
+	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if errors.Is(err, context.Canceled) {
 		// When there is resharding, we cancel the context for this queue, which means the data is not sent.
-		// So we exit early to not update the metrics.
-		return accumulatedStats, err
+		// So we exit early to not update the sent metrics.
+		return accumulatedStats, trimmedStats, err
 	}
 
-	s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	if !trimmedAll {
+		s.qm.metrics.sentBytesTotal.Add(float64(reqSize))
+	}
 	s.qm.metrics.highestSentTimestamp.Set(float64(highest / 1000))
-	return accumulatedStats, err
+	return accumulatedStats, trimmedStats, err
 }
 
-func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries, pendingData []writev2.TimeSeries, sendExemplars, sendNativeHistograms, enableTypeAndUnitLabels bool) (int, int, int, int, int) {
-	var nPendingSamples, nPendingExemplars, nPendingHistograms, nPendingMetadata, nUnexpectedMetadata int
-	for nPending, d := range batch {
-		pendingData[nPending].Samples = pendingData[nPending].Samples[:0]
-		switch {
-		case enableTypeAndUnitLabels:
-			m := schema.NewMetadataFromLabels(d.seriesLabels)
-			pendingData[nPending].Metadata.Type = writev2.FromMetadataType(m.Type)
-			pendingData[nPending].Metadata.UnitRef = symbolTable.Symbolize(m.Unit)
-			pendingData[nPending].Metadata.HelpRef = 0 // Type and unit does not give us help.
-			// Use Help from d.metadata if available.
-			if d.metadata != nil {
-				pendingData[nPending].Metadata.HelpRef = symbolTable.Symbolize(d.metadata.Help)
-				nPendingMetadata++
-			}
-		case d.metadata != nil:
-			pendingData[nPending].Metadata.Type = writev2.FromMetadataType(d.metadata.Type)
-			pendingData[nPending].Metadata.HelpRef = symbolTable.Symbolize(d.metadata.Help)
-			pendingData[nPending].Metadata.UnitRef = symbolTable.Symbolize(d.metadata.Unit)
-			nPendingMetadata++
-		default:
-			// Safeguard against sending garbage in case of not having metadata
-			// for whatever reason.
-			pendingData[nPending].Metadata.Type = writev2.FromMetadataType(model.MetricTypeUnknown)
-			pendingData[nPending].Metadata.UnitRef = 0
-			pendingData[nPending].Metadata.HelpRef = 0
+func initV2TimeSeriesMetadata(ts *writev2.TimeSeries, symbolTable *writev2.SymbolsTable, d *timeSeries, enableTypeAndUnitLabels bool) {
+	var (
+		mType = model.MetricTypeUnknown
+		unit  string
+		help  string
+	)
+	if !metadata.IsZeroHandle(d.metadata) {
+		meta := d.metadata.Value()
+		mType = meta.Type
+		unit = meta.Unit
+		help = meta.Help
+	}
+	if enableTypeAndUnitLabels {
+		m := schema.NewMetadataFromLabels(d.seriesLabels)
+		if m.Type != model.MetricTypeUnknown {
+			mType = m.Type
+		}
+		if m.Unit != "" {
+			unit = m.Unit
+		}
+	}
+	ts.Metadata.Type = writev2.FromMetadataType(mType)
+	ts.Metadata.UnitRef = symbolTable.Symbolize(unit)
+	ts.Metadata.HelpRef = symbolTable.Symbolize(help)
+}
+
+func isStaleTimeSeries(d *timeSeries) bool {
+	switch d.sType {
+	case tSample:
+		return value.IsStaleNaN(d.value)
+	case tHistogram:
+		return d.histogram != nil && value.IsStaleNaN(d.histogram.Sum)
+	case tFloatHistogram:
+		return d.floatHistogram != nil && value.IsStaleNaN(d.floatHistogram.Sum)
+	default:
+		return false
+	}
+}
+
+// sparseExemplarLinearThreshold is the maximum number of exemplars in a batch
+// for which reverse linear scanning with labels.Equal is used instead of
+// hashing every live series into seriesIdx. The value 4 sits at the conservative
+// worst-case break-even, where series share a long equal-length label prefix and
+// exemplars are detached (flipping around 4-5 exemplars). Typical mixed-metric
+// batches break even around 24+ exemplars, so using 4 avoids full-batch hashing
+// for occasional exemplars without regressing worst-case batches.
+const sparseExemplarLinearThreshold = 4
+
+type exemplarTarget struct {
+	batchIdx int
+	dataIdx  int
+}
+
+// findExemplarTargetLinear scans batch in reverse and returns the pendingData index of the
+// last non-stale sample or histogram TimeSeries matching seriesLabels, or -1 if none exists.
+// Items are enqueued into batch in WAL order, so the last live entry is typically the most
+// recent scrape (though batch order rather than timestamp ordering is used). Scanning in
+// reverse lets us return on the first match while selecting the same last live entry as the
+// forward-overwrite pass that builds seriesIdx.
+func findExemplarTargetLinear(batch []timeSeries, nSeriesWithData int, seriesLabels labels.Labels) int {
+	dataIdx := nSeriesWithData
+	for i := len(batch) - 1; i >= 0; i-- {
+		if batch[i].sType == tExemplar || batch[i].sType == tMetadata {
+			continue
+		}
+		dataIdx--
+		if !isStaleTimeSeries(&batch[i]) && labels.Equal(batch[i].seriesLabels, seriesLabels) {
+			return dataIdx
+		}
+	}
+	return -1
+}
+
+// findExemplarTargetIndex returns the pendingData index of the last non-stale
+// sample or histogram TimeSeries in batch matching seriesLabels, or -1 if none exists.
+// It matches on post-relabel seriesLabels rather than WAL HeadSeriesRef because
+// convert_nhcb_to_classic expands one ref into multiple _bucket/_count/_sum series,
+// write_relabel_configs can map distinct refs to identical label sets, and buffered
+// timeSeries items do not carry HeadSeriesRef.
+func findExemplarTargetIndex(batch []timeSeries, nSeriesWithData int, seriesIdx map[uint64]exemplarTarget, seriesLabels labels.Labels) int {
+	if len(seriesIdx) == 0 {
+		return -1
+	}
+	target, ok := seriesIdx[seriesLabels.Hash()]
+	if !ok {
+		return -1
+	}
+	if labels.Equal(batch[target.batchIdx].seriesLabels, seriesLabels) {
+		return target.dataIdx
+	}
+
+	// Hash collision fallback: scan in reverse for the latest matching live TimeSeries.
+	return findExemplarTargetLinear(batch, nSeriesWithData, seriesLabels)
+}
+
+func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries, pendingData []writev2.TimeSeries, seriesIdx map[uint64]exemplarTarget, sendExemplars, sendNativeHistograms, enableTypeAndUnitLabels bool, mode remoteapi.WriteMode) (int, int, int, int, int, int) {
+	var nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars, nExemplars int
+
+	for i := range batch {
+		d := &batch[i]
+		if d.sType == tExemplar {
+			nExemplars++
+			continue
+		}
+		if d.sType == tMetadata {
+			nUnexpectedMetadata++
+			continue
 		}
 
+		ts := &pendingData[nSeries]
+		ts.Samples = ts.Samples[:0]
 		if sendExemplars {
-			pendingData[nPending].Exemplars = pendingData[nPending].Exemplars[:0]
+			ts.Exemplars = ts.Exemplars[:0]
 		}
 		if sendNativeHistograms {
-			pendingData[nPending].Histograms = pendingData[nPending].Histograms[:0]
+			ts.Histograms = ts.Histograms[:0]
+		}
+		if !enableTypeAndUnitLabels && metadata.IsZeroHandle(d.metadata) {
+			// Empty string is always symbol ref 0 in writev2.SymbolsTable.
+			ts.Metadata = writev2.Metadata{}
+		} else {
+			initV2TimeSeriesMetadata(ts, symbolTable, d, enableTypeAndUnitLabels)
 		}
 
 		// Number of pending samples is limited by the fact that sendSamples (via sendSamplesWithBackoff)
 		// retries endlessly, so once we reach max samples, if we can never send to the endpoint we'll
 		// stop reading from the queue. This makes it safe to reference pendingSamples by index.
-		pendingData[nPending].LabelsRefs = symbolTable.SymbolizeLabels(d.seriesLabels, pendingData[nPending].LabelsRefs)
+		ts.LabelsRefs = symbolTable.SymbolizeLabels(d.seriesLabels, ts.LabelsRefs)
 		switch d.sType {
 		case tSample:
-			pendingData[nPending].Samples = append(pendingData[nPending].Samples, writev2.Sample{
+			ts.Samples = append(ts.Samples, writev2.Sample{
 				Value:          d.value,
 				Timestamp:      d.timestamp,
 				StartTimestamp: d.startTimestamp,
 			})
 			nPendingSamples++
-		case tExemplar:
-			pendingData[nPending].Exemplars = append(pendingData[nPending].Exemplars, writev2.Exemplar{
-				LabelsRefs: symbolTable.SymbolizeLabels(d.exemplarLabels, nil), // TODO: optimize, reuse slice
+		case tHistogram:
+			ts.Histograms = append(ts.Histograms, writev2.FromIntHistogram(d.startTimestamp, d.timestamp, d.histogram))
+			nPendingHistograms++
+		case tFloatHistogram:
+			ts.Histograms = append(ts.Histograms, writev2.FromFloatHistogram(d.startTimestamp, d.timestamp, d.floatHistogram))
+			nPendingHistograms++
+		}
+		nSeries++
+	}
+
+	if nExemplars == 0 {
+		return nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars
+	}
+
+	// Freeze Pass 1's output count before detached exemplars in WriteModeNone increment nSeries.
+	nSeriesWithData := nSeries
+	useIndex := nSeriesWithData > 0 && nExemplars > sparseExemplarLinearThreshold
+	if useIndex {
+		if seriesIdx == nil {
+			seriesIdx = make(map[uint64]exemplarTarget, nSeriesWithData)
+		} else {
+			clear(seriesIdx)
+		}
+		dataIdx := 0
+		for i := range batch {
+			if batch[i].sType == tExemplar || batch[i].sType == tMetadata {
+				continue
+			}
+			if !isStaleTimeSeries(&batch[i]) {
+				seriesIdx[batch[i].seriesLabels.Hash()] = exemplarTarget{batchIdx: i, dataIdx: dataIdx}
+			}
+			dataIdx++
+		}
+	}
+
+	for i := range batch {
+		d := &batch[i]
+		if d.sType != tExemplar {
+			continue
+		}
+		// Match against seriesLabels before symbolizing so dropped exemplars do not
+		// pollute symbolTable (or writev2.Request.Symbols) and pendingData[nSeries] is only
+		// indexed when emitting a detached TimeSeries.
+		attachedIdx := -1
+		if nSeriesWithData > 0 {
+			if useIndex {
+				attachedIdx = findExemplarTargetIndex(batch, nSeriesWithData, seriesIdx, d.seriesLabels)
+			} else {
+				attachedIdx = findExemplarTargetLinear(batch, nSeriesWithData, d.seriesLabels)
+			}
+		}
+		if attachedIdx >= 0 {
+			pendingData[attachedIdx].Exemplars = append(pendingData[attachedIdx].Exemplars, writev2.Exemplar{
+				LabelsRefs: symbolTable.SymbolizeLabels(d.exemplarLabels, nil), // TODO(bwplotka): Reuse Exemplar.LabelsRefs slice across batches.
 				Value:      d.value,
 				Timestamp:  d.timestamp,
 			})
 			nPendingExemplars++
-		case tHistogram:
-			pendingData[nPending].Histograms = append(pendingData[nPending].Histograms, writev2.FromIntHistogram(d.startTimestamp, d.timestamp, d.histogram))
-			nPendingHistograms++
-		case tFloatHistogram:
-			pendingData[nPending].Histograms = append(pendingData[nPending].Histograms, writev2.FromFloatHistogram(d.startTimestamp, d.timestamp, d.floatHistogram))
-			nPendingHistograms++
-		case tMetadata:
-			nUnexpectedMetadata++
+			continue
 		}
+		if mode != remoteapi.WriteModeNone {
+			nDroppedExemplars++
+			continue
+		}
+		ts := &pendingData[nSeries]
+		ts.Samples = ts.Samples[:0]
+		if sendNativeHistograms {
+			ts.Histograms = ts.Histograms[:0]
+		}
+		ts.LabelsRefs = symbolTable.SymbolizeLabels(d.seriesLabels, ts.LabelsRefs)
+		ts.Exemplars = append(ts.Exemplars[:0], writev2.Exemplar{
+			LabelsRefs: symbolTable.SymbolizeLabels(d.exemplarLabels, nil), // TODO(bwplotka): Reuse Exemplar.LabelsRefs slice across batches.
+			Value:      d.value,
+			Timestamp:  d.timestamp,
+		})
+		if !enableTypeAndUnitLabels && metadata.IsZeroHandle(d.metadata) {
+			ts.Metadata = writev2.Metadata{}
+		} else {
+			initV2TimeSeriesMetadata(ts, symbolTable, d, enableTypeAndUnitLabels)
+		}
+		nPendingExemplars++
+		nSeries++
 	}
-	return nPendingSamples, nPendingExemplars, nPendingHistograms, nPendingMetadata, nUnexpectedMetadata
+
+	return nSeries, nPendingSamples, nPendingExemplars, nPendingHistograms, nUnexpectedMetadata, nDroppedExemplars
 }
 
-func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt func(int) error, onRetry func()) error {
+func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt func(int) error) error {
 	backoff := t.cfg.MinBackoff
 	sleepDuration := model.Duration(0)
 	try := 0
@@ -2093,7 +3277,6 @@ func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt 
 		}
 
 		// If we make it this far, we've encountered a recoverable error and will retry.
-		onRetry()
 		t.logger.Warn("Failed to send batch, retrying", "err", err)
 
 		backoff = min(sleepDuration*2, t.cfg.MaxBackoff)
@@ -2127,7 +3310,7 @@ func buildTimeSeries(timeSeries []prompb.TimeSeries, filter func(prompb.TimeSeri
 
 	timeSeries = slices.DeleteFunc(timeSeries, func(ts prompb.TimeSeries) bool {
 		if filter != nil && filter(ts) {
-			stats.recordDropped(len(ts.Samples) > 0, len(ts.Exemplars) > 0, len(ts.Histograms) > 0)
+			stats.recordDropped(len(ts.Samples), len(ts.Exemplars), len(ts.Histograms))
 			return true
 		}
 
@@ -2147,12 +3330,8 @@ func buildTimeSeries(timeSeries []prompb.TimeSeries, filter func(prompb.TimeSeri
 	return timeSeries, stats
 }
 
-func buildWriteRequest(logger *slog.Logger, timeSeries []prompb.TimeSeries, metadata []prompb.MetricMetadata, pBuf *proto.Buffer, filter func(prompb.TimeSeries) bool, buf compression.EncodeBuffer, compr compression.Type) (_ []byte, highest, lowest int64, _ error) {
-	timeSeries, stats := buildTimeSeries(timeSeries, filter)
-
-	if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
-		logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
-	}
+func buildWriteRequest(timeSeries []prompb.TimeSeries, metadata []prompb.MetricMetadata, pBuf *proto.Buffer, buf compression.EncodeBuffer, compr compression.Type) (_ []byte, highest, lowest int64, _ error) {
+	timeSeries, stats := buildTimeSeries(timeSeries, nil)
 
 	req := &prompb.WriteRequest{
 		Timeseries: timeSeries,
@@ -2175,12 +3354,8 @@ func buildWriteRequest(logger *slog.Logger, timeSeries []prompb.TimeSeries, meta
 	return compressed, stats.highest, stats.lowest, nil
 }
 
-func buildV2WriteRequest(logger *slog.Logger, samples []writev2.TimeSeries, labels []string, pBuf *[]byte, filter func(writev2.TimeSeries) bool, buf compression.EncodeBuffer, compr compression.Type) (compressed []byte, req *writev2.Request, highest, lowest int64, _ error) {
-	timeSeries, stats := buildV2TimeSeries(samples, filter)
-
-	if stats.droppedSamples > 0 || stats.droppedExemplars > 0 || stats.droppedHistograms > 0 {
-		logger.Debug("dropped data due to their age", "droppedSamples", stats.droppedSamples, "droppedExemplars", stats.droppedExemplars, "droppedHistograms", stats.droppedHistograms)
-	}
+func buildV2WriteRequest(samples []writev2.TimeSeries, labels []string, pBuf *[]byte, buf compression.EncodeBuffer, compr compression.Type) (compressed []byte, req *writev2.Request, highest, lowest int64, _ error) {
+	timeSeries, stats := buildV2TimeSeries(samples, nil)
 
 	req = &writev2.Request{
 		Symbols:    labels,
@@ -2204,25 +3379,34 @@ func buildV2WriteRequest(logger *slog.Logger, samples []writev2.TimeSeries, labe
 	return compressed, req, stats.highest, stats.lowest, nil
 }
 
-func buildV2TimeSeries(timeSeries []writev2.TimeSeries, filter func(writev2.TimeSeries) bool) ([]writev2.TimeSeries, *timeSeriesStats) {
+func buildV2TimeSeries(timeSeries []writev2.TimeSeries, filter func(*writev2.TimeSeries) bool) ([]writev2.TimeSeries, *timeSeriesStats) {
 	stats := newTimeSeriesStats()
 	keepIdx := 0
 
-	for i, ts := range timeSeries {
-		if filter != nil && filter(ts) {
-			stats.recordDropped(len(ts.Samples) > 0, len(ts.Exemplars) > 0, len(ts.Histograms) > 0)
+	for i := range timeSeries {
+		prevSamples := len(timeSeries[i].Samples)
+		prevExemplars := len(timeSeries[i].Exemplars)
+		prevHistograms := len(timeSeries[i].Histograms)
+		if filter != nil && filter(&timeSeries[i]) {
+			stats.recordDropped(prevSamples, prevExemplars, prevHistograms)
 			continue
 		}
+		droppedSamples := prevSamples - len(timeSeries[i].Samples)
+		droppedExemplars := prevExemplars - len(timeSeries[i].Exemplars)
+		droppedHistograms := prevHistograms - len(timeSeries[i].Histograms)
+		if droppedSamples > 0 || droppedExemplars > 0 || droppedHistograms > 0 {
+			stats.recordDropped(droppedSamples, droppedExemplars, droppedHistograms)
+		}
 
-		// At the moment we only ever append a TimeSeries with a single sample or exemplar in it.
-		if len(ts.Samples) > 0 {
-			stats.updateTimestamp(ts.Samples[0].Timestamp)
+		ts := &timeSeries[i]
+		for _, s := range ts.Samples {
+			stats.updateTimestamp(s.Timestamp)
 		}
-		if len(ts.Exemplars) > 0 {
-			stats.updateTimestamp(ts.Exemplars[0].Timestamp)
+		for _, e := range ts.Exemplars {
+			stats.updateTimestamp(e.Timestamp)
 		}
-		if len(ts.Histograms) > 0 {
-			stats.updateTimestamp(ts.Histograms[0].Timestamp)
+		for _, h := range ts.Histograms {
+			stats.updateTimestamp(h.Timestamp)
 		}
 
 		if i != keepIdx {
@@ -2264,17 +3448,11 @@ func (s *timeSeriesStats) updateTimestamp(timestamp int64) {
 	}
 }
 
-// recordDropped increments the dropped counters based on what data exists.
-func (s *timeSeriesStats) recordDropped(hasSamples, hasExemplars, hasHistograms bool) {
-	if hasSamples {
-		s.droppedSamples++
-	}
-	if hasExemplars {
-		s.droppedExemplars++
-	}
-	if hasHistograms {
-		s.droppedHistograms++
-	}
+// recordDropped increments the dropped counters by the given counts.
+func (s *timeSeriesStats) recordDropped(samples, exemplars, histograms int) {
+	s.droppedSamples += samples
+	s.droppedExemplars += exemplars
+	s.droppedHistograms += histograms
 }
 
 // sendBatchContext encapsulates the common parameters for sending batches.
@@ -2284,7 +3462,6 @@ type sendBatchContext struct {
 	sampleCount    int
 	exemplarCount  int
 	histogramCount int
-	metadataCount  int
 	reqSize        int
 }
 
@@ -2293,12 +3470,59 @@ type batchMetricsUpdater struct {
 	metrics *queueManagerMetrics
 }
 
+const (
+	metadataFieldType = "type"
+	metadataFieldUnit = "unit"
+	metadataFieldHelp = "help"
+)
+
+type metadataFieldCounts struct {
+	typ  int
+	unit int
+	help int
+}
+
+type v2WithMetadataCounts struct {
+	samples    metadataFieldCounts
+	histograms metadataFieldCounts
+}
+
+func countV2DataWithMetadata(timeSeries []writev2.TimeSeries) v2WithMetadataCounts {
+	var counts v2WithMetadataCounts
+	for _, ts := range timeSeries {
+		sampleCount := len(ts.Samples)
+		histogramCount := len(ts.Histograms)
+
+		if ts.Metadata.Type != writev2.Metadata_METRIC_TYPE_UNSPECIFIED {
+			counts.samples.typ += sampleCount
+			counts.histograms.typ += histogramCount
+		}
+		if ts.Metadata.UnitRef != 0 {
+			counts.samples.unit += sampleCount
+			counts.histograms.unit += histogramCount
+		}
+		if ts.Metadata.HelpRef != 0 {
+			counts.samples.help += sampleCount
+			counts.histograms.help += histogramCount
+		}
+	}
+	return counts
+}
+
 // recordBatchAttempt records counter metrics for a batch send attempt.
 func (b *batchMetricsUpdater) recordBatchAttempt(sc sendBatchContext) {
 	b.metrics.samplesTotal.Add(float64(sc.sampleCount))
 	b.metrics.exemplarsTotal.Add(float64(sc.exemplarCount))
 	b.metrics.histogramsTotal.Add(float64(sc.histogramCount))
-	b.metrics.metadataTotal.Add(float64(sc.metadataCount))
+}
+
+func (b *batchMetricsUpdater) recordV2WithMetadataAttempt(counts v2WithMetadataCounts) {
+	b.metrics.samplesMetadataType.Add(float64(counts.samples.typ))
+	b.metrics.samplesMetadataUnit.Add(float64(counts.samples.unit))
+	b.metrics.samplesMetadataHelp.Add(float64(counts.samples.help))
+	b.metrics.histogramsMetadataType.Add(float64(counts.histograms.typ))
+	b.metrics.histogramsMetadataUnit.Add(float64(counts.histograms.unit))
+	b.metrics.histogramsMetadataHelp.Add(float64(counts.histograms.help))
 }
 
 // recordLatency records the observed send duration for a batch attempt.

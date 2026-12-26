@@ -88,7 +88,11 @@ func (*HistogramStatsIterator) AtHistogram(*histogram.Histogram) (int64, *histog
 // the same iterator.
 //
 // The returned histogram contains only Count, Sum, CounterResetHint, and Schema.
-// Bucket data is intentionally omitted.
+// Bucket data is intentionally omitted, including CustomValues: count and sum do
+// not depend on bucket boundaries, and keeping CustomValues would make adding or
+// subtracting custom bucket histograms with different boundaries allocate
+// intersected boundaries and emit an info annotation about reconciled buckets
+// that the query never uses.
 func (hsi *HistogramStatsIterator) AtFloatHistogram(fh *histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
 	populateFH := func(src *histogram.FloatHistogram, detectReset bool) {
 		h := histogram.FloatHistogram{

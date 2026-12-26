@@ -14,6 +14,7 @@
 package tsdb
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -103,7 +104,11 @@ func (q *blockBaseQuerier) SearchLabelNames(ctx context.Context, hints *storage.
 		return storage.ErrSearchResultSet(err)
 	}
 
-	return storage.NewSearchResultSetFromSlice(storage.ApplySearchHints(names, hints), nil)
+	results, err := storage.ApplySearchHints(ctx, names, hints)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
 // SearchLabelValues implements storage.Searcher.
@@ -114,29 +119,44 @@ func (q *blockBaseQuerier) SearchLabelValues(ctx context.Context, name string, h
 
 	// Limit pushdown is only correct when natural (ascending) index order
 	// is preserved all the way to the output and no filtering discards
-	// values ahead of the limit.
+	// values ahead of the limit. LimitSmallest is also set to true to ensure
+	// we obtain the smallest N results not just N results. StartAfter keeps
+	// the limit counting from the resume point.
 	labelHints := &storage.LabelHints{}
-	if hints.OrderBy == storage.OrderByValueAsc && hints.Filter == nil {
-		labelHints.Limit = hints.Limit
+	if hints.OrderBy == storage.OrderByValueAsc {
+		labelHints.StartAfter = hints.ResumeAfter
+		if hints.Filter == nil {
+			labelHints.Limit = hints.Limit
+			labelHints.LimitSmallest = true
+		}
+	}
+	if hints.Filter != nil {
+		filter := hints.Filter
+		labelHints.ValueFilter = func(v string) bool {
+			accepted, _ := filter.Accept(v)
+			return accepted
+		}
 	}
 
 	var (
 		values []string
 		err    error
 	)
-	switch hints.OrderBy {
-	case storage.OrderByScoreDesc:
-		// Score-based sorting happens in ApplySearchHints; avoid the
-		// index-level sort.
+	// ApplySearchHints needs ascending values except for score ordering with a filter.
+	if hints.OrderBy == storage.OrderByScoreDesc && hints.Filter != nil {
 		values, err = q.index.LabelValues(ctx, name, labelHints, matchers...)
-	default:
+	} else {
 		values, err = q.index.SortedLabelValues(ctx, name, labelHints, matchers...)
 	}
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
 
-	return storage.NewSearchResultSetFromSlice(storage.ApplySearchHints(values, hints), nil)
+	results, err := storage.ApplySearchHints(ctx, values, hints)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
 func (q *blockBaseQuerier) Close() error {
@@ -158,6 +178,9 @@ type blockQuerier struct {
 }
 
 // NewBlockQuerier returns a querier against the block reader and requested min and max time range.
+// If b is a head, such as a *RangeHead, the querier is not safe for concurrent
+// use from multiple goroutines, and neither are the series sets and series
+// obtained from it: different series must not be iterated concurrently either.
 func NewBlockQuerier(b BlockReader, mint, maxt int64) (storage.Querier, error) {
 	q, err := newBlockBaseQuerier(b, mint, maxt)
 	if err != nil {
@@ -199,10 +222,10 @@ func selectSeriesSet(ctx context.Context, sortSeries bool, hints *storage.Select
 		return storage.ErrSeriesSet(err)
 	}
 	if sharded {
-		p = index.ShardedPostings(p, hints.ShardIndex, hints.ShardCount)
+		p = index.ShardedPostings(ctx, p, hints.ShardIndex, hints.ShardCount)
 	}
 	if sortSeries {
-		p = index.SortedPostings(p)
+		p = index.SortedPostings(ctx, p)
 	}
 
 	if hints != nil {
@@ -224,6 +247,9 @@ type blockChunkQuerier struct {
 }
 
 // NewBlockChunkQuerier returns a chunk querier against the block reader and requested min and max time range.
+// If b is a head, such as a *RangeHead, the querier is not safe for concurrent
+// use from multiple goroutines, and neither are the series sets and series
+// obtained from it: different series must not be iterated concurrently either.
 func NewBlockChunkQuerier(b BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
 	q, err := newBlockBaseQuerier(b, mint, maxt)
 	if err != nil {
@@ -256,10 +282,10 @@ func selectChunkSeriesSet(ctx context.Context, sortSeries bool, hints *storage.S
 		return storage.ErrChunkSeriesSet(err)
 	}
 	if sharded {
-		p = index.ShardedPostings(p, hints.ShardIndex, hints.ShardCount)
+		p = index.ShardedPostings(ctx, p, hints.ShardIndex, hints.ShardCount)
 	}
 	if sortSeries {
-		p = index.SortedPostings(p)
+		p = index.SortedPostings(ctx, p)
 	}
 	return NewBlockChunkSeriesSet(blockID, index, chunks, tombstones, p, mint, maxt, disableTrimming)
 }
@@ -313,17 +339,43 @@ func PostingsForMatchers(ctx context.Context, ix IndexReader, ms ...*labels.Matc
 	// there is no chance that the set we subtract from
 	// contains postings of series that didn't exist when
 	// we constructed the set we subtract by.
+	//
+	// Among the intersecting matchers, those resolved by a direct postings
+	// lookup run before those that scan all values of a label. An empty result
+	// from a lookup ends the whole call, so the scan is never paid for.
 	slices.SortStableFunc(ms, func(i, j *labels.Matcher) int {
-		if !isSubtractingMatcher(i) && isSubtractingMatcher(j) {
-			return -1
-		}
-
-		return +1
+		return cmp.Compare(matcherOrder(i, isSubtractingMatcher), matcherOrder(j, isSubtractingMatcher))
 	})
 
-	for _, m := range ms {
+	for i, m := range ms {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		// Regexp matchers on the same label that each need a scan of all its
+		// values are resolved by a single scan. A series has one value per
+		// label name, so intersecting scans combine with AND and subtracting
+		// scans with OR. See https://github.com/prometheus/prometheus/issues/14619.
+		if matcherScans(m) {
+			group, scannedEarlier := scanGroup(ms, i, isSubtractingMatcher)
+			if scannedEarlier {
+				continue
+			}
+			if len(group) > 1 {
+				subtracting := isSubtractingMatcher(m)
+				it := postingsForCombinedScan(ctx, ix, m.Name, subtracting, group)
+				if err := it.Err(); err != nil {
+					return nil, err
+				}
+				if subtracting {
+					notIts = append(notIts, it)
+					continue
+				}
+				if index.IsEmptyPostingsType(it) {
+					return index.EmptyPostings(), nil
+				}
+				its = append(its, it)
+				continue
+			}
 		}
 		switch {
 		case m.Name == "" && m.Value == "":
@@ -414,6 +466,84 @@ func PostingsForMatchers(ctx context.Context, ix IndexReader, ms ...*labels.Matc
 	return it, nil
 }
 
+// postingsForCombinedScan scans the values of label name once for a group of
+// matchers of the same polarity. For intersecting matchers a value is kept only
+// if all matchers match it. For subtracting matchers a value is subtracted if
+// any matcher would subtract it.
+func postingsForCombinedScan(ctx context.Context, ix IndexReader, name string, subtracting bool, matchers []*labels.Matcher) index.Postings {
+	return ix.PostingsForLabelMatching(ctx, name, func(v string) bool {
+		for _, m := range matchers {
+			if !m.Matches(v) {
+				return subtracting
+			}
+		}
+		return !subtracting
+	})
+}
+
+// scanGroup returns the matchers that share one values scan with ms[i]: the
+// matchers that need a scan, on the same label name, with the same polarity.
+// The group starts with ms[i] and is empty if there is nothing to combine.
+// scannedEarlier is true if an earlier matcher is in the group, because its
+// scan already resolved ms[i].
+func scanGroup(ms []*labels.Matcher, i int, isSubtracting func(*labels.Matcher) bool) (group []*labels.Matcher, scannedEarlier bool) {
+	m := ms[i]
+	subtracting := isSubtracting(m)
+	sameGroup := func(o *labels.Matcher) bool {
+		return o.Name == m.Name && matcherScans(o) && isSubtracting(o) == subtracting
+	}
+	if slices.ContainsFunc(ms[:i], sameGroup) {
+		return nil, true
+	}
+	for _, o := range ms[i+1:] {
+		if sameGroup(o) {
+			if group == nil {
+				group = append(group, m)
+			}
+			group = append(group, o)
+		}
+	}
+	return group, false
+}
+
+// matcherOrder returns the rank of m in the order the matchers are resolved in:
+// intersecting lookups, then intersecting matchers that read the postings of
+// many values, then the subtracting matchers.
+func matcherOrder(m *labels.Matcher, isSubtracting func(*labels.Matcher) bool) int {
+	switch {
+	case isSubtracting(m):
+		return 2
+	case matcherLooksUp(m):
+		return 0
+	default:
+		return 1
+	}
+}
+
+// matcherLooksUp reports whether an intersecting m is resolved by a direct
+// postings lookup of the values it names. Matchers such as l!="" and l=~".+"
+// are not, because they read the postings of every value of the label.
+func matcherLooksUp(m *labels.Matcher) bool {
+	return m.Type == labels.MatchEqual || (m.Type == labels.MatchRegexp && m.HasSetMatches())
+}
+
+// matcherScans reports whether resolving m requires scanning all values of its
+// label, i.e. it is a non-trivial regexp matcher with no fast path via direct
+// postings lookups.
+func matcherScans(m *labels.Matcher) bool {
+	if m.Type != labels.MatchRegexp && m.Type != labels.MatchNotRegexp {
+		return false
+	}
+	switch m.Value {
+	case "", ".*", ".+":
+		return false
+	}
+	// A regexp that reduces to a set of equality matches uses a direct postings
+	// lookup, not a values scan, so it must not be combined. HasSetMatches is
+	// allocation-free, unlike SetMatches.
+	return !m.HasSetMatches()
+}
+
 func postingsForMatcher(ctx context.Context, ix IndexReader, m *labels.Matcher) (index.Postings, error) {
 	// This method will not return postings for missing labels.
 
@@ -465,10 +595,29 @@ func inversePostingsForMatcher(ctx context.Context, ix IndexReader, m *labels.Ma
 }
 
 func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	// Limit is applied at the end, after filtering.
-	allValues, err := r.LabelValues(ctx, name, nil)
+	// Limit is applied at the end, after filtering. StartAfter is also passed
+	// to the reader, so that values before it need no postings lookup.
+	var (
+		readHints  *storage.LabelHints
+		startAfter string
+	)
+	if hints != nil && hints.StartAfter != "" {
+		startAfter = hints.StartAfter
+		readHints = &storage.LabelHints{StartAfter: startAfter}
+		// The values are past startAfter after the drop below, so the
+		// limit does not have to filter and copy them again.
+		limitHints := *hints
+		limitHints.StartAfter = ""
+		hints = &limitHints
+	}
+	allValues, err := r.LabelValues(ctx, name, readHints)
 	if err != nil {
 		return nil, fmt.Errorf("fetching values of label %s: %w", name, err)
+	}
+	if startAfter != "" {
+		// readHints has no Limit, so the reader can ignore StartAfter. The
+		// early stop below then needs the values before it gone.
+		allValues = slices.DeleteFunc(allValues, func(v string) bool { return v <= startAfter })
 	}
 
 	// If we have a matcher for the label name, we can filter out values that don't match
@@ -503,10 +652,24 @@ func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hi
 
 	// If we don't have any matchers for other labels, then we're done.
 	if !hasMatchersForOtherLabels {
-		if hints != nil && hints.Limit > 0 && len(allValues) > hints.Limit {
-			allValues = allValues[:hints.Limit]
-		}
+		allValues, _ = hints.ApplyLimit(allValues)
 		return allValues, nil
+	}
+
+	if hints != nil && hints.ValueFilter != nil {
+		filteredValues := allValues[:0]
+		for i, v := range allValues {
+			if (i+1)%checkContextEveryNIterations == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if hints.ValueFilter(v) {
+				filteredValues = append(filteredValues, v)
+			}
+		}
+		allValues = filteredValues
+		if len(allValues) == 0 {
+			return nil, nil
+		}
 	}
 
 	p, err := PostingsForMatchers(ctx, r, matchers...)
@@ -526,14 +689,20 @@ func labelValuesWithMatchers(ctx context.Context, r IndexReader, name string, hi
 		return nil, fmt.Errorf("intersecting postings: %w", err)
 	}
 
+	// FindIntersectingPostings returns the indexes ordered by series reference,
+	// not by value, so stopping at the limit returns an arbitrary subset. A
+	// caller asking for the smallest values has to see all of them first.
+	earlyLimit := hints.AllowsEarlyStop()
 	values := make([]string, 0, len(indexes))
 	for _, idx := range indexes {
 		values = append(values, allValues[idx])
-		if hints != nil && hints.Limit > 0 && len(values) >= hints.Limit {
+		if earlyLimit && len(values) >= hints.Limit {
 			break
 		}
 	}
 
+	// A no-op unless a limit needs the smallest of what we collected.
+	values, _ = hints.ApplyLimit(values)
 	return values, nil
 }
 
@@ -571,7 +740,10 @@ type blockBaseSeriesSet struct {
 
 	bufChks []chunks.Meta
 	builder labels.ScratchBuilder
-	err     error
+	// Trim intervals for series without tombstones.
+	// We cache these intervals here so multiple series can re-use the same interval slice.
+	trimFrontOnly, trimBackOnly, trimBoth tombstones.Intervals
+	err                                   error
 }
 
 func (b *blockBaseSeriesSet) Next() bool {
@@ -640,11 +812,32 @@ func (b *blockBaseSeriesSet) Next() bool {
 			continue
 		}
 
-		if trimFront {
-			intervals = intervals.Add(tombstones.Interval{Mint: math.MinInt64, Maxt: b.mint - 1})
-		}
-		if trimBack {
-			intervals = intervals.Add(tombstones.Interval{Mint: b.maxt + 1, Maxt: math.MaxInt64})
+		frontInterval := tombstones.Interval{Mint: math.MinInt64, Maxt: b.mint - 1}
+		backInterval := tombstones.Interval{Mint: b.maxt + 1, Maxt: math.MaxInt64}
+		if len(intervals) > 0 {
+			// We have tombstones, we can't use cached trim intervals.
+			if trimFront {
+				intervals = intervals.Add(frontInterval)
+			}
+			if trimBack {
+				intervals = intervals.Add(backInterval)
+			}
+		} else if trimFront || trimBack {
+			// We don't have tombstones, so we can use cached trim intervals.
+			// But first we need to check if these are already cached or not.
+			if b.trimBoth == nil {
+				b.trimFrontOnly = tombstones.Intervals{frontInterval}
+				b.trimBackOnly = tombstones.Intervals{backInterval}
+				b.trimBoth = tombstones.Intervals{frontInterval, backInterval}
+			}
+			switch {
+			case trimFront && trimBack:
+				intervals = b.trimBoth
+			case trimFront:
+				intervals = b.trimFrontOnly
+			default:
+				intervals = b.trimBackOnly
+			}
 		}
 
 		b.curr.labels = b.builder.Labels()
@@ -750,8 +943,20 @@ func (p *populateWithDelGenericSeriesIterator) next(copyHeadChunk bool) bool {
 	// Use the single chunk if possible.
 	if p.currMeta.Chunk != nil {
 		if len(p.bufIter.Intervals) == 0 {
+			if copyHeadChunk {
+				if safeChunk, ok := p.currMeta.Chunk.(*safeHeadChunk); ok {
+					it, filtersSamples := safeChunk.iteratorForChunkCopy(p.bufIter.Iter)
+					if it != nil {
+						p.bufIter.Iter = it
+					}
+					if filtersSamples {
+						p.currDelIter = &p.bufIter
+						return true
+					}
+				}
+			}
 			// If there is no overlap with deletion intervals and a single chunk is
-			// returned, we can take chunk as it is.
+			// returned, we can take it as is when it contains only visible samples.
 			p.currDelIter = nil
 			return true
 		}
@@ -1271,10 +1476,12 @@ func (m mergedStringIter) Err() error {
 }
 
 // DeletedIterator wraps chunk Iterator and makes sure any deleted metrics are not returned.
+// To reuse it, set both Iter and Intervals; no other state needs resetting.
 type DeletedIterator struct {
 	// Iter is an Iterator to be wrapped.
 	Iter chunkenc.Iterator
-	// Intervals are the deletion intervals.
+	// Intervals are the deletion intervals, sorted by Mint in ascending order.
+	// The iterator drops intervals from the front as it moves past them.
 	Intervals tombstones.Intervals
 }
 

@@ -118,6 +118,11 @@ func BucketQuantile(q float64, buckets Buckets) (
 		quantile = math.Inf(+1)
 		return quantile, forcedMonotonic, fixedPrecision, minBucket, maxBucket, maxDiff
 	}
+	if len(buckets) == 0 {
+		quantile = math.NaN()
+		return quantile, forcedMonotonic, fixedPrecision, minBucket, maxBucket, maxDiff
+	}
+
 	slices.SortFunc(buckets, func(a, b Bucket) int {
 		// We don't expect the bucket boundary to be a NaN.
 		if a.UpperBound < b.UpperBound {
@@ -322,9 +327,9 @@ func HistogramQuantile(q float64, h *histogram.FloatHistogram, metricName string
 	// and +Inf at some point, which made the Sum == NaN.
 	if math.IsNaN(h.Sum) {
 		// Detect if h.Count is greater than sum of buckets.
+		// Preserve the selected bucket for interpolation below.
 		for it.Next() {
-			bucket = it.At()
-			count += bucket.Count
+			count += it.At().Count
 		}
 		if count < h.Count {
 			annos.Add(annotations.NewNativeHistogramQuantileNaNSkewInfo(metricName, pos))
@@ -441,7 +446,15 @@ func HistogramFraction(lower, upper float64, h *histogram.FloatHistogram, metric
 			return rank + b.Count*b.FractionBelow(v, false)
 		}
 
-		if b.Lower <= 0 && b.Upper >= 0 {
+		if h.UsesCustomBuckets() {
+			// Custom buckets have no zero bucket. Only the first bucket has a
+			// lower bound of -Inf, and 0 is its lower bound if its upper bound
+			// is positive, as done for classic histograms and in
+			// HistogramQuantile above.
+			if b.Lower == math.Inf(-1) && b.Upper > 0 {
+				b.Lower = 0
+			}
+		} else if b.Lower <= 0 && b.Upper >= 0 {
 			zeroBucket = true
 			switch {
 			case len(h.NegativeBuckets) == 0 && len(h.PositiveBuckets) > 0:
@@ -518,6 +531,10 @@ func HistogramFraction(lower, upper float64, h *histogram.FloatHistogram, metric
 
 // BucketFraction is a version of HistogramFraction for classic histograms.
 func BucketFraction(lower, upper float64, buckets Buckets) float64 {
+	if len(buckets) == 0 {
+		return math.NaN()
+	}
+
 	slices.SortFunc(buckets, func(a, b Bucket) int {
 		// We don't expect the bucket boundary to be a NaN.
 		if a.UpperBound < b.UpperBound {
@@ -707,14 +724,14 @@ func ensureMonotonicAndIgnoreSmallDeltas(buckets Buckets, tolerance float64) (
 	return forcedMonotonic, fixedPrecision, minBucket, maxBucket, maxDiff
 }
 
-// quantile calculates the given quantile of a vector of samples.
+// quantile calculates the given quantile of a slice of float values.
 //
-// The Vector will be sorted.
+// The values will be sorted.
 // If 'values' has zero elements, NaN is returned.
 // If q==NaN, NaN is returned.
 // If q<0, -Inf is returned.
 // If q>1, +Inf is returned.
-func quantile(q float64, values vectorByValueHeap) float64 {
+func quantile(q float64, values []float64) float64 {
 	if len(values) == 0 || math.IsNaN(q) {
 		return math.NaN()
 	}
@@ -724,7 +741,7 @@ func quantile(q float64, values vectorByValueHeap) float64 {
 	if q > 1 {
 		return math.Inf(+1)
 	}
-	sort.Sort(values)
+	slices.Sort(values)
 
 	n := float64(len(values))
 	// When the quantile lies between two samples,
@@ -735,5 +752,15 @@ func quantile(q float64, values vectorByValueHeap) float64 {
 	upperIndex := math.Min(n-1, lowerIndex+1)
 
 	weight := rank - math.Floor(rank)
-	return values[int(lowerIndex)].F*(1-weight) + values[int(upperIndex)].F*weight
+	if weight == 0 {
+		return values[int(lowerIndex)]
+	}
+	lower := values[int(lowerIndex)]
+	upper := values[int(upperIndex)]
+	// Identical samples do not need interpolation; returning one avoids rounding error and underflow.
+	// Comparing bits distinguishes negative zero from positive zero.
+	if lower == upper && math.Float64bits(lower) == math.Float64bits(upper) {
+		return lower
+	}
+	return lower*(1-weight) + upper*weight
 }
