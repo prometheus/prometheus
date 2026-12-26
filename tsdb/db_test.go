@@ -5579,3 +5579,198 @@ func TestCompactionSurvivesLateAppendWithErasedWatermarkEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrentCommitsSurviveRestart(t *testing.T) {
+	const trials = 100
+	for _, tc := range []struct {
+		name              string
+		withTrackedLeader bool
+	}{
+		{name: "two_concurrent_commits"},
+		{name: "overlapping_tracked_commits", withTrackedLeader: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := Open(dir, nil, nil, DefaultOptions(), nil)
+			require.NoError(t, err)
+			db.DisableCompactions()
+			ctx := t.Context()
+
+			querySeries := func(trial int) (out []string) {
+				q, err := db.Querier(0, 1<<62)
+				require.NoError(t, err)
+				defer q.Close()
+				ss := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, "trial", fmt.Sprint(trial)))
+				for ss.Next() {
+					it := ss.At().Iterator(nil)
+					for it.Next() != chunkenc.ValNone {
+						ts, v := it.At()
+						out = append(out, fmt.Sprintf("%v@%d", v, ts))
+					}
+					require.NoError(t, it.Err())
+				}
+				require.NoError(t, ss.Err())
+				return out
+			}
+
+			var before [trials][]string
+			for i := range trials {
+				series := labels.FromStrings("__name__", "m", "trial", fmt.Sprint(i))
+				app := db.Appender(ctx)
+				_, err := app.Append(0, series, 500, 0)
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+
+				var leader storage.Appender
+				if tc.withTrackedLeader {
+					// Keep an unrelated commit in flight so big and small both take the per-series ticket path.
+					leader = db.Appender(ctx)
+					for j := range 2000 {
+						_, err := leader.Append(0, labels.FromStrings("__name__", "leader", "j", fmt.Sprint(j)), int64(1000+i), 1)
+						require.NoError(t, err)
+					}
+				}
+
+				// Both appenders accept their sample before either one commits.
+				big, small := db.Appender(ctx), db.Appender(ctx)
+				for j := range 2000 {
+					_, err := big.Append(0, labels.FromStrings("__name__", "other", "j", fmt.Sprint(j)), int64(1000+i), 1)
+					require.NoError(t, err)
+				}
+				_, err = big.Append(0, series, 1000, 1)
+				require.NoError(t, err)
+				_, err = small.Append(0, series, 2000, 2)
+				require.NoError(t, err)
+
+				var wg sync.WaitGroup
+				if leader != nil {
+					wg.Go(func() { require.NoError(t, leader.Commit()) })
+					time.Sleep(time.Duration(i%5) * 10 * time.Microsecond)
+				}
+				wg.Go(func() { require.NoError(t, big.Commit()) })
+				time.Sleep(time.Duration(i) * 10 * time.Microsecond)
+				require.NoError(t, small.Commit())
+				wg.Wait()
+				before[i] = querySeries(i)
+			}
+
+			require.NoError(t, db.Close())
+			db, err = Open(dir, nil, nil, DefaultOptions(), nil)
+			require.NoError(t, err)
+			defer db.Close()
+
+			changed, example := 0, ""
+			for i := range trials {
+				if after := querySeries(i); fmt.Sprint(after) != fmt.Sprint(before[i]) {
+					changed++
+					example = fmt.Sprintf("before restart %v, after restart %v", before[i], after)
+				}
+			}
+			require.Zero(t, changed, "%d of %d series changed after a restart, e.g. %s", changed, trials, example)
+		})
+	}
+}
+
+func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
+	const trials = 40
+	staleVal := math.Float64frombits(value.StaleNaN)
+	for _, tc := range []struct {
+		name           string
+		floatHistogram bool
+	}{
+		{name: "histogram"},
+		{name: "float_histogram", floatHistogram: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := Open(dir, nil, nil, DefaultOptions(), nil)
+			require.NoError(t, err)
+			db.DisableCompactions()
+			ctx := t.Context()
+
+			querySeries := func(trial int) (out []string) {
+				q, err := db.Querier(0, 1<<62)
+				require.NoError(t, err)
+				defer q.Close()
+				ss := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, "trial", fmt.Sprint(trial)))
+				for ss.Next() {
+					it := ss.At().Iterator(nil)
+					for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
+						switch typ {
+						case chunkenc.ValHistogram:
+							ts, h := it.AtHistogram(nil)
+							out = append(out, fmt.Sprintf("H(%v,stale=%t)@%d", h.Sum, value.IsStaleNaN(h.Sum), ts))
+						case chunkenc.ValFloatHistogram:
+							ts, fh := it.AtFloatHistogram(nil)
+							out = append(out, fmt.Sprintf("FH(%v,stale=%t)@%d", fh.Sum, value.IsStaleNaN(fh.Sum), ts))
+						case chunkenc.ValFloat:
+							ts, v := it.At()
+							out = append(out, fmt.Sprintf("F(%v,stale=%t)@%d", v, value.IsStaleNaN(v), ts))
+						}
+					}
+					require.NoError(t, it.Err())
+				}
+				require.NoError(t, ss.Err())
+				return out
+			}
+
+			appendHist := func(app storage.Appender, l labels.Labels, ts int64, v float64) error {
+				h := tsdbutil.GenerateTestHistogram(ts)
+				h.Sum = v
+				if tc.floatHistogram {
+					_, err := app.AppendHistogram(0, l, ts, nil, h.ToFloat(nil))
+					return err
+				}
+				_, err := app.AppendHistogram(0, l, ts, h, nil)
+				return err
+			}
+
+			var before [trials][]string
+			for i := range trials {
+				series := labels.FromStrings("__name__", "m_hist", "trial", fmt.Sprint(i))
+				app := db.Appender(ctx)
+				require.NoError(t, appendHist(app, series, 500, 1))
+				require.NoError(t, app.Commit())
+
+				// Keep an unrelated commit active so stale and next both take the per-series ticket path.
+				leader := db.Appender(ctx)
+				for j := range 2000 {
+					_, err := leader.Append(0, labels.FromStrings("__name__", "leader", "j", fmt.Sprint(j)), int64(1000+i), 1)
+					require.NoError(t, err)
+				}
+
+				staleApp, nextApp := db.Appender(ctx), db.Appender(ctx)
+				for j := range 2000 {
+					_, err := staleApp.Append(0, labels.FromStrings("__name__", "other", "j", fmt.Sprint(j)), int64(1000+i), 1)
+					require.NoError(t, err)
+				}
+				// Appending a float StaleNaN converts to a (float) histogram stale marker in commitFloats.
+				_, err := staleApp.Append(0, series, 1000, staleVal)
+				require.NoError(t, err)
+				require.NoError(t, appendHist(nextApp, series, 2000, 2))
+
+				var wg sync.WaitGroup
+				wg.Go(func() { require.NoError(t, leader.Commit()) })
+				wg.Go(func() { require.NoError(t, staleApp.Commit()) })
+				time.Sleep(time.Duration(i%10) * 10 * time.Microsecond)
+				require.NoError(t, nextApp.Commit())
+				wg.Wait()
+				before[i] = querySeries(i)
+			}
+
+			require.NoError(t, db.Close())
+			db, err = Open(dir, nil, nil, DefaultOptions(), nil)
+			require.NoError(t, err)
+			defer db.Close()
+
+			changed, example := 0, ""
+			for i := range trials {
+				if after := querySeries(i); fmt.Sprint(after) != fmt.Sprint(before[i]) {
+					changed++
+					example = fmt.Sprintf("before restart %v, after restart %v", before[i], after)
+				}
+			}
+			require.Zero(t, changed, "%d of %d series changed after a restart, e.g. %s", changed, trials, example)
+		})
+	}
+}

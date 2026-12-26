@@ -432,7 +432,8 @@ type headAppenderBase struct {
 	series                 []*memSeries   // Series created by this appender, with a creation reservation to release.
 	batches                []*appendBatch // Holds all the other data to append. (In regular cases, there should be only one of these.)
 
-	typesInBatch map[chunks.HeadSeriesRef]sampleType // Which (one) sample type each series holds in the most recent batch.
+	typesInBatch  map[chunks.HeadSeriesRef]sampleType // Which (one) sample type each series holds in the most recent batch.
+	commitTickets map[*memSeries]seriesCommitTicket   // Per-series WAL commit order tickets for the active Commit().
 
 	appendID, cleanupAppendIDsBelow uint64
 	closed                          bool
@@ -1326,77 +1327,46 @@ func (a *headAppenderBase) logSeriesRecords(enc record.Encoder, rec []byte) ([]b
 	return buf[:0], nil
 }
 
-// log writes all headAppender's data to the WAL.
-func (a *headAppenderBase) log() error {
-	if a.head.wal == nil {
-		return nil
-	}
+type encodedWALRecord struct {
+	errContext string
+	data       []byte
+}
 
-	buf := a.head.getBytesBuffer()
-	defer func() { a.head.putBytesBuffer(buf) }()
-
-	var rec []byte
-	enc := record.Encoder{EnableSTStorage: a.storeST}
-
-	log := func(rec []byte) error {
-		if len(a.seriesRecordCandidates) == 0 {
-			return a.head.wal.Log(rec)
-		}
-		var err error
-		buf, err = a.logSeriesRecords(enc, rec)
-		return err
+// encodeWALRecords encodes all WAL records from the appender's batches before
+// acquiring walCommitOrderMtx so concurrent commits can encode in parallel.
+func (a *headAppenderBase) encodeWALRecords(enc record.Encoder, dst []encodedWALRecord) []encodedWALRecord {
+	appendRecord := func(errContext string, rec []byte) {
+		dst = append(dst, encodedWALRecord{errContext: errContext, data: rec})
 	}
 	for _, b := range a.batches {
 		if len(b.metadata) > 0 {
-			rec = enc.Metadata(b.metadata, buf)
-			buf = rec[:0]
-
-			if err := log(rec); err != nil {
-				return fmt.Errorf("log metadata: %w", err)
-			}
+			appendRecord("log metadata", enc.Metadata(b.metadata, a.head.getBytesBuffer()))
 		}
 		// It's important to do (float) Samples before histogram samples
 		// to end up with the correct order.
 		if len(b.floats) > 0 {
-			rec = enc.Samples(b.floats, buf)
-			buf = rec[:0]
-
-			if err := log(rec); err != nil {
-				return fmt.Errorf("log samples: %w", err)
-			}
+			appendRecord("log samples", enc.Samples(b.floats, a.head.getBytesBuffer()))
 		}
 		if len(b.histograms) > 0 {
-			var customBucketsHistograms []record.RefHistogramSample
-			rec, customBucketsHistograms = enc.HistogramSamples(b.histograms, buf)
-			buf = rec[:0]
+			rec, customBucketsHistograms := enc.HistogramSamples(b.histograms, a.head.getBytesBuffer())
 			if len(rec) > 0 {
-				if err := log(rec); err != nil {
-					return fmt.Errorf("log histograms: %w", err)
-				}
+				appendRecord("log histograms", rec)
+			} else {
+				a.head.putBytesBuffer(rec)
 			}
-
 			if len(customBucketsHistograms) > 0 {
-				rec = enc.CustomBucketsHistogramSamples(customBucketsHistograms, buf)
-				if err := log(rec); err != nil {
-					return fmt.Errorf("log custom buckets histograms: %w", err)
-				}
+				appendRecord("log custom buckets histograms", enc.CustomBucketsHistogramSamples(customBucketsHistograms, a.head.getBytesBuffer()))
 			}
 		}
 		if len(b.floatHistograms) > 0 {
-			var customBucketsFloatHistograms []record.RefFloatHistogramSample
-			rec, customBucketsFloatHistograms = enc.FloatHistogramSamples(b.floatHistograms, buf)
-			buf = rec[:0]
+			rec, customBucketsFloatHistograms := enc.FloatHistogramSamples(b.floatHistograms, a.head.getBytesBuffer())
 			if len(rec) > 0 {
-				if err := log(rec); err != nil {
-					return fmt.Errorf("log float histograms: %w", err)
-				}
+				appendRecord("log float histograms", rec)
+			} else {
+				a.head.putBytesBuffer(rec)
 			}
-
 			if len(customBucketsFloatHistograms) > 0 {
-				rec = enc.CustomBucketsFloatHistogramSamples(customBucketsFloatHistograms, buf)
-				if err := log(rec); err != nil {
-					return fmt.Errorf("log custom buckets float histograms: %w", err)
-				}
+				appendRecord("log custom buckets float histograms", enc.CustomBucketsFloatHistogramSamples(customBucketsFloatHistograms, a.head.getBytesBuffer()))
 			}
 		}
 		// Exemplars should be logged after samples (float/native histogram/etc),
@@ -1404,11 +1374,25 @@ func (a *headAppenderBase) log() error {
 		// batch before the samples, which in turn means the exemplar is rejected
 		// for missing series, since series are created due to samples.
 		if len(b.exemplars) > 0 {
-			rec = enc.Exemplars(exemplarsForEncoding(b.exemplars), buf)
-			buf = rec[:0]
+			appendRecord("log exemplars", enc.Exemplars(exemplarsForEncoding(b.exemplars), a.head.getBytesBuffer()))
+		}
+	}
+	return dst
+}
 
-			if err := log(rec); err != nil {
-				return fmt.Errorf("log exemplars: %w", err)
+// logEncoded writes pre-encoded WAL records to the WAL.
+func (a *headAppenderBase) logEncoded(enc record.Encoder, records []encodedWALRecord) error {
+	for i := range records {
+		rec := records[i].data
+		if len(a.seriesRecordCandidates) == 0 {
+			if err := a.head.wal.Log(rec); err != nil {
+				return fmt.Errorf("%s: %w", records[i].errContext, err)
+			}
+		} else {
+			var err error
+			records[i].data, err = a.logSeriesRecords(enc, rec)
+			if err != nil {
+				return fmt.Errorf("%s: %w", records[i].errContext, err)
 			}
 		}
 	}
@@ -1576,6 +1560,66 @@ func handleAppendableError(err error, appended, oooRejected, oobRejected, tooOld
 	}
 }
 
+func (a *headAppenderBase) assignCommitTickets() map[*memSeries]seriesCommitTicket {
+	tickets := a.head.getCommitTicketMap()
+	assign := func(series []*memSeries) {
+		var prev *memSeries
+		var prevCount int
+		flushPrev := func() {
+			if prev == nil {
+				return
+			}
+			entry := tickets[prev]
+			if entry.ticket == 0 {
+				ticket := prev.commitTicketHead.Load() + 1
+				prev.commitTicketHead.Store(ticket)
+				entry.ticket = ticket
+			}
+			entry.remaining += prevCount
+			tickets[prev] = entry
+		}
+		for _, s := range series {
+			if s == prev {
+				prevCount++
+				continue
+			}
+			flushPrev()
+			prev = s
+			prevCount = 1
+		}
+		flushPrev()
+	}
+	for _, b := range a.batches {
+		assign(b.floatSeries)
+		assign(b.histogramSeries)
+		assign(b.floatHistogramSeries)
+		assign(b.metadataSeries)
+	}
+	return tickets
+}
+
+func (a *headAppenderBase) beginSeriesCommitOp(s *memSeries) {
+	if a.commitTickets == nil {
+		return
+	}
+	if entry, ok := a.commitTickets[s]; ok {
+		a.head.waitForCommitTurn(s, entry.ticket)
+	}
+}
+
+func (a *headAppenderBase) finishSeriesCommitOp(s *memSeries) {
+	if a.commitTickets == nil {
+		return
+	}
+	if entry, ok := a.commitTickets[s]; ok {
+		entry.remaining--
+		a.commitTickets[s] = entry
+		if entry.remaining == 0 {
+			a.head.releaseCommitTicket(s, entry.ticket)
+		}
+	}
+}
+
 // commitFloats processes and commits the samples in the provided batch to the
 // series. It handles both in-order and out-of-order samples, updating the
 // appenderCommitContext with the results of the append operations.
@@ -1601,6 +1645,7 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 
 	for i, s := range b.floats {
 		series = b.floatSeries[i]
+		a.beginSeriesCommitOp(series)
 		series.Lock()
 
 		if value.IsStaleNaN(s.V) {
@@ -1750,6 +1795,7 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		a.finishSeriesCommitOp(series)
 	}
 }
 
@@ -1760,6 +1806,7 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 
 	for i, s := range b.histograms {
 		series = b.histogramSeries[i]
+		a.beginSeriesCommitOp(series)
 		series.Lock()
 
 		// At this point, we could encounter a histogram staleness
@@ -1855,6 +1902,7 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		a.finishSeriesCommitOp(series)
 	}
 }
 
@@ -1865,6 +1913,7 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 
 	for i, s := range b.floatHistograms {
 		series = b.floatHistogramSeries[i]
+		a.beginSeriesCommitOp(series)
 		series.Lock()
 
 		// At this point, we could encounter a float histogram staleness
@@ -1960,6 +2009,7 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
+		a.finishSeriesCommitOp(series)
 	}
 }
 
@@ -1971,10 +2021,12 @@ func (a *headAppenderBase) commitMetadata(b *appendBatch) {
 	var series *memSeries
 	for i, m := range b.metadata {
 		series = b.metadataSeries[i]
+		a.beginSeriesCommitOp(series)
 		series.Lock()
 		series.meta = unique.Make(metadata.Metadata{Type: record.ToMetricType(m.Type), Unit: m.Unit, Help: m.Help})
 		a.releasePendingCommit(series)
 		series.Unlock()
+		a.finishSeriesCommitOp(series)
 	}
 }
 
@@ -2020,9 +2072,34 @@ func (a *headAppenderBase) Commit() (err error) {
 		a.closed = true
 	}()
 
-	if err := a.log(); err != nil {
-		_ = a.Rollback()
-		return fmt.Errorf("write to WAL: %w", err)
+	var encodedBuf [4]encodedWALRecord
+	var encoded []encodedWALRecord
+	var enc record.Encoder
+	if h.wal != nil {
+		enc = record.Encoder{EnableSTStorage: a.storeST}
+		encoded = a.encodeWALRecords(enc, encodedBuf[:0])
+	}
+	releaseEncoded := func() {
+		for i := range encoded {
+			h.putBytesBuffer(encoded[i].data)
+		}
+	}
+
+	h.walCommitOrderMtx.Lock()
+	if h.wal != nil {
+		if err := a.logEncoded(enc, encoded); err != nil {
+			h.walCommitOrderMtx.Unlock()
+			releaseEncoded()
+			_ = a.Rollback()
+			return fmt.Errorf("write to WAL: %w", err)
+		}
+	}
+	tracked, waitFast := h.beginWALCommitOrder(a)
+	h.walCommitOrderMtx.Unlock()
+	releaseEncoded()
+	defer h.endWALCommitOrder(a, tracked)
+	if waitFast {
+		h.waitForFastCommits()
 	}
 
 	if h.writeNotified != nil {
