@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -79,7 +80,300 @@ func counterAddNonZero(v *prometheus.CounterVec, value float64, lvs ...string) {
 	}
 }
 
-func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
+// seriesRefBitmap tracks a set of series references compactly using 64-bit
+// words keyed by ref>>6. Because HeadSeriesRef values are allocated
+// sequentially, nearby refs share a single map entry with no heap pointers.
+type seriesRefBitmap struct {
+	words map[chunks.HeadSeriesRef]uint64
+}
+
+func newSeriesRefBitmap() *seriesRefBitmap {
+	return &seriesRefBitmap{
+		words: make(map[chunks.HeadSeriesRef]uint64),
+	}
+}
+
+func (b *seriesRefBitmap) add(ref chunks.HeadSeriesRef) {
+	if b == nil {
+		return
+	}
+	b.words[ref>>6] |= 1 << (ref & 63)
+}
+
+func (b *seriesRefBitmap) has(ref chunks.HeadSeriesRef) bool {
+	if b == nil {
+		return true
+	}
+	return b.words[ref>>6]&(1<<(ref&63)) != 0
+}
+
+// walLiveRefScanner scans WAL/WBL segments to collect series references that
+// have in-range data, reusing decode buffers across records and segments.
+type walLiveRefScanner struct {
+	dec        record.Decoder
+	samples    []record.RefSample
+	hists      []record.RefHistogramSample
+	floatHists []record.RefFloatHistogramSample
+	exemplars  []record.RefExemplar
+	tstones    []tombstones.Stone
+	markers    []record.RefMmapMarker
+}
+
+func newWALLiveRefScanner(syms *labels.SymbolTable, h *Head) *walLiveRefScanner {
+	dec := record.NewDecoder(syms, h.logger)
+	dec.ReuseHistograms = true
+	return &walLiveRefScanner{dec: dec}
+}
+
+func (s *walLiveRefScanner) scanWAL(r *wlog.Reader, liveRefs *seriesRefBitmap, minValidTime int64) error {
+	for r.Next() {
+		rec := r.Record()
+		switch s.dec.Type(rec) {
+		case record.Samples, record.SamplesV2:
+			var err error
+			s.samples, err = s.dec.Samples(rec, s.samples[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode samples: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, sam := range s.samples {
+				if sam.T >= minValidTime {
+					liveRefs.add(sam.Ref)
+				}
+			}
+		case record.HistogramSamples, record.CustomBucketsHistogramSamples, record.HistogramSamplesV2:
+			var err error
+			s.hists, err = s.dec.HistogramSamples(rec, s.hists[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode histograms: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, sam := range s.hists {
+				if sam.T >= minValidTime {
+					liveRefs.add(sam.Ref)
+				}
+			}
+		case record.FloatHistogramSamples, record.CustomBucketsFloatHistogramSamples, record.FloatHistogramSamplesV2:
+			var err error
+			s.floatHists, err = s.dec.FloatHistogramSamples(rec, s.floatHists[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode float histograms: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, sam := range s.floatHists {
+				if sam.T >= minValidTime {
+					liveRefs.add(sam.Ref)
+				}
+			}
+		case record.Tombstones:
+			var err error
+			s.tstones, err = s.dec.Tombstones(rec, s.tstones[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode tombstones: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, st := range s.tstones {
+				if len(st.Intervals) == 1 && st.Intervals[0].Mint == math.MinInt64 && st.Intervals[0].Maxt == math.MaxInt64 {
+					continue
+				}
+				for _, itv := range st.Intervals {
+					if itv.Maxt >= minValidTime {
+						liveRefs.add(chunks.HeadSeriesRef(st.Ref))
+						break
+					}
+				}
+			}
+		case record.Exemplars:
+			var err error
+			s.exemplars, err = s.dec.Exemplars(rec, s.exemplars[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode exemplars: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, e := range s.exemplars {
+				if e.T >= minValidTime {
+					liveRefs.add(e.Ref)
+				}
+			}
+		}
+	}
+	if err := r.Err(); err != nil {
+		return fmt.Errorf("read records: %w", err)
+	}
+	return nil
+}
+
+func (s *walLiveRefScanner) scanWBL(r *wlog.Reader, liveRefs *seriesRefBitmap, lastMmapRef chunks.ChunkDiskMapperRef) error {
+	lastSeq, lastOff := lastMmapRef.Unpack()
+	for r.Next() {
+		rec := r.Record()
+		switch s.dec.Type(rec) {
+		case record.Samples, record.SamplesV2:
+			var err error
+			s.samples, err = s.dec.Samples(rec, s.samples[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode samples: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, sam := range s.samples {
+				liveRefs.add(sam.Ref)
+			}
+		case record.MmapMarkers:
+			var err error
+			s.markers, err = s.dec.MmapMarkers(rec, s.markers[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode mmap markers: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, rm := range s.markers {
+				seq, off := rm.MmapRef.Unpack()
+				if seq > lastSeq || (seq == lastSeq && off > lastOff) {
+					continue
+				}
+				liveRefs.add(rm.Ref)
+			}
+		case record.HistogramSamples, record.CustomBucketsHistogramSamples, record.HistogramSamplesV2:
+			var err error
+			s.hists, err = s.dec.HistogramSamples(rec, s.hists[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode histograms: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, sam := range s.hists {
+				liveRefs.add(sam.Ref)
+			}
+		case record.FloatHistogramSamples, record.CustomBucketsFloatHistogramSamples, record.FloatHistogramSamplesV2:
+			var err error
+			s.floatHists, err = s.dec.FloatHistogramSamples(rec, s.floatHists[:0])
+			if err != nil {
+				return &wlog.WLCorruptionErr{
+					Err:     fmt.Errorf("decode float histograms: %w", err),
+					Segment: r.Segment(),
+					Offset:  r.Offset(),
+				}
+			}
+			for _, sam := range s.floatHists {
+				liveRefs.add(sam.Ref)
+			}
+		}
+	}
+	if err := r.Err(); err != nil {
+		return fmt.Errorf("read records: %w", err)
+	}
+	return nil
+}
+
+// collectLiveWALRefs performs a lightweight pre-scan of the checkpoint, WAL
+// segments, and WBL segments to identify every series reference that has at
+// least one mmapped chunk, in-range sample/histogram/exemplar/partial
+// tombstone, or WBL record.
+// Returning only live refs lets loadWAL skip allocating memSeries, postings,
+// and stripe-map entries for already-obsolete series whose samples are all
+// older than minValidTime.
+//
+// Checkpoint errors are returned immediately to match loadWAL's hard-error
+// behaviour. Errors in WAL or WBL segments simply stop scanning further so
+// that the replay pass still loads the valid prefix and reports the error at
+// the exact failing segment and offset.
+func (h *Head) collectLiveWALRefs(hasCheckpoint bool, cpDir string, walStartFrom, endAt, snapIdx, snapOffset int, syms *labels.SymbolTable, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef, minValidTime int64) (*seriesRefBitmap, error) {
+	liveRefs := newSeriesRefBitmap()
+	for ref := range mmappedChunks {
+		liveRefs.add(ref)
+	}
+	for ref := range oooMmappedChunks {
+		liveRefs.add(ref)
+	}
+
+	scanner := newWALLiveRefScanner(syms, h)
+	if hasCheckpoint {
+		sr, err := wlog.NewSegmentsReader(cpDir)
+		if err != nil {
+			return nil, fmt.Errorf("open checkpoint: %w", err)
+		}
+		scanErr := scanner.scanWAL(wlog.NewReader(sr), liveRefs, minValidTime)
+		if closeErr := sr.Close(); closeErr != nil {
+			h.logger.Warn("Error while closing the wal segments reader", "err", closeErr)
+		}
+		if scanErr != nil {
+			return nil, fmt.Errorf("backfill checkpoint: %w", scanErr)
+		}
+	}
+
+	for i := walStartFrom; i <= endAt; i++ {
+		s, err := wlog.OpenReadSegment(wlog.SegmentName(h.wal.Dir(), i))
+		if err != nil {
+			break
+		}
+		offset := 0
+		if i == snapIdx {
+			offset = snapOffset
+		}
+		sr, err := wlog.NewSegmentBufReaderWithOffset(offset, s)
+		if errors.Is(err, io.EOF) {
+			_ = s.Close()
+			continue
+		}
+		if err != nil {
+			_ = s.Close()
+			break
+		}
+		scanErr := scanner.scanWAL(wlog.NewReader(sr), liveRefs, minValidTime)
+		if closeErr := sr.Close(); closeErr != nil {
+			h.logger.Warn("Error while closing the wal segments reader", "err", closeErr)
+		}
+		if scanErr != nil {
+			break
+		}
+	}
+
+	if h.wbl != nil {
+		wblStart, wblEnd, err := wlog.Segments(h.wbl.Dir())
+		if err == nil && wblStart >= 0 {
+			for i := wblStart; i <= wblEnd; i++ {
+				s, err := wlog.OpenReadSegment(wlog.SegmentName(h.wbl.Dir(), i))
+				if err != nil {
+					break
+				}
+				sr := wlog.NewSegmentBufReader(s)
+				scanErr := scanner.scanWBL(wlog.NewReader(sr), liveRefs, lastMmapRef)
+				if closeErr := sr.Close(); closeErr != nil {
+					h.logger.Warn("Error while closing the wbl segments reader", "err", closeErr)
+				}
+				if scanErr != nil {
+					break
+				}
+			}
+		}
+	}
+
+	return liveRefs, nil
+}
+
+func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, liveRefs *seriesRefBitmap, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
 	// Track number of missing series records that were referenced by other records.
 	unknownSeriesRefs := &seriesRefSet{refs: make(map[chunks.HeadSeriesRef]struct{}), mtx: sync.Mutex{}}
 	// Track number of different records that referenced a series we don't know about
@@ -272,15 +566,19 @@ Outer:
 		switch v := d.(type) {
 		case []record.RefSeries:
 			for _, walSeries := range v {
+				if chunks.HeadSeriesRef(h.lastSeriesID.Load()) < walSeries.Ref {
+					h.lastSeriesID.Store(uint64(walSeries.Ref))
+				}
+				if !liveRefs.has(walSeries.Ref) {
+					continue
+				}
+
 				mSeries, created, err := h.getOrCreateWithOptionalID(walSeries.Ref, walSeries.Labels.Hash(), walSeries.Labels, false)
 				if err != nil {
 					seriesCreationErr = err
 					break Outer
 				}
 
-				if chunks.HeadSeriesRef(h.lastSeriesID.Load()) < walSeries.Ref {
-					h.lastSeriesID.Store(uint64(walSeries.Ref))
-				}
 				if !created {
 					multiRef[walSeries.Ref] = mSeries.ref
 				}
@@ -364,6 +662,9 @@ Outer:
 						s.Ref = storage.SeriesRef(r)
 					}
 					if m := h.series.getByID(chunks.HeadSeriesRef(s.Ref)); m == nil {
+						if !liveRefs.has(chunks.HeadSeriesRef(s.Ref)) {
+							continue
+						}
 						unknownTombstoneRefs.Inc()
 						missingSeries[chunks.HeadSeriesRef(s.Ref)] = struct{}{}
 						continue
@@ -481,6 +782,9 @@ Outer:
 				}
 				s := h.series.getByID(m.Ref)
 				if s == nil {
+					if !liveRefs.has(m.Ref) {
+						continue
+					}
 					unknownMetadataRefs.Inc()
 					missingSeries[m.Ref] = struct{}{}
 					continue

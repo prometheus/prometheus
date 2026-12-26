@@ -18,22 +18,27 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/record"
 	"github.com/prometheus/prometheus/tsdb/tombstones"
+	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/tsdb/wlog"
 	"github.com/prometheus/prometheus/util/compression"
 )
@@ -118,6 +123,21 @@ func TestWALReplayPreservesMappedChunksAcrossSeriesRefs(t *testing.T) {
 					db.head.mmapHeadChunks()
 				}
 				require.NoError(t, db.Close())
+
+				if tc.refs > 1 {
+					// Keep firstRef eligible across the compaction cutoff so replay
+					// exercises multiRef aliasing and merges mapped chunks across
+					// both references. Without this, replay skips the obsolete
+					// compacted firstRef and keeps ref directly.
+					w, err := wlog.NewSize(nil, nil, db.head.wal.Dir(), opts.WALSegmentSize, compression.None)
+					require.NoError(t, err)
+					var enc record.Encoder
+					const keepAliveTs = 299 * int64(time.Minute/time.Millisecond)
+					require.NoError(t, w.Log(enc.Tombstones([]tombstones.Stone{
+						{Ref: storage.SeriesRef(firstRef), Intervals: tombstones.Intervals{{Mint: keepAliveTs, Maxt: keepAliveTs}}},
+					}, nil)))
+					require.NoError(t, w.Close())
+				}
 
 				// Replay merges the references. Subsequent chunks belong to the earlier reference.
 				db = openDB()
@@ -291,5 +311,455 @@ func TestHead_WALReplay_ExemplarsBeforeFullRangeTombstone(t *testing.T) {
 	for _, r := range res {
 		require.Len(t, r.Exemplars, 1)
 		require.Equal(t, r.SeriesLabels.Get("a"), r.Exemplars[0].Labels.Get("trace_id"))
+	}
+}
+
+// TestWALReplaySkipsObsoleteSeries verifies that when minValidTime filters out
+// old data, WAL replay does not materialize obsolete series (avoiding transient
+// memSeries, postings, and stripe-map allocations), while preserving all live
+// data types, metadata, exemplars, partial tombstones, WBL samples,
+// lastSeriesID progression, lifecycle callbacks, and corruption reporting.
+func TestWALReplaySkipsObsoleteSeries(t *testing.T) {
+	const (
+		minValidTime = int64(10000)
+		oldTime      = int64(1000)
+		liveTime     = int64(20000)
+	)
+
+	t.Run("skips dead series and preserves all live record types", func(t *testing.T) {
+		dir := t.TempDir()
+		walDir := filepath.Join(dir, "wal")
+		wblDir := filepath.Join(dir, wlog.WblDirName)
+
+		wal, err := wlog.NewSize(nil, nil, walDir, 32*1024, compression.Snappy)
+		require.NoError(t, err)
+		wbl, err := wlog.NewSize(nil, nil, wblDir, 32*1024, compression.Snappy)
+		require.NoError(t, err)
+
+		const (
+			deadCount = 200
+			// Live refs after dead series.
+			refLiveFloat      = chunks.HeadSeriesRef(deadCount + 1)
+			refLiveHist       = chunks.HeadSeriesRef(deadCount + 2)
+			refLiveFloatHist  = chunks.HeadSeriesRef(deadCount + 3)
+			refLiveExemplar   = chunks.HeadSeriesRef(deadCount + 4)
+			refLiveWBL        = chunks.HeadSeriesRef(deadCount + 5)
+			refLiveTombDup    = chunks.HeadSeriesRef(deadCount + 6)
+			refHighDeadSeries = chunks.HeadSeriesRef(deadCount + 500)
+		)
+
+		lblLiveFloat := labels.FromStrings("__name__", "live_float")
+		lblLiveHist := labels.FromStrings("__name__", "live_hist")
+		lblLiveFloatHist := labels.FromStrings("__name__", "live_float_hist")
+		lblLiveExemplar := labels.FromStrings("__name__", "live_exemplar")
+		lblLiveWBL := labels.FromStrings("__name__", "live_wbl")
+
+		// Write dead series (with samples < minValidTime and metadata) across a
+		// checkpoint and segment to verify both paths skip obsolete series.
+		var buf []byte
+		deadSeries := make([]record.RefSeries, 0, deadCount)
+		deadSamples := make([]record.RefSample, 0, deadCount)
+		deadMeta := make([]record.RefMetadata, 0, deadCount)
+		for i := range deadCount {
+			ref := chunks.HeadSeriesRef(i + 1)
+			deadSeries = append(deadSeries, record.RefSeries{
+				Ref:    ref,
+				Labels: labels.FromStrings("__name__", "dead_metric", "i", strconv.Itoa(i)),
+			})
+			deadSamples = append(deadSamples, record.RefSample{Ref: ref, T: oldTime, V: float64(i)})
+			deadMeta = append(deadMeta, record.RefMetadata{Ref: ref, Type: uint8(record.Counter), Help: "dead help"})
+		}
+		buf = populateTestWL(t, wal, []any{deadSeries, deadSamples, deadMeta}, buf, false)
+		_, err = wal.NextSegment()
+		require.NoError(t, err)
+		_, err = wlog.Checkpoint(promslog.NewNopLogger(), wal, 0, 0, func(chunks.HeadSeriesRef) bool { return true }, oldTime, false)
+		require.NoError(t, err)
+		require.NoError(t, wal.Truncate(1))
+
+		histSample := tsdbutil.GenerateTestHistogram(1)
+		floatHistSample := tsdbutil.GenerateTestFloatHistogram(2)
+		liveEntries := []any{
+			[]record.RefSeries{
+				{Ref: refLiveFloat, Labels: lblLiveFloat},
+				{Ref: refLiveHist, Labels: lblLiveHist},
+				{Ref: refLiveFloatHist, Labels: lblLiveFloatHist},
+				{Ref: refLiveExemplar, Labels: lblLiveExemplar},
+				{Ref: refLiveWBL, Labels: lblLiveWBL},
+				// Duplicate ref for lblLiveFloat that carries only an in-range partial tombstone.
+				{Ref: refLiveTombDup, Labels: lblLiveFloat},
+				// Trailing high-ID dead series to verify lastSeriesID still advances past it.
+				{Ref: refHighDeadSeries, Labels: labels.FromStrings("__name__", "dead_high")},
+			},
+			[]record.RefMetadata{
+				{Ref: refLiveFloat, Type: uint8(record.Gauge), Unit: "requests", Help: "live float"},
+				{Ref: refHighDeadSeries, Type: uint8(record.Counter), Help: "dead high help"},
+			},
+			[]record.RefSample{
+				{Ref: refLiveFloat, T: liveTime, V: 42.5},
+				{Ref: refLiveFloat, T: liveTime + 1000, V: 99.0},
+				{Ref: refLiveWBL, T: oldTime, V: 7.0},
+				{Ref: refHighDeadSeries, T: oldTime, V: 1.0},
+			},
+			[]record.RefHistogramSample{
+				{Ref: refLiveHist, T: liveTime, H: histSample},
+			},
+			[]record.RefFloatHistogramSample{
+				{Ref: refLiveFloatHist, T: liveTime, FH: floatHistSample},
+			},
+			[]record.RefExemplar{
+				{Ref: refLiveExemplar, T: liveTime, V: 1.25, Labels: labels.FromStrings("trace_id", "abc")},
+			},
+			[]tombstones.Stone{
+				// Deletes the first sample of refLiveFloat through its duplicate ref.
+				{Ref: storage.SeriesRef(refLiveTombDup), Intervals: tombstones.Intervals{{Mint: liveTime, Maxt: liveTime}}},
+			},
+		}
+		populateTestWL(t, wal, liveEntries, buf, false)
+		populateTestWL(t, wbl, []any{
+			[]record.RefSample{{Ref: refLiveWBL, T: oldTime + 500, V: 13.5}},
+		}, nil, false)
+		require.NoError(t, wal.Close())
+		require.NoError(t, wbl.Close())
+
+		wal, err = wlog.NewSize(nil, nil, walDir, 32*1024, compression.Snappy)
+		require.NoError(t, err)
+		wbl, err = wlog.NewSize(nil, nil, wblDir, 32*1024, compression.Snappy)
+		require.NoError(t, err)
+
+		cb := &countSeriesLifecycleCallback{}
+		opts := DefaultHeadOptions()
+		opts.ChunkDirRoot = dir
+		opts.EnableExemplarStorage = true
+		opts.MaxExemplars.Store(100)
+		opts.OutOfOrderTimeWindow.Store(100000)
+		opts.SeriesCallback = cb
+		h, err := NewHead(nil, nil, wal, wbl, opts, nil)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, h.Close())
+		}()
+
+		require.NoError(t, h.Init(minValidTime))
+
+		// Only the 5 live series must ever be created (refLiveTombDup aliases refLiveFloat).
+		const wantSeries = 5
+		require.Equal(t, uint64(wantSeries), h.NumSeries())
+		require.Equal(t, float64(wantSeries), prom_testutil.ToFloat64(h.metrics.seriesCreated))
+		require.Zero(t, prom_testutil.ToFloat64(h.metrics.seriesRemoved))
+		require.Equal(t, int64(wantSeries), cb.created.Load())
+		require.Zero(t, cb.deleted.Load())
+
+		// lastSeriesID must still advance past the skipped dead series.
+		require.Equal(t, uint64(refHighDeadSeries), h.lastSeriesID.Load())
+
+		// No spurious unknown references from skipped dead metadata/series.
+		for _, typ := range []string{"series", "samples", "exemplars", "histograms", "metadata", "tombstones"} {
+			require.Zero(t, prom_testutil.ToFloat64(h.metrics.walReplayUnknownRefsTotal.WithLabelValues(typ)), "unexpected unknown WAL ref for %s", typ)
+		}
+		require.Zero(t, prom_testutil.ToFloat64(h.metrics.wblReplayUnknownRefsTotal.WithLabelValues("series")))
+
+		// Verify live metadata is preserved.
+		ms := h.series.getByHash(lblLiveFloat.Hash(), lblLiveFloat)
+		require.NotNil(t, ms)
+		require.Equal(t, metadata.Metadata{Type: "gauge", Unit: "requests", Help: "live float"}, ms.meta.Value())
+
+		// Verify samples, timestamps, and duplicate-ref partial tombstone.
+		q, err := NewBlockQuerier(h, math.MinInt64, math.MaxInt64)
+		require.NoError(t, err)
+		defer q.Close()
+		got := query(t, q, labels.MustNewMatcher(labels.MatchRegexp, "__name__", "live_.*"))
+		expected := map[string][]chunks.Sample{
+			lblLiveFloat.String():     {sample{t: liveTime + 1000, f: 99.0}},
+			lblLiveHist.String():      {sample{t: liveTime, h: histSample}},
+			lblLiveFloatHist.String(): {sample{t: liveTime, fh: floatHistSample}},
+		}
+		requireEqualSeries(t, expected, got, true)
+
+		// Verify WBL-only series recovered its out-of-order sample.
+		oooIso := h.oooIso.TrackReadAfter(0)
+		oooQ := NewHeadAndOOOQuerier(math.MinInt64, math.MinInt64, math.MaxInt64, h, oooIso, nil, false)
+		defer oooIso.Close()
+		gotOOO := query(t, oooQ, labels.MustNewMatcher(labels.MatchEqual, "__name__", "live_wbl"))
+		requireEqualSeries(t, map[string][]chunks.Sample{
+			lblLiveWBL.String(): {sample{t: oldTime + 500, f: 13.5}},
+		}, gotOOO, true)
+
+		// Verify exemplar-only series recovered its exemplar.
+		eq, err := h.ExemplarQuerier(context.Background())
+		require.NoError(t, err)
+		exRes, err := eq.Select(liveTime, liveTime, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "live_exemplar")})
+		require.NoError(t, err)
+		require.Len(t, exRes, 1)
+		require.Len(t, exRes[0].Exemplars, 1)
+		require.Equal(t, "abc", exRes[0].Exemplars[0].Labels.Get("trace_id"))
+	})
+
+	t.Run("corruption in WAL segment still replays valid prefix and reports error", func(t *testing.T) {
+		dir := t.TempDir()
+		walDir := filepath.Join(dir, "wal")
+		wal, err := wlog.NewSize(nil, nil, walDir, 32*1024, compression.None)
+		require.NoError(t, err)
+
+		lblLive := labels.FromStrings("__name__", "live_before_corrupt")
+		populateTestWL(t, wal, []any{
+			[]record.RefSeries{
+				{Ref: 1, Labels: labels.FromStrings("__name__", "dead_before_corrupt")},
+				{Ref: 2, Labels: lblLive},
+			},
+			[]record.RefSample{
+				{Ref: 1, T: oldTime, V: 1},
+				{Ref: 2, T: liveTime, V: 123},
+			},
+		}, nil, false)
+		seg, off, err := wal.LastSegmentAndOffset()
+		require.NoError(t, err)
+		// Write another record past the valid prefix, then corrupt it.
+		populateTestWL(t, wal, []any{
+			[]record.RefSample{{Ref: 2, T: liveTime + 1000, V: 456}},
+		}, nil, false)
+		require.NoError(t, wal.Close())
+
+		f, err := os.OpenFile(wlog.SegmentName(walDir, seg), os.O_WRONLY, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt([]byte{0xff}, int64(off))
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		wal, err = wlog.NewSize(nil, nil, walDir, 32*1024, compression.None)
+		require.NoError(t, err)
+		opts := DefaultHeadOptions()
+		opts.ChunkDirRoot = dir
+		h, err := NewHead(nil, nil, wal, nil, opts, nil)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, h.Close())
+		}()
+
+		err = h.Init(minValidTime)
+		var corrErr *wlog.WLCorruptionErr
+		require.ErrorAs(t, err, &corrErr)
+
+		// The valid prefix live series was still loaded, and the dead series was skipped.
+		require.Equal(t, uint64(1), h.NumSeries())
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(h.metrics.seriesCreated))
+		q, err := NewBlockQuerier(h, math.MinInt64, math.MaxInt64)
+		require.NoError(t, err)
+		defer q.Close()
+		requireEqualSeries(t, map[string][]chunks.Sample{
+			lblLive.String(): {sample{t: liveTime, f: 123}},
+		}, query(t, q, labels.MustNewMatcher(labels.MatchEqual, "__name__", "live_before_corrupt")), true)
+	})
+
+	t.Run("corruption in WBL segment still replays WAL and returns errLoadWbl", func(t *testing.T) {
+		dir := t.TempDir()
+		walDir := filepath.Join(dir, "wal")
+		wblDir := filepath.Join(dir, wlog.WblDirName)
+
+		wal, err := wlog.NewSize(nil, nil, walDir, 32*1024, compression.None)
+		require.NoError(t, err)
+		wbl, err := wlog.NewSize(nil, nil, wblDir, 32*1024, compression.None)
+		require.NoError(t, err)
+
+		lblLive := labels.FromStrings("__name__", "live_wal")
+		populateTestWL(t, wal, []any{
+			[]record.RefSeries{
+				{Ref: 1, Labels: labels.FromStrings("__name__", "dead_wal")},
+				{Ref: 2, Labels: lblLive},
+			},
+			[]record.RefSample{
+				{Ref: 1, T: oldTime, V: 1},
+				{Ref: 2, T: liveTime, V: 77},
+			},
+		}, nil, false)
+		populateTestWL(t, wbl, []any{
+			[]record.RefSample{{Ref: 2, T: oldTime + 100, V: 88}},
+		}, nil, false)
+		wblSeg, _, err := wbl.LastSegmentAndOffset()
+		require.NoError(t, err)
+		require.NoError(t, wal.Close())
+		require.NoError(t, wbl.Close())
+
+		f, err := os.OpenFile(wlog.SegmentName(wblDir, wblSeg), os.O_WRONLY, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt([]byte{0xff}, 0)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		wal, err = wlog.NewSize(nil, nil, walDir, 32*1024, compression.None)
+		require.NoError(t, err)
+		wbl, err = wlog.NewSize(nil, nil, wblDir, 32*1024, compression.None)
+		require.NoError(t, err)
+		opts := DefaultHeadOptions()
+		opts.ChunkDirRoot = dir
+		opts.OutOfOrderTimeWindow.Store(100000)
+		h, err := NewHead(nil, nil, wal, wbl, opts, nil)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, h.Close())
+		}()
+
+		err = h.Init(minValidTime)
+		var wblErr *errLoadWbl
+		require.ErrorAs(t, err, &wblErr)
+		require.Equal(t, uint64(1), h.NumSeries())
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(h.metrics.seriesCreated))
+	})
+
+	t.Run("restart recovery after compaction preserves live series and skips dead ones", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := DefaultOptions()
+		opts.MinBlockDuration = 1000
+		opts.MaxBlockDuration = 1000
+		db, err := Open(dir, nil, nil, opts, nil)
+		require.NoError(t, err)
+		db.DisableCompactions()
+
+		app := db.AppenderV2(context.Background())
+		for i := range 50 {
+			_, err := app.Append(0, labels.FromStrings("__name__", "dead", "i", strconv.Itoa(i)), 0, 100, float64(i), nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+		}
+		for i := range 10 {
+			_, err := app.Append(0, labels.FromStrings("__name__", "live", "i", strconv.Itoa(i)), 0, 2000, float64(i), nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+		require.NoError(t, db.CompactHead(NewRangeHead(db.head, 0, 1000)))
+		require.NoError(t, db.Close())
+
+		db, err = Open(dir, nil, nil, opts, nil)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, db.Close())
+		}()
+
+		require.Equal(t, uint64(10), db.Head().NumSeries())
+		require.Equal(t, float64(10), prom_testutil.ToFloat64(db.head.metrics.seriesCreated))
+		require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.seriesRemoved))
+		require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.walReplayUnknownRefsTotal.WithLabelValues("samples")))
+
+		q, err := db.Querier(1500, 2500)
+		require.NoError(t, err)
+		defer q.Close()
+		got := query(t, q, labels.MustNewMatcher(labels.MatchEqual, "__name__", "live"))
+		require.Len(t, got, 10)
+		for i := range 10 {
+			l := labels.FromStrings("__name__", "live", "i", strconv.Itoa(i))
+			require.Equal(t, []chunks.Sample{sample{t: 2000, f: float64(i)}}, got[l.String()])
+		}
+	})
+}
+
+// BenchmarkWALReplayWithDeadSeries measures WAL replay latency and peak heap
+// usage as the number of already-obsolete series (< minValidTime) grows while
+// the live series set stays constant.
+func BenchmarkWALReplayWithDeadSeries(b *testing.B) {
+	const (
+		liveCount    = 10000
+		minValidTime = int64(10000)
+		deadTime     = int64(1000)
+		liveTime     = int64(20000)
+		batchSize    = 500
+	)
+	for _, deadCount := range []int{0, 50000, 100000} {
+		b.Run(fmt.Sprintf("dead=%d,live=%d", deadCount, liveCount), func(b *testing.B) {
+			dir := b.TempDir()
+			wal, err := wlog.NewSize(nil, nil, dir, 32*1024*1024, compression.Snappy)
+			require.NoError(b, err)
+
+			var buf []byte
+			ref := chunks.HeadSeriesRef(1)
+			seriesBatch := make([]record.RefSeries, 0, batchSize)
+			sampleBatch := make([]record.RefSample, 0, batchSize)
+			sb := labels.NewScratchBuilder(10)
+
+			writeBatch := func(n int, ts int64, prefix string) {
+				for written := 0; written < n; {
+					m := min(batchSize, n-written)
+					seriesBatch = seriesBatch[:0]
+					sampleBatch = sampleBatch[:0]
+					for range m {
+						sb.Reset()
+						sb.Add("__name__", "http_requests_total")
+						sb.Add("env", "production")
+						sb.Add("cluster", "us-east-1")
+						sb.Add("namespace", "payments")
+						sb.Add("service", "checkout-api")
+						sb.Add("instance", fmt.Sprintf("%s-pod-%d", prefix, ref))
+						sb.Add("method", "POST")
+						sb.Add("status", "200")
+						sb.Add("series_id", strconv.FormatUint(uint64(ref), 10))
+						seriesBatch = append(seriesBatch, record.RefSeries{Ref: ref, Labels: sb.Labels()})
+						sampleBatch = append(sampleBatch, record.RefSample{Ref: ref, T: ts, V: float64(ref)})
+						ref++
+					}
+					buf = populateTestWL(b, wal, []any{seriesBatch, sampleBatch}, buf, false)
+					written += m
+				}
+			}
+
+			writeBatch(deadCount, deadTime, "dead")
+			writeBatch(liveCount, liveTime, "live")
+			require.NoError(b, wal.Close())
+
+			b.ResetTimer()
+			for b.Loop() {
+				reopenWAL, err := wlog.NewSize(nil, nil, dir, 32*1024*1024, compression.Snappy)
+				require.NoError(b, err)
+				opts := DefaultHeadOptions()
+				opts.ChunkDirRoot = b.TempDir()
+				h, err := NewHead(nil, nil, reopenWAL, nil, opts, nil)
+				require.NoError(b, err)
+				require.NoError(b, h.Init(minValidTime))
+				require.Equal(b, uint64(liveCount), h.NumSeries())
+				require.NoError(b, h.Close())
+			}
+
+			// Measure peak HeapInuse delta outside the timed loop so periodic
+			// runtime.ReadMemStats pauses do not distort ns/op, B/op, or allocs/op.
+			b.StopTimer()
+			runtime.GC()
+			var before runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			var peak atomic.Uint64
+			stop := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				var ms runtime.MemStats
+				ticker := time.NewTicker(1 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					runtime.ReadMemStats(&ms)
+					for cur := peak.Load(); ms.HeapInuse > cur && !peak.CompareAndSwap(cur, ms.HeapInuse); cur = peak.Load() {
+					}
+					select {
+					case <-stop:
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+
+			reopenWAL, err := wlog.NewSize(nil, nil, dir, 32*1024*1024, compression.Snappy)
+			require.NoError(b, err)
+			opts := DefaultHeadOptions()
+			opts.ChunkDirRoot = b.TempDir()
+			h, err := NewHead(nil, nil, reopenWAL, nil, opts, nil)
+			require.NoError(b, err)
+			err = h.Init(minValidTime)
+			close(stop)
+			<-done
+			require.NoError(b, err)
+			require.Equal(b, uint64(liveCount), h.NumSeries())
+			require.NoError(b, h.Close())
+
+			var peakDelta uint64
+			if p := peak.Load(); p > before.HeapInuse {
+				peakDelta = p - before.HeapInuse
+			}
+			b.ReportMetric(float64(peakDelta)/(1024*1024), "peak-heap-inuse-MB")
+		})
 	}
 }
