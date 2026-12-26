@@ -70,8 +70,8 @@ func newRobotDiscovery(conf *SDConfig, _ *slog.Logger) (*robotDiscovery, error) 
 	return d, nil
 }
 
-func (d *robotDiscovery) refresh(context.Context) ([]*targetgroup.Group, error) {
-	req, err := http.NewRequest(http.MethodGet, d.endpoint+"/server", http.NoBody)
+func (d *robotDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.endpoint+"/server", http.NoBody)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +120,7 @@ func (d *robotDiscovery) refresh(context.Context) ([]*targetgroup.Group, error) 
 		}
 		for _, subnet := range server.Server.Subnet {
 			ip := net.ParseIP(subnet.IP)
-			if ip.To4() == nil {
+			if ip != nil && ip.To4() == nil {
 				labels[hetznerLabelPublicIPv6Network] = model.LabelValue(fmt.Sprintf("%s/%s", subnet.IP, subnet.Mask))
 				break
 			}
