@@ -170,6 +170,9 @@ func createBlocks(input []byte, mint, maxt, blockDuration int64, maxSamplesInApp
 				lbls := lb.Labels()
 
 				if _, err := app.Append(0, lbls, 0, *ts, v, nil, nil, storage.AOptions{}); err != nil {
+					if errors.Is(err, storage.ErrDuplicateSampleForTimestamp) {
+						continue
+					}
 					return fmt.Errorf("add sample: %w", err)
 				}
 
