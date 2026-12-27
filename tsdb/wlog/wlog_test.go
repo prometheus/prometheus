@@ -520,18 +520,17 @@ func BenchmarkWAL_LogBatched(b *testing.B) {
 			require.NoError(b, err)
 			defer w.Close()
 
+			// Measure a complete batch even when running with -benchtime=1x.
 			var buf [2048]byte
-			var recs [][]byte
-			b.SetBytes(2048)
+			recs := make([][]byte, 1000)
+			for i := range recs {
+				recs[i] = buf[:]
+			}
+			b.SetBytes(int64(len(recs) * len(buf)))
 
 			for b.Loop() {
-				recs = append(recs, buf[:])
-				if len(recs) < 1000 {
-					continue
-				}
 				err := w.Log(recs...)
 				require.NoError(b, err)
-				recs = recs[:0]
 			}
 			// Stop timer to not count fsync time on close.
 			// If it's counted batched vs. single benchmarks are very similar but
