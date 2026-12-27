@@ -707,10 +707,9 @@ func (p *openMetrics2Parser) parseAfterValue(t token) error {
 			if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
 				return fmt.Errorf("%w while parsing: %q", err, p.l.b[p.start:p.l.i])
 			}
-			if math.IsNaN(ts) || math.IsInf(ts, 0) {
-				return fmt.Errorf("invalid timestamp %f", ts)
+			if p.ts, err = openMetricsTimestampMillis(ts, "timestamp"); err != nil {
+				return err
 			}
-			p.ts = int64(ts * 1000)
 		case tStartTimestamp:
 			if p.hasST {
 				return fmt.Errorf("duplicate start timestamp: %q", p.l.b[p.start:p.l.i])
@@ -725,10 +724,9 @@ func (p *openMetrics2Parser) parseAfterValue(t token) error {
 			if st, err = parseFloat(yoloString(raw[4:])); err != nil {
 				return fmt.Errorf("%w while parsing start timestamp: %q", err, p.l.b[p.start:p.l.i])
 			}
-			if math.IsNaN(st) || math.IsInf(st, 0) {
-				return fmt.Errorf("invalid start timestamp %f", st)
+			if p.st, err = openMetricsTimestampMillis(st, "start timestamp"); err != nil {
+				return err
 			}
-			p.st = int64(st * 1000)
 			p.hasST = true
 		case tComment:
 			// Parse all exemplars on this line; parseExemplars consumes
@@ -795,14 +793,15 @@ func (p *openMetrics2Parser) parseSingleExemplar() (done bool, err error) {
 		if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
 			return false, fmt.Errorf("%w while parsing exemplar timestamp: %q", err, p.l.b[p.start:p.l.i])
 		}
-		if math.IsNaN(ts) || math.IsInf(ts, 0) {
-			return false, fmt.Errorf("invalid exemplar timestamp %f", ts)
+		exTs, err := openMetricsTimestampMillis(ts, "exemplar timestamp")
+		if err != nil {
+			return false, err
 		}
 		p.exemplars = append(p.exemplars, om2Exemplar{
 			offsetsStart: offsetsStart,
 			offsetsEnd:   offsetsEnd,
 			val:          val,
-			ts:           int64(ts * 1000),
+			ts:           exTs,
 		})
 		// After the exemplar timestamp, the line may end (tLinebreak) or
 		// another exemplar may follow (tComment).

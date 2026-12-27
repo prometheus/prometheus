@@ -1441,3 +1441,41 @@ mixed_summary_count{a="2"} 2
 	resetValAndLset(got)
 	requireEntries(t, expected, got)
 }
+
+func TestOpenMetricsParserTimestampOverflow(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "nanosecond timestamp",
+			input: "a 1 1700000000000000000\n# EOF\n",
+		},
+		{
+			name:  "huge scientific notation timestamp",
+			input: "a 1 1e300\n# EOF\n",
+		},
+		{
+			name:  "negative overflow timestamp",
+			input: "a 1 -1e20\n# EOF\n",
+		},
+		{
+			name:  "exemplar timestamp overflow",
+			input: "a 1 1700000000 # {id=\"1\"} 1 1700000000000000000\n# EOF\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, newParser := range []func([]byte) Parser{
+				func(b []byte) Parser { return NewOpenMetricsParser(b, labels.NewSymbolTable()) },
+				func(b []byte) Parser { return NewOpenMetrics2Parser(b, labels.NewSymbolTable(), ParserOptions{}) },
+			} {
+				p := newParser([]byte(tc.input))
+				_, err := p.Next()
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "out of range")
+			}
+		})
+	}
+}
