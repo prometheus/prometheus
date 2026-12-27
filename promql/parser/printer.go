@@ -482,6 +482,11 @@ func (node *VectorSelector) String() string {
 		writeStringsJoin(b, labelStrings, ",")
 		b.WriteByte('}')
 	}
+	offsetFirst := offsetStartsWithParen(node.OriginalOffsetExpr)
+	if offsetFirst {
+		b.WriteString(" offset ")
+		node.OriginalOffsetExpr.writeTo(b)
+	}
 	switch {
 	case node.Timestamp != nil:
 		b.WriteString(" @ ")
@@ -497,16 +502,36 @@ func (node *VectorSelector) String() string {
 	case node.Smoothed:
 		b.WriteString(" smoothed")
 	}
-	switch {
-	case node.OriginalOffsetExpr != nil:
-		b.WriteString(" offset ")
-		node.OriginalOffsetExpr.writeTo(b)
-	case node.OriginalOffset > time.Duration(0):
-		b.WriteString(" offset ")
-		b.WriteString(model.Duration(node.OriginalOffset).String())
-	case node.OriginalOffset < time.Duration(0):
-		b.WriteString(" offset -")
-		b.WriteString(model.Duration(-node.OriginalOffset).String())
+	if !offsetFirst {
+		switch {
+		case node.OriginalOffsetExpr != nil:
+			b.WriteString(" offset ")
+			node.OriginalOffsetExpr.writeTo(b)
+		case node.OriginalOffset > time.Duration(0):
+			b.WriteString(" offset ")
+			b.WriteString(model.Duration(node.OriginalOffset).String())
+		case node.OriginalOffset < time.Duration(0):
+			b.WriteString(" offset -")
+			b.WriteString(model.Duration(-node.OriginalOffset).String())
+		}
 	}
 	return b.String()
+}
+
+// offsetStartsWithParen reports whether e prints with a leading '('. Such an
+// offset is parsed via duration_expr rather than the fixed offset_duration_expr
+// alternatives, so printing it after @, anchored, or smoothed allows a following
+// arithmetic operator (+ - * / % ^) to be consumed as part of the offset.
+func offsetStartsWithParen(e Expr) bool {
+	de, ok := e.(*DurationExpr)
+	if !ok || de == nil {
+		return false
+	}
+	if de.Wrapped {
+		return true
+	}
+	if de.LHS != nil {
+		return de.Op != MIN_OF && de.Op != MAX_OF && offsetStartsWithParen(de.LHS)
+	}
+	return de.Op == ADD && offsetStartsWithParen(de.RHS)
 }

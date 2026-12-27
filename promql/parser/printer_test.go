@@ -18,9 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql/parser/posrange"
 )
 
 func TestExprString(t *testing.T) {
@@ -392,6 +395,59 @@ func TestExprString(t *testing.T) {
 			in:  `count by("ööö", job) (foo)`,
 			out: `count by ("ööö", job) (foo)`,
 		},
+		{
+			in:  `foo offset (5m) @ 100 * 2`,
+			out: `foo offset (5m) @ 100.000 * 2`,
+		},
+		{
+			in: `foo offset (1h + 5m) @ end() - foo @ end()`,
+		},
+		{
+			in: `foo offset (5m) anchored * 2`,
+		},
+		{
+			in: `foo offset (5m) smoothed * 2`,
+		},
+		{
+			in:  `foo offset (5m) @ 100 anchored * 2`,
+			out: `foo offset (5m) @ 100.000 anchored * 2`,
+		},
+		{
+			in:  `foo offset (5m) @ 100 smoothed * 2`,
+			out: `foo offset (5m) @ 100.000 smoothed * 2`,
+		},
+		{
+			in:  `foo offset +(5m) @ 100 * 2`,
+			out: `foo offset (5m) @ 100.000 * 2`,
+		},
+		{
+			in:  `foo offset (1h) + 5m @ 100 * 2`,
+			out: `foo offset (1h) + 5m @ 100.000 * 2`,
+		},
+		{
+			in:  `foo offset (1h) * 2 + 3m @ 100 * 2`,
+			out: `foo offset (1h) * 2 + 3m @ 100.000 * 2`,
+		},
+		{
+			in:  `foo offset -(5m) @ 100 * 2`,
+			out: `foo @ 100.000 offset -(5m) * 2`,
+		},
+		{
+			in:  `foo @ 100 offset (5m)`,
+			out: `foo offset (5m) @ 100.000`,
+		},
+		{
+			in:  `foo offset 5m @ 100 * 2`,
+			out: `foo @ 100.000 offset 5m * 2`,
+		},
+		{
+			in:  `foo[5m] offset (1m) @ 100`,
+			out: `foo[5m] @ 100.000 offset (1m)`,
+		},
+		{
+			in:  `foo[5m:1m] offset (1m) @ 100`,
+			out: `foo[5m:1m] @ 100.000 offset (1m)`,
+		},
 	}
 
 	for _, test := range inputs {
@@ -653,6 +709,74 @@ func TestBinaryExprUTF8Labels(t *testing.T) {
 			result := expr.String()
 			if result != tc.expected {
 				t.Errorf("Expected: %s\nGot: %s", tc.expected, result)
+			}
+		})
+	}
+}
+
+func TestVectorSelectorOffsetRoundTrip(t *testing.T) {
+	ignorePositions := cmp.Options{
+		cmp.AllowUnexported(BinaryExpr{}, VectorSelector{}),
+		cmpopts.IgnoreFields(VectorSelector{}, "PosRange"),
+		cmpopts.IgnoreFields(MatrixSelector{}, "EndPos"),
+		cmpopts.IgnoreFields(SubqueryExpr{}, "EndPos"),
+		cmpopts.IgnoreFields(DurationExpr{}, "StartPos", "EndPos"),
+		cmpopts.IgnoreFields(NumberLiteral{}, "PosRange"),
+		cmpopts.IgnoreTypes(posrange.PositionRange{}),
+		cmp.Comparer(func(a, b *labels.Matcher) bool {
+			return a.String() == b.String()
+		}),
+	}
+	cases := []string{
+		`foo offset (5m) @ 100 * 2`,
+		`foo offset (1h + 5m) @ end() - foo @ end()`,
+		`foo offset (5m) anchored * 2`,
+		`foo offset (5m) smoothed * 2`,
+		`foo offset (5m) @ 100 anchored * 2`,
+		`foo offset (5m) @ 100 smoothed * 2`,
+		`foo offset +(5m) @ 100 * 2`,
+		`foo offset (1h) + 5m @ 100 * 2`,
+		`foo offset (1h) * 2 + 3m @ 100 * 2`,
+		`foo offset -(5m) @ 100 * 2`,
+		`foo @ 100 offset (5m)`,
+		`foo offset 5m @ 100 * 2`,
+		`foo[5m] offset (1m) @ 100`,
+		`foo[5m:1m] offset (1m) @ 100`,
+	}
+	prevMax := maxCharactersPerLine
+	t.Cleanup(func() { maxCharactersPerLine = prevMax })
+
+	for _, input := range cases {
+		t.Run(input, func(t *testing.T) {
+			orig, err := testParser.ParseExpr(input)
+			require.NoError(t, err)
+
+			for _, format := range []struct {
+				name string
+				fn   func(Node) string
+			}{
+				{name: "String", fn: func(n Node) string { return n.String() }},
+				{
+					name: "Prettify",
+					fn: func(n Node) string {
+						maxCharactersPerLine = 100
+						return Prettify(n)
+					},
+				},
+				{
+					name: "PrettifySplit",
+					fn: func(n Node) string {
+						maxCharactersPerLine = 10
+						return Prettify(n)
+					},
+				},
+			} {
+				printed := format.fn(orig)
+				reparsed, err := testParser.ParseExpr(printed)
+				require.NoError(t, err, "%s output failed to parse: %q", format.name, printed)
+				if diff := cmp.Diff(orig, reparsed, ignorePositions...); diff != "" {
+					t.Errorf("%s round-trip AST mismatch for %q -> %q:\n%s", format.name, input, printed, diff)
+				}
 			}
 		})
 	}
