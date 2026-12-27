@@ -1369,6 +1369,11 @@ func (c *AlertingConfig) UnmarshalYAML(unmarshal func(any) error) error {
 			return errors.New("empty or null alert relabeling rule")
 		}
 	}
+	for _, amcfg := range c.AlertmanagerConfigs {
+		if amcfg == nil {
+			return errors.New("empty or null Alertmanager config section")
+		}
+	}
 	return nil
 }
 
