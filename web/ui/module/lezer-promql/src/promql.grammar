@@ -191,7 +191,9 @@ FunctionIdentifier {
   Log10 |
   Log2 |
   MadOverTime |
+  MaxOf |
   MaxOverTime |
+  MinOf |
   MinOverTime |
   TsOfFirstOverTime |
   TsOfMaxOverTime |
@@ -497,7 +499,9 @@ durationPrimary[@inline] {
   Log10 { condFn<"log10"> }
   Log2 { condFn<"log2"> }
   MadOverTime { condFn<"mad_over_time"> }
+  MaxOf { condFn<"max_of"> }
   MaxOverTime { condFn<"max_over_time"> }
+  MinOf { condFn<"min_of"> }
   MinOverTime { condFn<"min_over_time"> }
   TsOfFirstOverTime { condFn<"ts_of_first_over_time"> }
   TsOfMaxFirstTime { condFn<"ts_of_first_over_time"> }

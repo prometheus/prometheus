@@ -386,9 +386,21 @@ export const functionIdentifierTerms = [
     type: 'function',
   },
   {
+    label: 'max_of',
+    detail: 'function',
+    info: 'Return the larger of two scalar values',
+    type: 'function',
+  },
+  {
     label: 'max_over_time',
     detail: 'function',
     info: 'Return the maximum value over time for input series',
+    type: 'function',
+  },
+  {
+    label: 'min_of',
+    detail: 'function',
+    info: 'Return the smaller of two scalar values',
     type: 'function',
   },
   {

@@ -63,7 +63,9 @@ import {
   Log10,
   Log2,
   MadOverTime,
+  MaxOf,
   MaxOverTime,
+  MinOf,
   MinOverTime,
   TsOfFirstOverTime,
   TsOfMaxOverTime,
@@ -427,11 +429,23 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
     variadic: 0,
     returnType: ValueType.vector,
   },
+  [MaxOf]: {
+    name: 'max_of',
+    argTypes: [ValueType.scalar, ValueType.scalar],
+    variadic: 0,
+    returnType: ValueType.scalar,
+  },
   [MaxOverTime]: {
     name: 'max_over_time',
     argTypes: [ValueType.matrix],
     variadic: 0,
     returnType: ValueType.vector,
+  },
+  [MinOf]: {
+    name: 'min_of',
+    argTypes: [ValueType.scalar, ValueType.scalar],
+    variadic: 0,
+    returnType: ValueType.scalar,
   },
   [MinOverTime]: {
     name: 'min_over_time',
