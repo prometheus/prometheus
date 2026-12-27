@@ -1,7 +1,7 @@
 # Changelog
 
 ## main / unreleased
-- [BUGFIX] Scraping: Weight zstd above gzip in `Accept-Encoding` with the `zstd-scrape` feature flag, so targets that support both (e.g. `client_golang`), respond with zstd.
+- [BUGFIX] Scraping: Weight zstd above gzip in `Accept-Encoding` with the `zstd-scrape` feature flag, so targets that support both (e.g. `client_golang`), respond with zstd. #21055
 
 ## 3.17.0-rc.0 / 2026-11-30
 - [SECURITY] Build: Bump Go to 1.26.10 (CVE-2026-111943). #20156
