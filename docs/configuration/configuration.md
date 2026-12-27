@@ -1775,7 +1775,8 @@ host: <string>
 # tasks and services that don't have published ports.
 [ port: <int> | default = 80 ]
 
-# The host to use if the container is in host networking mode.
+# The host to use if the container is in host networking mode, or shares the
+# network of a container that is.
 [ host_networking_host: <string> | default = "localhost" ]
 
 # Sort all non-nil networks in ascending order based on network name and
