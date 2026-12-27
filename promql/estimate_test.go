@@ -1193,7 +1193,7 @@ type clampedDensityQueryable struct {
 	nSamples   int
 }
 
-func (d *clampedDensityQueryable) Querier(int64, int64) (storage.Querier, error) {
+func (*clampedDensityQueryable) Querier(int64, int64) (storage.Querier, error) {
 	return &clampedDensityQuerier{}, nil
 }
 
@@ -1207,11 +1207,11 @@ func (d *clampedDensityQueryable) ChunkQuerier(int64, int64) (storage.ChunkQueri
 
 type clampedDensityQuerier struct{ storage.Querier }
 
-func (q *clampedDensityQuerier) Select(context.Context, bool, *storage.SelectHints, ...*labels.Matcher) storage.SeriesSet {
+func (*clampedDensityQuerier) Select(context.Context, bool, *storage.SelectHints, ...*labels.Matcher) storage.SeriesSet {
 	return &clampedSingleSeriesSet{idx: -1}
 }
 
-func (q *clampedDensityQuerier) Close() error { return nil }
+func (*clampedDensityQuerier) Close() error { return nil }
 
 type clampedSingleSeriesSet struct{ idx int }
 
@@ -1223,7 +1223,7 @@ func (s *clampedSingleSeriesSet) Next() bool {
 	return true
 }
 
-func (s *clampedSingleSeriesSet) At() storage.Series {
+func (*clampedSingleSeriesSet) At() storage.Series {
 	return &storage.SeriesEntry{
 		Lset: labels.FromStrings("__name__", "metric"),
 		SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
@@ -1232,8 +1232,8 @@ func (s *clampedSingleSeriesSet) At() storage.Series {
 	}
 }
 
-func (s *clampedSingleSeriesSet) Err() error                        { return nil }
-func (s *clampedSingleSeriesSet) Warnings() annotations.Annotations { return nil }
+func (*clampedSingleSeriesSet) Err() error                        { return nil }
+func (*clampedSingleSeriesSet) Warnings() annotations.Annotations { return nil }
 
 type clampedDensityChunkQuerier struct {
 	storage.ChunkQuerier
@@ -1245,7 +1245,7 @@ func (q *clampedDensityChunkQuerier) Select(context.Context, bool, *storage.Sele
 	return &clampedSingleChunkSeriesSet{idx: -1, minT: q.minT, maxT: q.maxT, nSamples: q.nSamples}
 }
 
-func (q *clampedDensityChunkQuerier) Close() error { return nil }
+func (*clampedDensityChunkQuerier) Close() error { return nil }
 
 type clampedSingleChunkSeriesSet struct {
 	idx        int
@@ -1265,15 +1265,15 @@ func (s *clampedSingleChunkSeriesSet) At() storage.ChunkSeries {
 	return &clampedDensityChunkSeries{minT: s.minT, maxT: s.maxT, nSamples: s.nSamples}
 }
 
-func (s *clampedSingleChunkSeriesSet) Err() error                        { return nil }
-func (s *clampedSingleChunkSeriesSet) Warnings() annotations.Annotations { return nil }
+func (*clampedSingleChunkSeriesSet) Err() error                        { return nil }
+func (*clampedSingleChunkSeriesSet) Warnings() annotations.Annotations { return nil }
 
 type clampedDensityChunkSeries struct {
 	minT, maxT int64
 	nSamples   int
 }
 
-func (s *clampedDensityChunkSeries) Labels() labels.Labels {
+func (*clampedDensityChunkSeries) Labels() labels.Labels {
 	return labels.FromStrings("__name__", "metric")
 }
 
@@ -1302,7 +1302,7 @@ func (i *clampedDensityChunkIter) At() chunks.Meta {
 	}
 }
 
-func (i *clampedDensityChunkIter) Err() error { return nil }
+func (*clampedDensityChunkIter) Err() error { return nil }
 
 type clampedFakeChunk struct {
 	chunkenc.Chunk
