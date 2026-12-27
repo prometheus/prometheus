@@ -7505,7 +7505,7 @@ func bestContentEncoding(t testing.TB, acceptEncoding string) (encoding string, 
 		}
 	}
 
-	return
+	return encoding, bestQ
 }
 
 func TestTargetScraperMalformedCompressedResponse(t *testing.T) {
