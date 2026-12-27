@@ -408,6 +408,64 @@ func (m *rulesRetrieverMock) toFactory() func(context.Context) RulesRetriever {
 	return func(context.Context) RulesRetriever { return m }
 }
 
+type countedRuleExpr struct {
+	parser.Expr
+	calls int
+}
+
+func (e *countedRuleExpr) String() string {
+	e.calls++
+	return e.Expr.String()
+}
+
+func TestRulesPaginationLookahead(t *testing.T) {
+	expr, err := testParser.ParseExpr("up == 0")
+	require.NoError(t, err)
+	for _, typ := range []string{"alert", "record"} {
+		t.Run(typ, func(t *testing.T) {
+			next := &countedRuleExpr{Expr: expr}
+			newGroup := func(group, kind, name, team string, query parser.Expr) *rules.Group {
+				lbls := labels.FromStrings("team", team)
+				var rule rules.Rule
+				if kind == "alert" {
+					rule = rules.NewAlertingRule(name, query, 0, 0, lbls, labels.EmptyLabels(), labels.EmptyLabels(), "", true, promslog.NewNopLogger())
+				} else {
+					rule = rules.NewRecordingRule(name, query, lbls)
+				}
+				return rules.NewGroup(rules.GroupOptions{Name: group, File: "rules.yml", Rules: []rules.Rule{rule}})
+			}
+			other := "record"
+			if typ == "record" {
+				other = "alert"
+			}
+			retriever := &rulesRetrieverMock{ruleGroups: []*rules.Group{
+				newGroup("first", typ, "target", "ops", expr),
+				newGroup("wrong-type", other, "target", "ops", expr),
+				newGroup("wrong-name", typ, "other", "ops", expr),
+				newGroup("wrong-label", typ, "target", "dev", expr),
+				newGroup("next", typ, "target", "ops", next),
+			}}
+			api := &API{rulesRetriever: retriever.toFactory(), parser: testParser}
+			query := "/api/v1/rules?group_limit=1&type=" + typ + "&rule_name[]=target&match[]=" + url.QueryEscape(`{team="ops"}`)
+			result := api.rules(httptest.NewRequest(http.MethodGet, query, http.NoBody))
+			require.Nil(t, result.err)
+			page := result.data.(*RuleDiscovery)
+			require.Len(t, page.RuleGroups, 1)
+			require.Equal(t, "first", page.RuleGroups[0].Name)
+			require.Equal(t, getRuleGroupNextToken("rules.yml", "next"), page.GroupNextToken)
+			require.Zero(t, next.calls, "the next page's expression should not be rendered")
+
+			result = api.rules(httptest.NewRequest(http.MethodGet, query+"&group_next_token="+url.QueryEscape(page.GroupNextToken), http.NoBody))
+			require.Nil(t, result.err)
+			page = result.data.(*RuleDiscovery)
+			require.Len(t, page.RuleGroups, 1)
+			require.Equal(t, "next", page.RuleGroups[0].Name)
+			require.Empty(t, page.GroupNextToken)
+			require.Equal(t, 1, next.calls)
+		})
+	}
+}
+
 func BenchmarkRulesPaginationLookahead(b *testing.B) {
 	expr, err := testParser.ParseExpr("up == 0")
 	require.NoError(b, err)
