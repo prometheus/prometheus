@@ -842,7 +842,10 @@ func acceptHeader(sps []config.ScrapeProtocol, scheme model.EscapingScheme) stri
 func acceptEncodingHeader(enableCompression, enableZstd bool) string {
 	if enableCompression {
 		if enableZstd {
-			return "zstd,gzip"
+			// Codings of equal weight are equally acceptable
+			// (RFC 9110, Section 12.5.3), and client_golang always prefers gzip by
+			// default. So weight zstd higher.
+			return "zstd;q=1.0,gzip;q=0.9"
 		}
 		return "gzip"
 	}

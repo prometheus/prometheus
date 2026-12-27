@@ -7439,6 +7439,75 @@ func TestTargetScraperBodySizeLimit(t *testing.T) {
 	}
 }
 
+func TestTargetScraperPreferredEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		enableCompression bool
+		enableZstd        bool
+		expectedEncoding  string
+	}{
+		{
+			enableCompression: true,
+			enableZstd:        true,
+			expectedEncoding:  "zstd",
+		},
+		{
+			enableCompression: true,
+			expectedEncoding:  "gzip",
+		},
+		{
+			enableCompression: false,
+			expectedEncoding:  "identity",
+		},
+	} {
+		t.Run(fmt.Sprintf("compression=%v,zstd=%v", tc.enableCompression, tc.enableZstd), func(t *testing.T) {
+			acceptEncoding := acceptEncodingHeader(tc.enableCompression, tc.enableZstd)
+
+			encoding, bestQ := bestContentEncoding(t, acceptEncoding)
+
+			require.Equal(t, tc.expectedEncoding, encoding)
+			require.GreaterOrEqual(t, bestQ, 0.0)
+		})
+	}
+}
+
+// bestContentEncoding returns the best available content encoding from the
+// Accept-Encoding header.
+//
+// See: https://github.com/golang/gddo/blob/master/httputil/header/header.go#L172-L202
+// See: https://github.com/golang/gddo/blob/20d68f94ee1f7547de2b1c68627253df20c8d45e/httputil/negotiate.go#L19-L36
+func bestContentEncoding(t testing.TB, acceptEncoding string) (encoding string, bestQ float64) {
+	t.Helper()
+
+	bestQ = -1.0
+	for part := range strings.SplitSeq(acceptEncoding, ",") {
+		part = strings.TrimSpace(part)
+
+		enc, qs, _ := strings.Cut(part, ";")
+		enc = strings.TrimSpace(enc)
+		qs = strings.TrimSpace(qs)
+		if qs == "" {
+			encoding = enc
+			bestQ = 1.0
+			continue
+		}
+
+		// gddo skips malformed parts of the header, but we assume Prometheus
+		// headers are always well formed.
+		qs, ok := strings.CutPrefix(qs, "q=")
+		require.True(t, ok, "q= not found")
+
+		q, err := strconv.ParseFloat(qs, 64)
+		require.NoError(t, err)
+
+		if q >= bestQ {
+			encoding = enc
+			bestQ = q
+		}
+	}
+
+	return
+}
+
 func TestTargetScraperMalformedCompressedResponse(t *testing.T) {
 	for _, encoding := range []string{"gzip", "zstd"} {
 		t.Run(encoding, func(t *testing.T) {
@@ -9369,27 +9438,28 @@ func testScrapeLoopCompression(t *testing.T, appV2 bool) {
 	for _, tc := range []struct {
 		enableCompression bool
 		enableZstd        bool
-		acceptEncoding    string
+		expectedEncoding  string
 	}{
 		{
 			enableCompression: true,
-			acceptEncoding:    "zstd,gzip",
 			enableZstd:        true,
+			expectedEncoding:  "zstd",
 		},
 		{
 			enableCompression: true,
-			acceptEncoding:    "gzip",
+			expectedEncoding:  "gzip",
 		},
 		{
 			enableCompression: false,
-			acceptEncoding:    "identity",
+			expectedEncoding:  "identity",
 		},
 	} {
-		t.Run(fmt.Sprintf("compression=%v,acceptEncoding=%s", tc.enableCompression, tc.acceptEncoding), func(t *testing.T) {
+		t.Run(fmt.Sprintf("compression=%v,acceptEncoding=%s", tc.enableCompression, tc.expectedEncoding), func(t *testing.T) {
 			scraped := make(chan bool)
 
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				require.Equal(t, tc.acceptEncoding, r.Header.Get("Accept-Encoding"), "invalid value of the Accept-Encoding header")
+				encoding, _ := bestContentEncoding(t, r.Header.Get("Accept-Encoding"))
+				require.Equal(t, tc.expectedEncoding, encoding, "invalid value of the Accept-Encoding header")
 				_, _ = fmt.Fprint(w, string(metricsText))
 				close(scraped)
 			}))
