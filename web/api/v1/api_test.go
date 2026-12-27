@@ -408,6 +408,39 @@ func (m *rulesRetrieverMock) toFactory() func(context.Context) RulesRetriever {
 	return func(context.Context) RulesRetriever { return m }
 }
 
+func BenchmarkRulesPaginationLookahead(b *testing.B) {
+	expr, err := testParser.ParseExpr("up == 0")
+	require.NoError(b, err)
+	for _, n := range []int{0, 10000} {
+		b.Run(fmt.Sprintf("next_page_alerts=%d", n), func(b *testing.B) {
+			large := rules.NewAlertingRule("InstanceDown", expr, 0, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, promslog.NewNopLogger())
+			samples := make(promql.Vector, n)
+			for i := range samples {
+				samples[i].Metric = labels.FromStrings("job", "node", "instance", fmt.Sprintf("host-%d:9100", i))
+			}
+			_, err := large.Eval(b.Context(), 0, time.Unix(100, 0), func(context.Context, string, time.Time) (promql.Vector, error) {
+				return samples, nil
+			}, &url.URL{}, 0)
+			require.NoError(b, err)
+			require.Len(b, large.ActiveAlerts(), n)
+			retriever := &rulesRetrieverMock{ruleGroups: []*rules.Group{
+				rules.NewGroup(rules.GroupOptions{Name: "first", Rules: []rules.Rule{rules.NewRecordingRule("target", expr, labels.EmptyLabels())}}),
+				rules.NewGroup(rules.GroupOptions{Name: "next", Rules: []rules.Rule{large}}),
+			}}
+			api := &API{rulesRetriever: retriever.toFactory(), parser: testParser}
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/rules?group_limit=1", http.NoBody)
+			want := getRuleGroupNextToken("", "next")
+			b.ReportAllocs()
+			for b.Loop() {
+				result := api.rules(req)
+				if result.err != nil || result.data.(*RuleDiscovery).GroupNextToken != want {
+					b.Fatal("unexpected rules page")
+				}
+			}
+		})
+	}
+}
+
 var samplePrometheusCfg = config.Config{
 	GlobalConfig:       config.GlobalConfig{},
 	AlertingConfig:     config.AlertingConfig{},
