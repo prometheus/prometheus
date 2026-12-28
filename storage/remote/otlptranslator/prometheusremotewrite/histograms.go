@@ -142,6 +142,18 @@ func exponentialToNativeHistogram(p pmetric.ExponentialHistogramDataPoint, tempo
 		// summed over time.
 		resetHint = histogram.GaugeType
 	}
+	if p.Flags().NoRecordedValue() {
+		// A stale marker says nothing about the buckets: only the marker itself is
+		// kept. Buckets taken from an unrecorded point would be stored, forwarded
+		// over remote write and validated as if they had been recorded.
+		// https://prometheus.io/docs/specs/native_histograms/#staleness-markers
+		return &histogram.Histogram{
+			CounterResetHint: resetHint,
+			Schema:           scale,
+			Sum:              math.Float64frombits(value.StaleNaN),
+		}, annots, nil
+	}
+
 	h := &histogram.Histogram{
 		CounterResetHint: resetHint,
 		Schema:           scale,
@@ -151,19 +163,6 @@ func exponentialToNativeHistogram(p pmetric.ExponentialHistogramDataPoint, tempo
 		PositiveBuckets:  pDeltas,
 		NegativeSpans:    nSpans,
 		NegativeBuckets:  nDeltas,
-	}
-
-	if p.Flags().NoRecordedValue() {
-		// A stale marker says nothing about the buckets: only the marker itself is
-		// kept. Buckets taken from an unrecorded point would be stored, forwarded
-		// over remote write and validated as if they had been recorded.
-		// https://prometheus.io/docs/specs/native_histograms/#staleness-markers
-		h.Sum = math.Float64frombits(value.StaleNaN)
-		h.Count = 0
-		h.ZeroCount = 0
-		h.PositiveSpans, h.PositiveBuckets = nil, nil
-		h.NegativeSpans, h.NegativeBuckets = nil, nil
-		return h, annots, nil
 	}
 	h.Sum = p.Sum()
 	h.Count = p.Count()
@@ -361,6 +360,18 @@ func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, tem
 		resetHint = histogram.GaugeType
 	}
 
+	if p.Flags().NoRecordedValue() {
+		// A stale marker keeps nothing the point would have recorded, the bucket
+		// layout included: Histogram.Validate() still checks CustomValues on a
+		// stale sample, so invalid explicit bounds of an unrecorded point would
+		// otherwise fail ingestion.
+		return &histogram.Histogram{
+			CounterResetHint: resetHint,
+			Schema:           histogram.CustomBucketsSchema,
+			Sum:              math.Float64frombits(value.StaleNaN),
+		}, annots, nil
+	}
+
 	// TODO(carrieedwards): Add setting to limit maximum bucket count
 	h := &histogram.Histogram{
 		CounterResetHint: resetHint,
@@ -374,19 +385,6 @@ func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, tem
 		// can be mapped directly to the custom_values array.
 		// See: https://github.com/open-telemetry/opentelemetry-proto/blob/d7770822d70c7bd47a6891fc9faacc66fc4af3d3/opentelemetry/proto/metrics/v1/metrics.proto#L469
 		CustomValues: p.ExplicitBounds().AsRaw(),
-	}
-
-	if p.Flags().NoRecordedValue() {
-		// A stale marker keeps nothing the point would have recorded, the bucket
-		// layout included: Histogram.Validate() still checks CustomValues on a
-		// stale sample, so invalid explicit bounds of an unrecorded point would
-		// otherwise fail ingestion.
-		h.Sum = math.Float64frombits(value.StaleNaN)
-		h.Count = 0
-		h.ZeroCount = 0
-		h.PositiveSpans, h.PositiveBuckets = nil, nil
-		h.CustomValues = nil
-		return h, annots, nil
 	}
 	h.Sum = p.Sum()
 	h.Count = p.Count()
