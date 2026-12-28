@@ -82,6 +82,8 @@ type OpenMetricsParser struct {
 	text      []byte
 	mtype     model.MetricType
 	unit      string
+	// unitMFName is the metric family name the current unit belongs to.
+	unitMFName []byte
 
 	val   float64
 	ts    int64
@@ -477,6 +479,16 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 					mStart++
 					mEnd--
 				}
+				mfName := p.l.b[mStart:mEnd]
+				// A unit belongs to a single metric family. Clear the previous
+				// family's unit when metadata for a different family starts.
+				// StartTimestamp lookahead (ignoreExemplar) must not update it.
+				// A family starting with a bare sample and no metadata is not
+				// detected here; that needs series-to-family validation (#18015).
+				if !p.ignoreExemplar && !bytes.Equal(p.unitMFName, mfName) {
+					p.unit = ""
+					p.unitMFName = mfName
+				}
 				p.mfNameLen = mEnd - mStart
 				p.offsets = append(p.offsets, mStart, mEnd)
 			default:
@@ -525,11 +537,14 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 			case tType:
 				return EntryType, nil
 			case tUnit:
-				p.unit = string(p.text)
-				m := yoloString(p.l.b[p.offsets[0]:p.offsets[1]])
-				if p.unit != "" {
-					if !strings.HasSuffix(m, p.unit) || len(m) < len(p.unit)+1 || p.l.b[p.offsets[1]-len(p.unit)-1] != '_' {
-						return EntryInvalid, fmt.Errorf("unit %q not a suffix of metric %q", p.unit, m)
+				// Keep unit metadata untouched during StartTimestamp lookahead.
+				if !p.ignoreExemplar {
+					p.unit = string(p.text)
+					m := yoloString(p.l.b[p.offsets[0]:p.offsets[1]])
+					if p.unit != "" {
+						if !strings.HasSuffix(m, p.unit) || len(m) < len(p.unit)+1 || p.l.b[p.offsets[1]-len(p.unit)-1] != '_' {
+							return EntryInvalid, fmt.Errorf("unit %q not a suffix of metric %q", p.unit, m)
+						}
 					}
 				}
 				return EntryUnit, nil

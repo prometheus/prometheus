@@ -1441,3 +1441,73 @@ mixed_summary_count{a="2"} 2
 	resetValAndLset(got)
 	requireEntries(t, expected, got)
 }
+
+func TestOpenMetricsParse_UnitDoesNotLeakAcrossFamilies(t *testing.T) {
+	input := `# HELP a_seconds A counter measured in seconds.
+# TYPE a_seconds counter
+# UNIT a_seconds seconds
+a_seconds_total 1
+# HELP b A counter with no UNIT line.
+# TYPE b counter
+b_total 2
+# HELP c_milliseconds A counter measured in milliseconds.
+# TYPE c_milliseconds counter
+# UNIT c_milliseconds milliseconds
+c_milliseconds_total 3
+# EOF
+`
+	p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserTypeAndUnitLabels())
+	got := map[string]string{}
+	for {
+		et, err := p.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		if et != EntrySeries {
+			continue
+		}
+		var l labels.Labels
+		p.Labels(&l)
+		require.Equal(t, string(model.MetricTypeCounter), l.Get("__type__"))
+		got[l.Get(model.MetricNameLabel)] = l.Get("__unit__")
+	}
+	require.Equal(t, map[string]string{
+		"a_seconds_total":      "seconds",
+		"b_total":              "",
+		"c_milliseconds_total": "milliseconds",
+	}, got)
+}
+
+func TestOpenMetricsParse_StartTimestampDoesNotLeakUnit(t *testing.T) {
+	input := `# TYPE d_bytes counter
+# UNIT d_bytes bytes
+d_bytes_total{a="1"} 1
+d_bytes_total{a="2"} 2
+# UNIT very_long_next_metric_family_seconds seconds
+# TYPE very_long_next_metric_family_seconds counter
+very_long_next_metric_family_seconds_total 1
+# EOF
+`
+	p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserSTSeriesSkipped(), WithOMParserTypeAndUnitLabels())
+	got := map[string]string{}
+	for {
+		et, err := p.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		if et != EntrySeries {
+			continue
+		}
+		var l labels.Labels
+		p.Labels(&l)
+		p.StartTimestamp()
+		got[l.Get(model.MetricNameLabel)+l.Get("a")] = l.Get("__unit__")
+	}
+	require.Equal(t, map[string]string{
+		"d_bytes_total1": "bytes",
+		"d_bytes_total2": "bytes",
+		"very_long_next_metric_family_seconds_total": "seconds",
+	}, got)
+}
