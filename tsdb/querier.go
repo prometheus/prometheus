@@ -1038,17 +1038,44 @@ func (p *populateWithDelSeriesIterator) Next() chunkenc.ValueType {
 }
 
 func (p *populateWithDelSeriesIterator) Seek(t int64) chunkenc.ValueType {
+	if p.err != nil {
+		return chunkenc.ValNone
+	}
 	if p.curr != nil {
+		// If the current chunk may contain t, or it is the last chunk, seek within it.
+		// Otherwise skip decoding the remainder of the current chunk and jump ahead.
+		if p.currMeta.MaxTime >= t || p.i >= len(p.metas)-1 {
+			if valueType := p.curr.Seek(t); valueType != chunkenc.ValNone {
+				return valueType
+			}
+		}
+		if p.curr.Err() != nil {
+			return chunkenc.ValNone
+		}
+	}
+
+	for {
+		// Skip intermediate chunks whose MaxTime is before t, as they cannot
+		// contain any sample with timestamp >= t. Retain the final chunk so
+		// seeking past the end preserves the iterator's exhaustion state.
+		for p.i+1 < len(p.metas)-1 && p.metas[p.i+1].MaxTime < t {
+			p.i++
+		}
+		if !p.next(false) {
+			return chunkenc.ValNone
+		}
+		if p.currDelIter != nil {
+			p.curr = p.currDelIter
+		} else {
+			p.curr = p.currMeta.Chunk.Iterator(p.curr)
+		}
 		if valueType := p.curr.Seek(t); valueType != chunkenc.ValNone {
 			return valueType
 		}
-	}
-	for p.Next() != chunkenc.ValNone {
-		if valueType := p.curr.Seek(t); valueType != chunkenc.ValNone {
-			return valueType
+		if p.curr.Err() != nil {
+			return chunkenc.ValNone
 		}
 	}
-	return chunkenc.ValNone
 }
 
 func (p *populateWithDelSeriesIterator) At() (int64, float64) {
