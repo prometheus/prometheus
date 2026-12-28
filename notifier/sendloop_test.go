@@ -174,12 +174,12 @@ func TestMetrics(t *testing.T) {
 	require.Equal(t, 0.0, prom_testutil.ToFloat64(metrics.sent.WithLabelValues(alertmanagerURL)))
 
 	// Stop the sendLoop - this should clean up all metrics
-	sendLoop1.stop()
+	sendLoop1.stop(true)
 
 	// Create second sendLoop with the same URL - this should NOT panic or conflict
 	// because metrics were properly cleaned up
 	sendLoop2 := newSendLoop(alertmanagerURL, nil, &config.DefaultAlertmanagerConfig, opts, logger, metrics)
-	defer sendLoop2.stop()
+	defer sendLoop2.stop(true)
 
 	// Verify metrics are re-initialized correctly
 	require.Equal(t, 0.0, prom_testutil.ToFloat64(metrics.dropped.WithLabelValues(alertmanagerURL)))

@@ -191,7 +191,7 @@ func TestHandlerSendAll(t *testing.T) {
 	}
 	defer func() {
 		for _, ams := range h.alertmanagers {
-			ams.cleanSendLoops(ams.ams...)
+			ams.cleanSendLoops(true, ams.ams...)
 		}
 	}()
 
@@ -335,7 +335,7 @@ func TestHandlerSendAllRemapPerAm(t *testing.T) {
 	defer func() {
 		// Stop send loops.
 		for _, ams := range h.alertmanagers {
-			ams.cleanSendLoops(ams.ams...)
+			ams.cleanSendLoops(true, ams.ams...)
 		}
 	}()
 
@@ -836,6 +836,133 @@ func TestHangingNotifier(t *testing.T) {
 	})
 }
 
+// TestRemovedAlertmanagerDoesNotBlockSend reproduces
+// https://github.com/prometheus/prometheus/issues/21067.
+// Removing an unreachable Alertmanager must not block Send or reload while
+// DrainOnShutdown drains that Alertmanager's queue.
+func TestRemovedAlertmanagerDoesNotBlockSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			deadURL    = "http://dead:9093/api/v2/alerts"
+			healthyURL = "http://healthy:9093/api/v2/alerts"
+			timeout    = 50 * time.Millisecond
+			queueCap   = 1000
+			maxBatch   = 10
+		)
+
+		var deadPosts atomic.Int64
+
+		// The dead Alertmanager hangs until the request context times out.
+		// The healthy Alertmanager answers immediately.
+		fakeDo := func(ctx context.Context, _ *http.Client, req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.String(), "dead") {
+				deadPosts.Add(1)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewBuffer(nil)),
+			}, nil
+		}
+
+		reg := prometheus.NewRegistry()
+		m := NewManager(
+			&Options{
+				QueueCapacity:   queueCap,
+				MaxBatchSize:    maxBatch,
+				DrainOnShutdown: true,
+				Registerer:      reg,
+				Do:              fakeDo,
+			},
+			model.UTF8Validation,
+			nil,
+		)
+
+		amCfg := config.DefaultAlertmanagerConfig
+		amCfg.Timeout = model.Duration(timeout)
+		m.alertmanagers = map[string]*alertmanagerSet{
+			"config-0": newTestAlertmanagerSet(&amCfg, nil, m.opts, m.metrics, deadURL, healthyURL),
+		}
+
+		for _, ams := range m.alertmanagers {
+			ams.startSendLoops(ams.ams)
+		}
+
+		// Stop leftover loops and let any in flight request time out.
+		t.Cleanup(func() {
+			for _, ams := range m.alertmanagers {
+				ams.mtx.Lock()
+				ams.cleanSendLoops(true, ams.ams...)
+				ams.mtx.Unlock()
+			}
+			time.Sleep(2 * timeout)
+		})
+
+		// Fill the queues so the unreachable Alertmanager has a backlog.
+		alerts := make([]*Alert, 0, queueCap)
+		for i := range queueCap {
+			alerts = append(alerts, &Alert{
+				Labels: labels.FromStrings("alertname", strconv.Itoa(i)),
+			})
+		}
+		m.Send(alerts...)
+		synctest.Wait()
+		require.Positive(t, deadPosts.Load(), "unreachable Alertmanager did not receive a batch")
+
+		reloadDone := make(chan struct{})
+		go func() {
+			// Keep only the healthy Alertmanager. The address must match the URL
+			// used to build the set, otherwise the healthy loop is recreated.
+			m.reload(map[string][]*targetgroup.Group{
+				"config-0": {
+					{
+						Targets: []model.LabelSet{
+							{
+								model.AddressLabel: "healthy:9093",
+							},
+						},
+					},
+				},
+			})
+			close(reloadDone)
+		}()
+
+		// After this wait, reload has either returned or is blocked on a request timeout.
+		synctest.Wait()
+
+		select {
+		case <-reloadDone:
+		default:
+			// Reload is stuck draining the removed Alertmanager.
+			t.Error("reload blocked while draining the queue of the removed Alertmanager")
+			// Advance fake time so the drain can finish and the bubble can exit.
+			for {
+				time.Sleep(timeout)
+				select {
+				case <-reloadDone:
+					return
+				default:
+				}
+			}
+		}
+
+		sendDone := make(chan struct{})
+		go func() {
+			m.Send(&Alert{Labels: labels.FromStrings("alertname", "after-reload")})
+			close(sendDone)
+		}()
+		// Reload has released the manager lock, so Send can finish.
+		synctest.Wait()
+		select {
+		case <-sendDone:
+		default:
+			require.FailNow(t, "Send blocked after the removed Alertmanager was dropped")
+		}
+		require.Len(t, m.Alertmanagers(), 1)
+	})
+}
+
 func TestStop_DrainingDisabled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const alertmanagerURL = "http://alertmanager:9093/api/v2/alerts"
@@ -1249,7 +1376,7 @@ func TestAlerstRelabelingIsIsolated(t *testing.T) {
 	}
 	defer func() {
 		for _, ams := range h.alertmanagers {
-			ams.cleanSendLoops(ams.ams...)
+			ams.cleanSendLoops(true, ams.ams...)
 		}
 	}()
 
@@ -1320,7 +1447,7 @@ func TestNotifierQueueIndependentOfFailedAlertmanager(t *testing.T) {
 	}
 	defer func() {
 		for _, ams := range h.alertmanagers {
-			ams.cleanSendLoops(ams.ams...)
+			ams.cleanSendLoops(true, ams.ams...)
 		}
 	}()
 
@@ -1422,7 +1549,7 @@ alerting:
 	defer func() {
 		for _, ams := range n.alertmanagers {
 			ams.mtx.Lock()
-			ams.cleanSendLoops(ams.ams...)
+			ams.cleanSendLoops(true, ams.ams...)
 			ams.mtx.Unlock()
 		}
 	}()

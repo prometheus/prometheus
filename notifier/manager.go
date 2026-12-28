@@ -187,7 +187,7 @@ func (n *Manager) ApplyConfig(conf *config.Config) error {
 	for _, oldAmSet := range n.alertmanagers {
 		oldAmSet.mtx.Lock()
 		if oldAmSet.sendLoops != nil {
-			oldAmSet.cleanSendLoops(oldAmSet.ams...)
+			oldAmSet.cleanSendLoops(true, oldAmSet.ams...)
 		}
 		oldAmSet.mtx.Unlock()
 	}
@@ -213,7 +213,7 @@ func (n *Manager) Run(tsets <-chan map[string][]*targetgroup.Group) {
 	defer n.mtx.Unlock()
 	for _, ams := range n.alertmanagers {
 		ams.mtx.Lock()
-		ams.cleanSendLoops(ams.ams...)
+		ams.cleanSendLoops(true, ams.ams...)
 		ams.mtx.Unlock()
 	}
 }
