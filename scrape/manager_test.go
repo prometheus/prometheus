@@ -1056,6 +1056,15 @@ prometheus_target_duplicates %d
 	}
 }
 
+func TestManagerDuplicateTargetLabelNameWithSeparator(t *testing.T) {
+	m := &Manager{logger: promslog.NewNopLogger()}
+	// A labelmap rule can copy a binary scrape parameter name into a public label.
+	a := newTestTarget("a", 0, labels.FromStrings("a", "x", "b", "y"))
+	b := newTestTarget("b", 0, labels.FromStrings("a\xffx\xffb", "y"))
+
+	require.Zero(t, m.warnIfDuplicateTargetLabelSets(map[string][]*Target{"api": {a, b}}))
+}
+
 func TestManagerDuplicateTargetWarningOrder(t *testing.T) {
 	shared := labels.FromStrings(model.JobLabel, "api", model.InstanceLabel, "shared")
 	a, b := newTestTarget("a", 0, shared), newTestTarget("b", 0, shared)

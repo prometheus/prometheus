@@ -14,6 +14,7 @@
 package scrape
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -357,13 +358,13 @@ func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Tar
 				if m.previousDuplicateTargets[target] != previouslyDuplicate {
 					continue
 				}
-				// SeparatorByte cannot occur in valid UTF-8, so the full key is unambiguous.
+				// Prefix names and values with their lengths because label names can contain arbitrary bytes.
 				labelBytes = labelBytes[:0]
 				target.LabelsRange(func(l labels.Label) {
+					labelBytes = binary.AppendUvarint(labelBytes, uint64(len(l.Name)))
 					labelBytes = append(labelBytes, l.Name...)
-					labelBytes = append(labelBytes, model.SeparatorByte)
+					labelBytes = binary.AppendUvarint(labelBytes, uint64(len(l.Value)))
 					labelBytes = append(labelBytes, l.Value...)
-					labelBytes = append(labelBytes, model.SeparatorByte)
 				})
 				labelKey := string(labelBytes)
 
