@@ -1560,6 +1560,8 @@ func handleAppendableError(err error, appended, oooRejected, oobRejected, tooOld
 	}
 }
 
+// assignCommitTickets allocates per-series commit tickets in WAL order.
+// Must be called with walCommitOrderMtx held.
 func (a *headAppenderBase) assignCommitTickets() map[*memSeries]seriesCommitTicket {
 	tickets := a.head.getCommitTicketMap()
 	assign := func(series []*memSeries) {

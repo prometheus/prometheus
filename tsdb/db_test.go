@@ -5740,13 +5740,15 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 				}
 
 				staleApp, nextApp := db.Appender(ctx), db.Appender(ctx)
+				// Appending the float StaleNaN before unrelated series ensures commitFloats
+				// converts it to b.histograms (deferring finishSeriesCommitOp) while the
+				// remaining floats are still committing.
+				_, err := staleApp.Append(0, series, 1000, staleVal)
+				require.NoError(t, err)
 				for j := range 2000 {
 					_, err := staleApp.Append(0, labels.FromStrings("__name__", "other", "j", fmt.Sprint(j)), int64(1000+i), 1)
 					require.NoError(t, err)
 				}
-				// Appending a float StaleNaN converts to a (float) histogram stale marker in commitFloats.
-				_, err := staleApp.Append(0, series, 1000, staleVal)
-				require.NoError(t, err)
 				require.NoError(t, appendHist(nextApp, series, 2000, 2))
 
 				var wg sync.WaitGroup
@@ -5771,6 +5773,181 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 				}
 			}
 			require.Zero(t, changed, "%d of %d series changed after a restart, e.g. %s", changed, trials, example)
+		})
+	}
+
+	for _, tc := range []struct {
+		name           string
+		floatHistogram bool
+	}{
+		{name: "deterministic/histogram"},
+		{name: "deterministic/float_histogram", floatHistogram: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := Open(dir, nil, nil, DefaultOptions(), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			db.DisableCompactions()
+			ctx := t.Context()
+			h := db.Head()
+
+			targetLbl := labels.FromStrings("__name__", "m_hist_det")
+			fastProbeLbl := labels.FromStrings("__name__", "fast_probe")
+			fastBlockerLbl := labels.FromStrings("__name__", "fast_blocker")
+			holderProbeLbl := labels.FromStrings("__name__", "holder_probe")
+			holderBlockerLbl := labels.FromStrings("__name__", "holder_blocker")
+			staleProbeLbl := labels.FromStrings("__name__", "stale_probe")
+			staleBlockerLbl := labels.FromStrings("__name__", "stale_blocker")
+
+			appendHist := func(app storage.Appender, l labels.Labels, ts int64, v float64) error {
+				hVal := tsdbutil.GenerateTestHistogram(ts)
+				hVal.Sum = v
+				if tc.floatHistogram {
+					_, err := app.AppendHistogram(0, l, ts, nil, hVal.ToFloat(nil))
+					return err
+				}
+				_, err := app.AppendHistogram(0, l, ts, hVal, nil)
+				return err
+			}
+
+			initApp := db.Appender(ctx)
+			require.NoError(t, appendHist(initApp, targetLbl, 500, 1))
+			for _, l := range []labels.Labels{fastProbeLbl, fastBlockerLbl, holderProbeLbl, holderBlockerLbl, staleProbeLbl, staleBlockerLbl} {
+				_, err := initApp.Append(0, l, 500, 0)
+				require.NoError(t, err)
+			}
+			require.NoError(t, initApp.Commit())
+
+			getSeries := func(l labels.Labels) *memSeries {
+				s := h.series.getByHash(l.Hash(), l)
+				require.NotNil(t, s)
+				return s
+			}
+			seriesMaxTime := func(s *memSeries) int64 {
+				s.Lock()
+				defer s.Unlock()
+				return s.maxTime()
+			}
+			lockSeries := func(s *memSeries) func() {
+				s.Lock()
+				var once sync.Once
+				unlock := func() { once.Do(s.Unlock) }
+				t.Cleanup(unlock)
+				return unlock
+			}
+
+			targetSeries := getSeries(targetLbl)
+			fastProbe := getSeries(fastProbeLbl)
+			fastBlocker := getSeries(fastBlockerLbl)
+			holderProbe := getSeries(holderProbeLbl)
+			holderBlocker := getSeries(holderBlockerLbl)
+			staleProbe := getSeries(staleProbeLbl)
+			staleBlocker := getSeries(staleBlockerLbl)
+
+			fastApp := db.Appender(ctx)
+			_, err = fastApp.Append(0, fastProbeLbl, 1000, 1)
+			require.NoError(t, err)
+			_, err = fastApp.Append(0, fastBlockerLbl, 1000, 1)
+			require.NoError(t, err)
+
+			holderApp := db.Appender(ctx)
+			_, err = holderApp.Append(0, holderProbeLbl, 1000, 1)
+			require.NoError(t, err)
+			_, err = holderApp.Append(0, holderBlockerLbl, 1000, 1)
+			require.NoError(t, err)
+
+			staleApp := db.Appender(ctx)
+			_, err = staleApp.Append(0, targetLbl, 1000, staleVal)
+			require.NoError(t, err)
+			_, err = staleApp.Append(0, staleProbeLbl, 1000, 1)
+			require.NoError(t, err)
+			_, err = staleApp.Append(0, staleBlockerLbl, 1000, 1)
+			require.NoError(t, err)
+
+			nextApp := db.Appender(ctx)
+			require.NoError(t, appendHist(nextApp, targetLbl, 2000, 2))
+
+			// Hold an active tracked commit so both staleApp and nextApp take the per-series ticket path.
+			unlockFast := lockSeries(fastBlocker)
+			fastDone := make(chan error, 1)
+			go func() { fastDone <- fastApp.Commit() }()
+			require.Eventually(t, func() bool {
+				return seriesMaxTime(fastProbe) == 1000
+			}, 5*time.Second, time.Millisecond)
+
+			unlockHolder := lockSeries(holderBlocker)
+			holderDone := make(chan error, 1)
+			go func() { holderDone <- holderApp.Commit() }()
+			require.Eventually(t, func() bool {
+				h.commitOrderMtx.Lock()
+				defer h.commitOrderMtx.Unlock()
+				return h.activeTrackedCommits == 1
+			}, 5*time.Second, time.Millisecond)
+			unlockFast()
+			require.NoError(t, <-fastDone)
+			require.Eventually(t, func() bool {
+				return seriesMaxTime(holderProbe) == 1000
+			}, 5*time.Second, time.Millisecond)
+
+			// staleApp converts targetLbl's float StaleNaN into b.histograms and blocks before commitHistograms.
+			unlockStale := lockSeries(staleBlocker)
+			staleDone := make(chan error, 1)
+			go func() { staleDone <- staleApp.Commit() }()
+			require.Eventually(t, func() bool {
+				return seriesMaxTime(staleProbe) == 1000
+			}, 5*time.Second, time.Millisecond)
+
+			// nextApp must log after staleApp and block in beginSeriesCommitOp until commitHistograms releases ticket 1.
+			nextDone := make(chan error, 1)
+			go func() { nextDone <- nextApp.Commit() }()
+			require.Eventually(t, func() bool {
+				return targetSeries.commitTicketHead.Load() == 2
+			}, 5*time.Second, time.Millisecond)
+			require.Zero(t, targetSeries.commitTicketTail.Load())
+			select {
+			case err := <-nextDone:
+				t.Fatalf("next commit completed early (%v) before staleApp finished commitHistograms", err)
+			case <-time.After(10 * time.Millisecond):
+			}
+
+			unlockStale()
+			unlockHolder()
+			require.NoError(t, <-staleDone)
+			require.NoError(t, <-nextDone)
+			require.NoError(t, <-holderDone)
+
+			queryTarget := func() (out []string) {
+				q, err := db.Querier(0, 1<<62)
+				require.NoError(t, err)
+				defer q.Close()
+				ss := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, "__name__", "m_hist_det"))
+				for ss.Next() {
+					it := ss.At().Iterator(nil)
+					for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
+						switch typ {
+						case chunkenc.ValHistogram:
+							ts, hv := it.AtHistogram(nil)
+							out = append(out, fmt.Sprintf("H(%v,stale=%t)@%d", hv.Sum, value.IsStaleNaN(hv.Sum), ts))
+						case chunkenc.ValFloatHistogram:
+							ts, fh := it.AtFloatHistogram(nil)
+							out = append(out, fmt.Sprintf("FH(%v,stale=%t)@%d", fh.Sum, value.IsStaleNaN(fh.Sum), ts))
+						}
+					}
+					require.NoError(t, it.Err())
+				}
+				require.NoError(t, ss.Err())
+				return out
+			}
+
+			before := queryTarget()
+			require.Len(t, before, 3)
+			require.NoError(t, db.Close())
+
+			db, err = Open(dir, nil, nil, DefaultOptions(), nil)
+			require.NoError(t, err)
+			after := queryTarget()
+			require.Equal(t, before, after)
 		})
 	}
 }
