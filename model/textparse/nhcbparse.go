@@ -430,6 +430,7 @@ func (p *NHCBParser) processNHCB() bool {
 // exemplars and timestamps, so none of it leaks into a later histogram.
 func (p *NHCBParser) resetTempNHCB() {
 	p.tempNHCB.Reset()
+	p.tempExemplars = p.tempExemplars[:0]
 	p.tempExemplarCount = 0
 	p.tempST = 0
 	p.tempTS, p.hasTempTS = 0, false

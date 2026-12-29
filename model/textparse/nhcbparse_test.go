@@ -1818,9 +1818,13 @@ func TestNHCBParserDropsClassicSupersededByNative(t *testing.T) {
 		PositiveSpans:   []histogram.Span{{Length: 1}},
 		PositiveBuckets: []int64{3},
 	}
+	fooBucket := series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "1"), 2, 1000)
+	fooBucket.ex = &exemplar.Exemplar{Labels: labels.FromStrings("id", "foo-exemplar"), Value: 0.5, Ts: 1000, HasTs: true}
+	bazBucket := series(labels.FromStrings("__name__", "baz_bucket", "le", "10"), 2, 2000)
+	bazBucket.ex = &exemplar.Exemplar{Labels: labels.FromStrings("id", "baz-exemplar"), Value: 1.5, Ts: 2000, HasTs: true}
 	stub := &stubParser{entries: []stubEntry{
 		{entry: EntryType, lset: labels.FromStrings("__name__", "foo")},
-		series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "1"), 2, 1000),
+		fooBucket,
 		series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "+Inf"), 3, 1000),
 		series(labels.FromStrings("__name__", "foo_count", "env", "a"), 3, 1000),
 		series(labels.FromStrings("__name__", "foo_sum", "env", "a"), 4, 1000),
@@ -1828,7 +1832,7 @@ func TestNHCBParserDropsClassicSupersededByNative(t *testing.T) {
 		// Classic series after the native histogram stay unconverted.
 		series(labels.FromStrings("__name__", "foo_bucket", "env", "a", "le", "1"), 2, 2000),
 		{entry: EntryType, lset: labels.FromStrings("__name__", "baz")},
-		series(labels.FromStrings("__name__", "baz_bucket", "le", "10"), 2, 2000),
+		bazBucket,
 		series(labels.FromStrings("__name__", "baz_bucket", "le", "+Inf"), 3, 2000),
 		series(labels.FromStrings("__name__", "baz_count"), 3, 2000),
 		series(labels.FromStrings("__name__", "baz_sum"), 4, 2000),
@@ -1862,6 +1866,12 @@ func TestNHCBParserDropsClassicSupersededByNative(t *testing.T) {
 			},
 			lset: labels.FromStrings("__name__", "baz"),
 			t:    int64p(2000),
+			es: []exemplar.Exemplar{{
+				Labels: labels.FromStrings("id", "baz-exemplar"),
+				Value:  1.5,
+				Ts:     2000,
+				HasTs:  true,
+			}},
 		},
 	}
 	requireEntries(t, exp, got)
