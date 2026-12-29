@@ -1848,7 +1848,10 @@ func TestMetricsCleanupAfterConfigReload(t *testing.T) {
 
 			// Ensure we still have metrics for the remaining jobs.
 			requireSeriesCount(t, reg, "prometheus_sd_discovered_targets", len(tc.after))
-			requireSeriesCount(t, reg, "prometheus_sd_last_update_timestamp_seconds", len(tc.after))
+			require.Eventually(t, func() bool {
+				count, err := client_testutil.GatherAndCount(reg, "prometheus_sd_last_update_timestamp_seconds")
+				return err == nil && count == len(tc.after)
+			}, time.Second, 10*time.Millisecond)
 			requireSeriesCount(t, reg, "prometheus_sd_refresh_failures_total", tc.refreshSeries)
 			requireSeriesCount(t, reg, "prometheus_sd_refresh_duration_seconds", tc.refreshSeries)
 			if tc.refreshConfigLabel != "" {
