@@ -80,6 +80,7 @@ func counterAddNonZero(v *prometheus.CounterVec, value float64, lvs ...string) {
 }
 
 func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
+	replayOOOTombstones := h.wbl != nil || len(oooMmappedChunks) > 0 || h.MinOOOTime() != math.MaxInt64
 	// Track number of missing series records that were referenced by other records.
 	unknownSeriesRefs := &seriesRefSet{refs: make(map[chunks.HeadSeriesRef]struct{}), mtx: sync.Mutex{}}
 	// Track number of different records that referenced a series we don't know about
@@ -355,7 +356,7 @@ Outer:
 					continue
 				}
 				for _, itv := range s.Intervals {
-					if itv.Maxt < h.minValidTime.Load() {
+					if !replayOOOTombstones && itv.Maxt < h.minValidTime.Load() {
 						continue
 					}
 					if r, ok := multiRef[chunks.HeadSeriesRef(s.Ref)]; ok {

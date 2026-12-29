@@ -1855,7 +1855,8 @@ func (h *Head) truncateWAL(mint int64) error {
 	}
 
 	h.metrics.checkpointCreationTotal.Inc()
-	if _, err = wlog.Checkpoint(h.logger, h.wal, first, last, h.keepSeriesInWALCheckpointFn(mint), mint, h.opts.EnableSTStorage.Load()); err != nil {
+	tombstoneMint := min(mint, h.MinOOOTime(), h.chunkDiskMapper.MinOOOTime())
+	if _, err = wlog.CheckpointWithTombstoneMint(h.logger, h.wal, first, last, h.keepSeriesInWALCheckpointFn(mint), mint, tombstoneMint, h.opts.EnableSTStorage.Load()); err != nil {
 		h.metrics.checkpointCreationFail.Inc()
 		if _, ok := errors.AsType[*wlog.WLCorruptionErr](err); ok {
 			h.metrics.walCorruptionsTotal.Inc()
@@ -2148,9 +2149,12 @@ func (h *SelectedSeriesHead) String() string {
 // label matchers.
 func (h *Head) Delete(ctx context.Context, mint, maxt int64, ms ...*labels.Matcher) error {
 	// Do not delete anything beyond the currently valid range.
-	mint, maxt = clampInterval(mint, maxt, h.MinTime(), h.MaxTime())
+	mint, maxt = clampInterval(mint, maxt, min(h.MinTime(), h.MinOOOTime()), max(h.MaxTime(), h.MaxOOOTime()))
+	if mint > maxt {
+		return nil
+	}
 
-	ir := h.indexRange(mint, maxt)
+	ir := &headIndexReader{head: h, mint: mint, maxt: maxt}
 
 	p, err := PostingsForMatchers(ctx, ir, ms...)
 	if err != nil {
@@ -2170,13 +2174,13 @@ func (h *Head) Delete(ctx context.Context, mint, maxt int64, ms ...*labels.Match
 		}
 
 		series.Lock()
-		t0, t1 := series.minTime(), series.maxTime()
+		t0, t1 := series.timeBounds()
 		series.Unlock()
-		if t0 == math.MinInt64 || t1 == math.MinInt64 {
-			continue
-		}
 		// Delete only until the current values and not beyond.
 		t0, t1 = clampInterval(mint, maxt, t0, t1)
+		if t0 > t1 {
+			continue
+		}
 		stones = append(stones, tombstones.Stone{Ref: p.At(), Intervals: tombstones.Intervals{{Mint: t0, Maxt: t1}}})
 	}
 	if p.Err() != nil {
@@ -2229,7 +2233,7 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 
 	// Remove tombstones referring to the deleted series.
 	h.tombstones.DeleteTombstones(deleted)
-	h.tombstones.TruncateBefore(mint)
+	h.tombstones.TruncateBefore(min(mint, minOOOTime, h.chunkDiskMapper.MinOOOTime()))
 
 	if h.wal != nil {
 		h.walExpiriesMtx.Lock()
@@ -3378,6 +3382,22 @@ func (s *memSeries) updateExemplarTimestampLocked(ts int64) {
 		s.lastExemplarTs = ts
 	}
 	s.hasExemplar = true
+}
+
+func (s *memSeries) timeBounds() (mint, maxt int64) {
+	mint, maxt = math.MaxInt64, math.MinInt64
+	if s.headChunks != nil || len(s.mmappedChunks) > 0 {
+		mint, maxt = s.minTime(), s.maxTime()
+	}
+	if s.ooo != nil {
+		for _, c := range s.ooo.oooMmappedChunks {
+			mint, maxt = min(mint, c.minTime), max(maxt, c.maxTime)
+		}
+		if c := s.ooo.oooHeadChunk; c != nil {
+			mint, maxt = min(mint, c.minTime), max(maxt, c.maxTime)
+		}
+	}
+	return mint, maxt
 }
 
 func (s *memSeries) minTime() int64 {
