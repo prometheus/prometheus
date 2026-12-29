@@ -451,6 +451,33 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 		require.Zero(t, s.stripes[0].sparsePeak)
 		require.Zero(t, s.stripes[0].maxSparseRef)
 	})
+
+	t.Run("metadata-only entries are garbage collected", func(t *testing.T) {
+		t.Parallel()
+		var s seriesStore
+		const (
+			orphanRef = chunks.HeadSeriesRef(3)
+			liveRef   = chunks.HeadSeriesRef(4)
+		)
+		// Metadata records for refs whose series records the watcher never sees,
+		// e.g. a metadata record read after a concurrent SeriesReset evicted the
+		// series entry of an already dead series.
+		s.storeMetadata([]record.RefMetadata{
+			{Ref: orphanRef, Type: uint8(record.Gauge)},
+			{Ref: liveRef, Type: uint8(record.Counter)},
+		})
+		// The live series appears in a later checkpoint; the orphan does not.
+		s.updateSeriesSegment([]record.RefSeries{{Ref: liveRef}}, 2)
+		s.reset(2, nil)
+		require.Equal(t, seriesStateMetadataOnly, s.lookup(liveRef).state, "metadata for a live series must survive reset")
+		require.Equal(t, seriesStateUnknown, s.lookup(orphanRef).state, "orphaned metadata-only entry must be evicted")
+		require.Equal(t, 1, s.metadataLen())
+
+		// Once the live series falls behind the checkpoint too, its metadata goes with it.
+		s.reset(3, nil)
+		require.Equal(t, seriesStateUnknown, s.lookup(liveRef).state)
+		require.Equal(t, 0, s.metadataLen())
+	})
 }
 
 func TestQueueManager_ConcurrentAppendBackpressureAndSeriesReset(t *testing.T) {
