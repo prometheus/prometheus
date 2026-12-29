@@ -1057,7 +1057,7 @@ prometheus_target_duplicates %d
 	}
 }
 
-func TestManagerDuplicateTargetHashCollision(t *testing.T) {
+func TestManagerDuplicateTargetLabelNameWithSeparator(t *testing.T) {
 	var output bytes.Buffer
 	m := &Manager{logger: slog.New(slog.NewJSONHandler(&output, nil))}
 	// A labelmap rule can copy a binary scrape parameter name containing the separator.
@@ -1065,14 +1065,14 @@ func TestManagerDuplicateTargetHashCollision(t *testing.T) {
 	b := newTestTarget("b", 0, labels.FromStrings("a\xffx\xffb", "y"))
 	c := newTestTarget("c", 0, labels.FromStrings("a\xffx\xffb", "y"))
 	seed := maphash.MakeSeed()
-	hashA, _ := hashTargetLabels(seed, a, nil)
-	hashB, _ := hashTargetLabels(seed, b, nil)
-	require.Equal(t, hashA, hashB)
+	_, encodedA := hashTargetLabels(seed, a, nil)
+	_, encodedB := hashTargetLabels(seed, b, nil)
+	require.NotEqual(t, encodedA, encodedB)
 
 	require.Zero(t, m.warnIfDuplicateTargetLabelSets(map[string][]*Target{"api": {a, b}}))
 	require.Empty(t, output.String())
 
-	// A real duplicate of the second label set must still be found after the collision.
+	// A real duplicate of the second label set must still be found.
 	require.Equal(t, 1, m.warnIfDuplicateTargetLabelSets(map[string][]*Target{"api": {a, b, c}}))
 	var entry map[string]string
 	require.NoError(t, json.Unmarshal(output.Bytes(), &entry))

@@ -14,6 +14,7 @@
 package scrape
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -335,14 +336,14 @@ func (m *Manager) reload() {
 }
 
 // hashTargetLabels hashes the non-reserved labels and returns the buffer for reuse.
-// Label names can contain the separator, so callers must verify matches.
+// Length-prefix names and values because label names can contain arbitrary bytes.
 func hashTargetLabels(seed maphash.Seed, target *Target, buf []byte) (uint64, []byte) {
 	buf = buf[:0]
 	target.LabelsRange(func(l labels.Label) {
+		buf = binary.AppendUvarint(buf, uint64(len(l.Name)))
 		buf = append(buf, l.Name...)
-		buf = append(buf, model.SeparatorByte)
+		buf = binary.AppendUvarint(buf, uint64(len(l.Value)))
 		buf = append(buf, l.Value...)
-		buf = append(buf, model.SeparatorByte)
 	})
 	return maphash.Bytes(seed, buf), buf
 }
