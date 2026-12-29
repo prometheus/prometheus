@@ -14,13 +14,14 @@
 package scrape
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"hash/maphash"
 	"log/slog"
 	"reflect"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -333,6 +334,27 @@ func (m *Manager) reload() {
 	}
 }
 
+// hashTargetLabels hashes the non-reserved labels and returns the buffer for reuse.
+// Label names can contain the separator, so callers must verify matches.
+func hashTargetLabels(seed maphash.Seed, target *Target, buf []byte) (uint64, []byte) {
+	buf = buf[:0]
+	target.LabelsRange(func(l labels.Label) {
+		buf = append(buf, l.Name...)
+		buf = append(buf, model.SeparatorByte)
+		buf = append(buf, l.Value...)
+		buf = append(buf, model.SeparatorByte)
+	})
+	return maphash.Bytes(seed, buf), buf
+}
+
+func nonReservedLabels(target *Target, buf []labels.Label) []labels.Label {
+	buf = buf[:0]
+	target.LabelsRange(func(l labels.Label) {
+		buf = append(buf, l)
+	})
+	return buf
+}
+
 func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Target) int {
 	totalTargets := 0
 	for _, targets := range targetsByPool {
@@ -343,58 +365,69 @@ func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Tar
 		pool   string
 		target *Target
 	}
-	firstSourceByLabelSet := make(map[string]targetSource, totalTargets)
-	var logBuilder labels.Builder
-	var labelBytes []byte
-	duplicateTargets := make(map[*Target]bool)
+	firstSourceByHash := make(map[uint64]targetSource, totalTargets)
+	duplicateTargets := make(map[*Target]bool, min(len(m.previousDuplicateTargets), totalTargets))
+	seed := maphash.MakeSeed()
+	var hashBuf []byte
+	var currentLabels, firstLabels []labels.Label
+	addTarget := func(pool string, target *Target) (targetSource, bool) {
+		var hash uint64
+		hash, hashBuf = hashTargetLabels(seed, target, hashBuf)
+		for {
+			first, seen := firstSourceByHash[hash]
+			if !seen {
+				firstSourceByHash[hash] = targetSource{pool: pool, target: target}
+				return targetSource{}, false
+			}
 
-	// Visit surviving duplicates first so each new target is compared with an existing one.
-	for _, previouslyDuplicate := range []bool{true, false} {
-		if previouslyDuplicate && len(m.previousDuplicateTargets) == 0 {
-			continue
+			// Linear probing is safe because entries are never deleted during a sync.
+			currentLabels = nonReservedLabels(target, currentLabels)
+			firstLabels = nonReservedLabels(first.target, firstLabels)
+			if slices.Equal(currentLabels, firstLabels) {
+				duplicateTargets[target] = true
+				duplicateTargets[first.target] = true
+				return first, true
+			}
+			hash++
 		}
+	}
+
+	// Index surviving duplicates first so new targets are compared with existing ones.
+	if len(m.previousDuplicateTargets) > 0 {
 		for pool, targets := range targetsByPool {
 			for _, target := range targets {
-				if m.previousDuplicateTargets[target] != previouslyDuplicate {
-					continue
+				if m.previousDuplicateTargets[target] {
+					addTarget(pool, target)
 				}
-				// Prefix names and values with their lengths because label names can contain arbitrary bytes.
-				labelBytes = labelBytes[:0]
-				target.LabelsRange(func(l labels.Label) {
-					labelBytes = binary.AppendUvarint(labelBytes, uint64(len(l.Name)))
-					labelBytes = append(labelBytes, l.Name...)
-					labelBytes = binary.AppendUvarint(labelBytes, uint64(len(l.Value)))
-					labelBytes = append(labelBytes, l.Value...)
-				})
-				labelKey := string(labelBytes)
-
-				firstSource, seen := firstSourceByLabelSet[labelKey]
-				if !seen {
-					firstSourceByLabelSet[labelKey] = targetSource{pool: pool, target: target}
-					continue
-				}
-				// Track both targets for the next sync.
-				duplicateTargets[target] = true
-				duplicateTargets[firstSource.target] = true
-				if previouslyDuplicate {
-					continue
-				}
-
-				targetURL, otherURL := target.URL(), firstSource.target.URL()
-				targetURL.RawQuery, otherURL.RawQuery = "", ""
-				m.logger.Warn("Found duplicate target label sets",
-					"labels", target.Labels(&logBuilder).String(),
-					"scrape_pool", pool,
-					"other_scrape_pool", firstSource.pool,
-					"target", targetURL.String(),
-					"other_target", otherURL.String(),
-				)
 			}
 		}
 	}
 
+	// Warn only for newly detected duplicates.
+	var logBuilder labels.Builder
+	for pool, targets := range targetsByPool {
+		for _, target := range targets {
+			if m.previousDuplicateTargets[target] {
+				continue
+			}
+			first, duplicate := addTarget(pool, target)
+			if !duplicate {
+				continue
+			}
+			targetURL, otherURL := target.URL(), first.target.URL()
+			targetURL.RawQuery, otherURL.RawQuery = "", ""
+			m.logger.Warn("Found duplicate target label sets",
+				"labels", target.Labels(&logBuilder).String(),
+				"scrape_pool", pool,
+				"other_scrape_pool", first.pool,
+				"target", targetURL.String(),
+				"other_target", otherURL.String(),
+			)
+		}
+	}
+
 	m.previousDuplicateTargets = duplicateTargets
-	return totalTargets - len(firstSourceByLabelSet)
+	return totalTargets - len(firstSourceByHash)
 }
 
 // setOffsetSeed calculates a global offsetSeed per server relying on extra label set.
