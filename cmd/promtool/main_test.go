@@ -1016,6 +1016,7 @@ func TestFormatPromQL(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "http_requests_total{job=\"api\"}\n", buf.String())
 }
+
 func TestCheckConfigMixedTLSCredentials(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
