@@ -20,11 +20,15 @@ You can use `promtool` to test your rules.
 rule_files:
   [ - <file_name> ]
 
-[ evaluation_interval: <duration> | default = 1m ]
-
-# Rule groups are evaluated at the evaluation_interval, except that a group
-# which sets its own interval in the rule file is evaluated at that interval
-# instead, as Prometheus would evaluate it.
+# The interval at which rule groups are evaluated in the tests below.
+# When evaluation_interval is set, every group is evaluated at that
+# interval, even if the group sets a different interval in its rule file.
+# When it is omitted, each group is evaluated at its own interval, so
+# all groups must share the same interval; a group that does not set an
+# interval in its rule file uses the interval of its test group, which
+# defaults to 1m. If the groups' intervals differ, the test fails, and
+# evaluation_interval must be set explicitly to run it.
+[ evaluation_interval: <duration> ]
 
 # Setting fuzzy_compare true will very slightly weaken floating point comparisons.
 # This will (effectively) ignore differences in the last bit of the mantissa.

@@ -156,6 +156,27 @@ func TestRulesUnitTest(t *testing.T) {
 			want: 0,
 		},
 		{
+			name: "Rule group interval derived",
+			args: args{
+				files: []string{"./testdata/group-interval-small-test.yml"},
+			},
+			want: 0,
+		},
+		{
+			name: "Rule group interval overridden by evaluation interval",
+			args: args{
+				files: []string{"./testdata/group-interval-forced-test.yml"},
+			},
+			want: 0,
+		},
+		{
+			name: "Rule group intervals differ without evaluation interval",
+			args: args{
+				files: []string{"./testdata/group-interval-mixed-test.yml"},
+			},
+			want: 1,
+		},
+		{
 			name: "Start time tests",
 			args: args{
 				files: []string{"./testdata/start-time-test.yml"},

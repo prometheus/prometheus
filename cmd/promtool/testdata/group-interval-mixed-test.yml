@@ -1,0 +1,17 @@
+rule_files:
+  - group-interval-mixed-rules.yml
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: src
+        values: '0+1x10'
+    promql_expr_test:
+      # This test is never evaluated: with no evaluation_interval set
+      # and groups with different intervals (3m and 5m), the test fails
+      # and asks for evaluation_interval to be set explicitly.
+      - expr: sampled3
+        eval_time: 0m
+        exp_samples:
+          - labels: '{}'
+            value: 0

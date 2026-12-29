@@ -101,10 +101,9 @@ func ruleUnitTest(filename string, queryOpts promqltest.LazyLoaderOpts, p parser
 		return []error{err}
 	}
 
-	if unitTestInp.EvaluationInterval == 0 {
-		unitTestInp.EvaluationInterval = model.Duration(1 * time.Minute)
-	}
-
+	// evalInterval is 0 when the test file does not set
+	// evaluation_interval; test() then derives the evaluation step
+	// from the rule groups instead of falling back to a default.
 	evalInterval := time.Duration(unitTestInp.EvaluationInterval)
 	ts.Settime(time.Now().Format("2006-01-02T15:04:05"))
 	// Giving number for groups mentioned in the file for ordering.
@@ -131,7 +130,15 @@ func ruleUnitTest(filename string, queryOpts promqltest.LazyLoaderOpts, p parser
 		}
 		tc := ts.Case(testname)
 		if t.Interval == 0 {
+			// The test group's interval defaults to the
+			// evaluation_interval, or to 1m when the test file does
+			// not set that either. It is the interval at which the
+			// input series are loaded, and the default interval for
+			// rule groups that do not set their own.
 			t.Interval = unitTestInp.EvaluationInterval
+			if t.Interval == 0 {
+				t.Interval = model.Duration(1 * time.Minute)
+			}
 		}
 		t.parser = p
 		ers := t.test(testname, evalInterval, groupOrderMap, queryOpts, diffFlag, debug, ignoreUnknownFields, unitTestInp.FuzzyCompare, unitTestInp.RuleFiles...)
@@ -268,6 +275,37 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 	}
 	groups := orderedGroups(groupsMap, groupOrderMap)
 
+	// The interval at which the test steps through time. When the test
+	// file sets evaluation_interval, it is used as-is and every group is
+	// evaluated at every step, whatever interval the group itself has.
+	// When evaluation_interval is omitted, the step is derived from the
+	// groups instead: all groups must share the same interval, which
+	// becomes the step, and each group is evaluated at its own interval.
+	// If the groups' intervals differ, there is no unambiguous step, so
+	// the test fails and asks for an explicit evaluation_interval.
+	step := evalInterval
+	if step == 0 {
+		step = time.Minute
+		if len(groups) > 0 {
+			distinct := []time.Duration{groups[0].Interval()}
+			for _, g := range groups[1:] {
+				if !slices.Contains(distinct, g.Interval()) {
+					distinct = append(distinct, g.Interval())
+				}
+			}
+			if len(distinct) > 1 {
+				slices.Sort(distinct)
+				parts := make([]string, len(distinct))
+				for i, d := range distinct {
+					parts[i] = shortDuration(model.Duration(d))
+				}
+				return []error{fmt.Errorf("evaluation_interval is not set and the rule groups have different intervals (%s); set evaluation_interval in the test file", strings.Join(parts, ", "))}
+			}
+			step = distinct[0]
+		}
+		suite.SubqueryInterval = step
+	}
+
 	// Bounds for evaluating the rules.
 	var mint time.Time
 	if tg.StartTimestamp.IsZero() {
@@ -332,7 +370,7 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 	}
 
 	var errs []error
-	for ts := mint; ts.Before(maxt) || ts.Equal(maxt); ts = ts.Add(evalInterval) {
+	for ts := mint; ts.Before(maxt) || ts.Equal(maxt); ts = ts.Add(step) {
 		// Collects the alerts asked for unit testing.
 		var evalErrs []error
 		suite.WithSamplesTill(ts, func(err error) {
@@ -341,12 +379,15 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 				return
 			}
 			for _, g := range groups {
-				// Evaluate the group only when the elapsed time since the
-				// start of the test is a multiple of the group's own
-				// interval, mirroring how Prometheus schedules group
-				// evaluations in production.
-				if interval := g.Interval(); interval > 0 && ts.Sub(mint)%interval != 0 {
-					continue
+				// When the step was derived from the groups, evaluate
+				// each group only when the elapsed time since the start
+				// of the test is a multiple of the group's own interval.
+				// When evaluation_interval is set, every group is
+				// evaluated at every step, as before.
+				if evalInterval == 0 {
+					if interval := g.Interval(); interval > 0 && ts.Sub(mint)%interval != 0 {
+						continue
+					}
 				}
 				g.Eval(suite.Context(), ts)
 				for _, r := range g.Rules() {
@@ -365,9 +406,9 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 		}
 
 		for curr < len(alertEvalTimes) && ts.Sub(mint) <= time.Duration(alertEvalTimes[curr]) &&
-			time.Duration(alertEvalTimes[curr]) < ts.Add(evalInterval).Sub(mint) {
+			time.Duration(alertEvalTimes[curr]) < ts.Add(step).Sub(mint) {
 			// We need to check alerts for this time.
-			// If 'ts <= `eval_time=alertEvalTimes[curr]` < ts+evalInterval'
+			// If 'ts <= `eval_time=alertEvalTimes[curr]` < ts+step'
 			// then we compare alerts with the Eval at `ts`.
 			t := alertEvalTimes[curr]
 
