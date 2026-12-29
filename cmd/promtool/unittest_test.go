@@ -149,6 +149,13 @@ func TestRulesUnitTest(t *testing.T) {
 			want: 0,
 		},
 		{
+			name: "Rule group interval",
+			args: args{
+				files: []string{"./testdata/group-interval-test.yml"},
+			},
+			want: 0,
+		},
+		{
 			name: "Start time tests",
 			args: args{
 				files: []string{"./testdata/start-time-test.yml"},

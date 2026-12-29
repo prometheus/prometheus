@@ -341,6 +341,13 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 				return
 			}
 			for _, g := range groups {
+				// Evaluate the group only when the elapsed time since the
+				// start of the test is a multiple of the group's own
+				// interval, mirroring how Prometheus schedules group
+				// evaluations in production.
+				if interval := g.Interval(); interval > 0 && ts.Sub(mint)%interval != 0 {
+					continue
+				}
 				g.Eval(suite.Context(), ts)
 				for _, r := range g.Rules() {
 					if r.LastError() != nil {

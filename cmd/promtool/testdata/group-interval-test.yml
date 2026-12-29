@@ -1,0 +1,19 @@
+rule_files:
+  - group-interval-rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: src
+        values: '0+1x10'
+    promql_expr_test:
+      # The group has an interval of 5m, so it is evaluated at 0m, 5m and
+      # 10m only. The range window (0m, 10m] therefore contains the samples
+      # from the 5m and 10m evaluations.
+      - expr: count_over_time(sampled[10m])
+        eval_time: 10m
+        exp_samples:
+          - labels: '{}'
+            value: 2

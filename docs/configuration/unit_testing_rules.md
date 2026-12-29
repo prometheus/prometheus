@@ -22,6 +22,10 @@ rule_files:
 
 [ evaluation_interval: <duration> | default = 1m ]
 
+# Rule groups are evaluated at the evaluation_interval, except that a group
+# which sets its own interval in the rule file is evaluated at that interval
+# instead, as Prometheus would evaluate it.
+
 # Setting fuzzy_compare true will very slightly weaken floating point comparisons.
 # This will (effectively) ignore differences in the last bit of the mantissa.
 [ fuzzy_compare: <boolean> | default = false ]

@@ -1,0 +1,6 @@
+groups:
+  - name: every5m
+    interval: 5m
+    rules:
+      - record: sampled
+        expr: src
