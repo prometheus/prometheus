@@ -266,7 +266,7 @@ func HistogramQuantile(q float64, h *histogram.FloatHistogram, metricName string
 			continue
 		}
 		count += bucket.Count
-		if count > rank || (reversed && count == rank) {
+		if count > rank || (!reversed && count == rank) {
 			break
 		}
 	}

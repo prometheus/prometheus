@@ -281,26 +281,73 @@ eval instant at 5m histogram_fraction(0, 4, balanced_histogram)
 
 clear
 
-# If the quantile happens to be located in a span of empty buckets, the actually returned value is the lower bound of
-# the first populated bucket after the span of empty buckets.
-#
-# Non-empty buckets of hist{case="no_gaps"}:  (0.5, 1] (1, 2] (2,  4] ( 4,  8]
-# Non-empty buckets of hist{case="gaps"}:     (0.5, 1] (2, 4] (8, 16] (32, 64]
+# Tests that check whether histogram_quantile() produces consistent results with classic, exponential and NHCB histograms,
+# when the quantile falls on bucket boundaries and there are empty buckets nearby. The function should select
+# the upper boundary of the lowest eligible bucket.
 load 1m
-  hist{case="no_gaps"}  {{schema:0 sum:15 count:4 buckets:[1 1 1 1]}}
-  hist{case="gaps"}     {{schema:0 sum:85 count:4 buckets:[1 0 1 0 1 0 1]}}
+  hist{type="exponential"}                {{schema:0 sum:2408 count:10 buckets:[0 0 2 0 0 3 0 2 0 2 1]}}
+  hist_bucket{type="classic", le="2"}     0
+  hist_bucket{type="classic", le="2"}     2
+  hist_bucket{type="classic", le="3"}     2
+  hist_bucket{type="classic", le="4"}     2
+  hist_bucket{type="classic", le="5"}     5
+  hist_bucket{type="classic", le="6"}     5
+  hist_bucket{type="classic", le="7"}     7
+  hist_bucket{type="classic", le="8"}     7
+  hist_bucket{type="classic", le="9"}     9
+  hist_bucket{type="classic", le="+Inf"}  10
 
-eval instant at 0 histogram_quantile(0.25, hist)
-  {case="no_gaps"}  1
-  {case="gaps"}     2
+load_with_nhcb 1m
+  hist_bucket{type="nhcb", le="1"}        0
+  hist_bucket{type="nhcb", le="2"}        2
+  hist_bucket{type="nhcb", le="3"}        2
+  hist_bucket{type="nhcb", le="4"}        2
+  hist_bucket{type="nhcb", le="5"}        5
+  hist_bucket{type="nhcb", le="6"}        5
+  hist_bucket{type="nhcb", le="7"}        7
+  hist_bucket{type="nhcb", le="8"}        7
+  hist_bucket{type="nhcb", le="9"}        9
+  hist_bucket{type="nhcb", le="+Inf"}     10
+
+eval instant at 0 histogram_quantile(0.2, hist)
+  {type="exponential"}     4
+  {type="nhcb"}            2
+
+eval instant at 0 histogram_quantile(0.2, hist_bucket)
+  {type="nhcb"}            2
+  {type="classic"}         2
 
 eval instant at 0 histogram_quantile(0.5, hist)
-  {case="no_gaps"}  2
-  {case="gaps"}     8
+  {type="exponential"}     32
+  {type="nhcb"}            5
 
-eval instant at 0 histogram_quantile(0.75, hist)
-  {case="no_gaps"}  4
-  {case="gaps"}     32
+eval instant at 0 histogram_quantile(0.5, hist_bucket)
+  {type="nhcb"}            5
+  {type="classic"}         5
+
+eval instant at 0 histogram_quantile(0.7, hist)
+  {type="exponential"}     128
+  {type="nhcb"}            7
+
+eval instant at 0 histogram_quantile(0.7, hist_bucket)
+  {type="nhcb"}            7
+  {type="classic"}         7
+
+eval instant at 0 histogram_quantile(0.9, hist)
+  {type="exponential"}     512
+  {type="nhcb"}            9
+
+eval instant at 0 histogram_quantile(0.9, hist_bucket)
+  {type="nhcb"}            9
+  {type="classic"}         9
+
+eval instant at 0 histogram_quantile(1.0, hist)
+  {type="exponential"}     1024
+  {type="nhcb"}            9
+
+eval instant at 0 histogram_quantile(1.0, hist_bucket)
+  {type="nhcb"}            9
+  {type="classic"}         9
 
 clear
 
