@@ -931,7 +931,7 @@ scrape_configs:
 		},
 		{name: "disabled", config: samePool, disabled: true, wantSources: api},
 		{
-			name:        "custom public labels distinguish targets",
+			name:        "custom non-reserved labels distinguish targets",
 			wantSources: api,
 			config: `
 scrape_configs:
@@ -982,7 +982,7 @@ scrape_configs:
 					t.Helper()
 					expected := ""
 					if !tc.disabled {
-						expected = fmt.Sprintf(`# HELP prometheus_target_duplicates Number of active scrape targets beyond the first for each public label set after relabeling, as of the last target discovery sync.
+						expected = fmt.Sprintf(`# HELP prometheus_target_duplicates Number of active scrape targets beyond the first for each non-reserved label set after relabeling, as of the last target discovery sync.
 # TYPE prometheus_target_duplicates gauge
 prometheus_target_duplicates %d
 `, want)
@@ -1058,7 +1058,7 @@ prometheus_target_duplicates %d
 
 func TestManagerDuplicateTargetLabelNameWithSeparator(t *testing.T) {
 	m := &Manager{logger: promslog.NewNopLogger()}
-	// A labelmap rule can copy a binary scrape parameter name into a public label.
+	// A labelmap rule can copy a binary scrape parameter name containing the separator.
 	a := newTestTarget("a", 0, labels.FromStrings("a", "x", "b", "y"))
 	b := newTestTarget("b", 0, labels.FromStrings("a\xffx\xffb", "y"))
 

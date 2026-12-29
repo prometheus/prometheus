@@ -118,7 +118,7 @@ type Options struct {
 	// Option to increase the interval used by scrape manager to throttle target groups updates.
 	DiscoveryReloadInterval model.Duration
 
-	// WarnDuplicateTargets enables warnings and a metric for duplicate public target label sets.
+	// WarnDuplicateTargets enables warnings and a metric for duplicate non-reserved target label sets.
 	WarnDuplicateTargets bool
 
 	// Option to enable the ingestion of the created timestamp as a synthetic zero sample.
@@ -215,7 +215,7 @@ type Manager struct {
 
 	offsetSeed uint64 // Global offsetSeed seed is used to spread scrape workload across HA setup.
 
-	// Only the reloader accesses the targets that shared public labels in the last sync.
+	// Only the reloader accesses the targets that shared non-reserved labels in the last sync.
 	previousDuplicateTargets map[*Target]bool
 
 	mtxScrape              sync.Mutex // Guards the fields below.

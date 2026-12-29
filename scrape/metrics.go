@@ -300,7 +300,7 @@ func newScrapeMetrics(reg prometheus.Registerer, warnDuplicateTargets bool) (*sc
 	if warnDuplicateTargets {
 		sm.targetDuplicates = prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_target_duplicates",
-			Help: "Number of active scrape targets beyond the first for each public label set after relabeling, as of the last target discovery sync.",
+			Help: "Number of active scrape targets beyond the first for each non-reserved label set after relabeling, as of the last target discovery sync.",
 		})
 		collectors = append(collectors, sm.targetDuplicates)
 	}
