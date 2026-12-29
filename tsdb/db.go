@@ -1754,7 +1754,6 @@ func (db *DB) compactOOO(dest string, oooHead *OOOCompactionHead) (_ []ulid.ULID
 	start := time.Now()
 
 	blockSize := oooHead.ChunkRange()
-	oooHeadMint, oooHeadMaxt := oooHead.MinTime(), oooHead.MaxTime()
 	ulids := make([]ulid.ULID, 0)
 	defer func() {
 		if err != nil {
@@ -1767,7 +1766,9 @@ func (db *DB) compactOOO(dest string, oooHead *OOOCompactionHead) (_ []ulid.ULID
 
 	meta := &BlockMeta{}
 	meta.Compaction.SetOutOfOrder()
-	for t := blockSize * (oooHeadMint / blockSize); t <= oooHeadMaxt; t += blockSize {
+	// Writing a block costs time proportional to the whole head, even if the block turns
+	// out to be empty, so only visit the ranges that have samples.
+	for _, t := range oooHead.BlockRanges() {
 		mint, maxt := t, t+blockSize
 		// Block intervals are half-open: [b.MinTime, b.MaxTime). Block intervals are always +1 than the total samples it includes.
 		uids, err := db.compactor.Write(dest, oooHead.CloneForTimeRange(mint, maxt-1), mint, maxt, meta)

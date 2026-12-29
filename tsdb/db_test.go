@@ -5252,6 +5252,97 @@ func testOOOCompactionAcrossChunkIDWrap(t *testing.T, scenario sampleTypeScenari
 	requireEqualSeries(t, map[string][]chunks.Sample{l.String(): expSamples}, seriesSet, true)
 }
 
+// writeRecordingCompactor records the start of every block range passed to Write.
+type writeRecordingCompactor struct {
+	Compactor
+
+	mints []int64
+}
+
+func (c *writeRecordingCompactor) Write(dest string, b BlockReader, mint, maxt int64, base *BlockMeta) ([]ulid.ULID, error) {
+	c.mints = append(c.mints, mint)
+	return c.Compactor.Write(dest, b, mint, maxt, base)
+}
+
+// TestOOOCompactionSkipsEmptyBlockRanges verifies that the compaction of the out-of-order
+// head writes only the block ranges that have samples, and that it does not lose any sample.
+func TestOOOCompactionSkipsEmptyBlockRanges(t *testing.T) {
+	const blockRange = DefaultBlockDuration
+	inOrderTs := 1000 * blockRange
+
+	for _, tc := range []struct {
+		name string
+		// oooTs has the out-of-order timestamps of each series.
+		oooTs     [][]int64
+		expRanges []int64
+	}{
+		{
+			name:      "each series in its own range",
+			oooTs:     [][]int64{{10*blockRange + 5}, {900 * blockRange}, {900*blockRange - 1}},
+			expRanges: []int64{10, 899, 900},
+		},
+		{
+			name: "one chunk with samples far apart",
+			oooTs: [][]int64{{
+				3 * blockRange, 4*blockRange - 1, // First and last timestamp of a range.
+				50 * blockRange, 700*blockRange + 1, 990 * blockRange,
+			}},
+			expRanges: []int64{3, 50, 700, 990},
+		},
+		{
+			name:      "several chunks in one series",
+			oooTs:     [][]int64{{1, 2, 3, 4, 5, 6, 300 * blockRange, 301 * blockRange, 500 * blockRange}},
+			expRanges: []int64{0, 300, 301, 500},
+		},
+	} {
+		for name, scenario := range sampleTypeScenarios {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				opts := DefaultOptions()
+				opts.OutOfOrderCapMax = 5
+				opts.OutOfOrderTimeWindow = inOrderTs
+				opts.RetentionDuration = 2 * inOrderTs
+				db := newTestDB(t, withOpts(opts))
+				db.DisableCompactions()
+				compactor := &writeRecordingCompactor{Compactor: db.compactor}
+				db.compactor = compactor
+
+				exp := map[string][]chunks.Sample{}
+				for i, tss := range tc.oooTs {
+					lbls := labels.FromStrings("series", strconv.Itoa(i))
+					app := db.AppenderV2(context.Background())
+					_, s, err := scenario.appendFunc(app, lbls, inOrderTs, 0)
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+
+					app = db.AppenderV2(context.Background())
+					for j, ts := range tss {
+						_, oooSample, err := scenario.appendFunc(app, lbls, ts, int64(j))
+						require.NoError(t, err)
+						exp[lbls.String()] = append(exp[lbls.String()], oooSample)
+					}
+					require.NoError(t, app.Commit())
+					exp[lbls.String()] = append(exp[lbls.String()], s)
+				}
+
+				require.NoError(t, db.CompactOOOHead(context.Background()))
+
+				var gotRanges []int64
+				for _, mint := range compactor.mints {
+					require.Zero(t, mint%blockRange)
+					gotRanges = append(gotRanges, mint/blockRange)
+				}
+				require.Equal(t, tc.expRanges, gotRanges)
+				require.Len(t, db.Blocks(), len(tc.expRanges))
+
+				querier, err := db.Querier(0, inOrderTs)
+				require.NoError(t, err)
+				got := query(t, querier, labels.MustNewMatcher(labels.MatchRegexp, "series", ".+"))
+				requireEqualSeries(t, exp, got, true)
+			})
+		}
+	}
+}
+
 // TestInOrderCompactionAcrossChunkIDWrap verifies that queries and head
 // compaction work on a series whose in-order chunk IDs wrap past the 23-bit
 // boundary.

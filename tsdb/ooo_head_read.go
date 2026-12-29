@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 
@@ -354,6 +355,11 @@ type OOOCompactionHead struct {
 	postings    []storage.SeriesRef
 	chunkRange  int64
 	mint, maxt  int64 // Among all the compactable chunks.
+
+	// blockRanges holds the start of every chunkRange-aligned time range that
+	// has at least one sample in the compactable chunks. It is nil in the heads
+	// returned by CloneForTimeRange.
+	blockRanges map[int64]struct{}
 }
 
 // NewOOOCompactionHead does the following:
@@ -369,6 +375,8 @@ func NewOOOCompactionHead(ctx context.Context, head *Head) (*OOOCompactionHead, 
 		chunkRange: head.chunkRange.Load(),
 		mint:       math.MaxInt64,
 		maxt:       math.MinInt64,
+
+		blockRanges: map[int64]struct{}{},
 	}
 
 	if head.wbl != nil {
@@ -439,6 +447,7 @@ func (ch *OOOCompactionHead) mmapOOOSeriesChunk(ms *memSeries, seriesRef storage
 	if len(ms.ooo.oooMmappedChunks) > 0 {
 		ch.postings = append(ch.postings, seriesRef)
 		for _, c := range ms.ooo.oooMmappedChunks {
+			ch.addBlockRanges(c)
 			if c.minTime < ch.mint {
 				ch.mint = c.minTime
 			}
@@ -447,6 +456,49 @@ func (ch *OOOCompactionHead) mmapOOOSeriesChunk(ms *memSeries, seriesRef storage
 			}
 		}
 	}
+}
+
+// addBlockRanges records the block ranges that c has samples in.
+func (ch *OOOCompactionHead) addBlockRanges(c *mmappedChunk) {
+	first, last := ch.blockRangeStart(c.minTime), ch.blockRangeStart(c.maxTime)
+	ch.blockRanges[first] = struct{}{}
+	ch.blockRanges[last] = struct{}{}
+	if last-first <= ch.chunkRange {
+		return
+	}
+
+	// The samples of an out-of-order chunk can be far apart, so look at them to
+	// find out which of the ranges in between are used.
+	chk, err := ch.head.chunkDiskMapper.Chunk(c.ref)
+	if err == nil {
+		it := chk.Iterator(nil)
+		for it.Next() != chunkenc.ValNone {
+			ch.blockRanges[ch.blockRangeStart(it.AtT())] = struct{}{}
+		}
+		err = it.Err()
+	}
+	if err != nil {
+		// Do not skip any range the chunk may have samples in. The compaction
+		// reads the chunk again and reports the error.
+		for t := first; t <= last; t += ch.chunkRange {
+			ch.blockRanges[t] = struct{}{}
+		}
+	}
+}
+
+// blockRangeStart returns the start of the block range that contains t.
+func (ch *OOOCompactionHead) blockRangeStart(t int64) int64 {
+	start := ch.chunkRange * (t / ch.chunkRange)
+	if start > t { // The division rounds negative timestamps up.
+		start -= ch.chunkRange
+	}
+	return start
+}
+
+// BlockRanges returns the sorted starts of the ChunkRange-aligned time ranges
+// that have samples to compact.
+func (ch *OOOCompactionHead) BlockRanges() []int64 {
+	return slices.Sorted(maps.Keys(ch.blockRanges))
 }
 
 func (ch *OOOCompactionHead) Index() (IndexReader, error) {
