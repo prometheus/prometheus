@@ -1164,7 +1164,8 @@ func (h *FloatHistogram) reconcileZeroBuckets(other, c *FloatHistogram) (otherZe
 // Only for exponential schemas, if absoluteStartValue is < the lowest absolute
 // value of any upper bucket boundary, the iterator starts with the first bucket.
 // Otherwise, it will skip all buckets with an absolute value of their upper boundary ≤
-// absoluteStartValue. For custom bucket schemas, absoluteStartValue is ignored and
+// absoluteStartValue. This also applies to the original buckets that are merged into a
+// bucket of the targetSchema. For custom bucket schemas, absoluteStartValue is ignored and
 // no buckets are skipped.
 //
 // targetSchema must be ≤ the schema of FloatHistogram (and of course within the
@@ -1233,9 +1234,11 @@ func newReverseFloatBucketIterator(
 type floatBucketIterator struct {
 	baseBucketIterator[float64, float64]
 
-	targetSchema       int32   // targetSchema is the schema to merge to and must be ≤ schema.
-	origIdx            int32   // The bucket index within the original schema.
-	absoluteStartValue float64 // Never return buckets with an upper bound ≤ this value.
+	targetSchema int32 // targetSchema is the schema to merge to and must be ≤ schema.
+	origIdx      int32 // The bucket index within the original schema.
+	// Never return buckets with an upper bound ≤ this value, nor include them in
+	// a merged bucket.
+	absoluteStartValue float64
 
 	boundReachedStartValue bool // Has getBound reached absoluteStartValue already?
 }
@@ -1327,7 +1330,11 @@ func (i *floatBucketIterator) Next() bool {
 				// Do not actually forward to the next bucket, but break out.
 				break mergeLoop
 			}
-			i.currCount += i.buckets[i.bucketsIdx]
+			// absoluteStartValue can be inside the merged bucket. In that case, only
+			// count the original buckets after it.
+			if i.boundReachedStartValue || getBoundExponential(origIdx, i.schema) > i.absoluteStartValue {
+				i.currCount += i.buckets[i.bucketsIdx]
+			}
 			idxInSpan++
 			i.bucketsIdx++
 			i.origIdx, i.spansIdx, i.idxInSpan = origIdx, spansIdx, idxInSpan

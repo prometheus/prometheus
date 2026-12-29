@@ -1458,6 +1458,72 @@ func TestFloatHistogramDetectReset(t *testing.T) {
 			},
 			true,
 		},
+		{
+			"schema decreases and zero threshold increases into the middle of a merged positive bucket",
+			&FloatHistogram{
+				Schema:          1,
+				ZeroThreshold:   0.5,
+				ZeroCount:       2,
+				Count:           12,
+				Sum:             30,
+				PositiveSpans:   []Span{{1, 4}},
+				PositiveBuckets: []float64{1, 2, 3, 4},
+			},
+			&FloatHistogram{
+				Schema:          0,
+				ZeroThreshold:   1.414213562373095, // Upper bound of the first bucket above.
+				ZeroCount:       3,
+				Count:           13,
+				Sum:             33,
+				PositiveSpans:   []Span{{1, 2}},
+				PositiveBuckets: []float64{2, 8},
+			},
+			false,
+		},
+		{
+			"schema decreases and zero threshold increases into the middle of a merged negative bucket",
+			&FloatHistogram{
+				Schema:          1,
+				ZeroThreshold:   0.5,
+				ZeroCount:       2,
+				Count:           12,
+				Sum:             -30,
+				NegativeSpans:   []Span{{1, 4}},
+				NegativeBuckets: []float64{1, 2, 3, 4},
+			},
+			&FloatHistogram{
+				Schema:          0,
+				ZeroThreshold:   1.414213562373095, // Absolute bound of the first bucket above.
+				ZeroCount:       3,
+				Count:           13,
+				Sum:             -33,
+				NegativeSpans:   []Span{{1, 2}},
+				NegativeBuckets: []float64{2, 8},
+			},
+			false,
+		},
+		{
+			"schema decreases, zero threshold increases into the middle of a merged bucket, and that bucket goes down",
+			&FloatHistogram{
+				Schema:          1,
+				ZeroThreshold:   0.5,
+				ZeroCount:       2,
+				Count:           12,
+				Sum:             30,
+				PositiveSpans:   []Span{{1, 4}},
+				PositiveBuckets: []float64{1, 2, 3, 4},
+			},
+			&FloatHistogram{
+				Schema:          0,
+				ZeroThreshold:   1.414213562373095, // Upper bound of the first bucket above.
+				ZeroCount:       3,
+				Count:           13,
+				Sum:             33,
+				PositiveSpans:   []Span{{1, 2}},
+				PositiveBuckets: []float64{1, 9},
+			},
+			true,
+		},
 	}
 
 	for _, c := range cases {
