@@ -1523,6 +1523,49 @@ func BenchmarkCompactionFromOOOHead(b *testing.B) {
 	}
 }
 
+// BenchmarkCompactOOOHead_SparseRanges measures the compaction of an out-of-order head in
+// which most samples are recent, but a single one is much older.
+func BenchmarkCompactOOOHead_SparseRanges(b *testing.B) {
+	const totalSeries = 10_000
+	for _, oldestRange := range []int64{0, 12, 84} { // No old sample, one day and seven days.
+		b.Run(fmt.Sprintf("emptyRanges=%d", max(oldestRange-1, 0)), func(b *testing.B) {
+			opts := DefaultOptions()
+			opts.OutOfOrderTimeWindow = 100 * DefaultBlockDuration
+			now := 1000*DefaultBlockDuration + DefaultBlockDuration/2
+
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				db, err := Open(b.TempDir(), nil, nil, opts, nil)
+				require.NoError(b, err)
+				db.DisableCompactions()
+				for _, ts := range []int64{now, now - time.Minute.Milliseconds()} {
+					app := db.AppenderV2(context.Background())
+					for i := range totalSeries {
+						lbls := labels.FromStrings("__name__", "metric", "instance", strconv.Itoa(i))
+						_, err := app.Append(0, lbls, 0, ts, 1, nil, nil, storage.AOptions{})
+						require.NoError(b, err)
+					}
+					require.NoError(b, app.Commit())
+				}
+				if oldestRange > 0 {
+					app := db.AppenderV2(context.Background())
+					_, err := app.Append(0, labels.FromStrings("__name__", "metric", "instance", "0"), 0, now-oldestRange*DefaultBlockDuration, 1, nil, nil, storage.AOptions{})
+					require.NoError(b, err)
+					require.NoError(b, app.Commit())
+				}
+				b.StartTimer()
+
+				require.NoError(b, db.CompactOOOHead(context.Background()))
+
+				b.StopTimer()
+				require.NoError(b, db.Close())
+				b.StartTimer()
+			}
+		})
+	}
+}
+
 // setupDBForSelectedSeriesBenchmark opens a fresh DB whose head contains
 // totalSeries series, each with samplesPerSeries in-order samples confined to
 // a single 1s head chunk range. It returns the DB and the head series
