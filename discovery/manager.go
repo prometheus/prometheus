@@ -469,13 +469,19 @@ func (m *Manager) sender() {
 		case <-m.ctx.Done():
 			return
 		case <-time.After(b.NextBackOff()):
+			delayed := false
 			select {
 			case <-m.triggerSend:
-				m.metrics.SentUpdates.Inc()
+				tsets := m.allGroups()
 				select {
-				case m.syncCh <- m.allGroups():
+				case m.syncCh <- tsets:
 					lastSent = time.Now()
+					m.metrics.SentUpdates.Inc()
+					for setName := range tsets {
+						m.metrics.LastUpdated.WithLabelValues(setName).Set(float64(lastSent.UnixNano()) / 1e9)
+					}
 				default:
+					delayed = true
 					m.metrics.DelayedUpdates.Inc()
 					m.logger.Debug("Discovery receiver's channel was full so will retry the next cycle")
 					// Ensure we don't miss this update.
@@ -486,7 +492,7 @@ func (m *Manager) sender() {
 				}
 			default:
 			}
-			if time.Since(lastSent) > m.updatert {
+			if !delayed && time.Since(lastSent) > m.updatert {
 				b.Reset() // Nothing happened for a while, start again from low interval for prompt updates.
 			}
 		}
@@ -556,7 +562,6 @@ func (m *Manager) allGroups() map[string][]*targetgroup.Group {
 
 	for setName, v := range n {
 		m.metrics.DiscoveredTargets.WithLabelValues(setName).Set(float64(v))
-		m.metrics.LastUpdated.WithLabelValues(setName).SetToCurrentTime()
 	}
 
 	return tSets

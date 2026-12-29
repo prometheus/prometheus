@@ -1955,3 +1955,48 @@ func TestGaugeLastUpdateTimestamp(t *testing.T) {
 	require.GreaterOrEqual(t, ts, float64(before.UnixNano())/1e9, "last update timestamp should be >= time before sync")
 	require.LessOrEqual(t, ts, float64(after.UnixNano())/1e9, "last update timestamp should be <= time after sync")
 }
+
+func TestSenderBlockedConsumerMetricsAndBackoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		reg := prometheus.NewRegistry()
+		sdMetrics := NewTestMetrics(t, reg)
+
+		discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
+		require.NotNil(t, discoveryManager)
+		go discoveryManager.Run()
+
+		c := map[string]Configs{
+			"prometheus": {
+				staticConfig("foo:9090"),
+			},
+		}
+		require.NoError(t, discoveryManager.ApplyConfig(c))
+		synctest.Wait()
+
+		// Do not read from SyncCh so every attempted send hits the default branch.
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+
+		delayed := client_testutil.ToFloat64(discoveryManager.metrics.DelayedUpdates)
+		require.GreaterOrEqual(t, delayed, 1.0, "expected delayed updates while consumer is blocked")
+		require.Less(t, delayed, 30.0, "expected exponential backoff to limit retries while the consumer is blocked")
+		require.Equal(t, 0.0, client_testutil.ToFloat64(discoveryManager.metrics.SentUpdates), "sent updates should not increment when send is blocked")
+		require.Equal(t, 0, client_testutil.CollectAndCount(discoveryManager.metrics.LastUpdated), "last update timestamp should not be recorded before delivery")
+		require.Equal(t, 1.0, client_testutil.ToFloat64(discoveryManager.metrics.DiscoveredTargets.WithLabelValues("prometheus")), "discovered targets should still reflect current targets while blocked")
+
+		before := time.Now()
+		<-discoveryManager.SyncCh()
+		synctest.Wait()
+		after := time.Now()
+
+		require.Equal(t, 1.0, client_testutil.ToFloat64(discoveryManager.metrics.SentUpdates), "sent updates should increment once delivered")
+		require.Equal(t, 1, client_testutil.CollectAndCount(discoveryManager.metrics.LastUpdated), "last update timestamp should be recorded once delivered")
+		ts := client_testutil.ToFloat64(discoveryManager.metrics.LastUpdated.WithLabelValues("prometheus"))
+		require.GreaterOrEqual(t, ts, float64(before.UnixNano())/1e9, "last update timestamp should be >= time before sync")
+		require.LessOrEqual(t, ts, float64(after.UnixNano())/1e9, "last update timestamp should be <= time after sync")
+	})
+}
