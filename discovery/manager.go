@@ -469,13 +469,22 @@ func (m *Manager) sender() {
 		case <-m.ctx.Done():
 			return
 		case <-time.After(b.NextBackOff()):
+			// A failed delivery must not reset the backoff below, or retries
+			// would keep happening at the initial interval instead of backing
+			// off while the receiver is not ready.
+			deliveryFailed := false
 			select {
 			case <-m.triggerSend:
-				m.metrics.SentUpdates.Inc()
+				groups := m.allGroups()
 				select {
-				case m.syncCh <- m.allGroups():
+				case m.syncCh <- groups:
 					lastSent = time.Now()
+					m.metrics.SentUpdates.Inc()
+					for setName := range groups {
+						m.metrics.LastUpdated.WithLabelValues(setName).SetToCurrentTime()
+					}
 				default:
+					deliveryFailed = true
 					m.metrics.DelayedUpdates.Inc()
 					m.logger.Debug("Discovery receiver's channel was full so will retry the next cycle")
 					// Ensure we don't miss this update.
@@ -486,7 +495,7 @@ func (m *Manager) sender() {
 				}
 			default:
 			}
-			if time.Since(lastSent) > m.updatert {
+			if !deliveryFailed && time.Since(lastSent) > m.updatert {
 				b.Reset() // Nothing happened for a while, start again from low interval for prompt updates.
 			}
 		}
@@ -556,7 +565,6 @@ func (m *Manager) allGroups() map[string][]*targetgroup.Group {
 
 	for setName, v := range n {
 		m.metrics.DiscoveredTargets.WithLabelValues(setName).Set(float64(v))
-		m.metrics.LastUpdated.WithLabelValues(setName).SetToCurrentTime()
 	}
 
 	return tSets
