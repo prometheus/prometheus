@@ -149,14 +149,14 @@ func TestRulesUnitTest(t *testing.T) {
 			want: 0,
 		},
 		{
-			name: "Rule group interval",
+			name: "Rule group interval with auto evaluation interval",
 			args: args{
 				files: []string{"./testdata/group-interval-test.yml"},
 			},
 			want: 0,
 		},
 		{
-			name: "Rule group interval derived",
+			name: "Rule group interval derived with auto evaluation interval",
 			args: args{
 				files: []string{"./testdata/group-interval-small-test.yml"},
 			},
@@ -170,7 +170,14 @@ func TestRulesUnitTest(t *testing.T) {
 			want: 0,
 		},
 		{
-			name: "Rule group intervals differ without evaluation interval",
+			name: "Rule group interval with omitted evaluation interval",
+			args: args{
+				files: []string{"./testdata/group-interval-omitted-test.yml"},
+			},
+			want: 0,
+		},
+		{
+			name: "Rule group intervals differ with auto evaluation interval",
 			args: args{
 				files: []string{"./testdata/group-interval-mixed-test.yml"},
 			},

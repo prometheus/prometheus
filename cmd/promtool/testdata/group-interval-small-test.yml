@@ -1,13 +1,15 @@
 rule_files:
   - group-interval-small-rules.yml
 
+evaluation_interval: auto
+
 tests:
   - interval: 1m
     input_series:
       - series: src
         values: '0+1x10'
     promql_expr_test:
-      # No evaluation_interval is set, so the group's own interval of 1m
+      # evaluation_interval is "auto", so the group's own interval of 1m
       # is used: it is evaluated at every minute from 0m to 10m. The range
       # window (0m, 10m] therefore contains 10 samples.
       - expr: count_over_time(sampled[10m])
