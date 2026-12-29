@@ -110,6 +110,7 @@ func newTestAPI(t *testing.T, cfg testhelpers.APIConfig) *testhelpers.APIWrapper
 		false,                              // enableQueryCost
 		0,                                  // queryTimeoutFlag
 		0,                                  // metadataDefaultTimeRange
+		false,                              // enableTargetDiscoveryPublishing
 	)
 
 	// Register routes.

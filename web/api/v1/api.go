@@ -49,6 +49,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/discovery/publishing"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/relabel"
@@ -272,9 +273,10 @@ type API struct {
 	// Allows customizing the default mapping
 	overrideErrorCode OverrideErrorCode
 
-	remoteWriteHandler http.Handler
-	remoteReadHandler  http.Handler
-	otlpWriteHandler   http.Handler
+	remoteWriteHandler     http.Handler
+	remoteReadHandler      http.Handler
+	otlpWriteHandler       http.Handler
+	targetDiscoveryHandler http.Handler
 
 	codecs []Codec
 
@@ -354,6 +356,7 @@ func NewAPI(
 	enableQueryCost bool,
 	queryTimeoutFlag time.Duration,
 	metadataDefaultTimeRange time.Duration,
+	enableTargetDiscoveryPublishing bool,
 ) *API {
 	a := &API{
 		QueryEngine:       qe,
@@ -424,6 +427,12 @@ func NewAPI(
 			EnableTypeAndUnitLabels:      enableTypeAndUnitLabels,
 			EnableOpenMetricsFloatLabels: otlpOpenMetricsFloatLabels,
 		})
+	}
+
+	if enableTargetDiscoveryPublishing {
+		a.targetDiscoveryHandler = publishing.NewPublishingHandler(
+			func(ctx context.Context) map[string][]*scrape.Target { return tr(ctx).TargetsActive() },
+		)
 	}
 
 	return a
@@ -537,6 +546,7 @@ func (api *API) Register(r *route.Router) {
 	r.Post("/read", api.ready(api.remoteRead))
 	r.Post("/write", api.ready(api.remoteWrite))
 	r.Post("/otlp/v1/metrics", api.ready(api.otlpWrite))
+	r.Get("/discovery", api.targetDiscovery)
 
 	// Search endpoints.
 	r.Get("/search/metric_names", api.ready(api.searchMetricNames))
@@ -2732,6 +2742,14 @@ func (api *API) otlpWrite(w http.ResponseWriter, r *http.Request) {
 		api.otlpWriteHandler.ServeHTTP(w, r)
 	} else {
 		http.Error(w, "otlp write receiver needs to be enabled with --web.enable-otlp-receiver", http.StatusNotFound)
+	}
+}
+
+func (api *API) targetDiscovery(w http.ResponseWriter, r *http.Request) {
+	if api.targetDiscoveryHandler != nil {
+		api.targetDiscoveryHandler.ServeHTTP(w, r)
+	} else {
+		http.Error(w, "target discovery endpoint needs to be enabled with --web.enable-target-discovery-publishing", http.StatusNotFound)
 	}
 }
 

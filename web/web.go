@@ -313,6 +313,7 @@ type Options struct {
 	RemoteReadBytesInFrame           int
 	EnableRemoteWriteReceiver        bool
 	EnableOTLPWriteReceiver          bool
+	EnableTargetDiscoveryPublishing  bool
 	ConvertOTLPDelta                 bool
 	NativeOTLPDeltaIngestion         bool
 	EnableOTLPOpenMetricsFloatLabels bool
@@ -446,6 +447,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		o.EnableQueryCost,
 		o.QueryTimeout,
 		o.MetadataDefaultTimeRange,
+		o.EnableTargetDiscoveryPublishing,
 	)
 
 	if r := o.FeatureRegistry; r != nil {
@@ -453,6 +455,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		r.Set(features.API, "lifecycle", o.EnableLifecycle)
 		r.Set(features.API, "admin", o.EnableAdminAPI)
 		r.Set(features.API, "remote_write_receiver", o.EnableRemoteWriteReceiver)
+		r.Set(features.API, "target_discovery_publishing", o.EnableTargetDiscoveryPublishing)
 		r.Set(features.API, "otlp_write_receiver", o.EnableOTLPWriteReceiver)
 		r.Set(features.API, "query_cost", o.EnableQueryCost)
 		r.Set(features.API, "search", o.EnableSearch)

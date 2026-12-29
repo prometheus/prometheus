@@ -17,6 +17,7 @@
     "search_algorithm_subsequence": true,
     "search_algorithm_substring": true,
     "search_algorithm_substring_left": true,
+    "target_discovery_publishing": false,
     "time_range_labels": true,
     "time_range_series": true
   },
