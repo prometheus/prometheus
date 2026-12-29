@@ -456,7 +456,7 @@ func (m *Manager) sender() {
 	}()
 	// Some discoverers send updates too often, so we throttle these with a backoff interval that
 	// increases the interval up to m.updatert delay.
-	lastSent := time.Now().Add(-1 * m.updatert)
+	var lastSent time.Time
 	b := &backoff.ExponentialBackOff{
 		InitialInterval:     100 * time.Millisecond,
 		RandomizationFactor: backoff.DefaultRandomizationFactor,
@@ -471,10 +471,12 @@ func (m *Manager) sender() {
 		case <-time.After(b.NextBackOff()):
 			select {
 			case <-m.triggerSend:
-				m.metrics.SentUpdates.Inc()
+				groups, sentSets := m.allGroups()
 				select {
-				case m.syncCh <- m.allGroups():
+				case m.syncCh <- groups:
 					lastSent = time.Now()
+					m.metrics.SentUpdates.Inc()
+					m.markLastUpdated(sentSets, lastSent)
 				default:
 					m.metrics.DelayedUpdates.Inc()
 					m.logger.Debug("Discovery receiver's channel was full so will retry the next cycle")
@@ -485,9 +487,10 @@ func (m *Manager) sender() {
 					}
 				}
 			default:
-			}
-			if time.Since(lastSent) > m.updatert {
-				b.Reset() // Nothing happened for a while, start again from low interval for prompt updates.
+				// Reset only when idle. A delayed update still needs backoff.
+				if time.Since(lastSent) > m.updatert {
+					b.Reset()
+				}
 			}
 		}
 	}
@@ -527,7 +530,7 @@ func (m *Manager) updateGroup(poolKey poolKey, tgs []*targetgroup.Group) {
 	}
 }
 
-func (m *Manager) allGroups() map[string][]*targetgroup.Group {
+func (m *Manager) allGroups() (map[string][]*targetgroup.Group, map[string]int) {
 	tSets := map[string][]*targetgroup.Group{}
 	n := map[string]int{}
 
@@ -552,14 +555,31 @@ func (m *Manager) allGroups() map[string][]*targetgroup.Group {
 		m.targetsMtx.Unlock()
 		p.mu.RUnlock()
 	}
-	m.mtx.RUnlock()
 
 	for setName, v := range n {
 		m.metrics.DiscoveredTargets.WithLabelValues(setName).Set(float64(v))
-		m.metrics.LastUpdated.WithLabelValues(setName).SetToCurrentTime()
 	}
+	m.mtx.RUnlock()
 
-	return tSets
+	return tSets, n
+}
+
+// A reload between allGroups and delivery may have removed a config.
+// Only create timestamp series for delivered sets that are still active.
+func (m *Manager) markLastUpdated(sentSets map[string]int, sentAt time.Time) {
+	ts := float64(sentAt.UnixNano()) / 1e9
+	m.mtx.RLock()
+	defer m.mtx.RUnlock()
+	for _, p := range m.providers {
+		p.mu.RLock()
+		for s := range p.subs {
+			if _, ok := sentSets[s]; ok {
+				m.metrics.LastUpdated.WithLabelValues(s).Set(ts)
+				delete(sentSets, s)
+			}
+		}
+		p.mu.RUnlock()
+	}
 }
 
 // registerProviders returns a number of failed SD config.
