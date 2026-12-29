@@ -37,7 +37,7 @@ Flags: `--days N` (upper bound on PR age, default 365), `--limit N` (most recent
 | `CLOSE_DUPLICATE_PR` | medium | An earlier open PR closes the same issue. The earliest-posted PR is preferred unless this one is approved while the earlier is not, or its author is the issue assignee. |
 | `CLOSE_TEXT_HINT` | low | A human comment says "superseded by #N", "duplicate of #N" or "already fixed in #N". |
 
-PRs touched in the last 14 days are capped at `low`, except `CLOSE_SUPERSEDED`.
+PRs touched in the last 14 days are capped at `low`, except `CLOSE_SUPERSEDED` and `CLOSE_DUPLICATE_PR` (a fresh duplicate is best closed before review effort is spent on it). A duplicate's reason also lists any other open PRs targeting the same issue, so the whole cluster can be handled together.
 
 Issues are matched from `closingIssuesReferences`, closing keywords (`fixes #N`, `closes #N`, `resolves #N`) in the title or body, and `(#N)` in the title. `Related to` and `Part of` are deliberately ignored, since those PRs usually do not compete.
 

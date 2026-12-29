@@ -121,9 +121,20 @@ class TestClassify(unittest.TestCase):
         i = info([other(50)], assignees=["alice"])
         self.assertEqual(fqc.classify(pr(), analysis(), {1: i}, NOW), [])
 
-    def test_recent_activity_caps_duplicate_at_low(self):
-        s = fqc.classify(pr(), analysis(inactive=3), {1: info([other(50)])}, NOW)
+    def test_recent_activity_does_not_cap_duplicate(self):
+        s = fqc.classify(pr(), analysis(inactive=0), {1: info([other(50)])}, NOW)
+        self.assertEqual(s[0]["confidence"], "medium")
+
+    def test_recent_activity_caps_issue_already_closed(self):
+        i = info(state="CLOSED", closer={"oid": "abcdef1234567890"})
+        s = fqc.classify(pr(), analysis(inactive=3), {1: i}, NOW)
         self.assertEqual(s[0]["confidence"], "low")
+
+    def test_duplicate_lists_other_competing_prs(self):
+        later = other(150, created="2026-09-01T00:00:00Z")
+        draft = dict(other(160, created="2026-09-02T00:00:00Z"), isDraft=True)
+        s = fqc.classify(pr(), analysis(), {1: info([other(50), later, draft])}, NOW)
+        self.assertIn("Also targeting it: #150.", s[0]["reason"])
 
     def test_abandoned_after_scrub(self):
         a = analysis(action="CLOSE_ABANDONED_AFTER_SCRUB")

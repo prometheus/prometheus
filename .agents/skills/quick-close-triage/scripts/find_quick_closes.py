@@ -223,8 +223,9 @@ def classify(pr, analysis, issue_infos, now):
 
     def add(code, confidence, reason, comment, refs=()):
         # A very recently touched PR is never a confident quick close, except
-        # when a merged PR makes it plainly redundant.
-        if inactive < 14 and code != "CLOSE_SUPERSEDED":
+        # when another PR makes it plainly redundant. A fresh duplicate is the
+        # best time to close: no review effort has been spent on it yet.
+        if inactive < 14 and code not in ("CLOSE_SUPERSEDED", "CLOSE_DUPLICATE_PR"):
             confidence = "low"
         signals.append(
             {"code": code, "confidence": confidence, "reason": reason, "comment": comment, "refs": list(refs)}
@@ -287,12 +288,18 @@ def classify(pr, analysis, issue_infos, now):
         )
         if earlier and not (author in info["assignees"]) and not all(is_preferred(pr, p) for _, _, p in earlier):
             _, first_num, first = earlier[0]
+            # Everything else competing for the issue, earlier or later, so the
+            # whole cluster is visible and can be closed in one pass.
+            rivals = sorted(
+                n for n, p in others.items() if p["state"] == "OPEN" and not p["isDraft"] and n != first_num
+            )
+            rivals_txt = f" Also targeting it: {', '.join(f'#{n}' for n in rivals)}." if rivals else ""
             add(
                 "CLOSE_DUPLICATE_PR",
                 "medium",
                 f"Earlier open PR #{first_num} (by @{(first.get('author') or {}).get('login', 'ghost')}, "
                 f"mergeable={first.get('mergeable')}, review={first.get('reviewDecision')}) "
-                f"also closes #{issue_num}; nothing marks this PR as preferred.",
+                f"also closes #{issue_num}; nothing marks this PR as preferred.{rivals_txt}",
                 f"{GREETING}\n\n#{first_num} was opened earlier and targets the same issue (#{issue_num}). "
                 f"To avoid duplicate review effort we are keeping that one, so closing this. "
                 f"If you think this approach is better, please explain on #{issue_num} and we can reconsider. Thanks!",
