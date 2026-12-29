@@ -1784,11 +1784,13 @@ func (t *QueueManager) shardKey(ref chunks.HeadSeriesRef) uint64 {
 }
 
 // StoreMetadata keeps track of known series' metadata for lookups when sending samples to remote.
-func (t *QueueManager) StoreMetadata(meta []record.RefMetadata) {
+// index is the WAL segment the metadata records were read from, used to garbage collect
+// metadata-only entries via SeriesReset, mirroring StoreSeries.
+func (t *QueueManager) StoreMetadata(meta []record.RefMetadata, index int) {
 	if t.protoMsg == remoteapi.WriteV1MessageType {
 		return
 	}
-	t.series.storeMetadata(meta)
+	t.series.storeMetadata(meta, index)
 }
 
 // UpdateSeriesSegment updates the segment number held against the series,

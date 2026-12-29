@@ -483,10 +483,11 @@ func (s *seriesStore) storeSeries(series []record.RefSeries, index int, external
 	}
 }
 
-func (s *seriesStore) storeMetadata(meta []record.RefMetadata) {
+func (s *seriesStore) storeMetadata(meta []record.RefMetadata, index int) {
 	if len(meta) == 0 {
 		return
 	}
+	seg := int32(index)
 	var cur stripePageCursor
 	for _, m := range meta {
 		h := unique.Make(metadata.Metadata{
@@ -499,6 +500,10 @@ func (s *seriesStore) storeMetadata(meta []record.RefMetadata) {
 				e.state = seriesStateMetadataOnly
 			}
 			e.metadata = h
+			// Track the last segment the metadata record was seen in so reset
+			// can evict metadata-only entries whose series record never arrives.
+			e.segment = seg
+			e.hasSegment = true
 			return e
 		})
 	}

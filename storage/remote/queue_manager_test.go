@@ -171,7 +171,7 @@ func TestBasicContentNegotiation(t *testing.T) {
 			qm.SetClient(c)
 
 			qm.StoreSeries(recs.Series, 0)
-			qm.StoreMetadata(recs.Metadata)
+			qm.StoreMetadata(recs.Metadata, 0)
 
 			// Do we expect some data back?
 			if !tc.expectFail {
@@ -273,7 +273,7 @@ func TestSampleDelivery(t *testing.T) {
 				qm.SetClient(c)
 
 				qm.StoreSeries(series, 0)
-				qm.StoreMetadata(metadata)
+				qm.StoreMetadata(metadata, 0)
 
 				// Send first half of data.
 				c.expectSamples(samples[:len(samples)/2], series)
@@ -407,7 +407,7 @@ func TestWALMetadataDelivery(t *testing.T) {
 	qm.SetClient(c)
 
 	qm.StoreSeries(recs.Series, 0)
-	qm.StoreMetadata(recs.Metadata)
+	qm.StoreMetadata(recs.Metadata, 0)
 
 	require.Equal(t, n, qm.series.activeLen())
 	require.Equal(t, n, qm.series.metadataLen())
@@ -534,7 +534,7 @@ func TestSeriesReset(t *testing.T) {
 					metadata = append(metadata, record.RefMetadata{Ref: ref, Type: 1, Unit: "", Help: "test"})
 				}
 				m.StoreSeries(series, i)
-				m.StoreMetadata(metadata)
+				m.StoreMetadata(metadata, i)
 			}
 			require.Equal(t, numSegments*numSeries, m.series.activeLen())
 			// V2 stores metadata in seriesMetadata map for inline sending.
@@ -657,7 +657,7 @@ func TestSetClientRace(t *testing.T) {
 				SamplesPerSeries: 20,
 			})
 			m.StoreSeries(recs.Series, 0)
-			m.StoreMetadata(recs.Metadata)
+			m.StoreMetadata(recs.Metadata, 0)
 			m.Start()
 			defer m.Stop()
 
@@ -2682,7 +2682,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 				},
 			})
 			m.StoreSeries(recs.Series, 0)
-			m.StoreMetadata(recs.Metadata)
+			m.StoreMetadata(recs.Metadata, 0)
 
 			m.Start()
 			defer m.Stop()
@@ -4890,7 +4890,7 @@ func TestAppendToConvertNHCBToClassic(t *testing.T) {
 					wg.Add(2)
 					go func(ts int64) {
 						defer wg.Done()
-						m.StoreMetadata(meta)
+						m.StoreMetadata(meta, round)
 						m.AppendHistograms([]record.RefHistogramSample{
 							{Ref: refs[0].Ref, T: ts, H: nhcb},
 							{Ref: refs[0].Ref, T: ts + 1, H: exp},
@@ -5071,7 +5071,7 @@ func BenchmarkStoreMetadata(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				qm.StoreMetadata(meta)
+				qm.StoreMetadata(meta, 0)
 			}
 		})
 	}
@@ -5140,7 +5140,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			allSeries := []record.RefSeries{sClassicBucket, sClassicGaugeHist, sUntyped, sUntypedHist, sCounterNoST, sNativeHist, sDetachedExemplarOnly}
 			m.StoreSeries(allSeries, 0)
 			if !enableTypeAndUnitLabels {
-				m.StoreMetadata([]record.RefMetadata{mClassicBucket, mClassicGaugeHist, mUntyped, mUntypedHist, mCounterNoST, mNativeHist, mDetachedExemplarOnly})
+				m.StoreMetadata([]record.RefMetadata{mClassicBucket, mClassicGaugeHist, mUntyped, mUntypedHist, mCounterNoST, mNativeHist, mDetachedExemplarOnly}, 0)
 			}
 
 			// Classic histogram float samples and untyped samples must be dropped; counter without ST and float staleness
@@ -5242,7 +5242,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			sDetached, mDetached := makeSeries(1, "detached_only_total", model.MetricTypeCounter)
 			m.StoreSeries([]record.RefSeries{sDetached}, 0)
 			if !enableTypeAndUnitLabels {
-				m.StoreMetadata([]record.RefMetadata{mDetached})
+				m.StoreMetadata([]record.RefMetadata{mDetached}, 0)
 			}
 
 			require.True(t, m.AppendExemplars([]record.RefExemplar{
@@ -5307,7 +5307,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 					mClassicBucket, mUntyped, mUntypedHist, mCounterNoST, mCounterWithST,
 					mSummarySum, mSummaryCount, mSummaryQuantileNoST, mGaugeNoST,
 					mHistNoST, mHistWithST, mGaugeHistNoST,
-				})
+				}, 0)
 			}
 
 			require.True(t, m.Append([]record.RefSample{

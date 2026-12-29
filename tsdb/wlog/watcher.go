@@ -61,7 +61,7 @@ type WriteTo interface {
 	AppendHistograms([]record.RefHistogramSample) bool
 	AppendFloatHistograms([]record.RefFloatHistogramSample) bool
 	StoreSeries([]record.RefSeries, int)
-	StoreMetadata([]record.RefMetadata)
+	StoreMetadata([]record.RefMetadata, int)
 
 	// UpdateSeriesSegment and SeriesReset are intended for
 	// garbage-collection:
@@ -718,7 +718,7 @@ func (w *Watcher) readSegment(r *LiveReader, segmentNum int, onlySeries, isCheck
 				w.recordDecodeFailsMetric.Inc()
 				return err
 			}
-			w.writer.StoreMetadata(metadata)
+			w.writer.StoreMetadata(metadata, segmentNum)
 
 		case record.Unknown:
 			// Could be corruption, or reading from a WAL from a newer Prometheus.

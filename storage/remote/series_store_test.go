@@ -64,7 +64,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 		{Ref: densePreMetaDrop, Type: uint8(record.Gauge), Unit: "bytes", Help: "pre-drop"},
 		{Ref: denseMetaOnly, Type: uint8(record.Gauge), Unit: "", Help: "meta-only"},
 		{Ref: sparseRef, Type: uint8(record.Counter), Unit: "requests", Help: "sparse-help"},
-	})
+	}, 0)
 
 	// Metadata-only entries are not active series yet.
 	require.Equal(t, 0, store.activeLen())
@@ -161,7 +161,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	store.updateSeriesSegment(promoted, 2)
 
 	store.reset(2, nil)
-	// Unpromoted boundaryRefs + densePreMetaDrop are evicted; denseMetaOnly (no segment) remains.
+	// Unpromoted boundaryRefs + densePreMetaDrop + denseMetaOnly (metadata segment 0) are evicted.
 	for i, ref := range boundaryRefs {
 		if i%2 == 0 {
 			require.Equal(t, seriesStateActive, store.lookup(ref).state, "promoted ref=%d should remain active", ref)
@@ -171,8 +171,8 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	}
 	require.Equal(t, seriesStateUnknown, store.lookup(densePreMetaDrop).state)
 	require.Equal(t, len(promoted), store.activeLen())
-	require.Equal(t, 2, store.metadataLen())
-	require.Equal(t, seriesStateMetadataOnly, store.lookup(denseMetaOnly).state)
+	require.Equal(t, 1, store.metadataLen())
+	require.Equal(t, seriesStateUnknown, store.lookup(denseMetaOnly).state)
 
 	// Lower minSegment on a promoted dense page entry (seg=1 < p.minSegment=2) and verify reset(2) evicts it.
 	store.updateSeriesSegment([]record.RefSeries{{Ref: boundaryRefs[0]}}, 1)
@@ -180,14 +180,10 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 	require.Equal(t, seriesStateUnknown, store.lookup(boundaryRefs[0]).state)
 	require.Equal(t, len(promoted)-1, store.activeLen())
 
-	// Resetting at segment 3 removes the remaining promoted series, leaving only denseMetaOnly.
+	// Resetting at segment 3 removes the remaining promoted series and reclaims
+	// stripe 0 completely (verifying p.used after metadata-only eviction).
 	store.reset(3, nil)
 	require.Equal(t, 0, store.activeLen())
-	require.Equal(t, 1, store.metadataLen())
-
-	// Overwriting denseMetaOnly's segment and resetting reclaims stripe 0 completely (verifying p.used after metadataOnly promotion).
-	store.updateSeriesSegment([]record.RefSeries{{Ref: denseMetaOnly}}, 3)
-	store.reset(4, nil)
 	require.Equal(t, 0, store.metadataLen())
 	require.Nil(t, store.stripes[0].pages)
 	require.Nil(t, store.stripes[0].sparse)
@@ -260,7 +256,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 				onKeep := func(ref chunks.HeadSeriesRef, lbls labels.Labels) { kept[ref] = lbls.String() }
 				onDelete := func(ref chunks.HeadSeriesRef, lbls labels.Labels) { deleted[ref] = lbls.String() }
 
-				s.storeMetadata([]record.RefMetadata{{Ref: refMetaOnly, Type: uint8(record.Gauge)}})
+				s.storeMetadata([]record.RefMetadata{{Ref: refMetaOnly, Type: uint8(record.Gauge)}}, 0)
 				s.updateSeriesSegment([]record.RefSeries{{Ref: refMetaOnly}, {Ref: refUnknown}}, 1)
 				require.Nil(t, s.stripes[9].pages, "updateSeriesSegment must not allocate pages for unknown refs")
 
@@ -362,7 +358,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 
 		// Updates to demoted refs (metadata, segment, re-store, drop) stay in sparse
 		// without re-allocating a dense page.
-		s.storeMetadata([]record.RefMetadata{{Ref: 0, Type: uint8(record.Counter), Help: "demoted-help"}})
+		s.storeMetadata([]record.RefMetadata{{Ref: 0, Type: uint8(record.Counter), Help: "demoted-help"}}, 2)
 		s.updateSeriesSegment([]record.RefSeries{{Ref: 0}}, 4)
 		s.storeSeries([]record.RefSeries{{Ref: 2, Labels: labels.FromStrings("__name__", "m_2_updated")}}, 2, nil, nil, nil, nil)
 		dropped := map[chunks.HeadSeriesRef]string{}
@@ -465,7 +461,7 @@ func TestSeriesStore_DenseSparseAndLifecycle(t *testing.T) {
 		s.storeMetadata([]record.RefMetadata{
 			{Ref: orphanRef, Type: uint8(record.Gauge)},
 			{Ref: liveRef, Type: uint8(record.Counter)},
-		})
+		}, 0)
 		// The live series appears in a later checkpoint; the orphan does not.
 		s.updateSeriesSegment([]record.RefSeries{{Ref: liveRef}}, 2)
 		s.reset(2, nil)
@@ -527,7 +523,7 @@ func TestQueueManager_ConcurrentAppendBackpressureAndSeriesReset(t *testing.T) {
 				})
 			}
 			qm.StoreSeries(initial, 10)
-			qm.StoreMetadata(initialMeta)
+			qm.StoreMetadata(initialMeta, 10)
 
 			qm.Start()
 
