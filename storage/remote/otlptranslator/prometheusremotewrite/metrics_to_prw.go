@@ -19,7 +19,6 @@ package prometheusremotewrite
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"time"
 
@@ -61,6 +60,10 @@ type Settings struct {
 	// LabelNamePreserveMultipleUnderscores enables preserving of multiple
 	// consecutive underscores in label names when AllowUTF8 is false.
 	LabelNamePreserveMultipleUnderscores bool
+	// EnableOpenMetricsFloatLabels formats classic histogram le and summary
+	// quantile labels as OpenMetrics canonical floats instead of using
+	// strconv.FormatFloat.
+	EnableOpenMetricsFloatLabels bool
 }
 
 // cachedResourceLabels holds precomputed labels constant for all datapoints in a ResourceMetrics.
@@ -85,8 +88,15 @@ type cachedScopeLabels struct {
 type PrometheusConverter struct {
 	everyN         everyNTimes
 	scratchBuilder labels.ScratchBuilder
-	builder        *labels.Builder
-	appender       storage.AppenderV2
+	// exemplarBuilder is separate from scratchBuilder so that, with dedupelabels, series
+	// labels don't share a symbol table with exemplar values such as trace IDs.
+	exemplarBuilder labels.ScratchBuilder
+	builder         *labels.Builder
+	appender        storage.AppenderV2
+	// sortedAttrs, labelOps and labelOrder are scratch space for createAttributes.
+	sortedAttrs []labels.Label
+	labelOps    []labelOp
+	labelOrder  []uint32
 	// seenTargetInfo tracks target_info samples within a batch to prevent duplicates.
 	seenTargetInfo map[targetInfoKey]struct{}
 
@@ -173,6 +183,7 @@ func (c *PrometheusConverter) Reset(appender storage.AppenderV2) {
 	// Builders retain their input strings in backing arrays after Reset, so use
 	// fresh builders for every request.
 	c.scratchBuilder = labels.NewScratchBuilder(0)
+	c.exemplarBuilder = labels.NewScratchBuilder(0)
 	c.builder = labels.NewBuilder(labels.EmptyLabels())
 	if c.sanitizedLabels == nil {
 		c.sanitizedLabels = make(map[string]string, maxSanitizedLabels)
@@ -300,7 +311,9 @@ func (c *PrometheusConverter) FromMetrics(ctx context.Context, md pmetric.Metric
 					//nolint:staticcheck // QF1001 Applying De Morgan’s law would make the conditions harder to read.
 					!(temporality == pmetric.AggregationTemporalityCumulative ||
 						(settings.AllowDeltaTemporality && temporality == pmetric.AggregationTemporalityDelta)) {
-					errs = errors.Join(errs, fmt.Errorf("invalid temporality and type combination for metric %q", metric.Name()))
+					// Drop only this metric. Returning an error would roll back
+					// the other metrics in the request as well.
+					annots.Add(newCategorizedWarningf(WarningCategoryInvalidTemporality, "invalid temporality and type combination for metric %q", metric.Name()))
 					continue
 				}
 

@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	awsConfig "github.com/aws/aws-sdk-go-v2/config"
@@ -47,6 +48,7 @@ const (
 	RoleECS         Role = "ecs"
 	RoleElasticache Role = "elasticache"
 	RoleLightsail   Role = "lightsail"
+	RoleMQ          Role = "mq"
 	RoleMSK         Role = "msk"
 	RoleRDS         Role = "rds"
 )
@@ -57,7 +59,7 @@ func (c *Role) UnmarshalYAML(unmarshal func(any) error) error {
 		return err
 	}
 	switch *c {
-	case RoleEC2, RoleECS, RoleElasticache, RoleLightsail, RoleMSK, RoleRDS:
+	case RoleEC2, RoleECS, RoleElasticache, RoleLightsail, RoleMQ, RoleMSK, RoleRDS:
 		return nil
 	default:
 		return fmt.Errorf("unknown AWS SD role %q", *c)
@@ -99,6 +101,7 @@ type SDConfig struct {
 	*ECSSDConfig         `yaml:"-"`
 	*ElasticacheSDConfig `yaml:"-"`
 	*LightsailSDConfig   `yaml:"-"`
+	*MQSDConfig          `yaml:"-"`
 	*MSKSDConfig         `yaml:"-"`
 	*RDSSDConfig         `yaml:"-"`
 }
@@ -115,6 +118,11 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		return err
 	}
 	*c = SDConfig(aux)
+
+	// The role configs below take these filters without their own UnmarshalYAML.
+	if slices.Contains(c.Filters, nil) {
+		return errors.New("empty or null AWS SD configuration filter")
+	}
 
 	switch c.Role {
 	case RoleEC2:
@@ -250,6 +258,34 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		if c.RefreshInterval != 0 {
 			c.LightsailSDConfig.RefreshInterval = c.RefreshInterval
 		}
+	case RoleMQ:
+		if c.MQSDConfig == nil {
+			mqConfig := DefaultMQSDConfig
+			c.MQSDConfig = &mqConfig
+		}
+		c.MQSDConfig.HTTPClientConfig = c.HTTPClientConfig
+		c.MQSDConfig.Region = c.Region
+		if c.Endpoint != "" {
+			c.MQSDConfig.Endpoint = c.Endpoint
+		}
+		if c.AccessKey != "" {
+			c.MQSDConfig.AccessKey = c.AccessKey
+		}
+		if c.SecretKey != "" {
+			c.MQSDConfig.SecretKey = c.SecretKey
+		}
+		if c.Profile != "" {
+			c.MQSDConfig.Profile = c.Profile
+		}
+		if c.RoleARN != "" {
+			c.MQSDConfig.RoleARN = c.RoleARN
+		}
+		if c.ExternalID != "" {
+			c.MQSDConfig.ExternalID = c.ExternalID
+		}
+		if c.RefreshInterval != 0 {
+			c.MQSDConfig.RefreshInterval = c.RefreshInterval
+		}
 	case RoleMSK:
 		if c.MSKSDConfig == nil {
 			mskConfig := DefaultMSKSDConfig
@@ -330,6 +366,9 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 // Name returns the name of the AWS Config.
 func (*SDConfig) Name() string { return "aws" }
 
+// RefreshMechanism returns the role, which is the mechanism label of the refresh metrics.
+func (c *SDConfig) RefreshMechanism() string { return string(c.Role) }
+
 // NewDiscovererMetrics implements discovery.Config.
 func (*SDConfig) NewDiscovererMetrics(_ prometheus.Registerer, rmi discovery.RefreshMetricsInstantiator) discovery.DiscovererMetrics {
 	return &awsMetrics{refreshMetrics: rmi}
@@ -355,6 +394,9 @@ func (c *SDConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discovery.Di
 	case RoleLightsail:
 		opts.Metrics = &lightsailMetrics{refreshMetrics: awsMetrics.refreshMetrics}
 		return NewLightsailDiscovery(c.LightsailSDConfig, opts)
+	case RoleMQ:
+		opts.Metrics = &mqMetrics{refreshMetrics: awsMetrics.refreshMetrics}
+		return NewMQDiscovery(c.MQSDConfig, opts)
 	case RoleMSK:
 		opts.Metrics = &mskMetrics{refreshMetrics: awsMetrics.refreshMetrics}
 		return NewMSKDiscovery(c.MSKSDConfig, opts)
@@ -384,6 +426,10 @@ func (c *SDConfig) SetDirectory(dir string) {
 	case RoleLightsail:
 		if c.LightsailSDConfig != nil {
 			c.LightsailSDConfig.SetDirectory(dir)
+		}
+	case RoleMQ:
+		if c.MQSDConfig != nil {
+			c.MQSDConfig.SetDirectory(dir)
 		}
 	case RoleMSK:
 		if c.MSKSDConfig != nil {

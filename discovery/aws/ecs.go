@@ -455,7 +455,7 @@ func (d *ECSDiscovery) describeServices(ctx context.Context, clusterARN string, 
 			}
 
 			for _, service := range resp.Services {
-				if service.ServiceArn != nil {
+				if service.ServiceName != nil {
 					mu.Lock()
 					services[*service.ServiceName] = service
 					mu.Unlock()

@@ -18,6 +18,8 @@ package prometheusremotewrite
 
 import (
 	"context"
+	"io"
+	"log"
 	"math"
 	"slices"
 	"strings"
@@ -618,6 +620,343 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 		require.Equal(t, 1, unitCount)
 		require.Equal(t, "seconds", unitValue)
 		require.Equal(t, "value", lbls.Get("other_attr"))
+	})
+}
+
+// TestPrometheusConverter_createAttributes_Precedence checks how createAttributes merges
+// each label source with the others, including empty values, which are the same as missing
+// labels, and label names that fail to build.
+func TestPrometheusConverter_createAttributes_Precedence(t *testing.T) {
+	// Some cases log overwritten labels.
+	prevLogOutput := log.Writer()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(prevLogOutput) })
+
+	// pairs makes a map in the given key order, which is not sorted on purpose.
+	pairs := func(kv ...string) pcommon.Map {
+		m := pcommon.NewMap()
+		for i := 0; i < len(kv); i += 2 {
+			m.PutStr(kv[i], kv[i+1])
+		}
+		return m
+	}
+	collision := func(keys, label string) string {
+		return `OTLP data point attributes ` + keys + ` collide as label "` + label + `" after name sanitization, values are concatenated with ';'`
+	}
+	promote := func(attrs ...string) *PromoteResourceAttributes {
+		return NewPromoteResourceAttributes(config.OTLPConfig{PromoteResourceAttributes: attrs})
+	}
+	fullScope := scope{name: "s", version: "v", schemaURL: "u", attributes: pairs("k", "sv")}
+
+	testCases := []struct {
+		name           string
+		resourceAttrs  []string
+		scope          scope
+		settings       Settings
+		attrs          []string
+		ignoreAttrs    []string
+		logOnOverwrite bool
+		meta           metadata.Metadata
+		// extras defaults to __name__="m".
+		extras           []string
+		expectedLabels   labels.Labels
+		expectedErr      string
+		expectedWarnings []string
+	}{
+		// Data point attributes.
+		{
+			name:           "no attributes",
+			expectedLabels: labels.FromStrings("__name__", "m"),
+		},
+		{
+			name:           "attributes are sanitized and sorted",
+			attrs:          []string{"z.z", "1", "a-a", "2"},
+			expectedLabels: labels.FromStrings("__name__", "m", "a_a", "2", "z_z", "1"),
+		},
+		{
+			name:           "attributes are not sanitized with UTF-8",
+			settings:       Settings{AllowUTF8: true},
+			attrs:          []string{"a_b", "2", "a.b", "1"},
+			expectedLabels: labels.FromStrings("__name__", "m", "a.b", "1", "a_b", "2"),
+		},
+		{
+			name:           "attribute with empty value is dropped",
+			attrs:          []string{"a", "", "b", "1"},
+			expectedLabels: labels.FromStrings("__name__", "m", "b", "1"),
+		},
+		{
+			name:           "ignored attribute is dropped",
+			attrs:          []string{"a", "1", "b", "2"},
+			ignoreAttrs:    []string{"a"},
+			expectedLabels: labels.FromStrings("__name__", "m", "b", "2"),
+		},
+		{
+			name:             "colliding attributes are joined in sorted key order",
+			attrs:            []string{"a_b", "3", "a-b", "1", "a.b", "2"},
+			expectedLabels:   labels.FromStrings("__name__", "m", "a_b", "1;2;3"),
+			expectedWarnings: []string{collision(`"a-b", "a.b", "a_b"`, "a_b")},
+		},
+		{
+			name:           "colliding attribute after an empty value is not a collision",
+			attrs:          []string{"a.b", "", "a_b", "2"},
+			expectedLabels: labels.FromStrings("__name__", "m", "a_b", "2"),
+		},
+		{
+			name:             "colliding attribute with an empty value is joined",
+			attrs:            []string{"a.b", "1", "a_b", ""},
+			expectedLabels:   labels.FromStrings("__name__", "m", "a_b", "1;"),
+			expectedWarnings: []string{collision(`"a.b", "a_b"`, "a_b")},
+		},
+		{
+			name:        "empty attribute name fails",
+			attrs:       []string{"", "1"},
+			expectedErr: "label name is empty",
+		},
+		{
+			name:        "attribute name that sanitizes to underscores fails",
+			attrs:       []string{"~", "1"},
+			expectedErr: `normalization for label name "~" resulted in invalid name "_"`,
+		},
+		{
+			name:             "collision before a failing attribute name is reported",
+			attrs:            []string{"~", "1", "a_b", "2", "a.b", "3"},
+			expectedErr:      `normalization for label name "~" resulted in invalid name "_"`,
+			expectedWarnings: []string{collision(`"a.b", "a_b"`, "a_b")},
+		},
+		{
+			name:           "attribute name that fails to sanitize is kept with UTF-8",
+			settings:       Settings{AllowUTF8: true},
+			attrs:          []string{"~", "1"},
+			expectedLabels: labels.FromStrings("__name__", "m", "~", "1"),
+		},
+
+		// Promoted resource attributes.
+		{
+			name:           "promoted resource attribute is added",
+			resourceAttrs:  []string{"r.a", "1", "r.b", "2"},
+			settings:       Settings{PromoteResourceAttributes: promote("r.a")},
+			expectedLabels: labels.FromStrings("__name__", "m", "r_a", "1"),
+		},
+		{
+			name:           "attribute wins over promoted resource attribute",
+			resourceAttrs:  []string{"r.a", "1"},
+			settings:       Settings{PromoteResourceAttributes: promote("r.a")},
+			attrs:          []string{"r.a", "2"},
+			expectedLabels: labels.FromStrings("__name__", "m", "r_a", "2"),
+		},
+		{
+			name:           "promoted resource attribute replaces an empty attribute",
+			resourceAttrs:  []string{"r.a", "1"},
+			settings:       Settings{PromoteResourceAttributes: promote("r.a")},
+			attrs:          []string{"r.a", ""},
+			expectedLabels: labels.FromStrings("__name__", "m", "r_a", "1"),
+		},
+		{
+			name:           "promoted resource attribute with empty value is dropped",
+			resourceAttrs:  []string{"r.a", ""},
+			settings:       Settings{PromoteResourceAttributes: promote("r.a")},
+			expectedLabels: labels.FromStrings("__name__", "m"),
+		},
+
+		// job and instance.
+		{
+			name:           "job and instance from the resource overwrite attributes",
+			resourceAttrs:  []string{"service.name", "svc", "service.namespace", "ns", "service.instance.id", "id"},
+			attrs:          []string{"job", "x", "instance", "y"},
+			expectedLabels: labels.FromStrings("__name__", "m", "instance", "id", "job", "ns/svc"),
+		},
+		{
+			name:           "empty service name and instance ID keep the attributes",
+			resourceAttrs:  []string{"service.name", "", "service.instance.id", ""},
+			attrs:          []string{"job", "x", "instance", "y"},
+			expectedLabels: labels.FromStrings("__name__", "m", "instance", "y", "job", "x"),
+		},
+		{
+			name:           "job overwrites a promoted resource attribute",
+			resourceAttrs:  []string{"service.name", "svc", "job", "j"},
+			settings:       Settings{PromoteResourceAttributes: promote("job")},
+			expectedLabels: labels.FromStrings("__name__", "m", "job", "svc"),
+		},
+
+		// External labels.
+		{
+			name:           "external label is added",
+			settings:       Settings{ExternalLabels: map[string]string{"e": "1"}},
+			expectedLabels: labels.FromStrings("__name__", "m", "e", "1"),
+		},
+		{
+			name:           "external label with empty value is dropped",
+			settings:       Settings{ExternalLabels: map[string]string{"e": ""}},
+			expectedLabels: labels.FromStrings("__name__", "m"),
+		},
+		{
+			name:           "attribute wins over external label",
+			settings:       Settings{ExternalLabels: map[string]string{"e": "1"}},
+			attrs:          []string{"e", "2"},
+			expectedLabels: labels.FromStrings("__name__", "m", "e", "2"),
+		},
+		{
+			name:           "external label replaces an empty attribute",
+			settings:       Settings{ExternalLabels: map[string]string{"e": "1"}},
+			attrs:          []string{"e", ""},
+			expectedLabels: labels.FromStrings("__name__", "m", "e", "1"),
+		},
+		{
+			name:           "promoted resource attribute wins over external label",
+			resourceAttrs:  []string{"r.a", "1"},
+			settings:       Settings{PromoteResourceAttributes: promote("r.a"), ExternalLabels: map[string]string{"r_a": "e"}},
+			expectedLabels: labels.FromStrings("__name__", "m", "r_a", "1"),
+		},
+		{
+			name:           "job from the resource wins over external job",
+			resourceAttrs:  []string{"service.name", "svc"},
+			settings:       Settings{ExternalLabels: map[string]string{"job": "e"}},
+			expectedLabels: labels.FromStrings("__name__", "m", "job", "svc"),
+		},
+		{
+			name:           "external job is added without service name",
+			settings:       Settings{ExternalLabels: map[string]string{"job": "e"}},
+			expectedLabels: labels.FromStrings("__name__", "m", "job", "e"),
+		},
+
+		// Scope labels.
+		{
+			name:     "scope labels overwrite attributes",
+			scope:    fullScope,
+			settings: Settings{PromoteScopeMetadata: true},
+			attrs:    []string{"otel_scope_name", "x", "otel_scope_k", "y"},
+			expectedLabels: labels.FromStrings("__name__", "m",
+				"otel_scope_k", "sv", "otel_scope_name", "s", "otel_scope_schema_url", "u", "otel_scope_version", "v"),
+		},
+		{
+			name:           "empty scope version and schema URL remove the attributes",
+			scope:          scope{name: "s", attributes: pcommon.NewMap()},
+			settings:       Settings{PromoteScopeMetadata: true},
+			attrs:          []string{"otel_scope_version", "x", "otel_scope_schema_url", "y"},
+			expectedLabels: labels.FromStrings("__name__", "m", "otel_scope_name", "s"),
+		},
+		{
+			name:           "scope labels overwrite external labels",
+			scope:          fullScope,
+			settings:       Settings{PromoteScopeMetadata: true, ExternalLabels: map[string]string{"otel_scope_name": "e", "otel_scope_version": "e"}},
+			expectedLabels: labels.FromStrings("__name__", "m", "otel_scope_k", "sv", "otel_scope_name", "s", "otel_scope_schema_url", "u", "otel_scope_version", "v"),
+		},
+		{
+			name:           "scope labels are not added without scope promotion",
+			scope:          fullScope,
+			attrs:          []string{"otel_scope_name", "x"},
+			expectedLabels: labels.FromStrings("__name__", "m", "otel_scope_name", "x"),
+		},
+
+		// Type and unit labels.
+		{
+			name:           "type and unit labels overwrite attributes",
+			settings:       Settings{EnableTypeAndUnitLabels: true},
+			meta:           metadata.Metadata{Type: model.MetricTypeGauge, Unit: "s"},
+			attrs:          []string{"__type__", "x", "__unit__", "y"},
+			expectedLabels: labels.FromStrings("__name__", "m", "__type__", "gauge", "__unit__", "seconds"),
+		},
+		{
+			name:           "unknown type and empty unit keep the attributes",
+			settings:       Settings{EnableTypeAndUnitLabels: true},
+			meta:           metadata.Metadata{Type: model.MetricTypeUnknown},
+			attrs:          []string{"__type__", "x", "__unit__", "y"},
+			expectedLabels: labels.FromStrings("__name__", "m", "__type__", "x", "__unit__", "y"),
+		},
+		{
+			name:           "type and unit labels overwrite scope labels",
+			scope:          scope{name: "s", attributes: pcommon.NewMap()},
+			settings:       Settings{EnableTypeAndUnitLabels: true, PromoteScopeMetadata: true, ExternalLabels: map[string]string{"__type__": "e"}},
+			meta:           metadata.Metadata{Type: model.MetricTypeCounter},
+			expectedLabels: labels.FromStrings("__name__", "m", "__type__", "counter", "otel_scope_name", "s"),
+		},
+
+		// Extra labels.
+		{
+			name:           "extra label overwrites every other source",
+			resourceAttrs:  []string{"service.name", "svc"},
+			scope:          fullScope,
+			settings:       Settings{PromoteScopeMetadata: true, ExternalLabels: map[string]string{"le": "e"}},
+			attrs:          []string{"le", "x"},
+			extras:         []string{"__name__", "m", "le", "0.5", "job", "j", "otel_scope_name", "n"},
+			expectedLabels: labels.FromStrings("__name__", "m", "job", "j", "le", "0.5", "otel_scope_k", "sv", "otel_scope_name", "n", "otel_scope_schema_url", "u", "otel_scope_version", "v"),
+		},
+		{
+			name:           "extra label overwrites with logging",
+			attrs:          []string{"le", "x"},
+			logOnOverwrite: true,
+			extras:         []string{"__name__", "m", "le", "0.5"},
+			expectedLabels: labels.FromStrings("__name__", "m", "le", "0.5"),
+		},
+		{
+			name:           "extra label with empty value removes the attribute",
+			attrs:          []string{"le", "x"},
+			extras:         []string{"__name__", "m", "le", ""},
+			expectedLabels: labels.FromStrings("__name__", "m"),
+		},
+		{
+			name:           "extra label name is sanitized",
+			attrs:          []string{"a_b", "x"},
+			extras:         []string{"__name__", "m", "a.b", "y"},
+			expectedLabels: labels.FromStrings("__name__", "m", "a_b", "y"),
+		},
+		{
+			name:           "reserved extra label name is not sanitized",
+			extras:         []string{"__name__", "m", "__a.b__", "y"},
+			expectedLabels: labels.FromStrings("__a.b__", "y", "__name__", "m"),
+		},
+		{
+			name:           "extra label without a value is ignored",
+			extras:         []string{"__name__", "m", "dangling"},
+			expectedLabels: labels.FromStrings("__name__", "m"),
+		},
+		{
+			name:             "collision before a failing extra label name is reported",
+			attrs:            []string{"a.b", "1", "a_b", "2"},
+			extras:           []string{"__name__", "m", "..", "x"},
+			expectedErr:      `normalization for label name ".." resulted in invalid name "_"`,
+			expectedWarnings: []string{collision(`"a.b", "a_b"`, "a_b")},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewPrometheusConverter(teststorage.NewAppendable().AppenderV2(t.Context()))
+			resource := pcommon.NewResource()
+			pairs(tc.resourceAttrs...).CopyTo(resource.Attributes())
+			require.NoError(t, c.setResourceContext(resource, tc.settings))
+			require.NoError(t, c.setScopeContext(tc.scope, tc.settings))
+			extras := tc.extras
+			if extras == nil {
+				extras = []string{model.MetricNameLabel, "m"}
+			}
+
+			lbls, err := c.createAttributes(pairs(tc.attrs...), tc.settings, tc.ignoreAttrs, tc.logOnOverwrite, tc.meta, extras...)
+			if tc.expectedErr != "" {
+				require.EqualError(t, err, tc.expectedErr)
+				require.True(t, lbls.IsEmpty())
+			} else {
+				require.NoError(t, err)
+				testutil.RequireEqual(t, tc.expectedLabels, lbls)
+			}
+			require.ElementsMatch(t, tc.expectedWarnings, collisionWarnings(c.collisionAnnots))
+		})
+	}
+
+	t.Run("repeated calls reuse the converter", func(t *testing.T) {
+		c := NewPrometheusConverter(teststorage.NewAppendable().AppenderV2(t.Context()))
+		require.NoError(t, c.setResourceContext(pcommon.NewResource(), Settings{}))
+		require.NoError(t, c.setScopeContext(scope{}, Settings{}))
+		create := func(attrs ...string) labels.Labels {
+			lbls, err := c.createAttributes(pairs(attrs...), Settings{}, nil, false, metadata.Metadata{}, model.MetricNameLabel, "m")
+			require.NoError(t, err)
+			return lbls
+		}
+
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "m", "a_b", "1;2", "c", "3"), create("a.b", "1", "a_b", "2", "c", "3"))
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "m", "a_b", "4;5"), create("a_b", "5", "a.b", "4"))
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "m", "x", "1"), create("x", "1"))
+		// Each label name is reported once per converter.
+		require.Equal(t, []string{collision(`"a.b", "a_b"`, "a_b")}, collisionWarnings(c.collisionAnnots))
 	})
 }
 

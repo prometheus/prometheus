@@ -130,7 +130,7 @@ func TestReadMinValidTime_AfterCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	defer w.Close()
 
-	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1000, func(chunks.HeadSeriesRef) bool { return true }, 100, false, true)
+	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1000, func(chunks.HeadSeriesRef) bool { return true }, 100, false)
 	require.NoError(t, err)
 
 	mint, ok, err := ReadMinValidTime(dir)
@@ -145,10 +145,10 @@ func TestReadMinValidTime_ReflectsOnlyLatestCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	defer w.Close()
 
-	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1000, func(chunks.HeadSeriesRef) bool { return true }, 100, false, true)
+	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1000, func(chunks.HeadSeriesRef) bool { return true }, 100, false)
 	require.NoError(t, err)
 
-	_, err = Checkpoint(promslog.NewNopLogger(), w, 1001, 2000, func(chunks.HeadSeriesRef) bool { return true }, 200, false, true)
+	_, err = Checkpoint(promslog.NewNopLogger(), w, 1001, 2000, func(chunks.HeadSeriesRef) bool { return true }, 200, false)
 	require.NoError(t, err)
 
 	// The second checkpoint's own mint must win, and the first checkpoint's carried-forward
@@ -187,7 +187,7 @@ func TestCheckpoint_MinValidTimeNeverRegressesAcrossRestarts(t *testing.T) {
 	require.NoError(t, err)
 	defer w.Close()
 
-	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1000, func(chunks.HeadSeriesRef) bool { return true }, 5000, false, true)
+	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1000, func(chunks.HeadSeriesRef) bool { return true }, 5000, false)
 	require.NoError(t, err)
 
 	mint, ok, err := ReadMinValidTime(dir)
@@ -198,7 +198,7 @@ func TestCheckpoint_MinValidTimeNeverRegressesAcrossRestarts(t *testing.T) {
 	// A restart happened here: lastWALTruncationTime is gone, so this next checkpoint is free
 	// to use a mint lower than 5000 -- it's still a legitimate, real truncation point for the
 	// process it's running in now, just not the highest one ever seen.
-	_, err = Checkpoint(promslog.NewNopLogger(), w, 1001, 2000, func(chunks.HeadSeriesRef) bool { return true }, 100, false, true)
+	_, err = Checkpoint(promslog.NewNopLogger(), w, 1001, 2000, func(chunks.HeadSeriesRef) bool { return true }, 100, false)
 	require.NoError(t, err)
 
 	mint, ok, err = ReadMinValidTime(dir)
@@ -414,7 +414,7 @@ func TestCheckpoint(t *testing.T) {
 
 				stats, err := Checkpoint(promslog.NewNopLogger(), w, 100, 106, func(x chunks.HeadSeriesRef) bool {
 					return x%2 == 0
-				}, last/2, enableSTStorage, false)
+				}, last/2, enableSTStorage)
 				require.NoError(t, err)
 				require.NoError(t, w.Truncate(107))
 				require.NoError(t, DeleteCheckpoints(w.Dir(), 106))
@@ -435,6 +435,11 @@ func TestCheckpoint(t *testing.T) {
 				var series []record.RefSeries
 				var metadata []record.RefMetadata
 				r := NewReader(sr)
+				require.True(t, r.Next())
+				require.Equal(t, record.MinValidTime, dec.Type(r.Record()))
+				mint, err := dec.MinValidTime(r.Record())
+				require.NoError(t, err)
+				require.Equal(t, last/2, mint)
 
 				samplesInCheckpoint, histogramsInCheckpoint, floatHistogramsInCheckpoint := 0, 0, 0
 				for r.Next() {
@@ -520,6 +525,204 @@ func TestCheckpoint(t *testing.T) {
 	}
 }
 
+// TestCheckpoint_FilteredHistogramSamplesDoNotAlias verifies that the
+// checkpoint's in-place mint filtering does not corrupt the histogram
+// contents of subsequent records: dropping samples leaves stale, duplicated
+// pointers in the reused decode slice's spare capacity, so a later record's
+// decode could otherwise take the same histogram object for two different
+// samples (see nextHistogram in tsdb/record).
+func TestCheckpoint_FilteredHistogramSamplesDoNotAlias(t *testing.T) {
+	t.Parallel()
+	mkInt := func(i int) *histogram.Histogram {
+		return &histogram.Histogram{
+			Count:           uint64(100 + i),
+			ZeroCount:       uint64(i),
+			ZeroThreshold:   0.001,
+			Sum:             float64(i),
+			Schema:          1,
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+			PositiveBuckets: []int64{int64(i)},
+		}
+	}
+	mkCustom := func(i int) *histogram.Histogram {
+		return &histogram.Histogram{
+			Count:           uint64(100 + i),
+			Sum:             float64(i),
+			Schema:          -53,
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: 4}},
+			PositiveBuckets: []int64{int64(i), 1, -1, 0},
+			CustomValues:    []float64{float64(i), float64(i) + 1, float64(i) + 2, float64(i) + 3, float64(i) + 4},
+		}
+	}
+	mkFloat := func(i int) *histogram.FloatHistogram {
+		return &histogram.FloatHistogram{
+			Count:           float64(100 + i),
+			ZeroCount:       float64(i),
+			ZeroThreshold:   0.001,
+			Sum:             float64(i),
+			Schema:          1,
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+			PositiveBuckets: []float64{float64(i)},
+		}
+	}
+	mkCustomFloat := func(i int) *histogram.FloatHistogram {
+		return &histogram.FloatHistogram{
+			Count:           float64(100 + i),
+			Sum:             float64(i),
+			Schema:          -53,
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: 4}},
+			PositiveBuckets: []float64{float64(i), 1, -1, 0},
+			CustomValues:    []float64{float64(i), float64(i) + 1, float64(i) + 2, float64(i) + 3, float64(i) + 4},
+		}
+	}
+
+	const mint = int64(50)
+
+	for _, enableSTStorage := range []bool{false, true} {
+		for _, compress := range compression.Types() {
+			t.Run(fmt.Sprintf("compress=%s,stStorage=%v", compress, enableSTStorage), func(t *testing.T) {
+				dir := t.TempDir()
+				enc := record.Encoder{EnableSTStorage: enableSTStorage}
+
+				w, err := NewSize(nil, nil, dir, 128*1024, compress)
+				require.NoError(t, err)
+
+				series := make([]record.RefSeries, 16)
+				for i := range series {
+					series[i] = record.RefSeries{Ref: chunks.HeadSeriesRef(i), Labels: labels.FromStrings("a", "b", "c", strconv.Itoa(i))}
+				}
+				require.NoError(t, w.Log(enc.Series(series, nil)))
+
+				// Each record type gets a first record whose first sample is below
+				// mint (dropped by the filter) and a second record that survives
+				// the filter completely. The dropped samples force the in-place
+				// compaction to relocate the surviving pointers, which is what
+				// triggers the aliasing in the next record's decode.
+				intDropped := []record.RefHistogramSample{
+					{Ref: 0, T: 1, H: mkInt(1)},
+					{Ref: 1, T: 100, H: mkInt(2)},
+				}
+				intKept := []record.RefHistogramSample{
+					{Ref: 2, T: 101, H: mkInt(3)},
+					{Ref: 3, T: 102, H: mkInt(4)},
+				}
+				b, leftover := enc.HistogramSamples(intDropped, nil)
+				require.Empty(t, leftover)
+				require.NoError(t, w.Log(b))
+				b, leftover = enc.HistogramSamples(intKept, nil)
+				require.Empty(t, leftover)
+				require.NoError(t, w.Log(b))
+
+				customDropped := []record.RefHistogramSample{
+					{Ref: 4, T: 1, H: mkCustom(5)},
+					{Ref: 5, T: 100, H: mkCustom(6)},
+				}
+				customKept := []record.RefHistogramSample{
+					{Ref: 6, T: 101, H: mkCustom(7)},
+					{Ref: 7, T: 102, H: mkCustom(8)},
+				}
+				require.NoError(t, w.Log(enc.CustomBucketsHistogramSamples(customDropped, nil)))
+				require.NoError(t, w.Log(enc.CustomBucketsHistogramSamples(customKept, nil)))
+
+				floatDropped := []record.RefFloatHistogramSample{
+					{Ref: 8, T: 1, FH: mkFloat(9)},
+					{Ref: 9, T: 100, FH: mkFloat(10)},
+				}
+				floatKept := []record.RefFloatHistogramSample{
+					{Ref: 10, T: 101, FH: mkFloat(11)},
+					{Ref: 11, T: 102, FH: mkFloat(12)},
+				}
+				b, floatLeftover := enc.FloatHistogramSamples(floatDropped, nil)
+				require.Empty(t, floatLeftover)
+				require.NoError(t, w.Log(b))
+				b, floatLeftover = enc.FloatHistogramSamples(floatKept, nil)
+				require.Empty(t, floatLeftover)
+				require.NoError(t, w.Log(b))
+
+				customFloatDropped := []record.RefFloatHistogramSample{
+					{Ref: 12, T: 1, FH: mkCustomFloat(13)},
+					{Ref: 13, T: 100, FH: mkCustomFloat(14)},
+				}
+				customFloatKept := []record.RefFloatHistogramSample{
+					{Ref: 14, T: 101, FH: mkCustomFloat(15)},
+					{Ref: 15, T: 102, FH: mkCustomFloat(16)},
+				}
+				require.NoError(t, w.Log(enc.CustomBucketsFloatHistogramSamples(customFloatDropped, nil)))
+				require.NoError(t, w.Log(enc.CustomBucketsFloatHistogramSamples(customFloatKept, nil)))
+
+				require.NoError(t, w.Close())
+
+				first, last, err := Segments(w.Dir())
+				require.NoError(t, err)
+				stats, err := Checkpoint(promslog.NewNopLogger(), w, first, last, func(chunks.HeadSeriesRef) bool {
+					return true
+				}, mint, enableSTStorage)
+				require.NoError(t, err)
+				require.Equal(t, 16, stats.TotalSamples)
+				require.Equal(t, 4, stats.DroppedSamples)
+
+				// Read the checkpoint back and verify that every surviving sample
+				// carries its original histogram contents.
+				cpDir, _, err := LastCheckpoint(dir)
+				require.NoError(t, err)
+				sr, err := NewSegmentsReader(cpDir)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					require.NoError(t, sr.Close())
+				})
+				dec := record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+				expectedInt := map[chunks.HeadSeriesRef]*histogram.Histogram{
+					1: mkInt(2), 2: mkInt(3), 3: mkInt(4),
+					5: mkCustom(6), 6: mkCustom(7), 7: mkCustom(8),
+				}
+				expectedFloat := map[chunks.HeadSeriesRef]*histogram.FloatHistogram{
+					9: mkFloat(10), 10: mkFloat(11), 11: mkFloat(12),
+					13: mkCustomFloat(14), 14: mkCustomFloat(15), 15: mkCustomFloat(16),
+				}
+
+				r := NewReader(sr)
+				require.True(t, r.Next())
+				require.Equal(t, record.MinValidTime, dec.Type(r.Record()))
+				for r.Next() {
+					rec := r.Record()
+					switch dec.Type(rec) {
+					case record.HistogramSamples, record.CustomBucketsHistogramSamples, record.HistogramSamplesV2:
+						hs, err := dec.HistogramSamples(rec, nil)
+						require.NoError(t, err)
+						for _, s := range hs {
+							exp, ok := expectedInt[s.Ref]
+							require.True(t, ok, "unexpected histogram sample for series ref %d", s.Ref)
+							require.Equal(t, exp, s.H, "histogram sample for series ref %d has wrong contents", s.Ref)
+							// Consume the entry so the final check asserts that every
+							// surviving sample appears in the checkpoint exactly once,
+							// and that none was dropped or duplicated.
+							delete(expectedInt, s.Ref)
+						}
+					case record.FloatHistogramSamples, record.CustomBucketsFloatHistogramSamples, record.FloatHistogramSamplesV2:
+						fhs, err := dec.FloatHistogramSamples(rec, nil)
+						require.NoError(t, err)
+						for _, s := range fhs {
+							exp, ok := expectedFloat[s.Ref]
+							require.True(t, ok, "unexpected float histogram sample for series ref %d", s.Ref)
+							require.Equal(t, exp, s.FH, "float histogram sample for series ref %d has wrong contents", s.Ref)
+							delete(expectedFloat, s.Ref)
+						}
+					case record.Series:
+						// Covered by TestCheckpoint.
+					default:
+						t.Fatalf("unexpected record type %v in checkpoint", dec.Type(rec))
+					}
+				}
+				require.NoError(t, r.Err())
+				// Every surviving sample must have appeared exactly once: dropping
+				// or duplicating samples must not masquerade as a fix.
+				require.Empty(t, expectedInt, "histogram samples missing from the checkpoint")
+				require.Empty(t, expectedFloat, "float histogram samples missing from the checkpoint")
+			})
+		}
+	}
+}
+
 // TestCheckpointMetadataAcrossBatches checkpoints more series than a single
 // metadata record covers, so the metadata is written as several records.
 func TestCheckpointMetadataAcrossBatches(t *testing.T) {
@@ -547,7 +750,7 @@ func TestCheckpointMetadataAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
 
-	stats, err := Checkpoint(promslog.NewNopLogger(), w, first, last, func(chunks.HeadSeriesRef) bool { return true }, 0, false, false)
+	stats, err := Checkpoint(promslog.NewNopLogger(), w, first, last, func(chunks.HeadSeriesRef) bool { return true }, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, numSeries, stats.TotalMetadata)
 
@@ -610,7 +813,7 @@ func TestCheckpoint_Tombstones(t *testing.T) {
 
 	_, err = Checkpoint(promslog.NewNopLogger(), w, first, last, func(id chunks.HeadSeriesRef) bool {
 		return id == 2 || id == 3 || id == 4
-	}, 10, false, false)
+	}, 10, false)
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
 
@@ -710,7 +913,7 @@ func TestCheckpointV2HistogramsToV1(t *testing.T) {
 
 	// Run Checkpoint with V1 encoding (enableSTStorage=false) to force the
 	// V1 leftover path in checkpoint.go.
-	stats, err := Checkpoint(promslog.NewNopLogger(), w, 0, last, func(_ chunks.HeadSeriesRef) bool { return true }, 0, false, false)
+	stats, err := Checkpoint(promslog.NewNopLogger(), w, 0, last, func(_ chunks.HeadSeriesRef) bool { return true }, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, len(histSamples)+len(floatHistSamples), stats.TotalSamples)
 	require.Zero(t, stats.DroppedSamples, "no histogram samples should be dropped")
@@ -795,7 +998,7 @@ func TestCheckpointNoTmpFolderAfterError(t *testing.T) {
 			require.NoError(t, f.Close())
 
 			// Run the checkpoint and since the wlog contains corrupt data this should return an error.
-			_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1, nil, 0, enableSTStorage, false)
+			_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1, nil, 0, enableSTStorage)
 			require.Error(t, err)
 
 			// Walk the wlog dir to make sure there are no tmp folder left behind after the error.
@@ -823,7 +1026,7 @@ func TestCheckpointDeletesTemporaryCheckpoints(t *testing.T) {
 	require.NoError(t, err)
 	defer w.Close()
 
-	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1000, func(_ chunks.HeadSeriesRef) bool { return true }, 1000, false, false)
+	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 1000, func(_ chunks.HeadSeriesRef) bool { return true }, 1000, false)
 	require.NoError(t, err)
 
 	files, err := os.ReadDir(dir)
@@ -995,7 +1198,7 @@ func BenchmarkCheckpointMetadata(b *testing.B) {
 
 				b.ReportAllocs()
 				for b.Loop() {
-					_, err := Checkpoint(promslog.NewNopLogger(), w, first, last, keep, 0, false, false)
+					_, err := Checkpoint(promslog.NewNopLogger(), w, first, last, keep, 0, false)
 					require.NoError(b, err)
 
 					b.StopTimer()
@@ -1007,7 +1210,7 @@ func BenchmarkCheckpointMetadata(b *testing.B) {
 			})
 
 			b.Run("read", func(b *testing.B) {
-				_, err := Checkpoint(promslog.NewNopLogger(), w, first, last, keep, 0, false, false)
+				_, err := Checkpoint(promslog.NewNopLogger(), w, first, last, keep, 0, false)
 				require.NoError(b, err)
 				b.Cleanup(func() { require.NoError(b, os.RemoveAll(cpDir)) })
 

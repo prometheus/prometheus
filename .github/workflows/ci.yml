@@ -54,6 +54,10 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: quay.io/prometheus/golang-builder:1.27-base
+      # Docker 29.4.2 on ubuntu-26.04 blocks socketcall(2) in its default seccomp profile
+      # (https://github.com/actions/runner-images/issues/14790), which Go on linux/386
+      # still uses for socket operations (https://github.com/golang/go/issues/79200).
+      options: --security-opt seccomp=unconfined
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,7 +189,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.x
           cache: false
@@ -328,7 +332,7 @@ jobs:
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1
   check_generated_parser:
-    # Checks generated parser and UI functions list. Not renaming as it is a required check.
+    # Checks generated parser, textparse lexers, UI functions list and release scripts. Not renaming as it is a required check.
     name: Check generated parser
     runs-on: ubuntu-latest
     container:
@@ -343,7 +347,10 @@ jobs:
           enable_npm: true
           cache_key_suffix: parser
       - run: make install-goyacc check-generated-parser
+      - run: make install-golex check-generated-textparse-lexers
       - run: make check-generated-promql-functions
+      - name: Test release scripts
+        run: make test-scripts
   golangci:
     name: golangci-lint
     runs-on: ubuntu-latest
@@ -353,7 +360,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.x
           cache: false
@@ -391,10 +398,10 @@ jobs:
           working-directory: documentation/examples/remote_storage
           version: ${{ steps.golangci-lint-version.outputs.version }}
   fuzzing:
-    uses: ./.github/workflows/fuzzing.yml
+    uses: $/.github/workflows/fuzzing.yml
     if: github.event_name == 'pull_request'
   codeql:
-    uses: ./.github/workflows/codeql-analysis.yml
+    uses: $/.github/workflows/codeql-analysis.yml
     permissions:
       contents: read
       security-events: write
@@ -448,12 +455,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Install nodejs
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: "web/ui/.nvmrc"
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           # Exclude the broken pnpm 11.12.0 (self-installer crash, see
           # https://github.com/pnpm/action-setup/issues/276) while still

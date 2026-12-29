@@ -24,7 +24,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// lbls is a helper for the readability of the expectations.
+// typeAndUnitLabels selects the expected labels based on whether type and unit labels are enabled.
 func typeAndUnitLabels(typeAndUnitEnabled bool, enabled, disabled labels.Labels) labels.Labels {
 	if typeAndUnitEnabled {
 		return enabled

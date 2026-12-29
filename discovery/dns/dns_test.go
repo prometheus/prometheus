@@ -207,6 +207,33 @@ func TestDNS(t *testing.T) {
 				},
 			},
 		},
+		// .local names (mDNS) are sent as regular unicast queries, which return
+		// NXDOMAIN because no standard DNS server knows about them.
+		{
+			name: "A record query for .local name (NXDOMAIN)",
+			config: SDConfig{
+				Names:           []string{"myprinter.local."},
+				RefreshInterval: model.Duration(time.Minute),
+				Port:            80,
+				Type:            "A",
+			},
+			lookup: func(name string, qtype uint16, _ *slog.Logger) (*dns.Msg, error) {
+				m := &dns.Msg{}
+				m.SetRcode(&dns.Msg{
+					Question: []dns.Question{{
+						Name:   name,
+						Qtype:  qtype,
+						Qclass: dns.ClassINET,
+					}},
+				}, dns.RcodeNameError)
+				return m, nil
+			},
+			expected: []*targetgroup.Group{
+				{
+					Source: "myprinter.local.",
+				},
+			},
+		},
 		{
 			name: "MX record query",
 			config: SDConfig{

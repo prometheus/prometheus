@@ -86,113 +86,179 @@ func (c *PrometheusConverter) createAttributes(
 		return labels.EmptyLabels(), errors.New("createAttributes called without initializing resource context")
 	}
 
-	// Ensure attributes are sorted by key for consistent merging of keys which
+	// Collect the attributes sorted by key, for consistent merging of keys which
 	// collide when sanitized.
-	c.scratchBuilder.Reset()
-
 	// XXX: Should we always drop service namespace/service name/service instance ID from the labels
 	// (as they get mapped to other Prometheus labels)?
+	c.sortedAttrs = c.sortedAttrs[:0]
 	attributes.Range(func(key string, value pcommon.Value) bool {
 		if !slices.Contains(ignoreAttrs, key) {
-			c.scratchBuilder.Add(key, value.AsString())
+			c.sortedAttrs = append(c.sortedAttrs, labels.Label{Name: key, Value: value.AsString()})
 		}
 		return true
 	})
-	c.scratchBuilder.Sort()
-	sortedLabels := c.scratchBuilder.Labels()
+	slices.SortFunc(c.sortedAttrs, func(a, b labels.Label) int { return strings.Compare(a.Name, b.Name) })
 
-	if settings.AllowUTF8 {
-		// UTF8 is allowed, so conflicts aren't possible.
-		c.builder.Reset(sortedLabels)
-	} else {
-		// Now that we have sorted and filtered the labels, build the actual list
-		// of labels, and handle conflicts by appending values.
-		c.builder.Reset(labels.EmptyLabels())
-		var sortErr error
-		sortedLabels.Range(func(l labels.Label) {
-			if sortErr != nil {
-				return
+	// Record every label change as an operation, in the order in which it applies.
+	// They are applied below with one sort, instead of one lookup per label.
+	c.labelOps = c.labelOps[:0]
+	err := c.addLabelOps(settings, logOnOverwrite, meta, extras)
+	// Apply the operations before the error check on purpose. If a label name fails to build,
+	// the labels are dropped, but applying the operations added before the failing name
+	// still records their collision warnings. FromMetrics returns these warnings with the error.
+	c.applyLabelOps()
+	if err != nil {
+		return labels.EmptyLabels(), err
+	}
+	return c.scratchBuilder.Labels(), nil
+}
+
+// labelOpKind says how a labelOp changes the value of its label.
+type labelOpKind uint8
+
+const (
+	// labelOpJoin appends the value to the current value with ";". It is used for
+	// attributes, which can collide after name sanitization.
+	labelOpJoin labelOpKind = iota
+	// labelOpSetIfAbsent sets the value only if the label has no value yet.
+	labelOpSetIfAbsent
+	// labelOpOverwrite sets the value. An empty value removes the label.
+	labelOpOverwrite
+	// labelOpOverwriteLogged is labelOpOverwrite, but it logs when it replaces a value.
+	labelOpOverwriteLogged
+)
+
+// labelOp is one change to one label, made by createAttributes.
+type labelOp struct {
+	name, value string
+	kind        labelOpKind
+}
+
+func (c *PrometheusConverter) addLabelOp(name, value string, kind labelOpKind) {
+	c.labelOps = append(c.labelOps, labelOp{name: name, value: value, kind: kind})
+}
+
+// addLabelOps adds the label operations of createAttributes to c.labelOps, in the order in
+// which they apply. It stops at the first label name that cannot be built, and returns its
+// error. The operations added before the error are still valid.
+func (c *PrometheusConverter) addLabelOps(settings Settings, logOnOverwrite bool, meta metadata.Metadata, extras []string) error {
+	for _, l := range c.sortedAttrs {
+		// With UTF-8, names are not sanitized, so they can't collide.
+		name := l.Name
+		if !settings.AllowUTF8 {
+			var err error
+			if name, err = c.buildLabelName(l.Name); err != nil {
+				return err
 			}
-			finalKey, err := c.buildLabelName(l.Name)
-			if err != nil {
-				sortErr = err
-				return
-			}
-			if existingValue := c.builder.Get(finalKey); existingValue != "" {
-				c.recordLabelCollision(sortedLabels, finalKey)
-				c.builder.Set(finalKey, existingValue+";"+l.Value)
-			} else {
-				c.builder.Set(finalKey, l.Value)
-			}
-		})
-		if sortErr != nil {
-			return labels.EmptyLabels(), sortErr
 		}
+		c.addLabelOp(name, l.Value, labelOpJoin)
 	}
 
 	if settings.PromoteResourceAttributes != nil {
 		// Merge cached promoted resource labels.
 		c.resourceLabels.promotedLabels.Range(func(l labels.Label) {
-			if c.builder.Get(l.Name) == "" {
-				c.builder.Set(l.Name, l.Value)
-			}
+			c.addLabelOp(l.Name, l.Value, labelOpSetIfAbsent)
 		})
 	}
 	// Merge cached job/instance labels.
 	if c.resourceLabels.jobLabel != "" {
-		c.builder.Set(model.JobLabel, c.resourceLabels.jobLabel)
+		c.addLabelOp(model.JobLabel, c.resourceLabels.jobLabel, labelOpOverwrite)
 	}
 	if c.resourceLabels.instanceLabel != "" {
-		c.builder.Set(model.InstanceLabel, c.resourceLabels.instanceLabel)
+		c.addLabelOp(model.InstanceLabel, c.resourceLabels.instanceLabel, labelOpOverwrite)
 	}
 	// Merge cached external labels.
 	for key, value := range c.resourceLabels.externalLabels {
-		if c.builder.Get(key) == "" {
-			c.builder.Set(key, value)
-		}
+		c.addLabelOp(key, value, labelOpSetIfAbsent)
 	}
 
 	if c.scopeLabels != nil {
 		// Merge cached scope labels if scope promotion is enabled.
 		c.scopeLabels.scopeAttrs.Range(func(l labels.Label) {
-			c.builder.Set(l.Name, l.Value)
+			c.addLabelOp(l.Name, l.Value, labelOpOverwrite)
 		})
-		c.builder.Set("otel_scope_name", c.scopeLabels.scopeName)
-		c.builder.Set("otel_scope_version", c.scopeLabels.scopeVersion)
-		c.builder.Set("otel_scope_schema_url", c.scopeLabels.scopeSchemaURL)
+		c.addLabelOp("otel_scope_name", c.scopeLabels.scopeName, labelOpOverwrite)
+		c.addLabelOp("otel_scope_version", c.scopeLabels.scopeVersion, labelOpOverwrite)
+		c.addLabelOp("otel_scope_schema_url", c.scopeLabels.scopeSchemaURL, labelOpOverwrite)
 	}
 
 	if settings.EnableTypeAndUnitLabels {
 		unitNamer := otlptranslator.UnitNamer{UTF8Allowed: settings.AllowUTF8}
 		if meta.Type != model.MetricTypeUnknown {
-			c.builder.Set(model.MetricTypeLabel, strings.ToLower(string(meta.Type)))
+			c.addLabelOp(model.MetricTypeLabel, strings.ToLower(string(meta.Type)), labelOpOverwrite)
 		}
 		if meta.Unit != "" {
-			c.builder.Set(model.MetricUnitLabel, unitNamer.Build(meta.Unit))
+			c.addLabelOp(model.MetricUnitLabel, unitNamer.Build(meta.Unit), labelOpOverwrite)
 		}
 	}
 
+	extrasKind := labelOpOverwrite
+	if logOnOverwrite {
+		extrasKind = labelOpOverwriteLogged
+	}
 	for i := 0; i < len(extras); i += 2 {
 		if i+1 >= len(extras) {
 			break
 		}
 
 		name := extras[i]
-		if existingValue := c.builder.Get(name); existingValue != "" && logOnOverwrite {
-			log.Println("label " + name + " is overwritten. Check if Prometheus reserved labels are used.")
-		}
 		// internal labels should be maintained.
 		if len(name) <= 4 || name[:2] != "__" || name[len(name)-2:] != "__" {
 			var err error
 			name, err = c.buildLabelName(name)
 			if err != nil {
-				return labels.EmptyLabels(), err
+				return err
 			}
 		}
-		c.builder.Set(name, extras[i+1])
+		c.addLabelOp(name, extras[i+1], extrasKind)
 	}
+	return nil
+}
 
-	return c.builder.Labels(), nil
+// applyLabelOps applies c.labelOps and adds the resulting labels to c.scratchBuilder, sorted
+// by name. A label with an empty value is the same as a missing label.
+func (c *PrometheusConverter) applyLabelOps() {
+	// Sort the positions of the operations instead of the operations: the sort moves elements
+	// a lot, and a uint32 is cheaper to move than a labelOp. A stable sort keeps the
+	// operations on the same label in the order in which they apply.
+	ops := c.labelOps
+	c.labelOrder = c.labelOrder[:0]
+	for i := range ops {
+		c.labelOrder = append(c.labelOrder, uint32(i))
+	}
+	slices.SortStableFunc(c.labelOrder, func(a, b uint32) int { return strings.Compare(ops[a].name, ops[b].name) })
+
+	c.scratchBuilder.Reset()
+	for i := 0; i < len(c.labelOrder); {
+		name := ops[c.labelOrder[i]].name
+		value := ""
+		for ; i < len(c.labelOrder) && ops[c.labelOrder[i]].name == name; i++ {
+			op := ops[c.labelOrder[i]]
+			switch op.kind {
+			case labelOpJoin:
+				if value != "" {
+					c.recordLabelCollision(c.sortedAttrs, name)
+					value += ";" + op.value
+				} else {
+					value = op.value
+				}
+			case labelOpSetIfAbsent:
+				if value == "" {
+					value = op.value
+				}
+			case labelOpOverwriteLogged:
+				if value != "" {
+					log.Println("label " + name + " is overwritten. Check if Prometheus reserved labels are used.")
+				}
+				value = op.value
+			case labelOpOverwrite:
+				value = op.value
+			}
+		}
+		if value != "" {
+			c.scratchBuilder.Add(name, value)
+		}
+	}
 }
 
 // recordLabelCollision adds a warning annotation naming the original attribute
@@ -203,22 +269,22 @@ func (c *PrometheusConverter) createAttributes(
 // Each finalKey is recorded at most once per FromMetrics call.
 // Accepted limitation: if different attribute sets
 // collide as the same finalKey within one call, only the first set is recorded.
-func (c *PrometheusConverter) recordLabelCollision(sortedLabels labels.Labels, finalKey string) {
+func (c *PrometheusConverter) recordLabelCollision(sortedAttrs []labels.Label, finalKey string) {
 	if _, ok := c.recordedCollisions[finalKey]; ok {
 		return
 	}
 
 	var keys strings.Builder
-	sortedLabels.Range(func(l labels.Label) {
+	for _, l := range sortedAttrs {
 		// No need to handle errors here.
 		if name, err := c.buildLabelName(l.Name); err != nil || name != finalKey {
-			return
+			continue
 		}
 		if keys.Len() > 0 {
 			keys.WriteString(", ")
 		}
 		fmt.Fprintf(&keys, "%q", l.Name)
-	})
+	}
 	c.collisionAnnots.Add(newCategorizedWarningf(WarningCategoryLabelNameCollision,
 		"OTLP %s attributes %s collide as label %q after name sanitization, values are concatenated with ';'",
 		c.collisionSource.String(), keys.String(), finalKey))
@@ -345,7 +411,7 @@ func (c *PrometheusConverter) addHistogramDataPoints(
 			if pt.Flags().NoRecordedValue() {
 				val = math.Float64frombits(value.StaleNaN)
 			}
-			boundStr := strconv.FormatFloat(bound, 'f', -1, 64)
+			boundStr := formatFloatLabel(bound, settings.EnableOpenMetricsFloatLabels)
 			bucketLabels := c.addLabels(bucketMetricName, baseLabels, leStr, boundStr)
 			if _, err := c.appender.Append(0, bucketLabels, startTimestamp, timestamp, val, nil, nil, appOpts); err != nil {
 				return err
@@ -386,7 +452,7 @@ func (c *PrometheusConverter) getPromExemplars(ctx context.Context, exemplars pm
 			Ts:    ts,
 			HasTs: ts != 0,
 		}
-		c.scratchBuilder.Reset()
+		c.exemplarBuilder.Reset()
 		switch ex.ValueType() {
 		case pmetric.ExemplarValueTypeInt:
 			newExemplar.Value = float64(ex.IntValue())
@@ -401,13 +467,13 @@ func (c *PrometheusConverter) getPromExemplars(ctx context.Context, exemplars pm
 			hasTraceID = true
 			val := hex.EncodeToString(traceID[:])
 			exemplarRunes += utf8.RuneCountInString(traceIDKey) + utf8.RuneCountInString(val)
-			c.scratchBuilder.Add(traceIDKey, val)
+			c.exemplarBuilder.Add(traceIDKey, val)
 		}
 		if spanID := ex.SpanID(); !spanID.IsEmpty() {
 			hasSpanID = true
 			val := hex.EncodeToString(spanID[:])
 			exemplarRunes += utf8.RuneCountInString(spanIDKey) + utf8.RuneCountInString(val)
-			c.scratchBuilder.Add(spanIDKey, val)
+			c.exemplarBuilder.Add(spanIDKey, val)
 		}
 
 		attrs := ex.FilteredAttributes()
@@ -426,12 +492,12 @@ func (c *PrometheusConverter) getPromExemplars(ctx context.Context, exemplars pm
 				if isOverriddenByTraceContext(key, hasTraceID, hasSpanID) {
 					return true
 				}
-				c.scratchBuilder.Add(key, value.AsString())
+				c.exemplarBuilder.Add(key, value.AsString())
 				return true
 			})
 		}
-		c.scratchBuilder.Sort()
-		newExemplar.Labels = c.scratchBuilder.Labels()
+		c.exemplarBuilder.Sort()
+		newExemplar.Labels = c.exemplarBuilder.Labels()
 		outputExemplars = append(outputExemplars, newExemplar)
 	}
 
@@ -537,7 +603,7 @@ func (c *PrometheusConverter) addSummaryDataPoints(
 			if pt.Flags().NoRecordedValue() {
 				val = math.Float64frombits(value.StaleNaN)
 			}
-			percentileStr := strconv.FormatFloat(qt.Quantile(), 'f', -1, 64)
+			percentileStr := formatFloatLabel(qt.Quantile(), settings.EnableOpenMetricsFloatLabels)
 			qtlabels := c.addLabels(appOpts.MetricFamilyName, baseLabels, quantileStr, percentileStr)
 			if _, err := c.appender.Append(0, qtlabels, startTimestamp, timestamp, val, nil, nil, appOpts); err != nil {
 				return err
@@ -546,6 +612,14 @@ func (c *PrometheusConverter) addSummaryDataPoints(
 	}
 
 	return nil
+}
+
+// formatFloatLabel formats a classic histogram le or summary quantile label value.
+func formatFloatLabel(v float64, openMetricsFloat bool) string {
+	if openMetricsFloat {
+		return labels.FormatOpenMetricsFloat(v)
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 // addLabels returns a copy of baseLabels, adding to it the pair model.MetricNameLabel=name.
@@ -570,6 +644,9 @@ func (c *PrometheusConverter) addResourceTargetInfo(resource pcommon.Resource, s
 	}
 
 	attributes := resource.Attributes()
+	if attributes.Len() == 0 {
+		return nil
+	}
 	identifyingAttrs := []string{
 		string(semconv.ServiceNamespaceKey),
 		string(semconv.ServiceNameKey),
@@ -582,7 +659,7 @@ func (c *PrometheusConverter) addResourceTargetInfo(resource pcommon.Resource, s
 			nonIdentifyingAttrsCount--
 		}
 	}
-	if nonIdentifyingAttrsCount == 0 {
+	if !settings.KeepIdentifyingResourceAttributes && nonIdentifyingAttrsCount == 0 {
 		// If we only have job + instance, then target_info isn't useful, so don't add it.
 		return nil
 	}

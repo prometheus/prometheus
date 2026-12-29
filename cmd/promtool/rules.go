@@ -80,7 +80,8 @@ func (importer *ruleImporter) loadGroups(_ context.Context, filenames []string) 
 	return nil
 }
 
-// blockDuration value will be used as-is is not validated against the list of compatible durations that prometheus supports.
+// importAll imports all rules from the loaded groups.
+// The configured block duration is used without validation against Prometheus-compatible durations.
 func (importer *ruleImporter) importAll(ctx context.Context) (errs []error) {
 	for name, group := range importer.groups {
 		importer.logger.Info("processing group", "component", "backfiller", "name", name)
@@ -95,7 +96,8 @@ func (importer *ruleImporter) importAll(ctx context.Context) (errs []error) {
 	return errs
 }
 
-// blockDuration value will be used as-is is not validated against the list of compatible durations that prometheus supports.
+// importRule queries a rule expression and writes its results to blocks.
+// blockDuration is in milliseconds and is used without validation against Prometheus-compatible durations.
 func (importer *ruleImporter) importRule(ctx context.Context, ruleExpr, ruleName string, ruleLabels labels.Labels, start, end time.Time,
 	blockDuration int64, grp *rules.Group,
 ) (err error) {

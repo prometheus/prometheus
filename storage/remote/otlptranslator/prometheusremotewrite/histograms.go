@@ -18,6 +18,7 @@ package prometheusremotewrite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -32,7 +33,9 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
-const defaultZeroThreshold = 1e-128
+// errHistogramMissingSum is returned when a non-stale exponential or NHCB
+// histogram data point has no sum set.
+var errHistogramMissingSum = errors.New("sum is not set")
 
 // addExponentialHistogramDataPoints adds OTel exponential histogram data points to the corresponding time series
 // as native histogram samples.
@@ -54,6 +57,16 @@ func (c *PrometheusConverter) addExponentialHistogramDataPoints(
 		hp, ws, err := exponentialToNativeHistogram(pt, temporality)
 		annots.Merge(ws)
 		if err != nil {
+			if errors.Is(err, errHistogramMissingSum) {
+				// Drop only this data point. Returning an error would roll back
+				// the other metrics in the request as well.
+				annots.Add(newCategorizedWarningf(
+					WarningCategoryHistogramMissingSum,
+					"exponential histogram data point for metric %q has no sum set and is dropped",
+					appOpts.MetricFamilyName,
+				))
+				continue
+			}
 			return annots, err
 		}
 
@@ -98,6 +111,9 @@ func exponentialToNativeHistogram(p pmetric.ExponentialHistogramDataPoint, tempo
 			fmt.Errorf("cannot convert exponential to native histogram."+
 				" Scale must be >= %d, was %d", histogram.ExponentialSchemaMin, scale)
 	}
+	if !p.Flags().NoRecordedValue() && !p.HasSum() {
+		return nil, annots, fmt.Errorf("cannot convert exponential to native histogram: %w", errHistogramMissingSum)
+	}
 
 	var scaleDown int32
 	if scale > histogram.ExponentialSchemaMax {
@@ -129,23 +145,19 @@ func exponentialToNativeHistogram(p pmetric.ExponentialHistogramDataPoint, tempo
 	h := &histogram.Histogram{
 		CounterResetHint: resetHint,
 		Schema:           scale,
-		// TODO use zero_threshold, if set, see
-		// https://github.com/open-telemetry/opentelemetry-proto/pull/441
-		ZeroThreshold:   defaultZeroThreshold,
-		ZeroCount:       p.ZeroCount(),
-		PositiveSpans:   pSpans,
-		PositiveBuckets: pDeltas,
-		NegativeSpans:   nSpans,
-		NegativeBuckets: nDeltas,
+		ZeroThreshold:    p.ZeroThreshold(),
+		ZeroCount:        p.ZeroCount(),
+		PositiveSpans:    pSpans,
+		PositiveBuckets:  pDeltas,
+		NegativeSpans:    nSpans,
+		NegativeBuckets:  nDeltas,
 	}
 
 	if p.Flags().NoRecordedValue() {
 		h.Sum = math.Float64frombits(value.StaleNaN)
 		h.Count = value.StaleNaN
 	} else {
-		if p.HasSum() {
-			h.Sum = p.Sum()
-		}
+		h.Sum = p.Sum()
 		h.Count = p.Count()
 		if p.Count() == 0 && h.Sum != 0 {
 			annots.Add(newCategorizedWarningf(WarningCategoryHistogramZeroCountNonZeroSum, "exponential histogram data point has zero count, but non-zero sum: %f", h.Sum))
@@ -193,7 +205,10 @@ func convertBucketsLayout(bucketCounts []uint64, offset, scaleDown int32, adjust
 	// moving it into a local variable.
 	numBuckets := len(bucketCounts)
 
+	// bucketIdx is the index of the bucket currently being collected in count.
 	bucketIdx := offset>>scaleDown + 1
+	// lastIdx is the index of the last bucket appended to the spans.
+	lastIdx := bucketIdx - 1
 
 	initialOffset := offset
 	if adjustOffset {
@@ -205,18 +220,8 @@ func convertBucketsLayout(bucketCounts []uint64, offset, scaleDown int32, adjust
 		Length: 0,
 	})
 
-	for i := range numBuckets {
-		nextBucketIdx := (int32(i)+offset)>>scaleDown + 1
-		if bucketIdx == nextBucketIdx { // We have not collected enough buckets to merge yet.
-			count += int64(bucketCounts[i])
-			continue
-		}
-		if count == 0 {
-			count = int64(bucketCounts[i])
-			continue
-		}
-
-		gap := nextBucketIdx - bucketIdx - 1
+	appendBucket := func() {
+		gap := bucketIdx - lastIdx - 1
 		if gap > 2 {
 			// We have to create a new span, because we have found a gap
 			// of more than two buckets. The constant 2 is copied from the logic in
@@ -233,28 +238,26 @@ func convertBucketsLayout(bucketCounts []uint64, offset, scaleDown int32, adjust
 			}
 		}
 		appendDelta(count)
+		lastIdx = bucketIdx
+	}
+
+	for i := range numBuckets {
+		nextBucketIdx := (int32(i)+offset)>>scaleDown + 1
+		if bucketIdx == nextBucketIdx { // We have not collected enough buckets to merge yet.
+			count += int64(bucketCounts[i])
+			continue
+		}
+		// Empty buckets are not appended, they are covered by the gap
+		// before the next appended bucket.
+		if count != 0 {
+			appendBucket()
+		}
 		count = int64(bucketCounts[i])
 		bucketIdx = nextBucketIdx
 	}
 
-	// Need to use the last item's index. The offset is scaled and adjusted by 1 as described above.
-	gap := (int32(numBuckets)+offset-1)>>scaleDown + 1 - bucketIdx
-	if gap > 2 {
-		// We have to create a new span, because we have found a gap
-		// of more than two buckets. The constant 2 is copied from the logic in
-		// https://github.com/prometheus/client_golang/blob/27f0506d6ebbb117b6b697d0552ee5be2502c5f2/prometheus/histogram.go#L1296
-		spans = append(spans, histogram.Span{
-			Offset: gap,
-			Length: 0,
-		})
-	} else {
-		// We have found a small gap (or no gap at all).
-		// Insert empty buckets as needed.
-		for range gap {
-			appendDelta(0)
-		}
-	}
-	appendDelta(count)
+	// Always append the last bucket.
+	appendBucket()
 
 	return spans, deltas
 }
@@ -278,6 +281,16 @@ func (c *PrometheusConverter) addCustomBucketsHistogramDataPoints(
 		hp, ws, err := explicitHistogramToCustomBucketsHistogram(pt, temporality)
 		annots.Merge(ws)
 		if err != nil {
+			if errors.Is(err, errHistogramMissingSum) {
+				// Drop only this data point. Returning an error would roll back
+				// the other metrics in the request as well.
+				annots.Add(newCategorizedWarningf(
+					WarningCategoryHistogramMissingSum,
+					"histogram data point for metric %q has no sum set and is dropped",
+					appOpts.MetricFamilyName,
+				))
+				continue
+			}
 			return annots, err
 		}
 
@@ -313,6 +326,9 @@ func (c *PrometheusConverter) addCustomBucketsHistogramDataPoints(
 
 func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, temporality pmetric.AggregationTemporality) (*histogram.Histogram, annotations.Annotations, error) {
 	var annots annotations.Annotations
+	if !p.Flags().NoRecordedValue() && !p.HasSum() {
+		return nil, annots, fmt.Errorf("cannot convert explicit histogram to native histogram with custom buckets: %w", errHistogramMissingSum)
+	}
 
 	buckets := p.BucketCounts().AsRaw()
 	offset := getBucketOffset(buckets)
@@ -357,9 +373,7 @@ func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, tem
 		h.Sum = math.Float64frombits(value.StaleNaN)
 		h.Count = value.StaleNaN
 	} else {
-		if p.HasSum() {
-			h.Sum = p.Sum()
-		}
+		h.Sum = p.Sum()
 		h.Count = p.Count()
 		if p.Count() == 0 && h.Sum != 0 {
 			annots.Add(newCategorizedWarningf(WarningCategoryHistogramZeroCountNonZeroSum, "histogram data point has zero count, but non-zero sum: %f", h.Sum))

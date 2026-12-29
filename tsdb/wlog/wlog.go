@@ -101,22 +101,22 @@ func (s *Segment) Dir() string {
 	return s.dir
 }
 
-// CorruptionErr is an error that's returned when corruption is encountered.
-type CorruptionErr struct {
+// WLCorruptionErr is an error that's returned when WL corruption is encountered.
+type WLCorruptionErr struct {
 	Dir     string
 	Segment int
 	Offset  int64
 	Err     error
 }
 
-func (e *CorruptionErr) Error() string {
+func (e *WLCorruptionErr) Error() string {
 	if e.Segment < 0 {
 		return fmt.Sprintf("corruption after %d bytes: %s", e.Offset, e.Err)
 	}
 	return fmt.Sprintf("corruption in segment %s at %d: %s", SegmentName(e.Dir, e.Segment), e.Offset, e.Err)
 }
 
-func (e *CorruptionErr) Unwrap() error {
+func (e *WLCorruptionErr) Unwrap() error {
 	return e.Err
 }
 
@@ -403,7 +403,7 @@ func (w *WL) Repair(origErr error) error {
 	// But that's not generally applicable if the records have any kind of causality.
 	// Maybe as an extra mode in the future if mid-WAL corruptions become
 	// a frequent concern.
-	var cerr *CorruptionErr
+	var cerr *WLCorruptionErr
 	if !errors.As(origErr, &cerr) {
 		return fmt.Errorf("cannot handle error: %w", origErr)
 	}
