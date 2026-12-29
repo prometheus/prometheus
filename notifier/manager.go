@@ -55,7 +55,9 @@ type Manager struct {
 
 	metrics *alertMetrics
 
-	mtx sync.RWMutex
+	// loopsMtx serializes send loop lifecycle changes across drains and is taken before mtx.
+	loopsMtx sync.Mutex
+	mtx      sync.RWMutex
 
 	stopOnce      *sync.Once
 	stopRequested chan struct{}
@@ -124,6 +126,17 @@ func NewManager(o *Options, nameValidationScheme model.ValidationScheme, logger 
 
 // ApplyConfig updates the status state as the new config requires.
 func (n *Manager) ApplyConfig(conf *config.Config) error {
+	n.loopsMtx.Lock()
+	defer n.loopsMtx.Unlock()
+
+	// Stop detached loops after n.mtx is released so draining cannot block Send.
+	var detached []*sendLoop
+	defer func() {
+		for _, sl := range detached {
+			sl.stop(true)
+		}
+	}()
+
 	n.mtx.Lock()
 	defer n.mtx.Unlock()
 
@@ -180,14 +193,17 @@ func (n *Manager) ApplyConfig(conf *config.Config) error {
 		amSets[k] = ams
 	}
 
-	// Clean up sendLoops that weren't transferred to new config.
+	// Detach sendLoops that weren't transferred to new config.
 	// This happens when: (1) key was removed, or (2) key exists but hash changed.
 	// After the transfer loop above, any oldAmSet with non-nil sendLoops
 	// had its sendLoops NOT transferred (since we set it to nil on transfer).
 	for _, oldAmSet := range n.alertmanagers {
 		oldAmSet.mtx.Lock()
 		if oldAmSet.sendLoops != nil {
-			oldAmSet.cleanSendLoops(true, oldAmSet.ams...)
+			for _, sl := range oldAmSet.sendLoops {
+				detached = append(detached, sl)
+			}
+			oldAmSet.sendLoops = nil
 		}
 		oldAmSet.mtx.Unlock()
 	}
@@ -209,6 +225,8 @@ func (n *Manager) Run(tsets <-chan map[string][]*targetgroup.Group) {
 	// that rule evaluation can finish sending notifications.
 	<-n.stopRequested
 
+	n.loopsMtx.Lock()
+	defer n.loopsMtx.Unlock()
 	n.mtx.Lock()
 	defer n.mtx.Unlock()
 	for _, ams := range n.alertmanagers {
@@ -241,6 +259,8 @@ func (n *Manager) targetUpdateLoop(tsets <-chan map[string][]*targetgroup.Group)
 }
 
 func (n *Manager) reload(tgs map[string][]*targetgroup.Group) {
+	n.loopsMtx.Lock()
+	defer n.loopsMtx.Unlock()
 	n.mtx.Lock()
 	defer n.mtx.Unlock()
 

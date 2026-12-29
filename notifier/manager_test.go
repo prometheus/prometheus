@@ -963,6 +963,120 @@ func TestRemovedAlertmanagerDoesNotBlockSend(t *testing.T) {
 	})
 }
 
+// TestApplyConfigDoesNotBlockSend checks that a config reload which removes an
+// unreachable Alertmanager does not block Send while DrainOnShutdown drains
+// that Alertmanager's queue, that the drain still happens, and that Run's
+// shutdown is serialized with that drain.
+func TestApplyConfigDoesNotBlockSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			deadURL  = "http://dead:9093/api/v2/alerts"
+			timeout  = 50 * time.Millisecond
+			queueCap = 20
+			maxBatch = 10
+		)
+
+		var deadPosts atomic.Int64
+
+		// The dead Alertmanager hangs until the request context times out.
+		fakeDo := func(ctx context.Context, _ *http.Client, _ *http.Request) (*http.Response, error) {
+			deadPosts.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+
+		reg := prometheus.NewRegistry()
+		m := NewManager(
+			&Options{
+				QueueCapacity:   queueCap,
+				MaxBatchSize:    maxBatch,
+				DrainOnShutdown: true,
+				Registerer:      reg,
+				Do:              fakeDo,
+			},
+			model.UTF8Validation,
+			nil,
+		)
+
+		amCfg := config.DefaultAlertmanagerConfig
+		amCfg.Timeout = model.Duration(timeout)
+		m.alertmanagers = map[string]*alertmanagerSet{
+			"config-0": newTestAlertmanagerSet(&amCfg, nil, m.opts, m.metrics, deadURL),
+		}
+
+		for _, ams := range m.alertmanagers {
+			ams.startSendLoops(ams.ams)
+		}
+
+		// Let any in flight request time out if the test exits early.
+		t.Cleanup(func() {
+			time.Sleep(2 * timeout)
+		})
+
+		// Fill the queue so the unreachable Alertmanager has a backlog.
+		alerts := make([]*Alert, 0, queueCap)
+		for i := range queueCap {
+			alerts = append(alerts, &Alert{
+				Labels: labels.FromStrings("alertname", strconv.Itoa(i)),
+			})
+		}
+		m.Send(alerts...)
+		synctest.Wait()
+		require.Positive(t, deadPosts.Load(), "unreachable Alertmanager did not receive a batch")
+
+		applyDone := make(chan struct{})
+		go func() {
+			m.ApplyConfig(&config.Config{})
+			close(applyDone)
+		}()
+
+		// After this wait, ApplyConfig has either returned or is blocked on a request timeout.
+		synctest.Wait()
+
+		// A blocked mutex is not a durable synctest wait, so probe the lock Send needs.
+		if !m.mtx.TryRLock() {
+			t.Error("Send blocked while ApplyConfig was draining")
+			<-applyDone
+			return
+		}
+		m.mtx.RUnlock()
+
+		select {
+		case <-applyDone:
+			require.FailNow(t, "ApplyConfig returned while the drain should still be in progress")
+		default:
+		}
+
+		// Run's shutdown must wait for this drain, so both take the same lifecycle lock.
+		if m.loopsMtx.TryLock() {
+			m.loopsMtx.Unlock()
+			t.Error("ApplyConfig did not hold loopsMtx while draining")
+		}
+
+		// Delivery on reload is unchanged.
+		<-applyDone
+		require.Equal(t, int64(queueCap/maxBatch), deadPosts.Load())
+
+		// Give Run a backlog so its shutdown blocks while holding its locks.
+		m.alertmanagers = map[string]*alertmanagerSet{
+			"config-0": newTestAlertmanagerSet(&amCfg, nil, m.opts, m.metrics, deadURL),
+		}
+		m.Send(alerts...)
+		runDone := make(chan struct{})
+		go func() {
+			m.Run(nil)
+			close(runDone)
+		}()
+		m.Stop()
+		synctest.Wait()
+		if m.loopsMtx.TryLock() {
+			m.loopsMtx.Unlock()
+			t.Error("Run did not hold loopsMtx while shutting down")
+		}
+		<-runDone
+	})
+}
+
 func TestStop_DrainingDisabled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const alertmanagerURL = "http://alertmanager:9093/api/v2/alerts"
