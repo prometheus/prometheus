@@ -448,31 +448,38 @@ func setUnavailStatusOnTSDBNotReady(r apiFuncResult) apiFuncResult {
 	return r
 }
 
+func (api *API) wrap(f apiFunc) http.HandlerFunc {
+	hf := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httputil.SetCORS(w, api.CORSOrigin, r)
+		result := setUnavailStatusOnTSDBNotReady(f(r))
+		finalize := func() {
+			if result.finalizer != nil {
+				finalizer := result.finalizer
+				result.finalizer = nil
+				finalizer()
+			}
+		}
+		defer finalize()
+		if result.err != nil {
+			api.respondErrorWithFinalizer(w, result.err, result.data, finalize)
+			return
+		}
+
+		if result.data != nil {
+			api.respondWithFinalizer(w, r, result.data, result.warnings, r.FormValue("query"), finalize)
+			return
+		}
+		finalize()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return api.ready(httputil.CompressionHandler{
+		Handler: api.openAPIBuilder.WrapHandler(hf),
+	}.ServeHTTP)
+}
+
 // Register the API's endpoints in the given router.
 func (api *API) Register(r *route.Router) {
-	wrap := func(f apiFunc) http.HandlerFunc {
-		hf := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			httputil.SetCORS(w, api.CORSOrigin, r)
-			result := setUnavailStatusOnTSDBNotReady(f(r))
-			if result.finalizer != nil {
-				defer result.finalizer()
-			}
-			if result.err != nil {
-				api.respondError(w, result.err, result.data)
-				return
-			}
-
-			if result.data != nil {
-				api.respond(w, r, result.data, result.warnings, r.FormValue("query"))
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
-		})
-		return api.ready(httputil.CompressionHandler{
-			Handler: api.openAPIBuilder.WrapHandler(hf),
-		}.ServeHTTP)
-	}
-
+	wrap := api.wrap
 	wrapAgent := func(f apiFunc) http.HandlerFunc {
 		return wrap(func(r *http.Request) apiFuncResult {
 			if api.isAgent {
@@ -2816,6 +2823,10 @@ func (api *API) cleanTombstones(*http.Request) apiFuncResult {
 // Query string is needed to get the position information for the annotations, and it
 // can be empty if the position information isn't needed.
 func (api *API) respond(w http.ResponseWriter, req *http.Request, data any, warnings annotations.Annotations, query string) {
+	api.respondWithFinalizer(w, req, data, warnings, query, func() {})
+}
+
+func (api *API) respondWithFinalizer(w http.ResponseWriter, req *http.Request, data any, warnings annotations.Annotations, query string, finalize func()) {
 	statusMessage := statusSuccess
 	warn, info := warnings.AsStrings(query, 10, 10)
 
@@ -2828,11 +2839,13 @@ func (api *API) respond(w http.ResponseWriter, req *http.Request, data any, warn
 
 	codec, err := api.negotiateCodec(req, resp)
 	if err != nil {
+		finalize()
 		api.respondError(w, &apiError{errorNotAcceptable, err}, nil)
 		return
 	}
 
 	b, err := codec.Encode(resp)
+	finalize()
 	if err != nil {
 		api.logger.Error("error marshaling response", "url", req.URL, "err", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -2864,6 +2877,10 @@ func (api *API) negotiateCodec(req *http.Request, resp *Response) (Codec, error)
 }
 
 func (api *API) respondError(w http.ResponseWriter, apiErr *apiError, data any) {
+	api.respondErrorWithFinalizer(w, apiErr, data, func() {})
+}
+
+func (api *API) respondErrorWithFinalizer(w http.ResponseWriter, apiErr *apiError, data any, finalize func()) {
 	json := jsoniter.ConfigCompatibleWithStandardLibrary
 	b, err := json.Marshal(&Response{
 		Status:    statusError,
@@ -2871,6 +2888,7 @@ func (api *API) respondError(w http.ResponseWriter, apiErr *apiError, data any) 
 		Error:     apiErr.err.Error(),
 		Data:      data,
 	})
+	finalize()
 	if err != nil {
 		api.logger.Error("error marshaling json response", "err", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)

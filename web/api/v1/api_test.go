@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -4258,6 +4259,158 @@ func TestAdminEndpoints(t *testing.T) {
 	}
 }
 
+func TestFinalizer(t *testing.T) {
+	const seriesPath = "/series?match[]=up"
+	for _, tc := range []struct {
+		name         string
+		path         string
+		result       *apiFuncResult
+		rejectCodec  bool
+		encodeErr    error
+		encodePanics bool
+		wantCode     int
+	}{
+		{name: "series", path: seriesPath, wantCode: http.StatusOK},
+		{name: "label values", path: "/label/job/values", wantCode: http.StatusOK},
+		{name: "query", path: "/query?query=up", wantCode: http.StatusOK},
+		{name: "error response", result: &apiFuncResult{data: "test", err: &apiError{errorExec, errors.New("query failed")}}, wantCode: http.StatusUnprocessableEntity},
+		{name: "error marshaling error response", result: &apiFuncResult{data: make(chan int), err: &apiError{errorExec, errors.New("query failed")}}, wantCode: http.StatusInternalServerError},
+		{name: "codec negotiation failure", path: seriesPath, rejectCodec: true, wantCode: http.StatusNotAcceptable},
+		{name: "codec encoding failure", path: seriesPath, encodeErr: errors.New("encoding failed"), wantCode: http.StatusInternalServerError},
+		{name: "no content", result: &apiFuncResult{}, wantCode: http.StatusNoContent},
+		{name: "codec panic", path: seriesPath, encodePanics: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Fake time keeps the response write timeout deterministic.
+			synctest.Test(t, func(t *testing.T) {
+				closeCalls := 0
+				closed := make(chan struct{})
+				finalize := func() {
+					closeCalls++
+					if closeCalls == 1 {
+						close(closed)
+					}
+				}
+				api := &API{
+					Queryable: searchTestQueryable{Queryable: storage.QueryableFunc(func(int64, int64) (storage.Querier, error) {
+						return finalizerTestQuerier{Querier: storage.NoopQuerier(), onClose: finalize}, nil
+					})},
+					QueryEngine: &fakeEngine{query: fakeQuery{onClose: finalize}},
+					now:         time.Now,
+					ready:       func(f http.HandlerFunc) http.HandlerFunc { return f },
+					parser:      testParser,
+					logger:      promslog.NewNopLogger(),
+				}
+				api.InstallCodec(finalizerTestCodec{
+					canEncode: func() bool {
+						require.Zero(t, closeCalls)
+						return !tc.rejectCodec
+					},
+					encode: func(resp *Response) ([]byte, error) {
+						require.Zero(t, closeCalls)
+						if tc.encodePanics {
+							panic("encoding panicked")
+						}
+						if tc.encodeErr != nil {
+							return nil, tc.encodeErr
+						}
+						return (JSONCodec{}).Encode(resp)
+					},
+				})
+
+				var handler http.Handler
+				path := tc.path
+				if tc.result != nil {
+					path = "/test"
+					handler = api.wrap(func(*http.Request) apiFuncResult {
+						result := *tc.result
+						if result.err != nil {
+							result.data = finalizerTestMarshaler(func() ([]byte, error) {
+								require.Zero(t, closeCalls)
+								return json.Marshal(tc.result.data)
+							})
+						}
+						result.finalizer = finalize
+						return result
+					})
+				} else {
+					r := route.New()
+					api.Register(r)
+					handler = r
+				}
+				req := httptest.NewRequest(http.MethodGet, path, http.NoBody)
+				w := &finalizerTestResponseWriter{
+					ResponseRecorder: httptest.NewRecorder(),
+					waitForClose: func() {
+						select {
+						case <-closed:
+							require.Equal(t, 1, closeCalls)
+						case <-time.After(time.Second):
+							require.FailNow(t, "response write blocked waiting for finalizer")
+						}
+					},
+				}
+				if tc.encodePanics {
+					require.PanicsWithValue(t, "encoding panicked", func() { handler.ServeHTTP(w, req) })
+				} else {
+					handler.ServeHTTP(w, req)
+					require.Equal(t, tc.wantCode, w.Code)
+					if tc.wantCode != http.StatusNoContent {
+						require.NotEmpty(t, w.Body.String())
+					}
+				}
+				require.Equal(t, 1, closeCalls)
+			})
+		})
+	}
+}
+
+type finalizerTestQuerier struct {
+	storage.Querier
+	onClose func()
+}
+
+func (q finalizerTestQuerier) Close() error {
+	err := q.Querier.Close()
+	q.onClose()
+	return err
+}
+
+type finalizerTestCodec struct {
+	JSONCodec
+	canEncode func() bool
+	encode    func(*Response) ([]byte, error)
+}
+
+func (c finalizerTestCodec) CanEncode(*Response) bool {
+	return c.canEncode()
+}
+
+func (c finalizerTestCodec) Encode(resp *Response) ([]byte, error) {
+	return c.encode(resp)
+}
+
+type finalizerTestMarshaler func() ([]byte, error)
+
+func (m finalizerTestMarshaler) MarshalJSON() ([]byte, error) {
+	return m()
+}
+
+type finalizerTestResponseWriter struct {
+	*httptest.ResponseRecorder
+	waitForClose func()
+}
+
+func (w *finalizerTestResponseWriter) WriteHeader(code int) {
+	w.waitForClose()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func (w *finalizerTestResponseWriter) Write(b []byte) (int, error) {
+	w.waitForClose()
+	return w.ResponseRecorder.Write(b)
+}
+
 func TestRespondSuccess(t *testing.T) {
 	api := API{
 		logger: promslog.NewNopLogger(),
@@ -5269,6 +5422,7 @@ func (e *fakeEngine) NewRangeQuery(context.Context, storage.Queryable, promql.Qu
 type fakeQuery struct {
 	query     string
 	execCalls []context.Context
+	onClose   func()
 }
 
 func (q *fakeQuery) Exec(ctx context.Context) *promql.Result {
@@ -5280,7 +5434,11 @@ func (q *fakeQuery) Exec(ctx context.Context) *promql.Result {
 	}
 }
 
-func (*fakeQuery) Close() {}
+func (q *fakeQuery) Close() {
+	if q.onClose != nil {
+		q.onClose()
+	}
+}
 
 func (*fakeQuery) Statement() parser.Statement {
 	return nil
