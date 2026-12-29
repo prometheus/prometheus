@@ -844,11 +844,11 @@ func TestCheckpoint_Tombstones(t *testing.T) {
 }
 
 // TestCheckpointV2HistogramsToV1 verifies that when a WAL contains V2 histogram
-// records (where exponential and custom-bucket histograms are interleaved in a
-// single record) and Checkpoint is asked to re-encode them using the V1 encoder,
-// the custom-bucket histograms returned as leftover by the V1 encoder are not
-// dropped. They must be re-encoded as a separate CustomBuckets(Float)Histogram
-// record in the checkpoint.
+// records (where exponential and custom-bucket histograms share a single record)
+// and Checkpoint is asked to re-encode them using the V1 encoder, every record is
+// preserved. Custom-bucket histograms returned as leftover by the V1 encoder must
+// be re-encoded as a separate CustomBuckets(Float)Histogram record, without
+// affecting the records batched before them.
 func TestCheckpointV2HistogramsToV1(t *testing.T) {
 	t.Parallel()
 
@@ -864,116 +864,149 @@ func TestCheckpointV2HistogramsToV1(t *testing.T) {
 		CustomValues:    []float64{0, 1, 2, 3, 4},
 	}
 
-	dir := t.TempDir()
-
-	encV2 := record.Encoder{EnableSTStorage: true}
-	w, err := NewSize(nil, nil, dir, 128*1024, compression.None)
-	require.NoError(t, err)
-
-	require.NoError(t, w.Log(encV2.Series([]record.RefSeries{
+	// Integer histograms use refs 0 (exponential) and 1 (custom buckets). Float
+	// histograms use refs 2 and 3 in the same way, and float samples use ref 4.
+	const floatHistRefOffset, floatRef = 2, 4
+	series := []record.RefSeries{
 		{Ref: 0, Labels: labels.FromStrings("a", "b", "c", "exp0")},
 		{Ref: 1, Labels: labels.FromStrings("a", "b", "c", "cb1")},
 		{Ref: 2, Labels: labels.FromStrings("a", "b", "c", "exp2")},
 		{Ref: 3, Labels: labels.FromStrings("a", "b", "c", "cb3")},
-	}, nil)))
-
-	// V2 encoder writes exp and custom-bucket histograms into a single
-	// HistogramSamplesV2 record (interleaved). Verify there is no leftover.
-	histSamples := []record.RefHistogramSample{
-		{Ref: 0, T: 1000, H: expH},
-		{Ref: 1, T: 1000, H: cbH},
-		{Ref: 0, T: 2000, H: expH},
-		{Ref: 1, T: 2000, H: cbH},
-	}
-	histRec, leftover := encV2.HistogramSamples(histSamples, nil)
-	require.Empty(t, leftover, "v2 encoder must not return leftover")
-	require.NoError(t, w.Log(histRec))
-
-	floatHistSamples := make([]record.RefFloatHistogramSample, len(histSamples))
-	for i, h := range histSamples {
-		floatHistSamples[i] = record.RefFloatHistogramSample{
-			Ref: h.Ref + 2, // float series live at refs 2 and 3.
-			T:   h.T,
-			FH:  h.H.ToFloat(nil),
-		}
-	}
-	floatHistRec, floatLeftover := encV2.FloatHistogramSamples(floatHistSamples, nil)
-	require.Empty(t, floatLeftover, "v2 encoder must not return leftover")
-	require.NoError(t, w.Log(floatHistRec))
-
-	require.NoError(t, w.Close())
-
-	_, last, err := Segments(w.Dir())
-	require.NoError(t, err)
-
-	// Re-open so Checkpoint can take a read lock on the directory.
-	w, err = NewSize(nil, nil, dir, 128*1024, compression.None)
-	require.NoError(t, err)
-	t.Cleanup(func() { w.Close() })
-
-	// Run Checkpoint with V1 encoding (enableSTStorage=false) to force the
-	// V1 leftover path in checkpoint.go.
-	stats, err := Checkpoint(promslog.NewNopLogger(), w, 0, last, func(_ chunks.HeadSeriesRef) bool { return true }, 0, false)
-	require.NoError(t, err)
-	require.Equal(t, len(histSamples)+len(floatHistSamples), stats.TotalSamples)
-	require.Zero(t, stats.DroppedSamples, "no histogram samples should be dropped")
-
-	cpDir := CheckpointDir(w.Dir(), last)
-	sr, err := NewSegmentsReader(cpDir)
-	require.NoError(t, err)
-	t.Cleanup(func() { sr.Close() })
-
-	dec := record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
-	r := NewReader(sr)
-
-	// For each V1 record type we expect to see exactly 2 samples for a
-	// specific series ref, with the matching UsesCustomBuckets flag.
-	type expectation struct {
-		ref           chunks.HeadSeriesRef
-		usesCB        bool
-		seen, samples int
-	}
-	expects := map[record.Type]*expectation{
-		record.HistogramSamples:                   {ref: 0, usesCB: false},
-		record.CustomBucketsHistogramSamples:      {ref: 1, usesCB: true},
-		record.FloatHistogramSamples:              {ref: 2, usesCB: false},
-		record.CustomBucketsFloatHistogramSamples: {ref: 3, usesCB: true},
+		{Ref: 4, Labels: labels.FromStrings("a", "b", "c", "float4")},
 	}
 
-	for r.Next() {
-		rec := r.Record()
-		typ := dec.Type(rec)
-		exp, ok := expects[typ]
-		switch typ {
-		case record.HistogramSamples, record.CustomBucketsHistogramSamples:
-			hs, err := dec.HistogramSamples(rec, nil)
+	for _, tc := range []struct {
+		name string
+		// records holds the histograms of each V2 record written to the WAL.
+		records [][]record.RefHistogramSample
+	}{
+		{
+			name: "exponential and custom buckets interleaved in one record",
+			records: [][]record.RefHistogramSample{
+				{
+					{Ref: 0, T: 1000, H: expH},
+					{Ref: 1, T: 1000, H: cbH},
+					{Ref: 0, T: 2000, H: expH},
+					{Ref: 1, T: 2000, H: cbH},
+				},
+			},
+		},
+		{
+			name: "records with only custom buckets",
+			records: [][]record.RefHistogramSample{
+				{{Ref: 1, T: 1000, H: cbH}, {Ref: 1, T: 1500, H: cbH}},
+				{{Ref: 1, T: 2000, H: cbH}},
+				{{Ref: 1, T: 3000, H: cbH}},
+			},
+		},
+		{
+			name: "record with only custom buckets after exponential record",
+			records: [][]record.RefHistogramSample{
+				{{Ref: 0, T: 1000, H: expH}},
+				{{Ref: 1, T: 1000, H: cbH}},
+				{{Ref: 0, T: 2000, H: expH}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+
+			encV2 := record.Encoder{EnableSTStorage: true}
+			w, err := NewSize(nil, nil, dir, 128*1024, compression.None)
 			require.NoError(t, err)
-			exp.seen++
-			exp.samples += len(hs)
-			for _, h := range hs {
-				require.Equal(t, exp.ref, h.Ref)
-				require.Equal(t, exp.usesCB, h.H.UsesCustomBuckets())
-			}
-		case record.FloatHistogramSamples, record.CustomBucketsFloatHistogramSamples:
-			fhs, err := dec.FloatHistogramSamples(rec, nil)
-			require.NoError(t, err)
-			exp.seen++
-			exp.samples += len(fhs)
-			for _, h := range fhs {
-				require.Equal(t, exp.ref, h.Ref)
-				require.Equal(t, exp.usesCB, h.FH.UsesCustomBuckets())
-			}
-		case record.HistogramSamplesV2, record.FloatHistogramSamplesV2:
-			t.Fatalf("unexpected V2 record in V1 checkpoint: %v", typ)
-		default:
-			require.False(t, ok, "unhandled expected type %v", typ)
-		}
-	}
-	require.NoError(t, r.Err())
 
-	for typ, exp := range expects {
-		require.Positive(t, exp.seen, "expected record type %v in checkpoint", typ)
-		require.Equal(t, 2, exp.samples, "expected 2 samples in record type %v", typ)
+			require.NoError(t, w.Log(encV2.Series(series, nil)))
+
+			var (
+				expFloats     []record.RefSample
+				expHists      = map[bool][]record.RefHistogramSample{}
+				expFloatHists = map[bool][]record.RefFloatHistogramSample{}
+				totalSamples  int
+			)
+			for _, histSamples := range tc.records {
+				floats := []record.RefSample{{Ref: floatRef, T: histSamples[0].T, V: 1}}
+				require.NoError(t, w.Log(encV2.Samples(floats, nil)))
+				expFloats = append(expFloats, floats...)
+
+				// The V2 encoder writes exponential and custom-bucket histograms
+				// into a single record. Verify there is no leftover.
+				histRec, leftover := encV2.HistogramSamples(histSamples, nil)
+				require.Empty(t, leftover, "v2 encoder must not return leftover")
+				require.NoError(t, w.Log(histRec))
+
+				floatHistSamples := make([]record.RefFloatHistogramSample, 0, len(histSamples))
+				for _, h := range histSamples {
+					fh := record.RefFloatHistogramSample{Ref: h.Ref + floatHistRefOffset, T: h.T, FH: h.H.ToFloat(nil)}
+					floatHistSamples = append(floatHistSamples, fh)
+
+					usesCB := h.H.UsesCustomBuckets()
+					expHists[usesCB] = append(expHists[usesCB], h)
+					expFloatHists[usesCB] = append(expFloatHists[usesCB], fh)
+				}
+				floatHistRec, floatLeftover := encV2.FloatHistogramSamples(floatHistSamples, nil)
+				require.Empty(t, floatLeftover, "v2 encoder must not return leftover")
+				require.NoError(t, w.Log(floatHistRec))
+
+				totalSamples += len(floats) + len(histSamples) + len(floatHistSamples)
+			}
+			require.NoError(t, w.Close())
+
+			_, last, err := Segments(w.Dir())
+			require.NoError(t, err)
+
+			// Re-open so Checkpoint can take a read lock on the directory.
+			w, err = NewSize(nil, nil, dir, 128*1024, compression.None)
+			require.NoError(t, err)
+			t.Cleanup(func() { w.Close() })
+
+			// Run Checkpoint with V1 encoding (enableSTStorage=false) to force the
+			// V1 leftover path in checkpoint.go.
+			stats, err := Checkpoint(promslog.NewNopLogger(), w, 0, last, func(chunks.HeadSeriesRef) bool { return true }, 0, false)
+			require.NoError(t, err)
+			require.Equal(t, totalSamples, stats.TotalSamples)
+			require.Zero(t, stats.DroppedSamples, "no samples should be dropped")
+
+			sr, err := NewSegmentsReader(CheckpointDir(w.Dir(), last))
+			require.NoError(t, err)
+			t.Cleanup(func() { sr.Close() })
+
+			var (
+				gotSeries     []record.RefSeries
+				gotFloats     []record.RefSample
+				gotHists      = map[bool][]record.RefHistogramSample{}
+				gotFloatHists = map[bool][]record.RefFloatHistogramSample{}
+			)
+			dec := record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+			r := NewReader(sr)
+			for r.Next() {
+				rec := r.Record()
+				switch typ := dec.Type(rec); typ {
+				case record.MinValidTime:
+				case record.Series:
+					gotSeries, err = dec.Series(rec, gotSeries)
+					require.NoError(t, err)
+				case record.Samples:
+					gotFloats, err = dec.Samples(rec, gotFloats)
+					require.NoError(t, err)
+				case record.HistogramSamples, record.CustomBucketsHistogramSamples:
+					usesCB := typ == record.CustomBucketsHistogramSamples
+					gotHists[usesCB], err = dec.HistogramSamples(rec, gotHists[usesCB])
+					require.NoError(t, err)
+				case record.FloatHistogramSamples, record.CustomBucketsFloatHistogramSamples:
+					usesCB := typ == record.CustomBucketsFloatHistogramSamples
+					gotFloatHists[usesCB], err = dec.FloatHistogramSamples(rec, gotFloatHists[usesCB])
+					require.NoError(t, err)
+				default:
+					t.Fatalf("unexpected record type in V1 checkpoint: %v", typ)
+				}
+			}
+			require.NoError(t, r.Err())
+
+			testutil.RequireEqual(t, series, gotSeries)
+			require.Equal(t, expFloats, gotFloats)
+			require.Equal(t, expHists, gotHists)
+			require.Equal(t, expFloatHists, gotFloatHists)
+		})
 	}
 }
 

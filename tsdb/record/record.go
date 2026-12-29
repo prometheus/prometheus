@@ -1191,9 +1191,10 @@ func (*Encoder) MmapMarkers(markers []RefMmapMarker, b []byte) []byte {
 	return buf.Get()
 }
 
-// HistogramSamples encodes exponential histogram samples and returns the custom
-// bucket histogram samples that must be encoded separately via
-// CustomBucketsHistogramSamples.
+// HistogramSamples appends the encoded exponential histogram samples to b and
+// returns the resulting slice, along with the custom bucket histogram samples
+// that must be encoded separately via CustomBucketsHistogramSamples. If there
+// are only custom bucket histogram samples, nothing is appended to b.
 func (e *Encoder) HistogramSamples(histograms []RefHistogramSample, b []byte) ([]byte, []RefHistogramSample) {
 	if e.EnableSTStorage {
 		return e.histogramSamplesV2(histograms, b), nil
@@ -1227,9 +1228,10 @@ func (*Encoder) histogramSamplesV1(histograms []RefHistogramSample, b []byte) ([
 		EncodeHistogram(&buf, h.H)
 	}
 
-	// Reset buffer if only custom bucket histograms existed in list of histogram samples.
+	// Drop the record header if the list held only custom bucket histograms. Bytes
+	// already in b belong to the caller and must be kept.
 	if len(histograms) == len(customBucketHistograms) {
-		buf.Reset()
+		buf.B = buf.B[:len(b)]
 	}
 
 	return buf.Get(), customBucketHistograms
@@ -1342,7 +1344,11 @@ func EncodeHistogram(buf *encoding.Encbuf, h *histogram.Histogram) {
 	}
 }
 
-// FloatHistogramSamples encodes exponential float histogram samples.
+// FloatHistogramSamples appends the encoded exponential float histogram samples
+// to b and returns the resulting slice, along with the custom bucket float
+// histogram samples that must be encoded separately via
+// CustomBucketsFloatHistogramSamples. If there are only custom bucket float
+// histogram samples, nothing is appended to b.
 func (e *Encoder) FloatHistogramSamples(histograms []RefFloatHistogramSample, b []byte) ([]byte, []RefFloatHistogramSample) {
 	if e.EnableSTStorage {
 		return e.floatHistogramSamplesV2(histograms, b), nil
@@ -1377,9 +1383,10 @@ func (*Encoder) floatHistogramSamplesV1(histograms []RefFloatHistogramSample, b 
 		EncodeFloatHistogram(&buf, h.FH)
 	}
 
-	// Reset buffer if only custom bucket histograms existed in list of histogram samples
+	// Drop the record header if the list held only custom bucket histograms. Bytes
+	// already in b belong to the caller and must be kept.
 	if len(histograms) == len(customBucketsFloatHistograms) {
-		buf.Reset()
+		buf.B = buf.B[:len(b)]
 	}
 
 	return buf.Get(), customBucketsFloatHistograms

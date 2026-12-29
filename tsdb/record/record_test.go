@@ -532,6 +532,21 @@ func TestRecord_V1MixedRegularAndCustomBucketHistogramPermutations(t *testing.T)
 			name:  "custom regular custom",
 			kinds: []string{"custom", "regularA", "custom"},
 		},
+		{
+			name:  "only custom",
+			kinds: []string{"custom", "custom"},
+		},
+	}
+
+	// Callers may batch several records in one buffer, so whatever the encoder is
+	// given must be preserved and only appended to.
+	prefix := []byte("previous record")
+	requireAppended := func(t *testing.T, buf []byte, wantRecord bool) []byte {
+		t.Helper()
+		require.True(t, bytes.HasPrefix(buf, prefix), "existing buffer content must be preserved")
+		rec := buf[len(prefix):]
+		require.Equal(t, wantRecord, len(rec) > 0)
+		return rec
 	}
 
 	buildIntSamples := func(kinds []string) []RefHistogramSample {
@@ -603,11 +618,17 @@ func TestRecord_V1MixedRegularAndCustomBucketHistogramPermutations(t *testing.T)
 			intSamples := buildIntSamples(tc.kinds)
 			wantRegularInt, wantCustomInt := toExpectedIntPartitions(intSamples)
 
-			histBuf, customInt := enc.HistogramSamples(intSamples, nil)
+			histBuf, customInt := enc.HistogramSamples(intSamples, bytes.Clone(prefix))
 			customBuf := enc.CustomBucketsHistogramSamples(customInt, nil)
 
-			gotRegularInt, err := dec.HistogramSamples(histBuf, nil)
-			require.NoError(t, err)
+			var (
+				gotRegularInt []RefHistogramSample
+				err           error
+			)
+			if rec := requireAppended(t, histBuf, len(wantRegularInt) > 0); len(rec) > 0 {
+				gotRegularInt, err = dec.HistogramSamples(rec, nil)
+				require.NoError(t, err)
+			}
 			gotCustomInt, err := dec.HistogramSamples(customBuf, nil)
 			require.NoError(t, err)
 
@@ -617,11 +638,14 @@ func TestRecord_V1MixedRegularAndCustomBucketHistogramPermutations(t *testing.T)
 			floatSamples := toFloatSamples(intSamples)
 			wantRegularFloat, wantCustomFloat := toExpectedFloatPartitions(floatSamples)
 
-			floatBuf, customFloat := enc.FloatHistogramSamples(floatSamples, nil)
+			floatBuf, customFloat := enc.FloatHistogramSamples(floatSamples, bytes.Clone(prefix))
 			customFloatBuf := enc.CustomBucketsFloatHistogramSamples(customFloat, nil)
 
-			gotRegularFloat, err := dec.FloatHistogramSamples(floatBuf, nil)
-			require.NoError(t, err)
+			var gotRegularFloat []RefFloatHistogramSample
+			if rec := requireAppended(t, floatBuf, len(wantRegularFloat) > 0); len(rec) > 0 {
+				gotRegularFloat, err = dec.FloatHistogramSamples(rec, nil)
+				require.NoError(t, err)
+			}
 			gotCustomFloat, err := dec.FloatHistogramSamples(customFloatBuf, nil)
 			require.NoError(t, err)
 
