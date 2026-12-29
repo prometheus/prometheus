@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -31,9 +32,11 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v2"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage/remote/azuread"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/record"
 	"github.com/prometheus/prometheus/tsdb/wlog"
@@ -802,6 +805,213 @@ func TestWriteStorageSavepointCorruptedOnLoad(t *testing.T) {
 
 	// No savepoint => no replay of the historical WAL samples.
 	requireNoReplay(t, s, hash, dir, client)
+}
+
+func TestWriteStorageSavepointAzureWorkloadIdentityTokenFilePath(t *testing.T) {
+	const (
+		relEnvHash       = "f27b626257d36110bb89210e5fd013d8"
+		absEnvHash       = "ecef35b9d27917025384ee3b6fff773f"
+		defaultTokenHash = "03aeac7467432c1e98ecc1d4c5aac76f"
+		emptyTokenHash   = "2df44c11d3cf6c29336c6de3c644b421"
+		omittedYAML      = `
+remote_write:
+- url: https://example.org/env
+  azuread:
+    workload_identity:
+      client_id: 00000000-0000-0000-0000-000000000001
+      tenant_id: 00000000-0000-0000-0000-000000000002
+`
+		explicitYAML = `
+remote_write:
+- url: https://example.org/env
+  azuread:
+    workload_identity:
+      client_id: 00000000-0000-0000-0000-000000000001
+      tenant_id: 00000000-0000-0000-0000-000000000002
+      token_file_path: env/token
+`
+	)
+
+	cfgDir := t.TempDir()
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	// Omitted token_file_path must keep the same queue hashes as when Validate populated
+	// TokenFilePath from AZURE_FEDERATED_TOKEN_FILE or DefaultWorkloadIdentityTokenPath,
+	// without mutating the loaded config or its serialized YAML.
+	omittedCases := []struct {
+		name     string
+		envSet   bool
+		envValue string
+		wantHash string
+	}{
+		{
+			name:     "relative env",
+			envSet:   true,
+			envValue: "env/token",
+			wantHash: relEnvHash,
+		},
+		{
+			name:     "absolute env",
+			envSet:   true,
+			envValue: "/absolute/token",
+			wantHash: absEnvHash,
+		},
+		{
+			name:     "unset env",
+			envSet:   false,
+			wantHash: defaultTokenHash,
+		},
+		{
+			name:     "empty env",
+			envSet:   true,
+			envValue: "",
+			wantHash: defaultTokenHash,
+		},
+	}
+
+	for _, tc := range omittedCases {
+		t.Run("omitted/"+tc.name, func(t *testing.T) {
+			if tc.envSet {
+				t.Setenv(azuread.AzureFederatedTokenFileEnvVar, tc.envValue)
+			} else {
+				// Register cleanup via t.Setenv before unsetting so the previous value is restored.
+				t.Setenv(azuread.AzureFederatedTokenFileEnvVar, "")
+				require.NoError(t, os.Unsetenv(azuread.AzureFederatedTokenFileEnvVar))
+			}
+
+			cfg, err := config.Load(omittedYAML, promslog.NewNopLogger())
+			require.NoError(t, err)
+			cfg.SetDirectory(cfgDir)
+			require.Len(t, cfg.RemoteWriteConfigs, 1)
+			rw := cfg.RemoteWriteConfigs[0]
+			require.Empty(t, rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+			rwVal := *rw
+			azureBefore := *rw.AzureADConfig
+			workloadBefore := *rw.AzureADConfig.WorkloadIdentity
+
+			beforeYAML, err := yaml.Marshal(cfg)
+			require.NoError(t, err)
+			beforeStr := cfg.String()
+			require.NotContains(t, string(beforeYAML), "token_file_path")
+
+			hash, err := toHash(rw)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantHash, hash)
+
+			valHash, err := toHash(rwVal)
+			require.NoError(t, err)
+			require.Equal(t, hash, valHash)
+
+			dir := t.TempDir()
+			startup := savepoint{tc.wantHash: {Segment: 42}}
+			require.NoError(t, startup.Write(dir))
+
+			rws := NewWriteStorage(nil, nil, dir, defaultFlushDeadline, nil, false, false, false, true)
+			withTestWriteClient(rws)
+			defer func() { require.NoError(t, rws.Close()) }()
+
+			require.Equal(t, 42, rws.startSegment(hash, nil, startup))
+			require.Equal(t, 42, rws.startSegment(valHash, nil, startup))
+			require.NoError(t, rws.ApplyConfig(cfg))
+			require.Contains(t, rws.queues, tc.wantHash)
+
+			require.Empty(t, rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+			require.Empty(t, rwVal.AzureADConfig.WorkloadIdentity.TokenFilePath)
+			require.Same(t, azureBefore.WorkloadIdentity, rw.AzureADConfig.WorkloadIdentity)
+			require.Equal(t, rwVal, *rw)
+			require.Equal(t, azureBefore, *rw.AzureADConfig)
+			require.Equal(t, workloadBefore, *rw.AzureADConfig.WorkloadIdentity)
+			afterYAML, err := yaml.Marshal(cfg)
+			require.NoError(t, err)
+			require.YAMLEq(t, string(beforeYAML), string(afterYAML))
+			require.Equal(t, beforeStr, cfg.String())
+
+			roundTripped, err := config.Load(string(afterYAML), promslog.NewNopLogger())
+			require.NoError(t, err)
+			require.True(t, reflect.DeepEqual(cfg, roundTripped))
+		})
+	}
+
+	t.Run("explicit relative token_file_path stays distinct from env fallback", func(t *testing.T) {
+		t.Setenv(azuread.AzureFederatedTokenFileEnvVar, "env/token")
+
+		cfgPath := filepath.Join(cfgDir, "prometheus.yml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte(explicitYAML), 0o600))
+
+		cfg, err := config.LoadFile(cfgPath, false, promslog.NewNopLogger())
+		require.NoError(t, err)
+		require.Len(t, cfg.RemoteWriteConfigs, 1)
+		rw := cfg.RemoteWriteConfigs[0]
+		wantPath := filepath.Join(cfgDir, "env", "token")
+		require.Equal(t, wantPath, rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+		rwVal := *rw
+		azureBefore := *rw.AzureADConfig
+		workloadBefore := *rw.AzureADConfig.WorkloadIdentity
+
+		hash, err := toHash(rw)
+		require.NoError(t, err)
+		require.NotEqual(t, relEnvHash, hash)
+		require.NotEqual(t, absEnvHash, hash)
+		require.NotEqual(t, defaultTokenHash, hash)
+		require.NotEqual(t, emptyTokenHash, hash)
+
+		valHash, err := toHash(rwVal)
+		require.NoError(t, err)
+		require.Equal(t, hash, valHash)
+
+		dir := t.TempDir()
+		startup := savepoint{relEnvHash: {Segment: 42}}
+		require.NoError(t, startup.Write(dir))
+
+		rws := NewWriteStorage(nil, nil, dir, defaultFlushDeadline, nil, false, false, false, true)
+		withTestWriteClient(rws)
+		defer func() { require.NoError(t, rws.Close()) }()
+
+		require.Equal(t, -1, rws.startSegment(hash, nil, startup))
+		require.NoError(t, rws.ApplyConfig(cfg))
+		require.Contains(t, rws.queues, hash)
+		require.NotContains(t, rws.queues, relEnvHash)
+
+		t.Setenv(azuread.AzureFederatedTokenFileEnvVar, "other/token")
+		hashAfterEnvChange, err := toHash(rw)
+		require.NoError(t, err)
+		require.Equal(t, hash, hashAfterEnvChange)
+		valHashAfterEnvChange, err := toHash(rwVal)
+		require.NoError(t, err)
+		require.Equal(t, hash, valHashAfterEnvChange)
+		require.Equal(t, wantPath, rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+		require.Equal(t, wantPath, rwVal.AzureADConfig.WorkloadIdentity.TokenFilePath)
+		require.Same(t, azureBefore.WorkloadIdentity, rw.AzureADConfig.WorkloadIdentity)
+		require.Equal(t, rwVal, *rw)
+		require.Equal(t, azureBefore, *rw.AzureADConfig)
+		require.Equal(t, workloadBefore, *rw.AzureADConfig.WorkloadIdentity)
+	})
+
+	t.Run("nil pointer and missing azuread config safety", func(t *testing.T) {
+		var nilRW *config.RemoteWriteConfig
+		nilRWHash, err := toHash(nilRW)
+		require.NoError(t, err)
+		nilHash, err := toHash(nil)
+		require.NoError(t, err)
+		require.Equal(t, nilHash, nilRWHash)
+
+		zeroRW := config.RemoteWriteConfig{}
+		zeroPtrHash, err := toHash(&zeroRW)
+		require.NoError(t, err)
+		zeroValHash, err := toHash(zeroRW)
+		require.NoError(t, err)
+		require.Equal(t, zeroPtrHash, zeroValHash)
+		require.Equal(t, config.RemoteWriteConfig{}, zeroRW)
+
+		nilWorkload := config.RemoteWriteConfig{AzureADConfig: &azuread.AzureADConfig{}}
+		nilWorkloadPtrHash, err := toHash(&nilWorkload)
+		require.NoError(t, err)
+		nilWorkloadValHash, err := toHash(nilWorkload)
+		require.NoError(t, err)
+		require.Equal(t, nilWorkloadPtrHash, nilWorkloadValHash)
+		require.Equal(t, config.RemoteWriteConfig{AzureADConfig: &azuread.AzureADConfig{}}, nilWorkload)
+	})
 }
 
 func waitForExpectedDataWithNotify(t *testing.T, s *WriteStorage, client *TestWriteClient, timeout time.Duration) {

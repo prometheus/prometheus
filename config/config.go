@@ -1580,6 +1580,12 @@ type RemoteWriteConfig struct {
 // SetDirectory joins any relative file paths with dir.
 func (c *RemoteWriteConfig) SetDirectory(dir string) {
 	c.HTTPClientConfig.SetDirectory(dir)
+	if c.AzureADConfig != nil {
+		c.AzureADConfig.SetDirectory(dir)
+	}
+	if c.GoogleIAMConfig != nil {
+		c.GoogleIAMConfig.SetDirectory(dir)
+	}
 }
 
 // UnmarshalYAML implements the yaml.Unmarshaler interface.

@@ -76,7 +76,7 @@ type WorkloadIdentityConfig struct {
 
 	// TokenFilePath is the path to the token file provided by the Kubernetes service account projected volume.
 	// If not specified, it defaults to the AzureFederatedTokenFileEnvVar environment variable when set,
-	// otherwise to DefaultWorkloadIdentityTokenPath.
+	// otherwise to DefaultWorkloadIdentityTokenPath when creating the credential.
 	TokenFilePath string `yaml:"token_file_path,omitempty"`
 }
 
@@ -165,6 +165,20 @@ type tokenProvider struct {
 	options          *policy.TokenRequestOptions
 }
 
+// SetDirectory joins any relative file paths with dir.
+func (c *AzureADConfig) SetDirectory(dir string) {
+	if c == nil {
+		return
+	}
+	if c.WorkloadIdentity != nil {
+		c.WorkloadIdentity.TokenFilePath = config_util.JoinDir(dir, c.WorkloadIdentity.TokenFilePath)
+	}
+	if c.Certificate != nil {
+		c.Certificate.CertificatePath = config_util.JoinDir(dir, c.Certificate.CertificatePath)
+		c.Certificate.CertificateKeyPath = config_util.JoinDir(dir, c.Certificate.CertificateKeyPath)
+	}
+}
+
 // Validate validates config values provided.
 func (c *AzureADConfig) Validate() error {
 	if c.Cloud == "" {
@@ -221,17 +235,6 @@ func (c *AzureADConfig) Validate() error {
 		}
 		if _, err := uuid.Parse(c.WorkloadIdentity.TenantID); err != nil {
 			return errors.New("the provided Azure Workload Identity tenant_id is invalid")
-		}
-
-		if c.WorkloadIdentity.TokenFilePath == "" {
-			// Prefer the path advertised by the Azure Workload Identity webhook via the
-			// environment variable, since the projected token location can change between
-			// webhook releases. Fall back to the historical default only when it is unset.
-			if tokenFilePath := os.Getenv(AzureFederatedTokenFileEnvVar); tokenFilePath != "" {
-				c.WorkloadIdentity.TokenFilePath = tokenFilePath
-			} else {
-				c.WorkloadIdentity.TokenFilePath = DefaultWorkloadIdentityTokenPath
-			}
 		}
 	}
 
@@ -421,6 +424,21 @@ func newManagedIdentityTokenCredential(clientOpts *azcore.ClientOptions, managed
 	return azidentity.NewManagedIdentityCredential(opts)
 }
 
+// ResolveWorkloadIdentityTokenFilePath returns the configured token file path,
+// preferring the path advertised by the Azure Workload Identity webhook via
+// AzureFederatedTokenFileEnvVar when unconfigured, and falling back to
+// DefaultWorkloadIdentityTokenPath only when the environment variable is unset
+// or empty.
+func ResolveWorkloadIdentityTokenFilePath(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	if tokenFilePath := os.Getenv(AzureFederatedTokenFileEnvVar); tokenFilePath != "" {
+		return tokenFilePath
+	}
+	return DefaultWorkloadIdentityTokenPath
+}
+
 // newWorkloadIdentityTokenCredential returns new Microsoft Entra Workload Identity token credential.
 //
 // For detailed setup instructions, see:
@@ -430,7 +448,7 @@ func newWorkloadIdentityTokenCredential(clientOpts *azcore.ClientOptions, worklo
 		ClientOptions: *clientOpts,
 		ClientID:      workloadIdentityConfig.ClientID,
 		TenantID:      workloadIdentityConfig.TenantID,
-		TokenFilePath: workloadIdentityConfig.TokenFilePath,
+		TokenFilePath: ResolveWorkloadIdentityTokenFilePath(workloadIdentityConfig.TokenFilePath),
 	}
 
 	return azidentity.NewWorkloadIdentityCredential(opts)

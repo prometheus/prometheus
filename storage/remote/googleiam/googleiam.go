@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/prometheus/common/config"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
 	apihttp "google.golang.org/api/transport/http"
@@ -29,6 +30,14 @@ import (
 
 type Config struct {
 	CredentialsFile string `yaml:"credentials_file,omitempty"`
+}
+
+// SetDirectory joins any relative file paths with dir.
+func (c *Config) SetDirectory(dir string) {
+	if c == nil {
+		return
+	}
+	c.CredentialsFile = config.JoinDir(dir, c.CredentialsFile)
 }
 
 func detectCredentialsType(credBytes []byte) (option.CredentialsType, error) {
