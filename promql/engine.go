@@ -3630,7 +3630,12 @@ var (
 	winEventSeqsPool zeropool.Pool[[]int]
 )
 
-const maxWinEventSeqsPoolCap = 1 << 16
+const (
+	maxWinEventSeqsPoolCap = 1 << 16
+	// maxPointsSlicePoolCap caps retained FPoint/HPoint slices at 256 KiB (16 bytes/element).
+	// This covers the 11,000-point HTTP range-query limit while dropping oversized subquery slices.
+	maxPointsSlicePoolCap = 1 << 14
+)
 
 func getWinEventSeqs(sz int) []int {
 	if p := winEventSeqsPool.Get(); p != nil {
@@ -3756,16 +3761,17 @@ func (w *floatWindow) append(pt FPoint, st int64, startTimestamps *StartTimestam
 	}
 }
 
-// putFPointSlice will return a FPoint slice of size max(maxPointsSliceSize, sz).
-// This function is called with an estimated size which often can be over-estimated.
+// putFPointSlice returns an FPoint slice to the pool unless it is empty or
+// exceeds maxPointsSlicePoolCap, so oversized queries do not pin excess memory.
 func putFPointSlice(p []FPoint) {
-	if p != nil {
+	if cap(p) > 0 && cap(p) <= maxPointsSlicePoolCap {
 		fPointPool.Put(p[:0])
 	}
 }
 
-// getHPointSlice will return a HPoint slice of size max(maxPointsSliceSize, sz).
-// This function is called with an estimated size which often can be over-estimated.
+// getHPointSlice returns an HPoint slice of capacity at most maxPointsSliceSize
+// when allocating a new slice. This function is called with an estimated size
+// which often can be over-estimated.
 func getHPointSlice(sz int) []HPoint {
 	if p := hPointPool.Get(); p != nil {
 		return p
@@ -3778,8 +3784,12 @@ func getHPointSlice(sz int) []HPoint {
 	return make([]HPoint, 0, sz)
 }
 
+// putHPointSlice clears histogram pointers across the full backing capacity and
+// returns an HPoint slice to the pool unless it is empty or exceeds
+// maxPointsSlicePoolCap.
 func putHPointSlice(p []HPoint) {
-	if p != nil {
+	if cap(p) > 0 && cap(p) <= maxPointsSlicePoolCap {
+		clear(p[:cap(p)])
 		hPointPool.Put(p[:0])
 	}
 }
@@ -3792,8 +3802,11 @@ func getMatrixSelectorHPoints() []HPoint {
 	return make([]HPoint, 0, matrixSelectorSliceSize)
 }
 
+// putMatrixSelectorHPointSlice returns a matrix selector HPoint slice to the
+// pool unless it is empty or exceeds maxPointsSliceSize, keeping reusable
+// histogram objects intact for slices within the limit.
 func putMatrixSelectorHPointSlice(p []HPoint) {
-	if p != nil {
+	if cap(p) > 0 && cap(p) <= maxPointsSliceSize {
 		matrixSelectorHPool.Put(p[:0])
 	}
 }
