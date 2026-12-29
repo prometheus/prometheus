@@ -1784,6 +1784,12 @@ func TestHistogramValidation(t *testing.T) {
 			},
 			errMsg: "histogram zero threshold must not be NaN",
 		},
+		"reject exponential histogram with negative zero threshold": {
+			h: &Histogram{
+				ZeroThreshold: -0.001,
+			},
+			errMsg: "histogram zero threshold must not be negative",
+		},
 		"schema too high": {
 			h: &Histogram{
 				Schema: 10,

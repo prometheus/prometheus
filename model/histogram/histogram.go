@@ -456,6 +456,9 @@ func (h *Histogram) Validate() error {
 		if math.IsNaN(h.ZeroThreshold) {
 			return ErrHistogramZeroThresholdNaN
 		}
+		if h.ZeroThreshold < 0 {
+			return ErrHistogramZeroThresholdNegative
+		}
 		if h.CustomValues != nil {
 			return ErrHistogramExpSchemaCustomBounds
 		}
