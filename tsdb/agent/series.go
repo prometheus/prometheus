@@ -18,10 +18,18 @@ import (
 	"sync"
 	"unique"
 
+	"go.uber.org/atomic"
+
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+)
+
+const (
+	seriesWALUnlogged uint32 = iota
+	seriesWALWriting
+	seriesWALLogged
 )
 
 // memSeries is a chunkless version of tsdb.memSeries.
@@ -30,6 +38,15 @@ type memSeries struct {
 
 	ref  chunks.HeadSeriesRef
 	lset labels.Labels
+
+	// Tracks whether the WAL has the record of this series, which must precede
+	// all records that reference the series. Can be read without holding the lock.
+	// It is only written while holding DB.walSeriesMtx, or before the series is
+	// visible to appenders.
+	// seriesWALUnlogged: The series record still needs to be logged.
+	// seriesWALWriting: An appender is writing the series record.
+	// seriesWALLogged: The series record was logged successfully.
+	walState atomic.Uint32
 
 	// Last recorded timestamp. Used by Storage.gc to determine if a series is
 	// stale.

@@ -189,6 +189,7 @@ func (a *appenderV2) appendExemplars(s *memSeries, exemplar []exemplar.Exemplar)
 			continue
 		}
 
+		a.trackSeriesRecord(s)
 		a.series.SetLatestExemplar(s.ref, &e)
 		a.pendingExamplars = append(a.pendingExamplars, record.RefExemplar{
 			Ref:    s.ref,

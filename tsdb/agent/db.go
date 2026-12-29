@@ -264,8 +264,13 @@ type DB struct {
 	opts   *Options
 	rs     *remote.Storage
 
-	wal    *wlog.WL
-	locker *tsdbutil.DirLocker
+	wal *wlog.WL
+	// walSeriesMtx serializes selecting and logging series records, so that no appender
+	// logs data of a series before the write of its series record has finished.
+	// Lock order: mtx, then walSeriesMtx, then the WAL's lock. Never take it while
+	// holding a series lock.
+	walSeriesMtx sync.Mutex
+	locker       *tsdbutil.DirLocker
 
 	appenderPool   sync.Pool
 	appenderV2Pool sync.Pool
@@ -341,7 +346,7 @@ func Open(l *slog.Logger, reg prometheus.Registerer, rs *remote.Storage, dir str
 		return &appender{
 			appenderBase: appenderBase{
 				DB:                     db,
-				pendingSeries:          make([]record.RefSeries, 0, 100),
+				pendingSeries:          make([]*memSeries, 0, 100),
 				pendingSamples:         make([]record.RefSample, 0, 100),
 				pendingHistograms:      make([]record.RefHistogramSample, 0, 100),
 				pendingFloatHistograms: make([]record.RefFloatHistogramSample, 0, 100),
@@ -356,7 +361,7 @@ func Open(l *slog.Logger, reg prometheus.Registerer, rs *remote.Storage, dir str
 		return &appenderV2{
 			appenderBase: appenderBase{
 				DB:                     db,
-				pendingSeries:          make([]record.RefSeries, 0, 100),
+				pendingSeries:          make([]*memSeries, 0, 100),
 				pendingSamples:         make([]record.RefSample, 0, 100),
 				pendingHistograms:      make([]record.RefHistogramSample, 0, 100),
 				pendingFloatHistograms: make([]record.RefFloatHistogramSample, 0, 100),
@@ -593,6 +598,7 @@ func (db *DB) loadWAL(r *wlog.Reader, duplicateRefToValidRef map[chunks.HeadSeri
 				}
 
 				series := &memSeries{ref: entry.Ref, lset: entry.Labels}
+				series.walState.Store(seriesWALLogged)
 				series, created := db.series.SetUnlessAlreadySet(series.lset.Hash(), series)
 
 				if !created {
@@ -942,7 +948,11 @@ func (db *DB) Close() error {
 type appenderBase struct {
 	*DB
 
-	pendingSeries          []record.RefSeries
+	// Series used by this appender for which the WAL had no series record yet.
+	// It can contain duplicates, and series created by other appenders.
+	// Series lock is not held on elements.
+	pendingSeries []*memSeries
+
 	pendingSamples         []record.RefSample
 	pendingHistograms      []record.RefHistogramSample
 	pendingFloatHistograms []record.RefFloatHistogramSample
@@ -1023,6 +1033,7 @@ func (a *appenderBase) getOrCreate(ref chunks.HeadSeriesRef, l labels.Labels) (s
 	// Fastest path: caller already has a valid ref from a prior append.
 	if ref != 0 {
 		if series = a.series.GetByID(ref); series != nil {
+			a.trackSeriesRecord(series)
 			return series, nil
 		}
 	}
@@ -1043,6 +1054,7 @@ func (a *appenderBase) getOrCreate(ref chunks.HeadSeriesRef, l labels.Labels) (s
 	// Fast path: series already exists. This avoids burning a ref via
 	// nextRef.Inc() on every append for an already-known series.
 	if series = a.series.GetByHash(hash, l); series != nil {
+		a.trackSeriesRecord(series)
 		return series, nil
 	}
 
@@ -1051,8 +1063,8 @@ func (a *appenderBase) getOrCreate(ref chunks.HeadSeriesRef, l labels.Labels) (s
 	var created bool
 	series, created = a.series.SetUnlessAlreadySet(hash, &memSeries{ref: newRef, lset: l, lastTs: math.MinInt64})
 	if !created {
-		// A concurrent goroutine inserted this series first; skip the WAL
-		// record and metric update.
+		// A concurrent goroutine inserted this series first; skip the metric update.
+		a.trackSeriesRecord(series)
 		return series, nil
 	}
 
@@ -1061,12 +1073,24 @@ func (a *appenderBase) getOrCreate(ref chunks.HeadSeriesRef, l labels.Labels) (s
 	// updates series.lastTs, GC may remove the series (lastTs == math.MinInt64
 	// satisfies mint > lastTs). The WAL record appended below would then
 	// reference a ref with no corresponding in-memory series.
-	a.pendingSeries = append(a.pendingSeries, record.RefSeries{
-		Ref:    series.ref,
-		Labels: l,
-	})
+	a.trackSeriesRecord(series)
 	a.metrics.numActiveSeries.Inc()
 	return series, nil
+}
+
+// trackSeriesRecord adds s to the pending series if the WAL has no record of it yet.
+// This is not limited to series created by this appender: the appender that created s
+// may not have written the record yet, or may have failed to.
+func (a *appenderBase) trackSeriesRecord(s *memSeries) {
+	if s.walState.Load() == seriesWALLogged {
+		return
+	}
+	// Avoid consecutive duplicates, such as consecutive samples for the same series.
+	// logSeries performs full deduplication.
+	if n := len(a.pendingSeries); n > 0 && a.pendingSeries[n-1] == s {
+		return
+	}
+	a.pendingSeries = append(a.pendingSeries, s)
 }
 
 func (a *appender) AppendExemplar(ref storage.SeriesRef, _ labels.Labels, e exemplar.Exemplar) (storage.SeriesRef, error) {
@@ -1089,6 +1113,7 @@ func (a *appender) AppendExemplar(ref storage.SeriesRef, _ labels.Labels, e exem
 		return 0, err
 	}
 
+	a.trackSeriesRecord(s)
 	a.series.SetLatestExemplar(s.ref, &e)
 	a.pendingExamplars = append(a.pendingExamplars, record.RefExemplar{
 		Ref:    s.ref,
@@ -1198,6 +1223,7 @@ func (a *appender) UpdateMetadata(ref storage.SeriesRef, l labels.Labels, meta m
 	series.Unlock()
 
 	if hasNewMetadata {
+		a.trackSeriesRecord(series)
 		a.pendingMetadata = append(a.pendingMetadata, record.RefMetadata{
 			Ref:  series.ref,
 			Type: record.GetMetricType(meta.Type),
@@ -1327,7 +1353,8 @@ func (a *appender) Rollback() error {
 
 func (a *appenderBase) commit() error {
 	// Clear on failure too, since the appender goes back to the pool. Like Head, a
-	// failed write drops the batch, including series that were never logged.
+	// failed write drops the batch. Series that were never logged are logged by the
+	// next appender that uses them.
 	defer a.clearData()
 
 	if err := a.log(); err != nil {
@@ -1345,19 +1372,16 @@ func (a *appenderBase) log() error {
 	a.mtx.RLock()
 	defer a.mtx.RUnlock()
 
+	// Series records must precede all records that reference the series.
+	if err := a.logSeries(); err != nil {
+		return err
+	}
+
 	encoder := record.Encoder{EnableSTStorage: a.opts.EnableSTStorage}
 	buf := a.bufPool.Get().([]byte)
 	defer func() {
 		a.bufPool.Put(buf[:0]) //nolint:staticcheck
 	}()
-
-	if len(a.pendingSeries) > 0 {
-		buf = encoder.Series(a.pendingSeries, buf)
-		if err := a.wal.Log(buf); err != nil {
-			return err
-		}
-		buf = buf[:0]
-	}
 
 	if len(a.pendingMetadata) > 0 {
 		buf = encoder.Metadata(a.pendingMetadata, buf)
@@ -1482,32 +1506,71 @@ func (a *appenderBase) clearData() {
 func (a *appenderBase) rollback() error {
 	defer a.clearData()
 
-	// Series are created in-memory regardless of rollback. This means we must
-	// log them to the WAL, otherwise subsequent commits may reference a series
-	// which was never written to the WAL.
-	return a.logSeries()
-}
-
-// logSeries logs only pending series records to the WAL.
-func (a *appenderBase) logSeries() error {
 	a.mtx.RLock()
 	defer a.mtx.RUnlock()
 
-	if len(a.pendingSeries) > 0 {
-		buf := a.bufPool.Get().([]byte)
-		defer func() {
-			a.bufPool.Put(buf[:0]) //nolint:staticcheck
-		}()
+	// Series are created in-memory regardless of rollback, so log them.
+	return a.logSeries()
+}
 
-		encoder := record.Encoder{EnableSTStorage: a.opts.EnableSTStorage}
-		buf = encoder.Series(a.pendingSeries, buf)
-		if err := a.wal.Log(buf); err != nil {
-			return err
-		}
-		buf = buf[:0]
+// logSeries logs the records of pending series that are still missing in the WAL.
+// If it fails, those series remain eligible for logging by any appender.
+// The caller must hold a.mtx.
+func (a *appenderBase) logSeries() error {
+	// Fast path: there are no new series, or other appenders logged all of them.
+	if a.filterPendingSeries(func(s *memSeries) bool {
+		return s.walState.Load() != seriesWALLogged
+	}) == 0 {
+		return nil
 	}
 
-	return nil
+	// Hold the lock until the result of the write is known. Otherwise, another
+	// appender could log samples for a series before its record is in the WAL.
+	a.walSeriesMtx.Lock()
+	defer a.walSeriesMtx.Unlock()
+
+	// seriesWALWriting also deduplicates series within this appender.
+	if a.filterPendingSeries(func(s *memSeries) bool {
+		return s.walState.CompareAndSwap(seriesWALUnlogged, seriesWALWriting)
+	}) == 0 {
+		return nil
+	}
+
+	buf := a.bufPool.Get().([]byte)
+	defer func() {
+		a.bufPool.Put(buf[:0]) //nolint:staticcheck
+	}()
+
+	encoder := record.Encoder{EnableSTStorage: a.opts.EnableSTStorage}
+	buf = encoder.SeriesFromFunc(len(a.pendingSeries), func(i int) record.RefSeries {
+		return record.RefSeries{Ref: a.pendingSeries[i].ref, Labels: a.pendingSeries[i].lset}
+	}, buf)
+	err := a.wal.Log(buf)
+
+	state := seriesWALLogged
+	if err != nil {
+		state = seriesWALUnlogged
+	}
+	for _, s := range a.pendingSeries {
+		s.walState.Store(state)
+	}
+	return err
+}
+
+// filterPendingSeries removes the pending series for which keep returns false,
+// and returns how many remain.
+func (a *appenderBase) filterPendingSeries(keep func(*memSeries) bool) int {
+	n := 0
+	for _, s := range a.pendingSeries {
+		if keep(s) {
+			a.pendingSeries[n] = s
+			n++
+		}
+	}
+	// Clear the tail since clearData only visits elements within the length.
+	clear(a.pendingSeries[n:])
+	a.pendingSeries = a.pendingSeries[:n]
+	return n
 }
 
 // minValidTime returns the minimum timestamp that a sample can have
