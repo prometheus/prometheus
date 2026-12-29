@@ -30,6 +30,10 @@ rule_files:
 # an interval in its rule file uses the interval of its test group,
 # which defaults to 1m. If the groups' intervals differ, the test
 # fails, and evaluation_interval must be set to a duration to run it.
+# If evaluation_interval is a duration (or omitted) and all groups
+# share a different interval, promtool prints a warning, since the
+# groups are then evaluated more or less often than Prometheus
+# would evaluate them.
 [ evaluation_interval: <duration> | "auto" | default = 1m ]
 
 # Setting fuzzy_compare true will very slightly weaken floating point comparisons.
@@ -50,7 +54,10 @@ tests:
 ### `<test_group>`
 
 ``` yaml
-# Series data
+# Series data. The interval defaults to the evaluation_interval of
+# the test file when that is set to a duration; when
+# evaluation_interval is omitted or set to "auto", it defaults
+# to 1m instead.
 [ interval: <duration> | default = evaluation_interval ]
 input_series:
   [ - <series> ]

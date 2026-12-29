@@ -195,6 +195,18 @@ func (e *evaluationInterval) UnmarshalYAML(unmarshal func(any) error) error {
 	return nil
 }
 
+// distinctGroupIntervals returns the distinct evaluation intervals of
+// the given rule groups, in the order they first appear.
+func distinctGroupIntervals(groups []*rules.Group) []time.Duration {
+	var distinct []time.Duration
+	for _, g := range groups {
+		if !slices.Contains(distinct, g.Interval()) {
+			distinct = append(distinct, g.Interval())
+		}
+	}
+	return distinct
+}
+
 // unitTestFile holds the contents of a single unit test file.
 type unitTestFile struct {
 	RuleFiles          []string           `yaml:"rule_files"`
@@ -319,12 +331,7 @@ func (tg *testGroup) test(testname string, evalInterval evaluationInterval, grou
 	if evalInterval.auto {
 		step = time.Minute
 		if len(groups) > 0 {
-			distinct := []time.Duration{groups[0].Interval()}
-			for _, g := range groups[1:] {
-				if !slices.Contains(distinct, g.Interval()) {
-					distinct = append(distinct, g.Interval())
-				}
-			}
+			distinct := distinctGroupIntervals(groups)
 			if len(distinct) > 1 {
 				slices.Sort(distinct)
 				parts := make([]string, len(distinct))
@@ -336,6 +343,13 @@ func (tg *testGroup) test(testname string, evalInterval evaluationInterval, grou
 			step = distinct[0]
 		}
 		suite.SubqueryInterval = step
+	} else if distinct := distinctGroupIntervals(groups); len(distinct) == 1 && distinct[0] != step {
+		// All the groups share one interval, but it is not the
+		// evaluation_interval, so they will be evaluated at the
+		// evaluation_interval here rather than at their own interval
+		// as Prometheus would. That is the reported #21071 case, so
+		// warn about it and point at the "auto" opt-in.
+		fmt.Fprintf(os.Stderr, "  WARNING: the rule groups have an interval of %s, which differs from evaluation_interval (%s); they will be evaluated at evaluation_interval, not at their own interval. Consider setting evaluation_interval to \"auto\".\n", shortDuration(model.Duration(distinct[0])), shortDuration(model.Duration(step)))
 	}
 
 	// Bounds for evaluating the rules.
