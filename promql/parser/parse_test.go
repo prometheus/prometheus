@@ -2733,7 +2733,7 @@ var testExpr = []struct {
 			},
 			ParseErr{
 				PositionRange: posrange.PositionRange{Start: 4, End: 9},
-				Err:           errors.New("duration must be greater than 0"),
+				Err:           errors.New("duration must be at least 1ms"),
 				Query:         "foo[5y1hs]",
 			},
 		},
@@ -2749,7 +2749,7 @@ var testExpr = []struct {
 			},
 			ParseErr{
 				PositionRange: posrange.PositionRange{Start: 4, End: 8},
-				Err:           errors.New("duration must be greater than 0"),
+				Err:           errors.New("duration must be at least 1ms"),
 				Query:         "foo[5m1h]",
 			},
 		},
@@ -2765,7 +2765,7 @@ var testExpr = []struct {
 			},
 			{
 				PositionRange: posrange.PositionRange{Start: 4, End: 8},
-				Err:           errors.New(`duration must be greater than 0`),
+				Err:           errors.New(`duration must be at least 1ms`),
 				Query:         `foo[5m1m]`,
 			},
 		},
@@ -2776,7 +2776,7 @@ var testExpr = []struct {
 		errors: ParseErrors{
 			ParseErr{
 				PositionRange: posrange.PositionRange{Start: 4, End: 6},
-				Err:           errors.New("duration must be greater than 0"),
+				Err:           errors.New("duration must be at least 1ms"),
 				Query:         `foo[0m]`,
 			},
 		},
@@ -2809,8 +2809,128 @@ var testExpr = []struct {
 		errors: ParseErrors{
 			ParseErr{
 				PositionRange: posrange.PositionRange{Start: 4, End: 6},
-				Err:           errors.New("duration must be greater than 0"),
+				Err:           errors.New("duration must be at least 1ms"),
 				Query:         `foo[-1]`,
+			},
+		},
+	},
+	{
+		input: `foo[0.0004]`,
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 4, End: 10},
+				Err:           errors.New("duration must be at least 1ms"),
+				Query:         `foo[0.0004]`,
+			},
+		},
+	},
+	{
+		input: `foo[0.0004:1m]`,
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 4, End: 10},
+				Err:           errors.New("duration must be at least 1ms"),
+				Query:         `foo[0.0004:1m]`,
+			},
+		},
+	},
+	{
+		input: `foo[1m:0.0004]`,
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 7, End: 13},
+				Err:           errors.New("duration must be at least 1ms"),
+				Query:         `foo[1m:0.0004]`,
+			},
+		},
+	},
+	{
+		input: `foo[0.0005]`,
+		expected: &MatrixSelector{
+			VectorSelector: &VectorSelector{
+				Name: "foo",
+				LabelMatchers: []*labels.Matcher{
+					MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+				},
+				PosRange: posrange.PositionRange{Start: 0, End: 3},
+			},
+			Range:  time.Millisecond,
+			EndPos: 11,
+		},
+	},
+	{
+		input: `foo[0.0015]`,
+		expected: &MatrixSelector{
+			VectorSelector: &VectorSelector{
+				Name: "foo",
+				LabelMatchers: []*labels.Matcher{
+					MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+				},
+				PosRange: posrange.PositionRange{Start: 0, End: 3},
+			},
+			Range:  2 * time.Millisecond,
+			EndPos: 11,
+		},
+	},
+	{
+		input: `foo[0.0015:0.0005]`,
+		expected: &SubqueryExpr{
+			Expr: &VectorSelector{
+				Name: "foo",
+				LabelMatchers: []*labels.Matcher{
+					MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+				},
+				PosRange: posrange.PositionRange{Start: 0, End: 3},
+			},
+			Range:  2 * time.Millisecond,
+			Step:   time.Millisecond,
+			EndPos: 18,
+		},
+	},
+	{
+		input: `foo offset 0.0005`,
+		expected: &VectorSelector{
+			Name:           "foo",
+			OriginalOffset: time.Millisecond,
+			LabelMatchers: []*labels.Matcher{
+				MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+			},
+			PosRange: posrange.PositionRange{Start: 0, End: 17},
+		},
+	},
+	{
+		input: `foo offset 0.0004`,
+		expected: &VectorSelector{
+			Name:           "foo",
+			OriginalOffset: 0,
+			LabelMatchers: []*labels.Matcher{
+				MustLabelMatcher(labels.MatchEqual, model.MetricNameLabel, "foo"),
+			},
+			PosRange: posrange.PositionRange{Start: 0, End: 17},
+		},
+	},
+	{
+		input: `foo[9223372036.8546]`,
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 4, End: 19},
+				Err:           errors.New("duration out of range"),
+				Query:         `foo[9223372036.8546]`,
+			},
+		},
+	},
+	{
+		input: `foo offset 9223372036.8546`,
+		fail:  true,
+		errors: ParseErrors{
+			ParseErr{
+				PositionRange: posrange.PositionRange{Start: 11, End: 26},
+				Err:           errors.New("duration out of range"),
+				Query:         `foo offset 9223372036.8546`,
 			},
 		},
 	},
@@ -5282,7 +5402,7 @@ var testExpr = []struct {
 			},
 			ParseErr{
 				PositionRange: posrange.PositionRange{Start: 0, End: 0}, // FIXME: this position looks wrong.
-				Err:           errors.New(`duration must be greater than 0`),
+				Err:           errors.New(`duration must be at least 1ms`),
 				Query:         `foo[step()/0d]`,
 			},
 		},
@@ -5298,7 +5418,7 @@ var testExpr = []struct {
 			},
 			ParseErr{
 				PositionRange: posrange.PositionRange{Start: 0, End: 0}, // FIXME: this position looks wrong.
-				Err:           errors.New(`duration must be greater than 0`),
+				Err:           errors.New(`duration must be at least 1ms`),
 				Query:         `foo[5s/0d]`,
 			},
 		},
@@ -5324,7 +5444,7 @@ var testExpr = []struct {
 				Query:         `foo[5s%0d]`,
 			},
 			ParseErr{
-				Err:   errors.New(`duration must be greater than 0`),
+				Err:   errors.New(`duration must be at least 1ms`),
 				Query: `foo[5s%0d]`,
 			},
 		},
@@ -5350,7 +5470,7 @@ var testExpr = []struct {
 				Query:         `foo[9.5e10]`,
 			},
 			ParseErr{
-				Err:   errors.New(`duration must be greater than 0`),
+				Err:   errors.New(`duration must be at least 1ms`),
 				Query: `foo[9.5e10]`,
 			},
 		},

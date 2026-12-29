@@ -1,6 +1,6 @@
 {
   "name": "@prometheus-io/app",
-  "version": "0.315.1",
+  "version": "0.317.0-rc.0",
   "private": true,
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.3",
@@ -33,12 +33,12 @@
     "react": "^18.3.1",
     "react-copy-to-clipboard": "^5.1.1",
     "react-dom": "^18.3.1",
-    "react-infinite-scroll-component": "^6.1.1",
+    "react-infinite-scroll-component": "^7.0.0",
     "react-resize-detector": "^9.1.1",
     "react-router-dom": "^7.18.4",
     "reactstrap": "^8.10.1",
     "sanitize-html": "^2.18.1",
-    "sass": "1.105.2",
+    "sass": "1.108.2",
     "tempusdominus-bootstrap-4": "^5.39.2",
     "tempusdominus-core": "^5.19.3"
   },

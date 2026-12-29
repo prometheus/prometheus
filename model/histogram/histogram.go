@@ -453,6 +453,9 @@ func (h *Histogram) Validate() error {
 		if err != nil {
 			return fmt.Errorf("negative side: %w", err)
 		}
+		if math.IsNaN(h.ZeroThreshold) {
+			return ErrHistogramZeroThresholdNaN
+		}
 		if h.CustomValues != nil {
 			return ErrHistogramExpSchemaCustomBounds
 		}

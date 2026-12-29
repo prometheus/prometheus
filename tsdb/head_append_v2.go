@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -103,18 +104,18 @@ func (h *Head) appenderV2() *headAppenderV2 {
 	appendID, cleanupAppendIDsBelow := h.iso.newAppendID(minValidTime) // Every appender gets an ID that is cleared upon commit/rollback.
 	return &headAppenderV2{
 		headAppenderBase: headAppenderBase{
-			head:                  h,
-			minValidTime:          minValidTime,
-			headMaxt:              h.MaxTime(),
-			oooTimeWindow:         h.opts.OutOfOrderTimeWindow.Load(),
-			seriesRefs:            h.getRefSeriesBuffer(),
-			series:                h.getSeriesBuffer(),
-			typesInBatch:          h.getTypeMap(),
-			appendID:              appendID,
-			cleanupAppendIDsBelow: cleanupAppendIDsBelow,
-			storeST:               h.opts.EnableSTStorage.Load(),
-			useXOR2:               h.opts.UseXOR2FloatEncoding(),
-			useHistogramST:        h.opts.EnableHistogramSTEncoding.Load(),
+			head:                   h,
+			minValidTime:           minValidTime,
+			headMaxt:               h.MaxTime(),
+			oooTimeWindow:          h.opts.OutOfOrderTimeWindow.Load(),
+			seriesRecordCandidates: h.getSeriesRecordCandidateBuffer(),
+			series:                 h.getSeriesBuffer(),
+			typesInBatch:           h.getTypeMap(),
+			appendID:               appendID,
+			cleanupAppendIDsBelow:  cleanupAppendIDsBelow,
+			storeST:                h.opts.EnableSTStorage.Load(),
+			useXOR2:                h.opts.UseXOR2FloatEncoding(),
+			useHistogramST:         h.opts.EnableHistogramSTEncoding.Load(),
 		},
 	}
 }
@@ -151,7 +152,10 @@ func (a *headAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t i
 		return 0, storage.ErrOutOfBounds
 	}
 
-	s := a.head.series.getByID(chunks.HeadSeriesRef(ref))
+	var s *memSeries
+	if ref != 0 {
+		s = a.head.series.getByID(chunks.HeadSeriesRef(ref))
+	}
 	if hook := a.head.testAfterSeriesLookup; hook != nil {
 		hook(s)
 	}
@@ -224,11 +228,17 @@ func (a *headAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t i
 	// Append exemplars if any and if storage was configured for it.
 	if len(opts.Exemplars) > 0 && a.head.opts.EnableExemplarStorage && a.head.opts.MaxExemplars.Load() > 0 {
 		// Currently only exemplars can return partial errors.
-		partialErr = a.appendExemplars(s, opts.Exemplars)
+		s, partialErr = a.appendExemplars(s, opts.Exemplars)
 	}
 	if a.head.opts.EnableMetadataWALRecords && !opts.Metadata.IsEmpty() {
 		s.Lock()
 		metaChanged := metadata.IsZeroHandle(s.meta) || !s.meta.Value().Equals(opts.Metadata)
+		if metaChanged {
+			// Keep the series until the metadata record is committed or rolled back.
+			s.markPendingCommit()
+			// No need to call trackSeriesRecord here; the sample append above already
+			// tracks any required WAL series record.
+		}
 		s.Unlock()
 		if metaChanged {
 			b := a.getCurrentBatch(stNone, s.ref)
@@ -256,11 +266,15 @@ func (a *headAppenderV2) AppendExemplars(ref storage.SeriesRef, ls labels.Labels
 	if s == nil {
 		return 0, fmt.Errorf("unknown HeadSeriesRef when trying to add exemplars: %d: %w", ref, storage.ErrNotFound)
 	}
+	if hook := a.head.testAfterSeriesLookup; hook != nil {
+		hook(s)
+	}
 	if len(exemplars) == 0 || !a.head.opts.EnableExemplarStorage || a.head.opts.MaxExemplars.Load() <= 0 {
 		return storage.SeriesRef(s.ref), nil
 	}
 
-	return storage.SeriesRef(s.ref), a.appendExemplars(s, exemplars)
+	s, err := a.appendExemplars(s, exemplars)
+	return storage.SeriesRef(s.ref), err
 }
 
 // appendFloat appends v to s, and returns the series the sample was appended to, which
@@ -279,6 +293,7 @@ func (a *headAppenderV2) appendFloat(s *memSeries, st, t int64, v float64, fastR
 	}
 	if err == nil {
 		s.markPendingCommit()
+		a.trackSeriesRecord(s)
 	}
 	s.Unlock()
 	if delta > 0 {
@@ -310,6 +325,7 @@ func (a *headAppenderV2) appendHistogram(s *memSeries, st, t int64, h *histogram
 	}
 	if err == nil {
 		s.markPendingCommit()
+		a.trackSeriesRecord(s)
 	}
 	s.Unlock()
 	if delta > 0 {
@@ -345,6 +361,7 @@ func (a *headAppenderV2) appendFloatHistogram(s *memSeries, st, t int64, fh *his
 	}
 	if err == nil {
 		s.markPendingCommit()
+		a.trackSeriesRecord(s)
 	}
 	s.Unlock()
 	if delta > 0 {
@@ -363,7 +380,10 @@ func (a *headAppenderV2) appendFloatHistogram(s *memSeries, st, t int64, fh *his
 	return s, nil
 }
 
-func (a *headAppenderV2) appendExemplars(s *memSeries, exemplars []exemplar.Exemplar) error {
+// appendExemplars appends the exemplars to s. It returns the series they were
+// appended to, which may differ from s if s was garbage-collected in the
+// meantime (see reserveSeriesForExemplar).
+func (a *headAppenderV2) appendExemplars(s *memSeries, exemplars []exemplar.Exemplar) (*memSeries, error) {
 	var errs []storage.ExemplarError
 	for i, e := range exemplars {
 		// Ensure no empty labels have gotten through.
@@ -379,15 +399,19 @@ func (a *headAppenderV2) appendExemplars(s *memSeries, exemplars []exemplar.Exem
 			}
 			continue
 		}
+		reserved := a.reserveSeriesForExemplar(s, e.Ts)
+		if reserved == nil {
+			errs = append(errs, storage.ExemplarError{Index: i, Err: fmt.Errorf("unknown HeadSeriesRef when trying to add exemplars: %d: %w", s.ref, storage.ErrNotFound)})
+			continue
+		}
+		s = reserved
 		b := a.getCurrentBatch(stNone, s.ref)
-		// Protect the series from compaction before the exemplar is committed.
-		s.updateExemplarTimestamp(e.Ts)
-		b.exemplars = append(b.exemplars, exemplarWithSeriesRef{storage.SeriesRef(s.ref), e})
+		b.exemplars = append(b.exemplars, exemplarWithSeries{s, e})
 	}
 	if len(errs) > 0 {
-		return &storage.AppendPartialError{ExemplarErrors: errs}
+		return s, &storage.AppendPartialError{ExemplarErrors: errs}
 	}
-	return nil
+	return s, nil
 }
 
 // NOTE(bwplotka): This feature might be deprecated and removed once PROM-60
@@ -400,11 +424,11 @@ func (a *headAppenderV2) appendExemplars(s *memSeries, exemplars []exemplar.Exem
 func (a *headAppenderV2) bestEffortAppendSTZeroSample(s *memSeries, ls labels.Labels, st, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) *memSeries {
 	// NOTE: Use lset instead of s.lset to avoid locking memSeries. Using s.ref is acceptable without locking.
 	if st >= t {
-		a.head.logger.Debug("Error when appending ST", "series", ls.String(), "st", st, "t", t, "err", storage.ErrSTNewerThanSample)
+		a.logSTZeroSampleError(ls, st, t, storage.ErrSTNewerThanSample)
 		return s
 	}
 	if st < a.minValidTime {
-		a.head.logger.Debug("Error when appending ST", "series", ls.String(), "st", st, "t", t, "err", storage.ErrOutOfBounds)
+		a.logSTZeroSampleError(ls, st, t, storage.ErrOutOfBounds)
 		return s
 	}
 
@@ -444,10 +468,20 @@ func (a *headAppenderV2) bestEffortAppendSTZeroSample(s *memSeries, ls labels.La
 			// OOO errors are common and expected (cumulative). Explicitly ignored.
 			return s
 		}
-		a.head.logger.Debug("Error when appending ST", "series", s.lset.String(), "st", st, "t", t, "err", err)
+		a.logSTZeroSampleError(ls, st, t, err)
 		return s
 	}
 	return appended
+}
+
+// logSTZeroSampleError logs at debug level why no zero sample was appended for st.
+// It checks the level first, since it runs for every sample of long-running
+// counters and building the log arguments allocates.
+func (a *headAppenderV2) logSTZeroSampleError(ls labels.Labels, st, t int64, err error) {
+	if !a.head.logger.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	a.head.logger.Debug("Error when appending ST", "series", ls.String(), "st", st, "t", t, "err", err)
 }
 
 var (

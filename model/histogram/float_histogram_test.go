@@ -14,6 +14,7 @@
 package histogram
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"slices"
@@ -3263,6 +3264,57 @@ func TestFloatHistogramCopyToSchema(t *testing.T) {
 				require.Equal(t, inCopy, in)
 			}
 		})
+	}
+}
+
+// TestFloatHistogramNaNZeroThreshold checks that Add, Sub, and KahanAdd return
+// an error instead of looping forever when a zero threshold is NaN, as can
+// happen with stored data, and that they leave both histograms unmodified.
+func TestFloatHistogramNaNZeroThreshold(t *testing.T) {
+	newHistogram := func(zeroThreshold float64) *FloatHistogram {
+		return &FloatHistogram{
+			CounterResetHint: CounterReset,
+			ZeroThreshold:    zeroThreshold,
+			ZeroCount:        1,
+			Count:            3,
+			Sum:              10,
+			PositiveSpans:    []Span{{0, 1}},
+			PositiveBuckets:  []float64{2},
+		}
+	}
+	operations := map[string]func(h, other *FloatHistogram) error{
+		"Add": func(h, other *FloatHistogram) error {
+			_, _, _, err := h.Add(other)
+			return err
+		},
+		"Sub": func(h, other *FloatHistogram) error {
+			_, _, _, err := h.Sub(other)
+			return err
+		},
+		"KahanAdd": func(h, other *FloatHistogram) error {
+			_, _, _, err := h.KahanAdd(other, nil)
+			return err
+		},
+	}
+
+	for name, operation := range operations {
+		for _, thresholds := range [][2]float64{
+			{math.NaN(), 0.001},
+			{0.001, math.NaN()},
+			{math.NaN(), math.NaN()},
+		} {
+			t.Run(fmt.Sprintf("%s/%v", name, thresholds), func(t *testing.T) {
+				h, other := newHistogram(thresholds[0]), newHistogram(thresholds[1])
+				other.CounterResetHint = NotCounterReset
+				hBefore, otherBefore := h.Copy(), other.Copy()
+
+				require.ErrorIs(t, operation(h, other), ErrHistogramZeroThresholdNaN)
+
+				// NaN is not equal to itself, so compare the formatted histograms.
+				require.Equal(t, fmt.Sprintf("%#v", hBefore), fmt.Sprintf("%#v", h))
+				require.Equal(t, fmt.Sprintf("%#v", otherBefore), fmt.Sprintf("%#v", other))
+			})
+		}
 	}
 }
 

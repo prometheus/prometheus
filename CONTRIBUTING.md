@@ -4,9 +4,9 @@ Prometheus uses GitHub to manage reviews of pull requests.
 
 * If you are a new contributor see: [Steps to Contribute](#steps-to-contribute)
 
-* If you have a trivial fix or improvement, go ahead and create a pull request,
-  addressing (with `@...`) a suitable maintainer of this repository (see
-  [MAINTAINERS.md](MAINTAINERS.md)) in the description of the pull request.
+* If you find a bug or have a feature request open a GitHub issue.
+
+* If you have a trivial fix or improvement, go ahead and create a pull request.
 
 * If you plan to do something more involved, first discuss your ideas
   on our [mailing list](https://groups.google.com/forum/?fromgroups#!forum/prometheus-developers).
@@ -72,6 +72,15 @@ To keep your pull request in the top review queues instead of the collapsed `Wai
 * Keep CI green, or leave a comment after your latest commit explaining why a check is failing when the failure is unrelated to your changes.
 * Sign off commits with `git commit -s` for DCO, format the title as `area: short description`, and include a `release-notes` block in the description.
 * Keep changes small when you can. Pull requests waiting on a maintainer with 60 or fewer changed lines, green CI, and clean hygiene land at the very top under `Quick Wins`, followed by `Updated After Review` and `Waiting on Maintainer`.
+
+### AI bot pull requests
+
+Every change merged into `prometheus/prometheus` requires at least two pairs of human eyes, typically the author and a reviewing maintainer, to catch issues and share codebase knowledge across reviewers. This also applies when an AI coding bot or agent opens a pull request:
+
+* Prefer opening AI-assisted pull requests from your own GitHub account, or explicitly state in the pull request description that you triggered and own the bot's pull request.
+* When a maintainer triggers, guides, or claims ownership of an AI bot pull request, they count as the author. Even if that maintainer reviews the bot's commits on GitHub, a second maintainer must still review and approve the pull request before merging.
+* If an AI bot opens a pull request without a human claiming ownership, merging requires approvals from two maintainers, or one maintainer claiming ownership and a second maintainer approving it.
+* Deterministic automation such as `prombot` or Dependabot is exempt from this rule and only requires a single maintainer approval.
 
 ## Dependency management
 

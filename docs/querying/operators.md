@@ -391,10 +391,10 @@ operators is to filter series based on presence or absence in the other vector.
 
 Example query, filling in missing series on the either side with `0`:
 
-    method_code:http_errors:rate5m{status="500"} / ignoring(code) fill(0) method:http_requests:rate5m
+    sum without(code) (method_code:http_errors:rate5m{code=~"5.."}) / fill(0) method:http_requests:rate5m
 
-This returns a result vector containing the fraction of HTTP requests with status code
-of 500 for each method, as measured over the last 5 minutes. The entries with methods `put` and `del`
+This returns a result vector containing the fraction of HTTP requests with a 5xx status
+code for each method, as measured over the last 5 minutes. The entries with methods `put` and `del`
 are now included in the result with a filled-in default sample value of `0`, as they had no matching
 series on the respective other side:
 

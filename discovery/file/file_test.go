@@ -539,3 +539,56 @@ func TestFileUpdateBurst(t *testing.T) {
 	runner.copyFileTo("fixtures/valid2.yml", "valid.yml")
 	runner.requireUpdate(ref, valid2Tg(sdFile))
 }
+
+func TestFileUpdateDuringInitialRefresh(t *testing.T) {
+	t.Parallel()
+
+	runner := newTestRunner(t)
+	sdFile := runner.copyFileTo("fixtures/valid.yml", "a.yml")
+	runner.copyFileTo("fixtures/valid.yml", "b.yml")
+
+	conf := &SDConfig{
+		Files:           []string{filepath.Join(runner.dir, "*.yml")},
+		RefreshInterval: model.Duration(1 * time.Hour),
+	}
+	reg := prometheus.NewRegistry()
+	metrics := conf.NewDiscovererMetrics(reg, discovery.NewRefreshMetrics(reg))
+	require.NoError(t, metrics.Register())
+	defer metrics.Unregister()
+
+	d, err := NewDiscovery(conf, nil, metrics)
+	require.NoError(t, err)
+
+	// Read ch directly so refresh blocks between files, letting us modify a.yml mid-refresh.
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan []*targetgroup.Group)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		d.Run(ctx, ch)
+	}()
+	defer func() {
+		cancel()
+		<-stopped
+	}()
+
+	// Receive a.yml groups, refresh is now blocked trying to send b.yml.
+	runner.requireTargetGroups(validTg(sdFile), <-ch)
+	// Mutate a.yml while refresh is still blocked.
+	runner.copyFileTo("fixtures/valid2.yml", "a.yml")
+	// Drain b.yml's initial groups to unblock the first refresh.
+	<-ch
+
+	timeout := time.After(defaultWait)
+	for {
+		select {
+		case tgs := <-ch:
+			if len(tgs) == len(valid2Tg(sdFile)) && tgs[0].Source == fileSource(sdFile, 0) {
+				runner.requireTargetGroups(valid2Tg(sdFile), tgs)
+				return
+			}
+		case <-timeout:
+			t.Fatal("Expected update of a.yml but got none")
+		}
+	}
+}

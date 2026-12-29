@@ -150,9 +150,38 @@ Fall back to serving the old (Prometheus 2.x) web UI instead of the new UI. The 
 `--enable-feature=metadata-wal-records`
 
 When enabled, Prometheus (both in server and agent modes) will store metadata in-memory and keep track of
-metadata changes as WAL records on a per-series basis, including any `help`, `type`, and `unit` metadata configured on recording rules.
+metadata changes as WAL records on a per-series basis. Rule evaluation also appends metric metadata (`type`, `unit`, `help`) configured on recording rules, and automatically deduced recording rule metadata when [`auto-recording-metadata`](#automatic-recording-rule-metadata) is enabled.
 
 This must be used if you would like to send metadata using the new remote write 2.0.
+
+## Remote Write Savepoint
+
+`--enable-feature=remote-write-savepoint`
+
+When enabled, Prometheus periodically writes the WAL segment position of each remote write queue to disk. On restart, remote write resumes reading from the last written segment rather than starting from `time.Now()`, reducing loss of samples that were written to the WAL but not yet sent to the remote destination. When a config reload recreates a queue without changing its remote write config, for example because external labels changed, the new queue resumes from the old queue's current segment.
+
+Since replay starts at a segment boundary, some already-delivered samples may be re-sent. The remote write destination must handle duplicate or out-of-order samples gracefully.
+
+Current limitations:
+
+- Positions are keyed by the full remote write config. Changing any of its fields, including `queue_config`, drops that queue's saved position. The old queue still flushes what it had queued, but the new queue starts from `time.Now()` and skips the rest of its backlog.
+- Positions aren't keyed by external labels. When external labels change, on reload or across a restart, the queue still resumes from its position and sends those segments with the new labels, so samples written before the change can show up under the new series.
+- Savepoints don't hold back WAL truncation. Samples in segments truncated before they were read are not sent.
+- Savepoints record the WAL segment read by the watcher rather than confirmed remote delivery. Samples already buffered in memory can still be lost on an ungraceful crash or if shutdown exceeds `--storage.remote.flush-deadline`.
+- After a long outage, replay can send samples older than the remote destination accepts. Setting `queue_config.sample_age_limit` is recommended to skip them.
+
+## Automatic recording rule metadata
+
+`--enable-feature=auto-recording-metadata`
+
+When enabled together with [`metadata-wal-records`](#metadata-wal-records) or [`type-and-unit-labels`](#type-and-unit-labels), [recording rule](configuration/recording_rules.md#rule) evaluation automatically deduces per-sample metric metadata (`type`, `unit`, `help`) as designed in the [PROM-103 proposal](https://github.com/prometheus/proposals/pull/103):
+
+* Explicit `help`, `type`, and `unit` fields configured under `metadata:` on the recording rule take precedence when compatible with the evaluated sample encoding (`unknown` is treated as unset, and native histogram samples require `histogram` or `gaugehistogram`, whereas float samples accept any valid metric type including classic `histogram` and `summary`).
+* When the expression is known to preserve the input schema and `__name__` survives PromQL evaluation, compatible preserved `__type__` and `__unit__` labels or standard `_total` (`counter`), `_bucket` (`histogram`), and `_info` (`info`) naming suffixes are used.
+* Schema preservation is inferred conservatively for selectors, sorting, sample-selecting aggregations (`topk`, `bottomk`, `limitk`, `limit_ratio`), scalar comparison filters, set operators, and `label_replace()` or `label_join()` calls that do not write `__name__`, `__type__`, or `__unit__`. Their output-producing input expressions must also preserve the schema: the left side of `and` or `unless`, and both sides of `or`, must qualify. Other expressions use the fallback below even if they retain or recreate a metric name. Configured metadata still takes precedence.
+* Otherwise, native histogram samples use `CounterResetHint` (`gaugehistogram` vs `histogram`), and float samples default to `gauge`.
+
+When disabled, recording rules only emit the static `help`, `type`, and `unit` fields explicitly configured under `metadata:`.
 
 ## Delay compaction start time
 
@@ -243,6 +272,24 @@ These may not work well if the `<range>` is not a multiple of the collection int
 
 * If there are multiple samples being ingested at the same timestamp, only one of the points is kept - the samples are **not** summed together (this is how Prometheus works in general - duplicate timestamp samples are rejected). Any aggregation will have to be done before sending samples to Prometheus.
 
+## OTLP OpenMetrics float label formatting
+
+`--enable-feature=otlp-openmetrics-float-labels`
+
+Formats classic histogram `le` and summary `quantile` labels ingested via the OTLP receiver using OpenMetrics canonical float formatting (for example, `le="1.0"`, `le="1e-05"`, `quantile="0.0"`, `quantile="1.0"`) instead of Go's decimal `strconv.FormatFloat` formatting (`le="1"`, `le="0.00001"`, `quantile="0"`, `quantile="1"`).
+
+This matches [Prometheus 3.0's scrape normalization](migration.md#le-and-quantile-label-values) and NHCB-to-classic conversion, keeping series identity consistent between scraped and OTLP-ingested metrics. Because enabling this flag changes `le` and `quantile` label values for existing OTLP-ingested classic histograms and summaries, it is opt-in in Prometheus 3.x and planned to be enabled by default in Prometheus 4.0.
+
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features), where it is reported as `openmetrics_float_labels` in the `otlp_receiver` category.
+
+## Metadata Relabeling
+
+`--enable-feature=metadata-relabeling`
+
+When enabled, Prometheus exposes metric metadata (`type`, `unit`, and `help`) as reserved virtual labels `__type__`, `__unit__`, and `__help__` during `metric_relabel_configs`, as designed in the [PROM-104 proposal](https://github.com/prometheus/proposals/pull/104).
+
+This allows relabeling rules to filter series based on their metadata (for example, dropping untyped metrics) and to set, modify, or clear a metric's type, unit, or help text.
+
 ## Type and Unit Labels
 
 `--enable-feature=type-and-unit-labels`
@@ -251,8 +298,11 @@ When enabled, Prometheus will start injecting additional, reserved `__type__`
 and `__unit__` labels as designed in the [PROM-39 proposal](https://github.com/prometheus/proposals/pull/39).
 
 Those labels are sourced from the metadata structures of the existing scrape and ingestion formats
-like OpenMetrics Text, Prometheus Text, Prometheus Proto, Remote Write 2 and OTLP, as well as `type` and `unit` metadata configured on recording rules. All the user provided labels with
-`__type__` and `__unit__` will be overridden.
+like OpenMetrics Text, Prometheus Text, Prometheus Proto, Remote Write 2 and OTLP, as well as configured or deduced (when [`auto-recording-metadata`](#automatic-recording-rule-metadata) is enabled) metadata on recording rules. All the user provided labels with
+`__type__` and `__unit__` will be overridden. Note that when `--enable-feature=metadata-relabeling` is enabled,
+`__type__`, `__unit__`, and `__help__` are available in `metric_relabel_configs`
+for reading and modifying metric metadata regardless of whether `--enable-feature=type-and-unit-labels` is enabled;
+`--enable-feature=type-and-unit-labels` controls whether `__type__` and `__unit__` are kept as series labels in TSDB and PromQL.
 
 PromQL layer will handle those labels the same way `__name__` is handled, e.g. dropped
 on certain operations like `-` or `+` and affected by `promql-delayed-name-removal` feature.
@@ -470,3 +520,53 @@ Print Unicode letters and dots in metric and label names without quotes where
 allowed by PromQL. By default, the printer quotes names outside the traditional
 ASCII syntax for compatibility with earlier Prometheus 3.x releases. Unquoted
 input is accepted regardless of this flag.
+
+## Metadata default time range
+
+`--enable-feature=metadata-default-time-range`
+
+By default, the [`/api/v1/series`](querying/api.md#finding-series-by-label-matchers),
+[`/api/v1/labels`](querying/api.md#getting-label-names) and
+[`/api/v1/label/<label_name>/values`](querying/api.md#querying-label-values)
+endpoints query all data when a request omits `start` or `end`. This can cause
+high load. With this feature enabled, these endpoints and the
+[search API](querying/api.md#searching-metric-names-label-names-and-label-values)
+endpoints apply a default time range instead:
+
+| Request                 | Time range used          |
+|-------------------------|--------------------------|
+| No `start` and no `end` | `now - <range>` to `now` |
+| `end` only              | `end - <range>` to `end` |
+| `start` only            | `start` to `now`         |
+| `start` and `end`       | unchanged                |
+
+The `--web.metadata.default-time-range` flag sets `<range>`. The default is `1h`.
+When Prometheus applies the default time range, the response contains a warning
+with the time range that it used.
+
+The Prometheus web UI does not send `start` or `end` when it loads the metric
+names list and the metrics explorer. With this feature enabled, these views show
+only the names and series from the last `<range>`.
+
+Without this feature, the search API endpoints keep their fixed default of the
+last hour and do not return a warning.
+
+Clients can detect the feature through [`/api/v1/features`](querying/api.md#features),
+where it is reported as `metadata_default_time_range` in the `api` category.
+
+## V4 index writing
+
+`--enable-feature=index-v4`
+
+Write newly compacted blocks with experimental index format V4. V4 uses paged
+postings-offset tables and 64-bit symbol-table lengths, allowing either table
+to exceed 4 GiB, and removes the 64 GiB total-index file-size limit. Each
+series entry must still start at or before 64 GiB − 16 bytes (due to 32-bit
+aligned series references), and symbol-ID limits remain unchanged. Readers
+support V4 regardless of this writing flag. Without the flag, new blocks
+continue to use V2.
+
+Every reader of the resulting blocks must support V4 before enabling this flag.
+Older Prometheus releases reject V4 blocks. Disabling the flag does not convert
+existing blocks; oversized tables or indexes exceeding 64 GiB cannot be
+rewritten as V2 without splitting the data. See the [V4 format description](https://github.com/prometheus/prometheus/blob/main/tsdb/docs/format/index.md#version-4).

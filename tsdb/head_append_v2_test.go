@@ -677,30 +677,6 @@ func TestHeadAppenderV2_TestRemoveSeriesAfterRollbackAndTruncate(t *testing.T) {
 	require.Equal(t, (*memSeries)(nil), h.series.getByHash(lset.Hash(), lset))
 }
 
-func TestHeadAppenderV2_LogRollback(t *testing.T) {
-	for _, compress := range []compression.Type{compression.None, compression.Snappy, compression.Zstd} {
-		t.Run(fmt.Sprintf("compress=%s", compress), func(t *testing.T) {
-			h, w := newTestHead(t, 1000, compress, false)
-			defer func() {
-				require.NoError(t, h.Close())
-			}()
-
-			app := h.AppenderV2(context.Background())
-			_, err := app.Append(0, labels.FromStrings("a", "b"), 0, 1, 2, nil, nil, storage.AOptions{})
-			require.NoError(t, err)
-
-			require.NoError(t, app.Rollback())
-			recs := readTestWAL(t, w.Dir())
-
-			require.Len(t, recs, 1)
-
-			series, ok := recs[0].([]record.RefSeries)
-			require.True(t, ok, "expected series record but got %+v", recs[0])
-			require.Equal(t, []record.RefSeries{{Ref: 1, Labels: labels.FromStrings("a", "b")}}, series)
-		})
-	}
-}
-
 func TestHeadAppenderV2_ReturnsSortedLabelValues(t *testing.T) {
 	h, _ := newTestHead(t, 1000, compression.None, false)
 	defer func() {
@@ -1654,10 +1630,7 @@ func TestHeadAppenderV2_Append_Histogram(t *testing.T) {
 				require.NoError(t, err)
 				expHistograms = append(expHistograms, sample{t: ingestTs, h: h})
 				ingestTs++
-				if ingestTs%50 == 0 {
-					require.NoError(t, app.Commit())
-					app = head.AppenderV2(context.Background())
-				}
+				app = commitIfBatchIsFull(t, head, app, ingestTs, 50)
 			}
 
 			// Gauge integer histograms.
@@ -1666,10 +1639,7 @@ func TestHeadAppenderV2_Append_Histogram(t *testing.T) {
 				require.NoError(t, err)
 				expHistograms = append(expHistograms, sample{t: ingestTs, h: h})
 				ingestTs++
-				if ingestTs%50 == 0 {
-					require.NoError(t, app.Commit())
-					app = head.AppenderV2(context.Background())
-				}
+				app = commitIfBatchIsFull(t, head, app, ingestTs, 50)
 			}
 
 			expFloatHistograms := make([]chunks.Sample, 0, 2*numHistograms)
@@ -1680,10 +1650,7 @@ func TestHeadAppenderV2_Append_Histogram(t *testing.T) {
 				require.NoError(t, err)
 				expFloatHistograms = append(expFloatHistograms, sample{t: ingestTs, fh: fh})
 				ingestTs++
-				if ingestTs%50 == 0 {
-					require.NoError(t, app.Commit())
-					app = head.AppenderV2(context.Background())
-				}
+				app = commitIfBatchIsFull(t, head, app, ingestTs, 50)
 			}
 
 			// Gauge float histograms.
@@ -1692,10 +1659,7 @@ func TestHeadAppenderV2_Append_Histogram(t *testing.T) {
 				require.NoError(t, err)
 				expFloatHistograms = append(expFloatHistograms, sample{t: ingestTs, fh: fh})
 				ingestTs++
-				if ingestTs%50 == 0 {
-					require.NoError(t, app.Commit())
-					app = head.AppenderV2(context.Background())
-				}
+				app = commitIfBatchIsFull(t, head, app, ingestTs, 50)
 			}
 
 			require.NoError(t, app.Commit())
@@ -1770,10 +1734,7 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 			require.NoError(t, err)
 			exp[k1] = append(exp[k1], sample{t: ts, h: h.Copy()})
 			ts++
-			if ts%5 == 0 {
-				require.NoError(t, app.Commit())
-				app = head.AppenderV2(context.Background())
-			}
+			app = commitIfBatchIsFull(t, head, app, ts, 5)
 		}
 		require.NoError(t, app.Commit())
 	}
@@ -1792,10 +1753,7 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 			require.NoError(t, err)
 			exp[k1] = append(exp[k1], sample{t: ts, fh: h.Copy()})
 			ts++
-			if ts%5 == 0 {
-				require.NoError(t, app.Commit())
-				app = head.AppenderV2(context.Background())
-			}
+			app = commitIfBatchIsFull(t, head, app, ts, 5)
 		}
 		require.NoError(t, app.Commit())
 		head.mmapHeadChunks()
@@ -1840,6 +1798,7 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 			if ts%20 == 0 {
 				require.NoError(t, app.Commit())
 				app = head.AppenderV2(context.Background())
+
 				// Add some float.
 				for range 10 {
 					ts++
@@ -1876,6 +1835,7 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 			if ts%20 == 0 {
 				require.NoError(t, app.Commit())
 				app = head.AppenderV2(context.Background())
+
 				// Add some float.
 				for range 10 {
 					ts++
@@ -2066,10 +2026,7 @@ func TestChunkSnapshot_AppenderV2(t *testing.T) {
 						require.NoError(t, err)
 
 						// Create multiple WAL records (commit).
-						if ts%10 == 0 {
-							require.NoError(t, app.Commit())
-							app = head.AppenderV2(context.Background())
-						}
+						app = commitIfBatchIsFull(t, head, app, ts, 10)
 					}
 				}
 				require.NoError(t, app.Commit())
@@ -2144,10 +2101,7 @@ func TestChunkSnapshot_AppenderV2(t *testing.T) {
 						require.NoError(t, err)
 
 						// Create multiple WAL records (commit).
-						if ts%10 == 0 {
-							require.NoError(t, app.Commit())
-							app = head.AppenderV2(context.Background())
-						}
+						app = commitIfBatchIsFull(t, head, app, ts, 10)
 					}
 				}
 				require.NoError(t, app.Commit())
@@ -3263,10 +3217,7 @@ func TestMmapPanicAfterMmapReplayCorruption_AppenderV2(t *testing.T) {
 		for i := range 250 {
 			ref, err = app.Append(ref, lbls, 0, lastTs, float64(lastTs), nil, nil, storage.AOptions{})
 			lastTs += interval
-			if i%10 == 0 {
-				require.NoError(t, app.Commit())
-				app = h.AppenderV2(context.Background())
-			}
+			app = commitIfBatchIsFull(t, h, app, int64(i)+1, 10)
 		}
 		require.NoError(t, app.Commit())
 	}
@@ -3328,10 +3279,7 @@ func TestReplayAfterMmapReplayError_AppenderV2(t *testing.T) {
 			expSamples = append(expSamples, sample{t: lastTs, f: float64(lastTs)})
 			require.NoError(t, err)
 			lastTs += itvl
-			if i%10 == 0 {
-				require.NoError(t, app.Commit())
-				app = h.AppenderV2(context.Background())
-			}
+			app = commitIfBatchIsFull(t, h, app, int64(i)+1, 10)
 		}
 		require.NoError(t, app.Commit())
 	}

@@ -329,10 +329,11 @@ def _build_standalone_scorer():
     def compute_priority_score(trust_score, waiting_days, aging_per_day=1.5):
         return round(trust_score + (aging_per_day * max(0.0, waiting_days)), 2)
 
-    def format_author_cell(login, profile):
+    def format_author_cell(login, profile, mention=False):
+        handle = f"@{login}" if mention else f"`@{login}`"
         role = profile["role"]
         w_rma = profile["weighted_rma"]
-        return f"@{login}<br>*({role}, {w_rma:.1f}/mo)*" if w_rma >= 0.1 else f"@{login}<br>*({role})*"
+        return f"{handle}<br>*({role}, {w_rma:.1f}/mo)*" if w_rma >= 0.1 else f"{handle}<br>*({role})*"
 
     def fetch_stream(owner, name, states, cutoff_iso):
         nodes, cursor = [], None
@@ -708,6 +709,27 @@ def get_current_owners(pr, author):
             if login not in curr:
                 curr.append(login)
     return curr
+
+
+def should_mention_author(status_bucket, ci_state=None):
+    """Returns True only when a PR is blocked on concrete author action."""
+    if status_bucket in ("Waiting on Author", "Needs Rebase"):
+        return True
+    if status_bucket == "Failing CI":
+        # Avoid pinging authors while CI is still running or awaiting workflow approval.
+        return ci_state in ("FAILURE", "ERROR")
+    return False
+
+
+def format_pr_author_cell(login, profile, mention=False):
+    """Formats an Author cell, tolerating older contributor-trust modules without `mention`."""
+    try:
+        return sc.format_author_cell(login, profile, mention=mention)
+    except TypeError:
+        cell = sc.format_author_cell(login, profile)
+        if not mention and cell.startswith(f"@{login}"):
+            return f"`@{login}`" + cell[len(f"@{login}") :]
+        return cell
 
 
 def format_owners_cell(current, proposed):
@@ -1098,7 +1120,11 @@ def analyze_prs(repos, max_prs, maintainer_filter=None):
                     "title": pr["title"],
                     "url": pr["url"],
                     "author": author,
-                    "author_cell": sc.format_author_cell(author, author_profile),
+                    "author_cell": format_pr_author_cell(
+                        author,
+                        author_profile,
+                        mention=should_mention_author(status_bucket, ci_state),
+                    ),
                     "trust_score": queue_trust_score,
                     "priority_score": priority_score,
                     "waitingSince": waiting_since,
@@ -1157,6 +1183,18 @@ def render_markdown(
 
     def clean_title(t):
         return t.replace("|", "\\|")
+
+    def author_cell_for_row(p):
+        cell = p["author_cell"]
+        login = p.get("author", "")
+        if not login:
+            return cell
+        mention = should_mention_author(p.get("status_bucket"), p.get("ci_state"))
+        raw_prefix = f"@{login}"
+        quoted_prefix = f"`@{login}`"
+        if mention:
+            return raw_prefix + cell[len(quoted_prefix) :] if cell.startswith(quoted_prefix) else cell
+        return quoted_prefix + cell[len(raw_prefix) :] if cell.startswith(raw_prefix) else cell
 
     now_str = now.strftime("%Y-%m-%d %H:%M UTC")
     all_prom_org = all(r.split("/", 1)[0].lower() in PROMETHEUS_ORGS for r in repos)
@@ -1249,7 +1287,7 @@ def render_markdown(
             app = " *(approved)*" if p["approved"] else ""
             w_iso = p.get("waitingSince", p["commitDate"])
             lines.append(
-                f"| {pr_link(p)}{app} | {clean_title(p['title'])} | {p['author_cell']} | `+{p['additions']}/-{p['deletions']}` ({p['changedFiles']}f) | {age_str(w_iso)} | {p['owners_cell']} |"
+                f"| {pr_link(p)}{app} | {clean_title(p['title'])} | {author_cell_for_row(p)} | `+{p['additions']}/-{p['deletions']}` ({p['changedFiles']}f) | {age_str(w_iso)} | {p['owners_cell']} |"
             )
     else:
         lines.append("_No quick wins currently matching._")
@@ -1260,7 +1298,7 @@ def render_markdown(
     updated.sort(key=sort_key)
 
     lines.append("## Updated After Review (Author Pushed Fixes)")
-    lines.append("*A maintainer already reviewed these. All comments are resolved or responded to, and CI is green (or the author commented why it is not green).*")
+    lines.append("*Someone other than the author already reviewed these. All comments are resolved or responded to, and CI is green (or the author commented why it is not green).*")
     lines.append("")
     if updated:
         lines.append("| PR | Title | Author | CI | Diff | Hygiene | Waiting | Owners |")
@@ -1269,7 +1307,7 @@ def render_markdown(
             app = " *(approved)*" if p["approved"] else ""
             w_iso = p.get("waitingSince", p["commitDate"])
             lines.append(
-                f"| {pr_link(p)}{app} | {clean_title(p['title'])} | {p['author_cell']} | `{fmt_ci(p['ci_state'], p.get('ci_explained', False))}` | `+{p['additions']}/-{p['deletions']}` | {fmt_hygiene(p['hygiene'])} | {age_str(w_iso)} | {p['owners_cell']} |"
+                f"| {pr_link(p)}{app} | {clean_title(p['title'])} | {author_cell_for_row(p)} | `{fmt_ci(p['ci_state'], p.get('ci_explained', False))}` | `+{p['additions']}/-{p['deletions']}` | {fmt_hygiene(p['hygiene'])} | {age_str(w_iso)} | {p['owners_cell']} |"
             )
     else:
         lines.append("_No PRs currently in this bucket._")
@@ -1289,7 +1327,7 @@ def render_markdown(
             safety = "**YES (`Makefile`/`.github`)**" if p["touchesWorkflow"] else "No (Code/Docs)"
             w_iso = p.get("waitingSince", p["commitDate"])
             lines.append(
-                f"| {pr_link(p)} | {clean_title(p['title'])} | {p['author_cell']} | `+{p['additions']}/-{p['deletions']}` ({p['changedFiles']}f) | {safety} | {fmt_hygiene(p['hygiene'])} | {age_str(w_iso)} | {p['owners_cell']} |"
+                f"| {pr_link(p)} | {clean_title(p['title'])} | {author_cell_for_row(p)} | `+{p['additions']}/-{p['deletions']}` ({p['changedFiles']}f) | {safety} | {fmt_hygiene(p['hygiene'])} | {age_str(w_iso)} | {p['owners_cell']} |"
             )
         lines.append("")
         safe_cmds = [
@@ -1321,7 +1359,7 @@ def render_markdown(
             app = " *(approved)*" if p["approved"] else ""
             w_iso = p.get("waitingSince", p["commitDate"])
             lines.append(
-                f"| {pr_link(p)}{app} | {clean_title(p['title'])} | {p['author_cell']} | `{fmt_ci(p['ci_state'], p.get('ci_explained', False))}` | `+{p['additions']}/-{p['deletions']}` ({p['changedFiles']}f) | {fmt_hygiene(p['hygiene'])} | {age_str(w_iso)} ({w_iso[:10]}) | {p['owners_cell']} |"
+                f"| {pr_link(p)}{app} | {clean_title(p['title'])} | {author_cell_for_row(p)} | `{fmt_ci(p['ci_state'], p.get('ci_explained', False))}` | `+{p['additions']}/-{p['deletions']}` ({p['changedFiles']}f) | {fmt_hygiene(p['hygiene'])} | {age_str(w_iso)} ({w_iso[:10]}) | {p['owners_cell']} |"
             )
     else:
         lines.append("_No PRs currently waiting on maintainer._")
@@ -1332,7 +1370,7 @@ def render_markdown(
         (
             "Waiting on Author (Changes Requested / Open Review Threads)",
             "Waiting on Author",
-            "Maintainer left feedback or requested changes; ball is in the author's court.",
+            "Someone other than the author left feedback or requested changes; ball is in the author's court.",
         ),
         ("Failing CI", "Failing CI", "CI is not green and there is no author comment explaining why."),
         ("Needs Rebase (Merge Conflicts)", "Needs Rebase", "Conflicting with base branch."),
@@ -1348,7 +1386,7 @@ def render_markdown(
             for p in b_prs:
                 app = " *(approved)*" if p["approved"] else ""
                 lines.append(
-                    f"| {pr_link(p)}{app} | {clean_title(p['title'])} | {p['author_cell']} | @{p['lastActor']} ({p['lastEventType']}) | {fmt_hygiene(p['hygiene'])} | {age_str(p['updatedAt'])} | {p['owners_cell']} |"
+                    f"| {pr_link(p)}{app} | {clean_title(p['title'])} | {author_cell_for_row(p)} | `@{p['lastActor']}` ({p['lastEventType']}) | {fmt_hygiene(p['hygiene'])} | {age_str(p['updatedAt'])} | {p['owners_cell']} |"
                 )
         else:
             lines.append("_None._")

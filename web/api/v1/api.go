@@ -302,6 +302,11 @@ type API struct {
 	// unset, so the API resolves per-query duration overrides against the same
 	// ceiling the engine uses.
 	queryTimeoutFlag time.Duration
+
+	// metadataDefaultTimeRange is the time range that the series, label and
+	// search endpoints apply when a request omits start or end. Zero disables
+	// it.
+	metadataDefaultTimeRange time.Duration
 }
 
 // NewAPI returns an initialized API type.
@@ -338,7 +343,7 @@ func NewAPI(
 	statsRenderer StatsRenderer,
 	rwEnabled bool,
 	acceptRemoteWriteProtoMsgs remoteapi.MessageTypes,
-	otlpEnabled, otlpDeltaToCumulative, otlpNativeDeltaIngestion bool,
+	otlpEnabled, otlpDeltaToCumulative, otlpNativeDeltaIngestion, otlpOpenMetricsFloatLabels bool,
 	lookbackDelta time.Duration,
 	enableTypeAndUnitLabels bool,
 	appendMetadata bool,
@@ -348,6 +353,7 @@ func NewAPI(
 	promqlParser parser.Parser,
 	enableQueryCost bool,
 	queryTimeoutFlag time.Duration,
+	metadataDefaultTimeRange time.Duration,
 ) *API {
 	a := &API{
 		QueryEngine:       qe,
@@ -387,6 +393,8 @@ func NewAPI(
 		enableQueryCost:     enableQueryCost,
 		queryTimeoutFlag:    queryTimeoutFlag,
 
+		metadataDefaultTimeRange: metadataDefaultTimeRange,
+
 		remoteReadHandler: remote.NewReadHandler(logger, registerer, q, configFunc, remoteReadSampleLimit, remoteReadConcurrencyLimit, remoteReadMaxBytesInFrame),
 	}
 
@@ -410,10 +418,11 @@ func NewAPI(
 	}
 	if otlpEnabled {
 		a.otlpWriteHandler = remote.NewOTLPWriteHandler(logger, registerer, apV2, configFunc, remote.OTLPOptions{
-			ConvertDelta:            otlpDeltaToCumulative,
-			NativeDelta:             otlpNativeDeltaIngestion,
-			LookbackDelta:           lookbackDelta,
-			EnableTypeAndUnitLabels: enableTypeAndUnitLabels,
+			ConvertDelta:                 otlpDeltaToCumulative,
+			NativeDelta:                  otlpNativeDeltaIngestion,
+			LookbackDelta:                lookbackDelta,
+			EnableTypeAndUnitLabels:      enableTypeAndUnitLabels,
+			EnableOpenMetricsFloatLabels: otlpOpenMetricsFloatLabels,
 		})
 	}
 
@@ -1412,6 +1421,7 @@ func (api *API) labelNames(r *http.Request) apiFuncResult {
 	if err != nil {
 		return invalidParamError(err, "end")
 	}
+	start, end, rangeWarning := api.applyMetadataDefaultTimeRange(r, start, end)
 
 	matcherSets, err := api.parseMatchersParam(r.Form["match[]"])
 	if err != nil {
@@ -1472,6 +1482,9 @@ func (api *API) labelNames(r *http.Request) apiFuncResult {
 		names = names[:limit]
 		warnings = warnings.Add(errors.New("results truncated due to limit"))
 	}
+	if rangeWarning != nil {
+		warnings.Add(rangeWarning)
+	}
 	return apiFuncResult{names, nil, warnings, nil}
 }
 
@@ -1500,6 +1513,7 @@ func (api *API) labelValues(r *http.Request) (result apiFuncResult) {
 	if err != nil {
 		return invalidParamError(err, "end")
 	}
+	start, end, rangeWarning := api.applyMetadataDefaultTimeRange(r, start, end)
 
 	matcherSets, err := api.parseMatchersParam(r.Form["match[]"])
 	if err != nil {
@@ -1570,6 +1584,9 @@ func (api *API) labelValues(r *http.Request) (result apiFuncResult) {
 		warnings = warnings.Add(errors.New("results truncated due to limit"))
 	}
 
+	if rangeWarning != nil {
+		warnings.Add(rangeWarning)
+	}
 	return apiFuncResult{vals, nil, warnings, closer}
 }
 
@@ -1619,6 +1636,7 @@ func (api *API) series(r *http.Request) (result apiFuncResult) {
 	if err != nil {
 		return invalidParamError(err, "end")
 	}
+	start, end, rangeWarning := api.applyMetadataDefaultTimeRange(r, start, end)
 
 	matcherSets, err := api.parseMatchersParam(r.Form["match[]"])
 	if err != nil {
@@ -1665,6 +1683,9 @@ func (api *API) series(r *http.Request) (result apiFuncResult) {
 	metrics := []labels.Labels{}
 
 	warnings := set.Warnings()
+	if rangeWarning != nil {
+		warnings.Add(rangeWarning)
+	}
 
 	i := 1
 	for set.Next() {
@@ -2897,6 +2918,29 @@ func getDefaultErrorCode(errType errorType) int {
 	}
 }
 
+// applyMetadataDefaultTimeRange replaces an omitted start or end with a range
+// of metadataDefaultTimeRange that ends at the given end, or at now when end
+// is also omitted. It returns a warning for the client when it changes the
+// range, and returns start and end unchanged when the feature is disabled.
+func (api *API) applyMetadataDefaultTimeRange(r *http.Request, start, end time.Time) (time.Time, time.Time, error) {
+	d := api.metadataDefaultTimeRange
+	if d <= 0 {
+		return start, end, nil
+	}
+	hasStart, hasEnd := r.FormValue("start") != "", r.FormValue("end") != ""
+	if hasStart && hasEnd {
+		return start, end, nil
+	}
+	if !hasEnd {
+		end = api.now()
+	}
+	if !hasStart {
+		start = end.Add(-d)
+	}
+	return start, end, fmt.Errorf("start or end not given, applied a default: start=%s, end=%s",
+		start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano))
+}
+
 func parseTimeParam(r *http.Request, paramName string, defaultValue time.Time) (time.Time, error) {
 	val := r.FormValue(paramName)
 	if val == "" {
@@ -2939,7 +2983,9 @@ func parseDuration(s string) (time.Duration, error) {
 		if math.IsNaN(ts) || ts >= float64(math.MaxInt64) || ts < float64(math.MinInt64) {
 			return 0, fmt.Errorf("cannot parse %q to a valid duration. It overflows int64", s)
 		}
-		return time.Duration(ts), nil
+		// Round rather than truncate: 1.001*1e9 is 1000999999.9999999 in float64,
+		// which would otherwise become 1.000999999s and then 1000ms.
+		return time.Duration(math.Round(ts)), nil
 	}
 	if d, err := model.ParseDuration(s); err == nil {
 		return time.Duration(d), nil

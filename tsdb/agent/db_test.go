@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func createTestAgentDB(t testing.TB, reg prometheus.Registerer, opts *Options) *
 	dbDir := t.TempDir()
 	opts = validateOptions(opts)
 
-	rs := remote.NewStorage(promslog.NewNopLogger(), reg, startTime, dbDir, time.Second*30, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage)
+	rs := remote.NewStorage(promslog.NewNopLogger(), reg, startTime, dbDir, time.Second*30, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage, false)
 	t.Cleanup(func() {
 		require.NoError(t, rs.Close())
 	})
@@ -920,7 +921,7 @@ func TestCloseDuringTruncate(t *testing.T) {
 	}
 
 	dbDir := t.TempDir()
-	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, false, false)
+	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, false, false, false)
 	t.Cleanup(func() {
 		require.NoError(t, rs.Close())
 	})
@@ -949,7 +950,7 @@ func TestLockfile(t *testing.T) {
 	tsdbutil.TestDirLockerUsage(t, func(t *testing.T, data string, createLock bool) (*tsdbutil.DirLocker, testutil.Closer) {
 		logger := promslog.NewNopLogger()
 		reg := prometheus.NewRegistry()
-		rs := remote.NewStorage(logger, reg, startTime, data, time.Second*30, nil, false, false, false)
+		rs := remote.NewStorage(logger, reg, startTime, data, time.Second*30, nil, false, false, false, false)
 		t.Cleanup(func() {
 			require.NoError(t, rs.Close())
 		})
@@ -1040,7 +1041,7 @@ func TestDuplicateSeriesRefsByHash(t *testing.T) {
 			opts := DefaultOptions()
 			opts.EnableMetadataWALRecords = true
 			opts.CheckpointFromInMemorySeries = inMemCheckpoint
-			rs1 := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage)
+			rs1 := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage, false)
 			db, err := Open(promslog.NewNopLogger(), nil, rs1, dbDir, opts)
 			require.NoError(t, err)
 
@@ -1116,7 +1117,7 @@ func TestDuplicateSeriesRefsByHash(t *testing.T) {
 			require.NoError(t, db.Close())
 			require.NoError(t, rs1.Close())
 
-			rs2 := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage)
+			rs2 := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage, false)
 			t.Cleanup(func() { require.NoError(t, rs2.Close()) })
 			db, err = Open(promslog.NewNopLogger(), nil, rs2, dbDir, opts)
 			require.NoError(t, err)
@@ -1501,7 +1502,7 @@ func TestWALReplayMetadata(t *testing.T) {
 	dir := t.TempDir()
 
 	l := promslog.NewNopLogger()
-	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dir, 30*time.Second, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage)
+	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dir, 30*time.Second, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage, false)
 	defer rs.Close()
 
 	db, err := Open(l, nil, rs, dir, opts)
@@ -1555,23 +1556,39 @@ func TestWALReplayMetadata(t *testing.T) {
 func TestAppender_GetRef(t *testing.T) {
 	dir := t.TempDir()
 	opts := DefaultOptions()
-	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dir, 30*time.Second, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage)
+	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dir, 30*time.Second, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage, false)
 	t.Cleanup(func() {
 		require.NoError(t, rs.Close())
 	})
 
 	db, err := Open(promslog.NewNopLogger(), nil, rs, dir, opts)
 	require.NoError(t, err)
+	var dbClosed bool
+	t.Cleanup(func() {
+		if !dbClosed {
+			require.NoError(t, db.Close())
+		}
+	})
 
 	ctx := t.Context()
 	stored := labels.FromStrings(model.MetricNameLabel, "test_metric", "job", "prometheus")
-	lookup := labels.FromStrings(model.MetricNameLabel, "test_metric", "job", "prometheus")
+	lookup := labels.FromStrings(model.MetricNameLabel, "test_metric", "job", strings.Clone("prometheus"))
 	require.NotSame(t, unsafe.StringData(stored.Get("job")), unsafe.StringData(lookup.Get("job")))
 
 	// Series miss returns (0, EmptyLabels).
 	app := db.Appender(ctx)
 	gr, ok := app.(storage.GetRef)
 	require.True(t, ok)
+	ic, ok := app.(interface{ ImmutableGetRefLabels() bool })
+	require.True(t, ok)
+	require.True(t, ic.ImmutableGetRefLabels())
+
+	fanout := storage.NewFanout(promslog.NewNopLogger(), db)
+	fanoutApp := fanout.Appender(ctx)
+	fanoutIC, ok := fanoutApp.(interface{ ImmutableGetRefLabels() bool })
+	require.True(t, ok)
+	require.True(t, fanoutIC.ImmutableGetRefLabels())
+	require.NoError(t, fanoutApp.Rollback())
 	gotRef, gotLset := gr.GetRef(lookup, lookup.Hash())
 	require.Zero(t, gotRef)
 	require.True(t, gotLset.IsEmpty())
@@ -1592,6 +1609,7 @@ func TestAppender_GetRef(t *testing.T) {
 
 	// Close and reopen DB to replay the WAL; GetRef must return the replayed series and its canonical labels.
 	require.NoError(t, db.Close())
+	dbClosed = true
 
 	db2, err := Open(promslog.NewNopLogger(), nil, rs, dir, opts)
 	require.NoError(t, err)

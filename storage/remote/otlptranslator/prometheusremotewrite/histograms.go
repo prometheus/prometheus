@@ -18,6 +18,7 @@ package prometheusremotewrite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -32,7 +33,9 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
-const defaultZeroThreshold = 1e-128
+// errHistogramMissingSum is returned when a non-stale exponential or NHCB
+// histogram data point has no sum set.
+var errHistogramMissingSum = errors.New("sum is not set")
 
 // addExponentialHistogramDataPoints adds OTel exponential histogram data points to the corresponding time series
 // as native histogram samples.
@@ -54,6 +57,16 @@ func (c *PrometheusConverter) addExponentialHistogramDataPoints(
 		hp, ws, err := exponentialToNativeHistogram(pt, temporality)
 		annots.Merge(ws)
 		if err != nil {
+			if errors.Is(err, errHistogramMissingSum) {
+				// Drop only this data point. Returning an error would roll back
+				// the other metrics in the request as well.
+				annots.Add(newCategorizedWarningf(
+					WarningCategoryHistogramMissingSum,
+					"exponential histogram data point for metric %q has no sum set and is dropped",
+					appOpts.MetricFamilyName,
+				))
+				continue
+			}
 			return annots, err
 		}
 
@@ -98,6 +111,9 @@ func exponentialToNativeHistogram(p pmetric.ExponentialHistogramDataPoint, tempo
 			fmt.Errorf("cannot convert exponential to native histogram."+
 				" Scale must be >= %d, was %d", histogram.ExponentialSchemaMin, scale)
 	}
+	if !p.Flags().NoRecordedValue() && !p.HasSum() {
+		return nil, annots, fmt.Errorf("cannot convert exponential to native histogram: %w", errHistogramMissingSum)
+	}
 
 	var scaleDown int32
 	if scale > histogram.ExponentialSchemaMax {
@@ -129,23 +145,19 @@ func exponentialToNativeHistogram(p pmetric.ExponentialHistogramDataPoint, tempo
 	h := &histogram.Histogram{
 		CounterResetHint: resetHint,
 		Schema:           scale,
-		// TODO use zero_threshold, if set, see
-		// https://github.com/open-telemetry/opentelemetry-proto/pull/441
-		ZeroThreshold:   defaultZeroThreshold,
-		ZeroCount:       p.ZeroCount(),
-		PositiveSpans:   pSpans,
-		PositiveBuckets: pDeltas,
-		NegativeSpans:   nSpans,
-		NegativeBuckets: nDeltas,
+		ZeroThreshold:    p.ZeroThreshold(),
+		ZeroCount:        p.ZeroCount(),
+		PositiveSpans:    pSpans,
+		PositiveBuckets:  pDeltas,
+		NegativeSpans:    nSpans,
+		NegativeBuckets:  nDeltas,
 	}
 
 	if p.Flags().NoRecordedValue() {
 		h.Sum = math.Float64frombits(value.StaleNaN)
 		h.Count = value.StaleNaN
 	} else {
-		if p.HasSum() {
-			h.Sum = p.Sum()
-		}
+		h.Sum = p.Sum()
 		h.Count = p.Count()
 		if p.Count() == 0 && h.Sum != 0 {
 			annots.Add(newCategorizedWarningf(WarningCategoryHistogramZeroCountNonZeroSum, "exponential histogram data point has zero count, but non-zero sum: %f", h.Sum))
@@ -269,6 +281,16 @@ func (c *PrometheusConverter) addCustomBucketsHistogramDataPoints(
 		hp, ws, err := explicitHistogramToCustomBucketsHistogram(pt, temporality)
 		annots.Merge(ws)
 		if err != nil {
+			if errors.Is(err, errHistogramMissingSum) {
+				// Drop only this data point. Returning an error would roll back
+				// the other metrics in the request as well.
+				annots.Add(newCategorizedWarningf(
+					WarningCategoryHistogramMissingSum,
+					"histogram data point for metric %q has no sum set and is dropped",
+					appOpts.MetricFamilyName,
+				))
+				continue
+			}
 			return annots, err
 		}
 
@@ -304,6 +326,9 @@ func (c *PrometheusConverter) addCustomBucketsHistogramDataPoints(
 
 func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, temporality pmetric.AggregationTemporality) (*histogram.Histogram, annotations.Annotations, error) {
 	var annots annotations.Annotations
+	if !p.Flags().NoRecordedValue() && !p.HasSum() {
+		return nil, annots, fmt.Errorf("cannot convert explicit histogram to native histogram with custom buckets: %w", errHistogramMissingSum)
+	}
 
 	buckets := p.BucketCounts().AsRaw()
 	offset := getBucketOffset(buckets)
@@ -348,9 +373,7 @@ func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, tem
 		h.Sum = math.Float64frombits(value.StaleNaN)
 		h.Count = value.StaleNaN
 	} else {
-		if p.HasSum() {
-			h.Sum = p.Sum()
-		}
+		h.Sum = p.Sum()
 		h.Count = p.Count()
 		if p.Count() == 0 && h.Sum != 0 {
 			annots.Add(newCategorizedWarningf(WarningCategoryHistogramZeroCountNonZeroSum, "histogram data point has zero count, but non-zero sum: %f", h.Sum))

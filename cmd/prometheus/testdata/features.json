@@ -4,6 +4,7 @@
     "exclude_alerts": true,
     "label_values_match": true,
     "lifecycle": false,
+    "metadata_default_time_range": false,
     "openapi_3.1": true,
     "openapi_3.2": true,
     "otlp_write_receiver": false,
@@ -12,14 +13,17 @@
     "query_warnings": true,
     "remote_write_receiver": false,
     "search": false,
-    "search_fuzz_alg_jarowinkler": true,
-    "search_fuzz_alg_subsequence": true,
+    "search_algorithm_jarowinkler": true,
+    "search_algorithm_subsequence": true,
+    "search_algorithm_substring": true,
+    "search_algorithm_substring_left": true,
     "time_range_labels": true,
     "time_range_series": true
   },
   "otlp_receiver": {
     "delta_conversion": false,
-    "native_delta_ingestion": false
+    "native_delta_ingestion": false,
+    "openmetrics_float_labels": false
   },
   "prometheus": {
     "agent_mode": false,
@@ -185,6 +189,7 @@
     "unless": true
   },
   "rules": {
+    "auto_recording_metadata": false,
     "concurrent_rule_eval": false,
     "keep_firing_for": true,
     "query_offset": true,
@@ -193,6 +198,7 @@
   },
   "scrape": {
     "extra_scrape_metrics": true,
+    "metadata_relabeling": false,
     "openmetrics2": false,
     "start_timestamp_zero_ingestion": false,
     "type_and_unit_labels": false
@@ -272,6 +278,7 @@
     "delayed_compaction": false,
     "exemplar_storage": false,
     "histograms_st_encoding": false,
+    "index_v4": false,
     "isolation": true,
     "native_histograms": true,
     "st_storage": false,

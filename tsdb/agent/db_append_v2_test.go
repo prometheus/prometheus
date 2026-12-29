@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -811,7 +812,7 @@ func TestWALReplay_AppendV2(t *testing.T) {
 
 func Test_ExistingWAL_NextRef_AppendV2(t *testing.T) {
 	dbDir := t.TempDir()
-	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, false, false)
+	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dbDir, time.Second*30, nil, false, false, false, false)
 	defer func() {
 		require.NoError(t, rs.Close())
 	}()
@@ -1709,23 +1710,39 @@ func TestMetadataCheckpointing_AppenderV2(t *testing.T) {
 func TestAppenderV2_GetRef(t *testing.T) {
 	dir := t.TempDir()
 	opts := DefaultOptions()
-	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dir, 30*time.Second, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage)
+	rs := remote.NewStorage(promslog.NewNopLogger(), nil, startTime, dir, 30*time.Second, nil, false, opts.EnableMetadataWALRecords, opts.EnableSTStorage, false)
 	t.Cleanup(func() {
 		require.NoError(t, rs.Close())
 	})
 
 	db, err := Open(promslog.NewNopLogger(), nil, rs, dir, opts)
 	require.NoError(t, err)
+	var dbClosed bool
+	t.Cleanup(func() {
+		if !dbClosed {
+			require.NoError(t, db.Close())
+		}
+	})
 
 	ctx := t.Context()
 	stored := labels.FromStrings(model.MetricNameLabel, "test_metric", "job", "prometheus")
-	lookup := labels.FromStrings(model.MetricNameLabel, "test_metric", "job", "prometheus")
+	lookup := labels.FromStrings(model.MetricNameLabel, "test_metric", "job", strings.Clone("prometheus"))
 	require.NotSame(t, unsafe.StringData(stored.Get("job")), unsafe.StringData(lookup.Get("job")))
 
 	// Series miss returns (0, EmptyLabels).
 	app := db.AppenderV2(ctx)
 	gr, ok := app.(storage.GetRef)
 	require.True(t, ok)
+	ic, ok := app.(interface{ ImmutableGetRefLabels() bool })
+	require.True(t, ok)
+	require.True(t, ic.ImmutableGetRefLabels())
+
+	fanout := storage.NewFanout(promslog.NewNopLogger(), db)
+	fanoutApp := fanout.AppenderV2(ctx)
+	fanoutIC, ok := fanoutApp.(interface{ ImmutableGetRefLabels() bool })
+	require.True(t, ok)
+	require.True(t, fanoutIC.ImmutableGetRefLabels())
+	require.NoError(t, fanoutApp.Rollback())
 	gotRef, gotLset := gr.GetRef(lookup, lookup.Hash())
 	require.Zero(t, gotRef)
 	require.True(t, gotLset.IsEmpty())
@@ -1746,6 +1763,7 @@ func TestAppenderV2_GetRef(t *testing.T) {
 
 	// Close and reopen DB to replay the WAL; GetRef must return the replayed series and its canonical labels.
 	require.NoError(t, db.Close())
+	dbClosed = true
 
 	db2, err := Open(promslog.NewNopLogger(), nil, rs, dir, opts)
 	require.NoError(t, err)
@@ -1774,4 +1792,45 @@ func TestAppenderV2_GetRef(t *testing.T) {
 	require.Zero(t, gotRef)
 	require.True(t, gotLset.IsEmpty())
 	require.NoError(t, app2.Rollback())
+}
+
+// BenchmarkAppenderV2_Append_OldST appends to long-running counters, whose start timestamp is
+// older than their last sample, so they get no zero sample.
+func BenchmarkAppenderV2_Append_OldST(b *testing.B) {
+	series := labelsForTest(b.Name(), 1000)
+	for _, zeroIngestion := range []bool{false, true} {
+		b.Run(fmt.Sprintf("EnableSTAsZeroSample=%t", zeroIngestion), func(b *testing.B) {
+			opts := DefaultOptions()
+			opts.EnableSTAsZeroSample = zeroIngestion
+			db := createTestAgentDB(b, prometheus.NewRegistry(), opts)
+			b.Cleanup(func() {
+				require.NoError(b, db.Close())
+			})
+
+			const st = 1
+			ts := int64(1000)
+			refs := make([]storage.SeriesRef, len(series))
+			appendAll := func() {
+				app := db.AppenderV2(b.Context())
+				for i, lbls := range series {
+					var err error
+					refs[i], err = app.Append(refs[i], labels.New(lbls...), st, ts, 1, nil, nil, storage.AOptions{})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := app.Commit(); err != nil {
+					b.Fatal(err)
+				}
+				ts += 15_000
+			}
+			appendAll() // Gives every series a sample newer than st.
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				appendAll()
+			}
+		})
+	}
 }

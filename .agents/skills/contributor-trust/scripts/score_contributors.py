@@ -423,13 +423,18 @@ def compute_priority_score(trust_score, waiting_days, aging_per_day=DEFAULT_AGIN
     return round(trust_score + (aging_per_day * max(0.0, waiting_days)), 2)
 
 
-def format_author_cell(login, profile):
-    """Formats an Author table cell with repository role and 90d RMA."""
+def format_author_cell(login, profile, mention=False):
+    """Formats an Author table cell with repository role and 90d RMA.
+
+    Wraps the handle in backticks by default so GitHub issue updates do not
+    trigger @mention notifications unless mention=True is explicitly requested.
+    """
+    handle = f"@{login}" if mention else f"`@{login}`"
     role = profile["role"]
     w_rma = profile["weighted_rma"]
     if w_rma >= 0.1:
-        return f"@{login}<br>*({role}, {w_rma:.1f}/mo)*"
-    return f"@{login}<br>*({role})*"
+        return f"{handle}<br>*({role}, {w_rma:.1f}/mo)*"
+    return f"{handle}<br>*({role})*"
 
 
 def _fetch_pr_stream(owner, name, states, cutoff_iso):

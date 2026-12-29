@@ -66,7 +66,6 @@ export function findMaxNegative(buckets: [number, string, string, string][]) {
       return prevRight; // return the last negative bucket
     }
   }
-  console.log("findmaxneg returning: ", buckets[buckets.length - 1][2]);
   return parseFloat(buckets[buckets.length - 1][2]); // all buckets are negative
 }
 
