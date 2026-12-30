@@ -1544,7 +1544,7 @@ s_summary_count{quantile="0.50"} 4
 				var got []labels.Labels
 				for {
 					et, err := p.Next()
-					if err == io.EOF {
+					if errors.Is(err, io.EOF) {
 						break
 					}
 					require.NoError(t, err)
