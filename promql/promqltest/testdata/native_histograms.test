@@ -2237,15 +2237,11 @@ eval instant at 1m h_test </ -1
 load 1m
   h_positive_buckets {{schema:0 sum:8.0210678118654755 count:12 z_bucket:2 z_bucket_w:0.5 buckets:[10]}}
 
-# Negation changes bucket populations, not the bounds used for trimming.
-eval instant at 1m histogram_count((-h_positive_buckets) </ 0.5)
-  {} -2
-
-eval instant at 1m histogram_count((-h_positive_buckets) >/ 0.5)
-  {} -10
-
 eval instant at 1m h_positive_buckets >/ 0.5
   h_positive_buckets {{schema:0 count:10 sum:7.0710678118654755 z_bucket:0 z_bucket_w:0.5 buckets:[10]}}
+
+eval instant at 1m (-h_positive_buckets) >/ 0.5
+  {} {{schema:0 count:-10 sum:-7.0710678118654755 z_bucket:0 z_bucket_w:0.5 buckets:[-10] counter_reset_hint:gauge}}
 
 eval instant at 1m h_positive_buckets >/ 0.1
   h_positive_buckets {{schema:0 count:11.6 sum:7.551067811865476 z_bucket:1.6 z_bucket_w:0.5 buckets:[10]}}
@@ -2255,6 +2251,9 @@ eval instant at 1m h_positive_buckets >/ 0
 
 eval instant at 1m h_positive_buckets </ 0.5
   h_positive_buckets {{schema:0 count:2 sum:0.5 z_bucket:2 z_bucket_w:0.5}}
+
+eval instant at 1m (-h_positive_buckets) </ 0.5
+  {} {{schema:0 count:-2 sum:-0.5 z_bucket:-2 z_bucket_w:0.5 counter_reset_hint:gauge}}
 
 eval instant at 1m h_positive_buckets </ 0.1
   h_positive_buckets {{schema:0 count:0.4 sum:0.02 z_bucket:0.4 z_bucket_w:0.5}}
