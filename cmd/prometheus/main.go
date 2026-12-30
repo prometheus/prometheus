@@ -1341,15 +1341,15 @@ func main() {
 		})
 	}
 
-	listeners, err := webHandler.Listeners()
-	if err != nil {
-		logger.Error("Unable to start web listener", "err", err)
-		os.Exit(1)
-	}
-
 	err = toolkit_web.Validate(*webConfig)
 	if err != nil {
 		logger.Error("Unable to validate web configuration file", "err", err)
+		os.Exit(1)
+	}
+
+	listeners, err := webHandler.Listeners()
+	if err != nil {
+		logger.Error("Unable to start web listener", "err", err)
 		os.Exit(1)
 	}
 
