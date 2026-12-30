@@ -846,6 +846,7 @@ func TestCopyState(t *testing.T) {
 			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v2")),
 			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v3")),
 			NewAlertingRule("alert2", nil, 0, 0, labels.FromStrings("l2", "v1"), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil),
+			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v2")),
 		},
 		seriesInPreviousEval: []map[string]trackedSeries{
 			{},
@@ -855,6 +856,7 @@ func TestCopyState(t *testing.T) {
 			{"r3b": {labels: labels.FromStrings("l1", "v2")}},
 			{"r3c": {labels: labels.FromStrings("l1", "v3")}},
 			{"a2": {labels: labels.FromStrings("l2", "v1")}},
+			{"r3d": {labels: labels.FromStrings("l1", "v4")}},
 		},
 		evaluationTime: time.Second,
 	}
@@ -888,7 +890,7 @@ func TestCopyState(t *testing.T) {
 	require.Equal(t, oldGroup.rules[0], newGroup.rules[3])
 	require.Equal(t, oldGroup.evaluationTime, newGroup.evaluationTime)
 	require.Equal(t, oldGroup.lastEvaluation, newGroup.lastEvaluation)
-	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v3")}}, newGroup.staleSeries)
+	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v3")}, {labels: labels.FromStrings("l1", "v4")}}, newGroup.staleSeries)
 }
 
 func TestDeletedRuleMarkedStale(t *testing.T) {
