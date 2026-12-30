@@ -197,15 +197,12 @@ func (c *PrometheusConverter) addLabelOps(settings Settings, logOnOverwrite bool
 	for _, l := range c.sortedAttrs {
 		// With UTF-8, names are not sanitized, so they can't collide.
 		name := l.Name
-		if settings.AllowUTF8 || name == "" {
+		if settings.AllowUTF8 {
 			// When UTF-8 is allowed the key becomes the label name
 			// unchanged, bypassing buildLabelName, so it has to be a valid
 			// label name on its own. A blank one in particular breaks the
 			// labels.Labels invariants, so it is rejected here, before the
-			// name reaches the builder. A blank key is checked under every
-			// strategy, because buildLabelName rejects it with an error that
-			// does not identify the input as the cause, which answers the
-			// request with 500 rather than 400.
+			// name reaches the builder.
 			if err := validateLabelName(name); err != nil {
 				return err
 			}

@@ -19,6 +19,7 @@ package prometheusremotewrite
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -199,21 +200,14 @@ func (c *PrometheusConverter) buildLabelName(label string) (string, error) {
 
 	sanitized, err := c.labelNamer.Build(label)
 	if err != nil {
-		return "", err
+		// Every error the name builder returns is a property of the attribute
+		// key it was given: it is blank, or it is left as underscores only.
+		// No retry can make such a key acceptable, so wrap the error to answer
+		// the request with 400 rather than 500.
+		return "", fmt.Errorf("%w: %w", ErrInvalidLabels, err)
 	}
 	c.sanitizedLabels[label] = sanitized
 	return sanitized, nil
-}
-
-// buildPromotedLabelName is buildLabelName with a blank attribute key rejected
-// up front. The name builder rejects a blank key with an error that does not
-// identify the input as the cause, which answers the request with 500 rather
-// than 400.
-func (c *PrometheusConverter) buildPromotedLabelName(label string) (string, error) {
-	if label == "" {
-		return "", validateLabelName(label)
-	}
-	return c.buildLabelName(label)
 }
 
 func TranslatorMetricFromOtelMetric(metric pmetric.Metric) otlptranslator.Metric {
@@ -552,7 +546,7 @@ func (c *PrometheusConverter) setResourceContext(resource pcommon.Resource, sett
 
 	if settings.PromoteResourceAttributes != nil {
 		c.builder.Reset(labels.EmptyLabels())
-		if err := settings.PromoteResourceAttributes.addPromotedAttributes(c.builder, resourceAttrs, c.buildPromotedLabelName); err != nil {
+		if err := settings.PromoteResourceAttributes.addPromotedAttributes(c.builder, resourceAttrs, c.buildLabelName); err != nil {
 			c.clearResourceContext()
 			return err
 		}

@@ -134,6 +134,17 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 		attributes: pcommon.NewMap(),
 	}
 	invalidScope.attributes.PutStr("scope.attr", "scope\xff\xfevalue")
+	invalidNameResource := pcommon.NewResource()
+	invalidNameResource.Attributes().PutStr("service.name", "service name")
+	invalidNameResource.Attributes().PutStr("resource\xff\xfeattr", "resource value")
+	underscoresNameResource := pcommon.NewResource()
+	underscoresNameResource.Attributes().PutStr("service.name", "service name")
+	underscoresNameResource.Attributes().PutStr("__", "resource value")
+	invalidNameScope := scope{
+		name:       "scope name",
+		attributes: pcommon.NewMap(),
+	}
+	invalidNameScope.attributes.PutStr("scope\xff\xfeattr", "scope value")
 
 	testCases := []struct {
 		name                                 string
@@ -529,7 +540,7 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 		{
 			name:          "Empty attribute key is rejected when UTF-8 is not allowed",
 			attrs:         emptyNameAttrs,
-			expectedError: `invalid label name ""`,
+			expectedError: "label name is empty",
 		},
 		{
 			name:  "Attribute named __name__ is overwritten by the metric name",
@@ -563,6 +574,26 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 			scope:         invalidScope,
 			promoteScope:  true,
 			expectedError: `invalid value "scope\xff\xfevalue" for label "otel_scope_scope_attr"`,
+		},
+		{
+			name:                         "Promoted resource attribute key that is not valid UTF-8 is rejected when UTF-8 is allowed",
+			resource:                     invalidNameResource,
+			promoteAllResourceAttributes: true,
+			allowUTF8:                    true,
+			expectedError:                `invalid label name "resource\xff\xfeattr"`,
+		},
+		{
+			name:                         "Promoted resource attribute key that is underscores only is rejected",
+			resource:                     underscoresNameResource,
+			promoteAllResourceAttributes: true,
+			expectedError:                `normalization for label name "__" resulted in invalid name "_"`,
+		},
+		{
+			name:          "Scope attribute key that is not valid UTF-8 is rejected when UTF-8 is allowed",
+			scope:         invalidNameScope,
+			promoteScope:  true,
+			allowUTF8:     true,
+			expectedError: `invalid label name "otel_scope_scope\xff\xfeattr"`,
 		},
 	}
 	for _, tc := range testCases {
@@ -801,17 +832,17 @@ func TestPrometheusConverter_createAttributes_Precedence(t *testing.T) {
 		{
 			name:        "empty attribute name fails",
 			attrs:       []string{"", "1"},
-			expectedErr: `invalid labels: invalid label name ""`,
+			expectedErr: "invalid labels: label name is empty",
 		},
 		{
 			name:        "attribute name that sanitizes to underscores fails",
 			attrs:       []string{"~", "1"},
-			expectedErr: `normalization for label name "~" resulted in invalid name "_"`,
+			expectedErr: `invalid labels: normalization for label name "~" resulted in invalid name "_"`,
 		},
 		{
 			name:             "collision before a failing attribute name is reported",
 			attrs:            []string{"~", "1", "a_b", "2", "a.b", "3"},
-			expectedErr:      `normalization for label name "~" resulted in invalid name "_"`,
+			expectedErr:      `invalid labels: normalization for label name "~" resulted in invalid name "_"`,
 			expectedWarnings: []string{collision(`"a.b", "a_b"`, "a_b")},
 		},
 		{
@@ -1005,7 +1036,7 @@ func TestPrometheusConverter_createAttributes_Precedence(t *testing.T) {
 			name:             "collision before a failing extra label name is reported",
 			attrs:            []string{"a.b", "1", "a_b", "2"},
 			extras:           []string{"__name__", "m", "..", "x"},
-			expectedErr:      `normalization for label name ".." resulted in invalid name "_"`,
+			expectedErr:      `invalid labels: normalization for label name ".." resulted in invalid name "_"`,
 			expectedWarnings: []string{collision(`"a.b", "a_b"`, "a_b")},
 		},
 	}
