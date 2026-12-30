@@ -964,7 +964,8 @@ func TestUpdate(t *testing.T) {
 		Context:      context.Background(),
 		Logger:       promslog.NewNopLogger(),
 	})
-	ruleManager.start()
+	// Do not call ruleManager.start(): TestUpdate mutates
+	// g.seriesInPreviousEval directly and does not evaluate rules.
 	defer ruleManager.Stop()
 
 	err := ruleManager.Update(10*time.Second, files, labels.EmptyLabels(), "", nil)
