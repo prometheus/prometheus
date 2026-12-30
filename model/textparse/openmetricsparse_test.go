@@ -1441,3 +1441,128 @@ mixed_summary_count{a="2"} 2
 	resetValAndLset(got)
 	requireEntries(t, expected, got)
 }
+
+func TestOpenMetricsParseLeQuantileNormalizationScope(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  []labels.Labels
+	}{
+		{
+			name: "histogram order permutation with ordinary le",
+			input: `# TYPE a_seconds histogram
+a_seconds_bucket{le="1"} 1
+a_seconds_bucket{le="+Inf"} 2
+a_seconds_sum 0.5
+a_seconds_count 2
+b{le="1"} 7
+b{le="1.0"} 9
+# HELP c with help only
+c{le="1"} 3
+c{le="1.0"} 4
+# TYPE d_seconds histogram
+d_seconds_bucket{le="2"} 5
+d_seconds_bucket{le="+Inf"} 6
+e{le="2"} 11
+e{le="2.0"} 12
+# EOF
+`,
+			want: []labels.Labels{
+				labels.FromStrings("__name__", "a_seconds_bucket", "le", "1.0"),
+				labels.FromStrings("__name__", "a_seconds_bucket", "le", "+Inf"),
+				labels.FromStrings("__name__", "a_seconds_sum"),
+				labels.FromStrings("__name__", "a_seconds_count"),
+				labels.FromStrings("__name__", "b", "le", "1"),
+				labels.FromStrings("__name__", "b", "le", "1.0"),
+				labels.FromStrings("__name__", "c", "le", "1"),
+				labels.FromStrings("__name__", "c", "le", "1.0"),
+				labels.FromStrings("__name__", "d_seconds_bucket", "le", "2.0"),
+				labels.FromStrings("__name__", "d_seconds_bucket", "le", "+Inf"),
+				labels.FromStrings("__name__", "e", "le", "2"),
+				labels.FromStrings("__name__", "e", "le", "2.0"),
+			},
+		},
+		{
+			name: "summary order permutation with ordinary quantile",
+			input: `# TYPE a_summary summary
+a_summary{quantile="1"} 1
+a_summary{quantile="0.50"} 0.5
+a_summary_sum 1.5
+a_summary_count 2
+b{quantile="1"} 7
+b{quantile="1.0"} 9
+# HELP c with help only
+c{quantile="0.5"} 3
+c{quantile="0.50"} 4
+# TYPE d_summary summary
+d_summary{quantile="0.90"} 5
+e{quantile="0.9"} 11
+e{quantile="0.90"} 12
+# EOF
+`,
+			want: []labels.Labels{
+				labels.FromStrings("__name__", "a_summary", "quantile", "1.0"),
+				labels.FromStrings("__name__", "a_summary", "quantile", "0.5"),
+				labels.FromStrings("__name__", "a_summary_sum"),
+				labels.FromStrings("__name__", "a_summary_count"),
+				labels.FromStrings("__name__", "b", "quantile", "1"),
+				labels.FromStrings("__name__", "b", "quantile", "1.0"),
+				labels.FromStrings("__name__", "c", "quantile", "0.5"),
+				labels.FromStrings("__name__", "c", "quantile", "0.50"),
+				labels.FromStrings("__name__", "d_summary", "quantile", "0.9"),
+				labels.FromStrings("__name__", "e", "quantile", "0.9"),
+				labels.FromStrings("__name__", "e", "quantile", "0.90"),
+			},
+		},
+		{
+			name: "quoted escaped family name and non-bucket histogram/summary series",
+			input: `# TYPE "a.b\"c" histogram
+{"a.b\"c_bucket",le="1"} 1
+a_seconds_count{le="1"} 2
+{"other",le="1"} 3
+# TYPE s_summary summary
+s_summary_count{quantile="0.50"} 4
+# EOF
+`,
+			want: []labels.Labels{
+				labels.FromStrings("__name__", `a.b"c_bucket`, "le", "1.0"),
+				labels.FromStrings("__name__", "a_seconds_count", "le", "1"),
+				labels.FromStrings("__name__", "other", "le", "1"),
+				labels.FromStrings("__name__", "s_summary_count", "quantile", "0.50"),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, enableTypeAndUnit := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/typeAndUnit=%v", tc.name, enableTypeAndUnit), func(t *testing.T) {
+				var opts []OpenMetricsOption
+				if enableTypeAndUnit {
+					opts = append(opts, WithOMParserTypeAndUnitLabels())
+				}
+				p := NewOpenMetricsParser([]byte(tc.input), labels.NewSymbolTable(), opts...)
+				var got []labels.Labels
+				for {
+					et, err := p.Next()
+					if err == io.EOF {
+						break
+					}
+					require.NoError(t, err)
+					if et == EntrySeries {
+						var lset labels.Labels
+						p.Labels(&lset)
+						// Exercise StartTimestamp lookahead after Labels() to verify typeFamily is preserved.
+						_ = p.StartTimestamp()
+						if enableTypeAndUnit {
+							b := labels.NewBuilder(lset)
+							b.Del(model.MetricTypeLabel, model.MetricUnitLabel)
+							lset = b.Labels()
+						}
+						got = append(got, lset)
+					}
+				}
+				require.Equal(t, tc.want, got)
+			})
+		}
+	}
+}

@@ -196,15 +196,16 @@ func (l *promlexer) Error(es string) {
 // PromParser parses samples from a byte slice of samples in the official
 // Prometheus text exposition format.
 type PromParser struct {
-	l       *promlexer
-	builder labels.ScratchBuilder
-	series  []byte
-	text    []byte
-	mtype   model.MetricType
-	val     float64
-	ts      int64
-	hasTS   bool
-	start   int
+	l          *promlexer
+	builder    labels.ScratchBuilder
+	series     []byte
+	text       []byte
+	mtype      model.MetricType
+	typeFamily []byte
+	val        float64
+	ts         int64
+	hasTS      bool
+	start      int
 	// offsets is a list of offsets into series that describe the positions
 	// of the metric name and label names and values for this series.
 	// p.offsets[0] is the start character of the metric name.
@@ -313,7 +314,7 @@ func (p *PromParser) Labels(l *labels.Labels) {
 		}
 		c := p.offsets[i+2] - p.start
 		d := p.offsets[i+3] - p.start
-		value := normalizeFloatsInLabelValues(p.mtype, label, unreplace(s[c:d]))
+		value := normalizeFloatsInLabelValues(p.mtype, p.typeFamily, metricName, label, unreplace(s[c:d]))
 		p.builder.Add(label, value)
 	}
 
@@ -402,6 +403,7 @@ func (p *PromParser) Next() (Entry, error) {
 				default:
 					return EntryInvalid, fmt.Errorf("invalid metric type %q", s)
 				}
+				p.typeFamily = p.l.b[p.offsets[0]:p.offsets[1]]
 			case tHelp:
 				if !utf8.Valid(p.text) {
 					return EntryInvalid, fmt.Errorf("help text %q is not a valid utf8 string", p.text)

@@ -373,7 +373,7 @@ func (p *openMetrics2Parser) Labels(l *labels.Labels) {
 		}
 		c := p.offsets[i+2] - p.start
 		d := p.offsets[i+3] - p.start
-		v := normalizeFloatsInLabelValues(p.mtype, label, unreplace(s[c:d]))
+		v := normalizeFloatsInLabelValues(p.mtype, p.curFamilyName, metricName, label, unreplace(s[c:d]))
 		p.builder.Add(label, v)
 	}
 	p.builder.Sort()
