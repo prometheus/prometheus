@@ -285,7 +285,7 @@ clear
 # when the quantile falls on bucket boundaries and there are empty buckets nearby. The function should select
 # the upper boundary of the lowest eligible bucket.
 load 1m
-  hist{type="exponential"}                {{schema:0 sum:2408 count:10 buckets:[0 0 2 0 0 3 0 2 0 2 1]}}
+  hist{type="exponential"}                {{schema:0 sum:3432 count:10 buckets:[0 0 2 0 0 3 0 2 0 2 0 1]}}
   hist_bucket{type="classic", le="1"}     0
   hist_bucket{type="classic", le="2"}     2
   hist_bucket{type="classic", le="3"}     2
@@ -295,6 +295,7 @@ load 1m
   hist_bucket{type="classic", le="7"}     7
   hist_bucket{type="classic", le="8"}     7
   hist_bucket{type="classic", le="9"}     9
+  hist_bucket{type="classic", le="10"}    9
   hist_bucket{type="classic", le="+Inf"}  10
 
 load_with_nhcb 1m
@@ -307,6 +308,7 @@ load_with_nhcb 1m
   hist_bucket{type="nhcb", le="7"}        7
   hist_bucket{type="nhcb", le="8"}        7
   hist_bucket{type="nhcb", le="9"}        9
+  hist_bucket{type="nhcb", le="10"}       9
   hist_bucket{type="nhcb", le="+Inf"}     10
 
 eval instant at 0 histogram_quantile(0.2, hist)
@@ -342,12 +344,12 @@ eval instant at 0 histogram_quantile(0.9, hist_bucket)
   {type="classic"}         9
 
 eval instant at 0 histogram_quantile(1.0, hist)
-  {type="exponential"}     1024
-  {type="nhcb"}            9
+  {type="exponential"}     2048
+  {type="nhcb"}            10
 
 eval instant at 0 histogram_quantile(1.0, hist_bucket)
-  {type="nhcb"}            9
-  {type="classic"}         9
+  {type="nhcb"}            10
+  {type="classic"}         10
 
 clear
 

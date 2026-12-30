@@ -257,7 +257,9 @@ func HistogramQuantile(q float64, h *histogram.FloatHistogram, metricName string
 	} else {
 		it = h.AllReverseBucketIterator()
 		reversed = true
-		rank = (1 - q) * h.Count
+		// NB: redundant conversion to float64 is necessary to prevent operator fusing, which might affect
+		// results due to numerical precision errors.
+		rank = h.Count - float64(q*h.Count)
 	}
 
 	for it.Next() {
