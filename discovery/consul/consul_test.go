@@ -689,3 +689,54 @@ oauth2:
 		})
 	}
 }
+
+func TestRunCancelWhileWaitingForRefreshTicker(t *testing.T) {
+	t.Parallel()
+
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("X-Consul-Index", "1")
+		switch r.URL.Path {
+		case "/v1/agent/self":
+			_, _ = w.Write([]byte(AgentAnswer))
+		case "/v1/catalog/services":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			t.Errorf("Unhandled consul call: %s", r.URL)
+		}
+	}))
+	t.Cleanup(stub.Close)
+
+	stuburl, err := url.Parse(stub.URL)
+	require.NoError(t, err)
+
+	cfg := &SDConfig{
+		Server:          stuburl.Host,
+		Token:           "fake-token",
+		RefreshInterval: model.Duration(time.Hour),
+	}
+	d := newDiscovery(t, cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch := make(chan []*targetgroup.Group, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.Run(ctx, ch)
+	}()
+
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "timed out waiting for initial catalog watch result")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "Run did not return promptly after context cancellation while waiting on refresh ticker")
+	}
+}
