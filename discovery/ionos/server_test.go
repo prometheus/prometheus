@@ -276,6 +276,36 @@ func TestIONOSServerRefreshNilContainers(t *testing.T) {
 	}
 }
 
+// TestIONOSServerRefreshNICIPSliceAliasing ensures collecting IPs across
+// multiple NICs does not alias *nic.Properties.Ips's spare capacity when
+// encoding/json decodes a slice with cap > len.
+func TestIONOSServerRefreshNICIPSliceAliasing(t *testing.T) {
+	t.Parallel()
+	const serversID = "8feda53f-15f0-447f-badf-ebe32dad2fc0/servers"
+
+	body := ionosServersBody(`{
+		"id": "srv-alias",
+		"type": "server",
+		"entities": {"nics": {"items": [
+			{"id": "nic-1", "type": "nic", "properties": {"name": "eth0", "ips": ["10.0.1.1"]}},
+			{"id": "nic-2", "type": "nic", "properties": {"name": "eth1", "ips": ["10.0.2.1"]}},
+			{"id": "nic-3", "type": "nic", "properties": {"name": "eth0", "ips": ["10.0.3.1", "10.0.3.2", "10.0.3.3", "10.0.3.4", "10.0.3.5"]}}
+		]}}
+	}`)
+
+	tgs, err := ionosTestDiscovery(t, body).refresh(context.Background())
+	require.NoError(t, err)
+	require.Len(t, tgs, 1)
+	require.Equal(t, []model.LabelSet{{
+		"__address__":                     "10.0.3.1:80",
+		"__meta_ionos_server_id":          "srv-alias",
+		"__meta_ionos_server_ip":          ",10.0.3.1,10.0.3.2,10.0.3.3,10.0.3.4,10.0.3.5,10.0.2.1,10.0.1.1,",
+		"__meta_ionos_server_nic_ip_eth0": ",10.0.3.1,10.0.3.2,10.0.3.3,10.0.3.4,10.0.3.5,10.0.1.1,",
+		"__meta_ionos_server_nic_ip_eth1": ",10.0.2.1,",
+		"__meta_ionos_server_servers_id":  serversID,
+	}}, tgs[0].Targets)
+}
+
 func mockIONOSServers(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") != fmt.Sprintf("Bearer %s", ionosTestBearerToken) {
 		http.Error(w, "bad token", http.StatusUnauthorized)

@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,8 +121,8 @@ func (d *serverDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, er
 				if nic.Properties.Ips != nil {
 					nicIPs = *nic.Properties.Ips
 				}
-				ips = append(nicIPs, ips...)
-				ipsByNICName[nicName] = append(nicIPs, ipsByNICName[nicName]...)
+				ips = slices.Concat(nicIPs, ips)
+				ipsByNICName[nicName] = slices.Concat(nicIPs, ipsByNICName[nicName])
 			}
 		}
 
