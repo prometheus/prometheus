@@ -421,8 +421,8 @@ func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Tar
 				"labels", target.Labels(&logBuilder).String(),
 				"scrape_pool", pool,
 				"other_scrape_pool", first.pool,
-				"target", targetURL.String(),
-				"other_target", otherURL.String(),
+				"target", targetURL.Redacted(),
+				"other_target", otherURL.Redacted(),
 			)
 		}
 	}
