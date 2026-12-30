@@ -2567,7 +2567,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			}, sampleAgeLimit, 10*time.Millisecond, "highest sent timestamp did not advance past the dropped batch")
 			// Those samples count as dropped for their age, not as failed or sent.
 			require.Positive(t, client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
-			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 			require.Zero(t, client_testutil.ToFloat64(m.metrics.sentBytesTotal))
 			// Nothing was sent, so resharding must not see a send.
 			require.Zero(t, m.lastSendTimestamp.Load())
@@ -2625,7 +2625,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
 			for i, s := range []record.RefSample{old, fresh} {
 				require.True(t, m.Append([]record.RefSample{s}))
 				require.Eventually(t, func() bool {
-					return client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal) >= float64(i+1)
+					return client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal.WithLabelValues(string(reasonNetworkError))) >= float64(i+1)
 				}, 5*time.Second, 10*time.Millisecond, "shard %d did not try to send", i)
 			}
 			// Shard 0 trims its own batch while shard 1's is still fresh.
@@ -2699,7 +2699,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return client_testutil.ToFloat64(m.metrics.pendingSamples) == 0
 			}, 5*time.Second, 10*time.Millisecond)
-			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 
 			c.mtx.Lock()
 			defer c.mtx.Unlock()
@@ -2712,7 +2712,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			require.Positive(t, c.failedSamples)
 			attempted := float64(c.failedSamples + 1)
 			require.Equal(t, attempted, client_testutil.ToFloat64(m.metrics.samplesTotal))
-			require.Equal(t, attempted-float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.retriedSamplesTotal))
+			require.Equal(t, attempted-float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.retriedSamplesTotal.WithLabelValues(string(reasonNetworkError))))
 			if protoMsg == remoteapi.WriteV2MessageType {
 				for _, field := range []string{metadataFieldType, metadataFieldUnit, metadataFieldHelp} {
 					require.Equal(t, attempted, client_testutil.ToFloat64(m.metrics.samplesMetadataTotal.WithLabelValues(field)), field)
@@ -2768,7 +2768,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
 
 			// The endpoint is still down, so Stop hits the flush deadline and cancels the send.
 			stop()
-			require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 		})
 	}
 }

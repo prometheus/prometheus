@@ -707,7 +707,6 @@ func (t *QueueManager) sendMetadataWithBackoff(ctx context.Context, metadata []p
 		// Attributes defined by OpenTelemetry semantic conventions.
 		if try > 0 {
 			span.SetAttributes(semconv.HTTPResendCount(try))
-			t.metrics.retriedMetadataTotal.Add(float64(metadataCount))
 		}
 
 		begin := time.Now()
@@ -2401,6 +2400,7 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 	// on retries in trimmedAll and trimmedStats.
 	trimmedAll := false
 	var trimmedStats WriteResponseStats
+	var lastRetryReason retryReason
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
@@ -2429,6 +2429,9 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			sc.exemplarCount -= stats.droppedExemplars
 			sc.histogramCount -= stats.droppedHistograms
 		}
+		if try > 0 {
+			metricsUpdater.recordRetry(sc, lastRetryReason)
+		}
 		cl := s.qm.client()
 		ctx, span := createBatchSpan(sc.ctx, sc, cl.Name(), cl.Endpoint(), try)
 		defer span.End()
@@ -2451,7 +2454,7 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 	}
 
 	onRetry := func(reason retryReason) {
-		metricsUpdater.recordRetry(sc, reason)
+		lastRetryReason = reason
 	}
 
 	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, onRetry)
@@ -2518,6 +2521,7 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 	// on retries in trimmedAll and trimmedStats.
 	trimmedAll := false
 	var trimmedStats WriteResponseStats
+	var lastRetryReason retryReason
 	attemptStore := func(try int) error {
 		currentTime := time.Now()
 		if isSampleOld(currentTime, time.Duration(s.qm.cfg.SampleAgeLimit), lowest) {
@@ -2547,6 +2551,9 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 			sc.exemplarCount -= stats.droppedExemplars
 			sc.histogramCount -= stats.droppedHistograms
 			withMetadataCounts = countV2DataWithMetadata(samples)
+		}
+		if try > 0 {
+			metricsUpdater.recordRetry(sc, lastRetryReason)
 		}
 		cl := s.qm.client()
 		ctx, span := createBatchSpan(sc.ctx, sc, cl.Name(), cl.Endpoint(), try)
@@ -2587,7 +2594,7 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 	}
 
 	onRetry := func(reason retryReason) {
-		metricsUpdater.recordRetry(sc, reason)
+		lastRetryReason = reason
 	}
 
 	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, onRetry)
