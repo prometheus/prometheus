@@ -752,7 +752,10 @@ s_summary_count{quantile="0.50"} 4
 						got = append(got, lset)
 					}
 				}
-				require.Equal(t, tc.want, got)
+				require.Len(t, got, len(tc.want))
+				for i := range tc.want {
+					require.True(t, labels.Equal(tc.want[i], got[i]), "series %d: want %s, got %s", i, tc.want[i], got[i])
+				}
 			})
 		}
 	}
