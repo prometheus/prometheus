@@ -236,8 +236,14 @@ tests:
 
       # Unit test for alerting rules.
       alert_rule_test:
-          # Unit test 1.
-          - eval_time: 10m
+          # The prometheus instance has been down since 0m. The alert
+          # is pending until the five-minute 'for' duration has elapsed.
+          - eval_time: 4m
+            alertname: InstanceDown
+            exp_alerts: []
+
+          # At 5m the alert starts firing for the prometheus instance.
+          - eval_time: 5m
             alertname: InstanceDown
             exp_alerts:
                 # Alert 1.
