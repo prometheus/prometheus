@@ -47,6 +47,115 @@ func TestHistogramRateCounterResetHint(t *testing.T) {
 	require.Equal(t, histogram.GaugeType, fh.CounterResetHint)
 }
 
+// TestExtendedHistogramRateCounterResetHints checks that counter reset hints are
+// neither lost nor counted twice at the boundaries of anchored and smoothed
+// ranges. The TSDB never returns CounterReset hints, but other storages, such as
+// remote read, can.
+func TestExtendedHistogramRateCounterResetHints(t *testing.T) {
+	const minute = int64(time.Minute / time.Millisecond)
+	h := func(count float64, hint histogram.CounterResetHint) *histogram.FloatHistogram {
+		return &histogram.FloatHistogram{CounterResetHint: hint, Count: count, Sum: count}
+	}
+	for _, tc := range []struct {
+		name     string
+		smoothed bool
+		points   []HPoint
+		sts      []int64
+		expected float64
+	}{
+		{
+			name: "anchored, first sample after range start has reset hint",
+			points: []HPoint{
+				{T: 101 * minute, H: h(60, histogram.CounterReset)},
+				{T: 102 * minute, H: h(90, histogram.NotCounterReset)},
+			},
+			expected: 30,
+		},
+		{
+			name: "anchored, first sample after range start has reset hint and old start timestamp",
+			points: []HPoint{
+				{T: 101 * minute, H: h(60, histogram.CounterReset)},
+				{T: 102 * minute, H: h(90, histogram.NotCounterReset)},
+			},
+			sts:      []int64{91 * minute, 91 * minute},
+			expected: 30,
+		},
+		{
+			name: "anchored, last sample before range end is a reset with hint",
+			points: []HPoint{
+				{T: 100 * minute, H: h(60, histogram.UnknownCounterReset)},
+				{T: 101 * minute, H: h(10, histogram.CounterReset)},
+			},
+			expected: 10,
+		},
+		{
+			name: "anchored, last sample before range end has reset hint without a decrease",
+			points: []HPoint{
+				{T: 100 * minute, H: h(60, histogram.UnknownCounterReset)},
+				{T: 101 * minute, H: h(70, histogram.CounterReset)},
+			},
+			expected: 70,
+		},
+		{
+			name: "anchored, sample at range end has reset hint without a decrease",
+			points: []HPoint{
+				{T: 100 * minute, H: h(60, histogram.UnknownCounterReset)},
+				{T: 102 * minute, H: h(70, histogram.CounterReset)},
+			},
+			expected: 70,
+		},
+		{
+			name:     "smoothed, first sample after range start has reset hint and start timestamp before range start",
+			smoothed: true,
+			points: []HPoint{
+				{T: 101 * minute, H: h(60, histogram.CounterReset)},
+				{T: 102 * minute, H: h(90, histogram.NotCounterReset)},
+			},
+			sts: []int64{99 * minute, 99 * minute},
+			// Left is interpolated between the implicit zero at 99m and 60 at 101m.
+			expected: 60,
+		},
+		{
+			name:     "smoothed, sample after range end has reset hint without a decrease",
+			smoothed: true,
+			points: []HPoint{
+				{T: 100 * minute, H: h(60, histogram.UnknownCounterReset)},
+				{T: 101 * minute, H: h(80, histogram.NotCounterReset)},
+				{T: 103 * minute, H: h(200, histogram.CounterReset)},
+			},
+			// Right is half of the post-reset value at 103m, and 80 is added as correction.
+			expected: 120,
+		},
+		{
+			name:     "smoothed, reset with hint straddles range start",
+			smoothed: true,
+			points: []HPoint{
+				{T: 99 * minute, H: h(60, histogram.UnknownCounterReset)},
+				{T: 101 * minute, H: h(20, histogram.CounterReset)},
+				{T: 103 * minute, H: h(40, histogram.NotCounterReset)},
+			},
+			// Left is half of the post-reset value at 101m, right is halfway between 101m and 103m.
+			expected: 20,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := parser.Expressions{&parser.MatrixSelector{
+				VectorSelector: &parser.VectorSelector{Anchored: !tc.smoothed, Smoothed: tc.smoothed},
+				Range:          2 * time.Minute,
+			}}
+			enh := &EvalNodeHelper{Ts: 102 * minute, LookbackDelta: 5 * time.Minute}
+			if tc.sts != nil {
+				enh.StartTimestamps = &StartTimestamps{Histograms: tc.sts}
+			}
+			matrix := Matrix{{Metric: labels.FromStrings(model.MetricNameLabel, "foo"), Histograms: tc.points}}
+			out, _ := funcIncrease(nil, matrix, args, enh)
+			require.Len(t, out, 1)
+			require.NotNil(t, out[0].H)
+			require.InDelta(t, tc.expected, out[0].H.Count, 1e-9)
+		})
+	}
+}
+
 func TestKahanSumInc(t *testing.T) {
 	testCases := map[string]struct {
 		first    float64

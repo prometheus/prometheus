@@ -102,7 +102,7 @@ export const StateMultiSelect: FC<StateMultiSelectProps> = ({
                 type="hidden"
                 onBlur={() => combobox.closeDropdown()}
                 onKeyDown={(event) => {
-                  if (event.key === "Backspace") {
+                  if (event.key === "Backspace" && values.length > 0) {
                     event.preventDefault();
                     handleValueRemove(values[values.length - 1]);
                   }

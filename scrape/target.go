@@ -192,7 +192,7 @@ func (t *Target) offset(interval time.Duration, offsetSeed uint64) time.Duration
 	return time.Duration(next)
 }
 
-// Labels returns a copy of the set of all public labels of the target.
+// Labels returns a copy of the target's non-reserved labels.
 func (t *Target) Labels(b *labels.Builder) labels.Labels {
 	b.Reset(labels.EmptyLabels())
 	t.labels.Range(func(l labels.Label) {
@@ -203,7 +203,7 @@ func (t *Target) Labels(b *labels.Builder) labels.Labels {
 	return b.Labels()
 }
 
-// LabelsRange calls f on each public label of the target.
+// LabelsRange calls f on each non-reserved label of the target.
 func (t *Target) LabelsRange(f func(l labels.Label)) {
 	t.labels.Range(func(l labels.Label) {
 		if !strings.HasPrefix(l.Name, model.ReservedLabelPrefix) {
@@ -617,11 +617,19 @@ func PopulateDiscoveredLabels(lb *labels.Builder, cfg *config.ScrapeConfig, tLab
 		}
 	}
 
+	// Resolve the inherited timeout against the discovered interval before relabeling.
+	timeout := cfg.ScrapeTimeout
+	if value := lb.Get(model.ScrapeIntervalLabel); value != "" {
+		if interval, err := model.ParseDuration(value); err == nil && interval > 0 {
+			timeout = cfg.ScrapeTimeoutForInterval(interval)
+		}
+	}
+
 	// Copy labels into the labelset for the target if they are not set already.
 	scrapeLabels := []labels.Label{
 		{Name: model.JobLabel, Value: cfg.JobName},
 		{Name: model.ScrapeIntervalLabel, Value: cfg.ScrapeInterval.String()},
-		{Name: model.ScrapeTimeoutLabel, Value: cfg.ScrapeTimeout.String()},
+		{Name: model.ScrapeTimeoutLabel, Value: timeout.String()},
 		{Name: model.MetricsPathLabel, Value: cfg.MetricsPath},
 		{Name: model.SchemeLabel, Value: cfg.Scheme},
 		{Name: convertClassicHistogramsToNHCBLabel, Value: strconv.FormatBool(cfg.ConvertClassicHistogramsToNHCBEnabled())},

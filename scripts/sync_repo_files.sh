@@ -8,8 +8,8 @@ set -uo pipefail
 git_mail="prometheus-team@googlegroups.com"
 git_user="prombot"
 branch="repo_sync"
-commit_msg="Update common Prometheus files"
-pr_title="Synchronize common files from prometheus/prometheus"
+commit_msg="chore: Update common Prometheus files"
+pr_title="chore: Synchronize common files from prometheus/prometheus"
 pr_msg="Propagating changes from prometheus/prometheus default branch.\n\n*Source can be found [here](https://github.com/prometheus/prometheus/blob/main/scripts/sync_repo_files.sh).*"
 orgs="prometheus prometheus-community"
 
@@ -272,10 +272,15 @@ process_repo() {
   done
 
   for remove_file in ${REMOVE_FILES}; do
-    if [[ -f "${remove_file}" ]] ; then
-      repo_log_yellow "${remove_file} needs removing."
-      needs_remove+=("${remove_file}")
+    if ! target_file="$(curl -sL --fail "https://raw.githubusercontent.com/${org_repo}/${default_branch}/${remove_file}")"; then
+      continue
     fi
+    if check_no_sync "${target_file}" ; then
+      repo_log "${remove_file} is marked as do not sync, skipping removal."
+      continue
+    fi
+    repo_log_yellow "${remove_file} needs removing."
+    needs_remove+=("${remove_file}")
   done
 
   if [[ "${#needs_update[@]}" -eq 0 ]] && [[ "${#needs_remove[@]}" -eq 0 ]] ; then
@@ -309,8 +314,9 @@ process_repo() {
 
   repo_log "File sync complete"
 
-  for remove_file in in "${needs_remove[@]}"; do
+  for remove_file in "${needs_remove[@]}"; do
     git rm "${remove_file}"
+    synced_paths+=("${remove_file}")
   done
 
   repo_log "File remove complete"
@@ -318,6 +324,8 @@ process_repo() {
   if [[ -n "$(git status --porcelain)" ]]; then
     git config user.email "${git_mail}"
     git config user.name "${git_user}"
+
+    git add .
 
     if [[ -n "${force_fork}" ]]; then
       # An open, bot-only PR already exists. The branch is rebuilt from the
@@ -328,14 +336,13 @@ process_repo() {
         repo_log_red "Can't fetch '${branch}' from fork ${force_fork}."
         return 1
       fi
-      if git diff --quiet FETCH_HEAD -- "${synced_paths[@]}"; then
+      if git diff --cached --quiet FETCH_HEAD -- "${synced_paths[@]}"; then
         repo_log_green "Open PR is already up to date, not force-pushing."
         return
       fi
       repo_log_yellow "Open PR is stale, force-updating the branch."
     fi
 
-    git add .
     git commit -s -m "${commit_msg}"
     repo_log "Commit created"
     local fork_org_repo

@@ -743,10 +743,19 @@ func (h *Handler) Listeners() ([]net.Listener, error) {
 func (h *Handler) Listener(address string, sem chan struct{}) (net.Listener, error) {
 	h.logger.Info("Start listening for connections", "address", address)
 
-	listener, err := net.Listen("tcp", address)
+	var listener net.Listener
+	var err error
+
+	if path, ok := strings.CutPrefix(address, "unix://"); ok {
+		listener, err = net.Listen("unix", path)
+	} else {
+		listener, err = net.Listen("tcp", address)
+	}
+
 	if err != nil {
 		return listener, err
 	}
+
 	listener = netconnlimit.SharedLimitListener(listener, sem)
 
 	// Monitor incoming connections with conntrack.

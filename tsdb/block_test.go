@@ -876,7 +876,7 @@ func createHeadWithOOOSamples(tb testing.TB, w *wlog.WL, series []storage.Series
 	require.NoError(tb, app.Commit())
 
 	oooSamplesAppended := 0
-	require.Equal(tb, float64(0), prom_testutil.ToFloat64(head.metrics.outOfOrderSamplesAppended))
+	require.Equal(tb, float64(0), prom_testutil.ToFloat64(head.metrics.outOfOrderSamplesAppended.WithLabelValues(sampleMetricTypeFloat)))
 
 	app = head.AppenderV2(context.Background())
 	for i, lset := range oooSampleLabels {
@@ -889,11 +889,11 @@ func createHeadWithOOOSamples(tb testing.TB, w *wlog.WL, series []storage.Series
 	}
 	require.NoError(tb, app.Commit())
 
-	actOOOAppended := prom_testutil.ToFloat64(head.metrics.outOfOrderSamplesAppended)
+	actOOOAppended := prom_testutil.ToFloat64(head.metrics.outOfOrderSamplesAppended.WithLabelValues(sampleMetricTypeFloat))
 	require.GreaterOrEqual(tb, actOOOAppended, float64(oooSamplesAppended-len(series)))
 	require.LessOrEqual(tb, actOOOAppended, float64(oooSamplesAppended))
 
-	require.Equal(tb, float64(totalSamples), prom_testutil.ToFloat64(head.metrics.samplesAppended))
+	require.Equal(tb, float64(totalSamples), prom_testutil.ToFloat64(head.metrics.samplesAppended.WithLabelValues(sampleMetricTypeFloat)))
 
 	return head
 }
@@ -1010,21 +1010,21 @@ func genSeriesFromSampleGenerator(totalSeries, labelCount int, mint, maxt, step 
 }
 
 // populateSeries generates series from given labels, mint and maxt.
-func populateSeries(lbls []map[string]string, mint, maxt int64) []storage.Series {
+func populateSeries(lbls []labels.Labels, mint, maxt int64) []storage.Series {
 	if len(lbls) == 0 {
 		return nil
 	}
 
 	series := make([]storage.Series, 0, len(lbls))
 	for _, lbl := range lbls {
-		if len(lbl) == 0 {
+		if lbl.IsEmpty() {
 			continue
 		}
 		samples := make([]chunks.Sample, 0, maxt-mint+1)
 		for t := mint; t <= maxt; t++ {
 			samples = append(samples, sample{t: t, f: rand.Float64()})
 		}
-		series = append(series, storage.NewListSeries(labels.FromMap(lbl), samples))
+		series = append(series, storage.NewListSeries(lbl, samples))
 	}
 	return series
 }
