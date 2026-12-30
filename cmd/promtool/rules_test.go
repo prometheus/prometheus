@@ -16,6 +16,8 @@ package main
 import (
 	"context"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -266,4 +268,24 @@ func TestBackfillLabels(t *testing.T) {
 		require.NoError(t, q.Close())
 		require.NoError(t, db.Close())
 	})
+}
+
+func TestImportRulesInvalidEvalInterval(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	ruleFile := filepath.Join(tmpDir, "rules.yml")
+	require.NoError(t, os.WriteFile(ruleFile, []byte(`groups:
+- name: g
+  rules:
+  - record: r
+    expr: up
+`), 0o644))
+
+	serverURL, err := url.Parse("http://localhost:9090")
+	require.NoError(t, err)
+
+	for _, evalInterval := range []time.Duration{0, -time.Minute} {
+		err := importRules(serverURL, http.DefaultTransport, "2009-11-10T06:34:00Z", "2009-11-10T07:34:00Z", tmpDir, evalInterval, defaultBlockDuration, model.UTF8Validation, ruleFile)
+		require.ErrorContains(t, err, "eval interval must be greater than 0")
+	}
 }
