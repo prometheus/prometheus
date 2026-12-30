@@ -306,6 +306,9 @@ func writeMetaFile(logger *slog.Logger, dir string, meta *BlockMeta) (int64, err
 
 	f, err := os.Create(tmp)
 	if err != nil {
+		if f != nil {
+			return 0, errors.Join(err, f.Close())
+		}
 		return 0, err
 	}
 
