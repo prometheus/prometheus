@@ -286,7 +286,7 @@ clear
 # the upper boundary of the lowest eligible bucket.
 load 1m
   hist{type="exponential"}                {{schema:0 sum:2408 count:10 buckets:[0 0 2 0 0 3 0 2 0 2 1]}}
-  hist_bucket{type="classic", le="2"}     0
+  hist_bucket{type="classic", le="1"}     0
   hist_bucket{type="classic", le="2"}     2
   hist_bucket{type="classic", le="3"}     2
   hist_bucket{type="classic", le="4"}     2
