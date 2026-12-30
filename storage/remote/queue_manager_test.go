@@ -346,7 +346,7 @@ func testDefaultQueueConfig() config.QueueConfig {
 func TestMetadataDelivery(t *testing.T) {
 	c, m := newTestClientAndQueueManager(t, defaultFlushDeadline, remoteapi.WriteV1MessageType)
 	// Fail the first send once so it's retried.
-	c.injectErrors([]error{RecoverableError{errors.New("pretend 500"), 1}, nil})
+	c.injectErrors([]error{RecoverableError{error: errors.New("pretend 500"), reason: reasonServerError, retryAfter: 1}, nil})
 	m.Start()
 	defer m.Stop()
 
@@ -2619,7 +2619,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
 			m.Start()
 			defer m.Stop()
 
-			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			c.SetReturnError(RecoverableError{error: context.DeadlineExceeded, reason: reasonNetworkError, retryAfter: defaultBackoff})
 			// Shard 1 builds its request after shard 0, so a trim timestamp shared across shards
 			// would hold shard 1's value when shard 0's batch ages out.
 			for i, s := range []record.RefSample{old, fresh} {
@@ -2683,7 +2683,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			m.Start()
 			defer m.Stop()
 
-			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			c.SetReturnError(RecoverableError{error: context.DeadlineExceeded, reason: reasonNetworkError, retryAfter: defaultBackoff})
 			require.True(t, m.Append(recs.Samples))
 			// The first two samples are trimmed on separate retries, the last one is still fresh.
 			for i := 1; i <= 2; i++ {
@@ -2760,7 +2760,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
 			m.Start()
 			stop := sync.OnceFunc(m.Stop)
 			t.Cleanup(stop)
-			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			c.SetReturnError(RecoverableError{error: context.DeadlineExceeded, reason: reasonNetworkError, retryAfter: defaultBackoff})
 			require.True(t, m.Append(recs.Samples))
 			require.Eventually(t, func() bool {
 				return client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)) == 1

@@ -727,7 +727,6 @@ func (t *QueueManager) sendMetadataWithBackoff(ctx context.Context, metadata []p
 		t.metrics.retriedMetadataTotal.Add(float64(len(metadata)))
 	}
 	err = t.sendWriteRequestWithBackoff(ctx, attemptStore, retry)
-	err = t.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if err != nil {
 		return err
 	}
@@ -2307,7 +2306,7 @@ func (s *shards) sendV2Samples(ctx context.Context, samples []writev2.TimeSeries
 	return err
 }
 
-func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exemplarCount, histogramCount int, rs WriteResponseStats, duration time.Duration) {
+func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exemplarCount, histogramCount int, accepted, tooOld WriteResponseStats, duration time.Duration) {
 	failureReason := reasonClientError
 	if unrecoverableErr, ok := errors.AsType[unrecoverableError](err); ok {
 		failureReason = unrecoverableErr.reason
@@ -2316,9 +2315,6 @@ func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exempl
 		failureReason = reasonPartialWrite
 	}
 
-	// Partial errors may happen -- account for that.
-	sampleDiff := sampleCount - rs.Samples
-func (s *shards) updateMetrics(_ context.Context, err error, sampleCount, exemplarCount, histogramCount int, accepted, tooOld WriteResponseStats, duration time.Duration) {
 	// Partial errors may happen -- account for that. Data sample_age_limit dropped as too old
 	// is already counted as dropped, so it isn't failed either.
 	sampleDiff := sampleCount - accepted.Samples - tooOld.Samples
@@ -2433,11 +2429,6 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 			sc.exemplarCount -= stats.droppedExemplars
 			sc.histogramCount -= stats.droppedHistograms
 		}
-		// Record the retry after the trim, so it counts only what is retried.
-		if try > 0 {
-			metricsUpdater.recordRetry(sc)
-		}
-
 		cl := s.qm.client()
 		ctx, span := createBatchSpan(sc.ctx, sc, cl.Name(), cl.Endpoint(), try)
 		defer span.End()
@@ -2464,7 +2455,6 @@ func (s *shards) sendSamplesWithBackoff(ctx context.Context, samples []prompb.Ti
 	}
 
 	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, onRetry)
-	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if errors.Is(err, context.Canceled) {
 		// When there is resharding, we cancel the context for this queue, which means the data is not sent.
 		// So we exit early to not update the sent metrics.
@@ -2558,11 +2548,6 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 			sc.histogramCount -= stats.droppedHistograms
 			withMetadataCounts = countV2DataWithMetadata(samples)
 		}
-		// Record the retry after the trim, so it counts only what is retried.
-		if try > 0 {
-			metricsUpdater.recordRetry(sc)
-		}
-
 		cl := s.qm.client()
 		ctx, span := createBatchSpan(sc.ctx, sc, cl.Name(), cl.Endpoint(), try)
 		defer span.End()
@@ -2606,7 +2591,6 @@ func (s *shards) sendV2SamplesWithBackoff(ctx context.Context, samples []writev2
 	}
 
 	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore, onRetry)
-	err = s.qm.sendWriteRequestWithBackoff(ctx, attemptStore)
 	if errors.Is(err, context.Canceled) {
 		// When there is resharding, we cancel the context for this queue, which means the data is not sent.
 		// So we exit early to not update the sent metrics.
@@ -2844,7 +2828,6 @@ func populateV2TimeSeries(symbolTable *writev2.SymbolsTable, batch []timeSeries,
 }
 
 func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt func(int) error, onRetry func(retryReason)) error {
-func (t *QueueManager) sendWriteRequestWithBackoff(ctx context.Context, attempt func(int) error) error {
 	backoff := t.cfg.MinBackoff
 	sleepDuration := model.Duration(0)
 	try := 0
