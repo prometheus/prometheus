@@ -169,6 +169,13 @@ following counters and inspect the Prometheus logs for the corresponding errors:
   `prometheus_tsdb_wal_storage_size_bytes`.
 - `prometheus_tsdb_wal_truncations_failed_total`: failed WAL truncation.
 
+### Filesystem considerations (Btrfs)
+
+Prometheus pre-allocates TSDB chunk files using `fallocate` (typically in 256 MiB
+increments). On Copy-on-Write filesystems such as Btrfs, `fallocate` reserves the
+full extent even if the chunk file is later truncated to a smaller size, which can
+cause `compsize` or `df` to report higher disk usage than `ls -l`.
+
 ## Remote storage integrations
 
 Prometheus's local storage is limited to a single node's scalability and durability.
