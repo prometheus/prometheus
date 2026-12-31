@@ -1826,10 +1826,14 @@ type EvalNodeHelper struct {
 	// Lookback delta for this query.
 	LookbackDelta time.Duration
 
+	// Input series of each argument, only set for range queries.
+	inputSeries []Matrix
+
 	// Caches.
 	// funcHistogramQuantile and funcHistogramFraction for classic histograms.
 	signatureToMetricWithBuckets map[string]*metricWithBuckets
 	nativeHistogramSamples       []Sample
+	classicBuckets               []classicBucketRef // Aligned with the input series.
 	// funcHistogramQuantiles for histograms.
 	quantileStrs                  map[float64]string
 	signatureToLabelsWithQuantile map[string]map[float64]labels.Labels
@@ -1975,9 +1979,23 @@ func (enh *EvalNodeHelper) resetBuilder(lbls labels.Labels) {
 	}
 }
 
-// resetHistograms prepares the histogram caches by splitting the given vector into native and classic histograms.
-func (enh *EvalNodeHelper) resetHistograms(inVec Vector, arg parser.Expr) annotations.Annotations {
-	var annos annotations.Annotations
+// classicBucketRef caches the label-dependent work for one input series.
+type classicBucketRef struct {
+	group      *metricWithBuckets
+	upperBound float64
+}
+
+// resetHistograms prepares the histogram caches by splitting the vector of the given argument into native and classic histograms.
+func (enh *EvalNodeHelper) resetHistograms(inVec Vector, args parser.Expressions, argIndex int) annotations.Annotations {
+	var (
+		annos  annotations.Annotations
+		arg    = args[argIndex]
+		series Matrix
+		next   int
+	)
+	if enh.inputSeries != nil {
+		series = enh.inputSeries[argIndex]
+	}
 
 	if enh.signatureToMetricWithBuckets == nil {
 		enh.signatureToMetricWithBuckets = map[string]*metricWithBuckets{}
@@ -1994,6 +2012,23 @@ func (enh *EvalNodeHelper) resetHistograms(inVec Vector, arg parser.Expr) annota
 		if sample.H != nil {
 			enh.nativeHistogramSamples = append(enh.nativeHistogramSamples, sample)
 			continue
+		}
+
+		// Samples are in the order of the input series. Skip series without a sample at this step.
+		for next < len(series) && !labels.Equal(series[next].Metric, sample.Metric) {
+			next++
+		}
+		var ref *classicBucketRef
+		if next < len(series) {
+			if enh.classicBuckets == nil {
+				enh.classicBuckets = make([]classicBucketRef, len(series))
+			}
+			ref = &enh.classicBuckets[next]
+			next++
+			if ref.group != nil {
+				ref.group.buckets = append(ref.group.buckets, Bucket{ref.upperBound, sample.F})
+				continue
+			}
 		}
 
 		bucketLabel := sample.Metric.Get(model.BucketLabel)
@@ -2015,6 +2050,9 @@ func (enh *EvalNodeHelper) resetHistograms(inVec Vector, arg parser.Expr) annota
 			mb = &metricWithBuckets{sample.Metric, nil}
 			enh.signatureToMetricWithBuckets[string(enh.lblBuf)] = mb
 		}
+		if ref != nil {
+			*ref = classicBucketRef{group: mb, upperBound: upperBound}
+		}
 		mb.buckets = append(mb.buckets, Bucket{upperBound, sample.F})
 	}
 
@@ -2031,7 +2069,8 @@ func (enh *EvalNodeHelper) resetHistograms(inVec Vector, arg parser.Expr) annota
 			} else {
 				annos.Add(annotations.NewMixedClassicNativeHistogramsWarning("", arg.PositionRange()))
 			}
-			delete(enh.signatureToMetricWithBuckets, string(enh.lblBuf))
+			// An empty group is skipped. Keep it, classicBuckets may point to it.
+			mb.buckets = mb.buckets[:0]
 			enh.nativeHistogramSamples[idx].H = nil
 			continue
 		}
@@ -2109,6 +2148,9 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		}
 	}
 	enh := &EvalNodeHelper{Out: make(Vector, 0, biggestLen), LookbackDelta: ev.lookbackDelta, enableDelayedNameRemoval: ev.enableDelayedNameRemoval}
+	if ev.startTimestamp != ev.endTimestamp {
+		enh.inputSeries = matrixes
+	}
 	type seriesAndTimestamp struct {
 		Series
 		ts int64
