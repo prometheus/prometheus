@@ -37,29 +37,36 @@ func TestMatrixIterator_checkContext_CancellationAccounting(t *testing.T) {
 					ev := &evaluator{budget: &queryBudget{maxSamplesRead: quota}, samplesStats: stats.NewQuerySamples(true)}
 					ev.samplesStats.InitStepTracking(0, 0, 1)
 					ev.consumeMatrixSamples(10, 0) // A previous selector's cost.
-					it := ev.newMatrixIterator(ctx, 30)
+					ev.maxSamples = 100
+					it := ev.newMatrixIterator(ctx)
 					series := storage.NewListSeries(labels.EmptyLabels(), chunks.GenerateSamples(0, 21))
-					it.Reset(series.Iterator(nil))
-					it.beginFrame(ctx, step)
-					require.Equal(t, chunkenc.ValFloat, it.seek(-1, -1, 20))
-					// Charge actual buffered consumption, then interrupt the drain.
-					buf := it.Buffer()
-					for range billed {
-						require.Equal(t, chunkenc.ValFloat, buf.Next())
-						_, _ = buf.At()
-						ev.consumeMatrixSamples(1, step)
-					}
-					cancel()
-					require.PanicsWithValue(t, ErrQueryCanceled(env), it.checkContext)
-					want := int64(30)
+					require.PanicsWithValue(t, ErrQueryCanceled(env), func() {
+						it.Reset(&cancelMatrixIterator{Iterator: series.Iterator(nil), remaining: billed, cancel: cancel})
+						ev.matrixIterSlice(it, -1, 20, &floatWindow{}, nil, nil, step)
+					})
+					want := int64(10 + billed)
 					if step < 0 {
 						want = 10
 					}
-					require.Equal(t, want, ev.budget.samplesRead, "commit only unbilled storage input")
+					require.Equal(t, want, ev.budget.samplesRead, "charge each consumed storage sample once")
 					require.Equal(t, want, ev.samplesStats.SamplesRead)
 					require.Equal(t, []int64{want}, ev.samplesStats.SamplesReadPerStep)
 				})
 			}
 		}
 	}
+}
+
+type cancelMatrixIterator struct {
+	chunkenc.Iterator
+	remaining int
+	cancel    context.CancelFunc
+}
+
+func (it *cancelMatrixIterator) Next() chunkenc.ValueType {
+	if it.remaining == 0 {
+		it.cancel()
+	}
+	it.remaining--
+	return it.Iterator.Next()
 }
