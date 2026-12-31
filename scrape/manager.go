@@ -14,12 +14,15 @@
 package scrape
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"hash/maphash"
 	"log/slog"
 	"reflect"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,7 +73,7 @@ func NewManager(
 		return nil, errors.New("scrape.NewManager: provide either appendable or appendableV2")
 	}
 
-	sm, err := newScrapeMetrics(registerer)
+	sm, err := newScrapeMetrics(registerer, o.WarnDuplicateTargets)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scrape manager due to error: %w", err)
 	}
@@ -99,6 +102,7 @@ func NewManager(
 		r.Set(features.Scrape, "start_timestamp_zero_ingestion", o.EnableStartTimestampZeroIngestion)
 		r.Set(features.Scrape, "type_and_unit_labels", o.EnableTypeAndUnitLabels)
 		r.Set(features.Scrape, "openmetrics2", o.EnableOpenMetrics2)
+		r.Set(features.Scrape, "warn_duplicate_targets", o.WarnDuplicateTargets)
 	}
 
 	return m, nil
@@ -115,6 +119,9 @@ type Options struct {
 	AppendMetadata bool
 	// Option to increase the interval used by scrape manager to throttle target groups updates.
 	DiscoveryReloadInterval model.Duration
+
+	// WarnDuplicateTargets enables warnings and a metric for duplicate non-reserved target label sets.
+	WarnDuplicateTargets bool
 
 	// Option to enable the ingestion of the created timestamp as a synthetic zero sample.
 	// See: https://github.com/prometheus/proposals/blob/main/proposals/2023-06-13_created-timestamp.md
@@ -208,7 +215,11 @@ type Manager struct {
 
 	graceShut chan struct{}
 
-	offsetSeed             uint64     // Global offsetSeed seed is used to spread scrape workload across HA setup.
+	offsetSeed uint64 // Global offsetSeed seed is used to spread scrape workload across HA setup.
+
+	// Only the reloader accesses the targets that shared non-reserved labels in the last sync.
+	previousDuplicateTargets map[*Target]bool
+
 	mtxScrape              sync.Mutex // Guards the fields below.
 	scrapeConfigs          map[string]*config.ScrapeConfig
 	scrapePools            map[string]*scrapePool
@@ -318,6 +329,106 @@ func (m *Manager) reload() {
 	}
 	m.mtxScrape.Unlock()
 	wg.Wait()
+
+	if m.metrics.targetDuplicates != nil {
+		m.metrics.targetDuplicates.Set(float64(m.warnIfDuplicateTargetLabelSets(m.TargetsActive())))
+	}
+}
+
+// hashTargetLabels hashes the non-reserved labels and returns the buffer for reuse.
+// Length-prefix names and values because label names can contain arbitrary bytes.
+func hashTargetLabels(seed maphash.Seed, target *Target, buf []byte) (uint64, []byte) {
+	buf = buf[:0]
+	target.LabelsRange(func(l labels.Label) {
+		buf = binary.AppendUvarint(buf, uint64(len(l.Name)))
+		buf = append(buf, l.Name...)
+		buf = binary.AppendUvarint(buf, uint64(len(l.Value)))
+		buf = append(buf, l.Value...)
+	})
+	return maphash.Bytes(seed, buf), buf
+}
+
+func nonReservedLabels(target *Target, buf []labels.Label) []labels.Label {
+	buf = buf[:0]
+	target.LabelsRange(func(l labels.Label) {
+		buf = append(buf, l)
+	})
+	return buf
+}
+
+func (m *Manager) warnIfDuplicateTargetLabelSets(targetsByPool map[string][]*Target) int {
+	totalTargets := 0
+	for _, targets := range targetsByPool {
+		totalTargets += len(targets)
+	}
+
+	type targetSource struct {
+		pool   string
+		target *Target
+	}
+	firstSourceByHash := make(map[uint64]targetSource, totalTargets)
+	duplicateTargets := make(map[*Target]bool, min(len(m.previousDuplicateTargets), totalTargets))
+	seed := maphash.MakeSeed()
+	var hashBuf []byte
+	var currentLabels, firstLabels []labels.Label
+	addTarget := func(pool string, target *Target) (targetSource, bool) {
+		var hash uint64
+		hash, hashBuf = hashTargetLabels(seed, target, hashBuf)
+		for {
+			first, seen := firstSourceByHash[hash]
+			if !seen {
+				firstSourceByHash[hash] = targetSource{pool: pool, target: target}
+				return targetSource{}, false
+			}
+
+			// Linear probing is safe because entries are never deleted during a sync.
+			currentLabels = nonReservedLabels(target, currentLabels)
+			firstLabels = nonReservedLabels(first.target, firstLabels)
+			if slices.Equal(currentLabels, firstLabels) {
+				duplicateTargets[target] = true
+				duplicateTargets[first.target] = true
+				return first, true
+			}
+			hash++
+		}
+	}
+
+	// Index surviving duplicates first so new targets are compared with existing ones.
+	if len(m.previousDuplicateTargets) > 0 {
+		for pool, targets := range targetsByPool {
+			for _, target := range targets {
+				if m.previousDuplicateTargets[target] {
+					addTarget(pool, target)
+				}
+			}
+		}
+	}
+
+	// Warn only for newly detected duplicates.
+	var logBuilder labels.Builder
+	for pool, targets := range targetsByPool {
+		for _, target := range targets {
+			if m.previousDuplicateTargets[target] {
+				continue
+			}
+			first, duplicate := addTarget(pool, target)
+			if !duplicate {
+				continue
+			}
+			targetURL, otherURL := target.URL(), first.target.URL()
+			targetURL.RawQuery, otherURL.RawQuery = "", ""
+			m.logger.Warn("Found duplicate target label sets",
+				"labels", target.Labels(&logBuilder).String(),
+				"scrape_pool", pool,
+				"other_scrape_pool", first.pool,
+				"target", targetURL.Redacted(),
+				"other_target", otherURL.Redacted(),
+			)
+		}
+	}
+
+	m.previousDuplicateTargets = duplicateTargets
+	return totalTargets - len(firstSourceByHash)
 }
 
 // setOffsetSeed calculates a global offsetSeed per server relying on extra label set.
