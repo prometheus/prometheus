@@ -357,6 +357,9 @@ type HeadOptions struct {
 
 	// EnableFastStartup enables scraping in parallel with WAL replay but with queries still disabled.
 	EnableFastStartup bool
+
+	// EnableWALLenientReader enables a WAL reader that skips corruptions.
+	EnableWALLenientReader bool
 }
 
 const (
@@ -575,6 +578,7 @@ type headMetrics struct {
 	mmapChunksTotal           prometheus.Counter
 	walReplayUnknownRefsTotal *prometheus.CounterVec
 	wblReplayUnknownRefsTotal *prometheus.CounterVec
+	corruptionsSkippedTotal   *prometheus.CounterVec
 }
 
 const (
@@ -658,7 +662,7 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 		}),
 		walCorruptionsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_wal_corruptions_total",
-			Help: "Total number of WAL corruptions.",
+			Help: "Total number of hard WAL corruptions. Corruptions skipped by WAL lenient reader are counted separately in prometheus_tsdb_corruptions_skipped_total",
 		}),
 		dataTotalReplayDuration: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_data_replay_duration_seconds",
@@ -748,6 +752,10 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 			Name: "prometheus_tsdb_wbl_replay_unknown_refs_total",
 			Help: "Total number of unknown series references encountered during WBL replay.",
 		}, []string{"type"}),
+		corruptionsSkippedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "prometheus_tsdb_corruptions_skipped_total",
+			Help: "Total number of corruptions skipped during reading.",
+		}, []string{"operation"}),
 	}
 
 	if r != nil {
@@ -825,6 +833,7 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 			}),
 			m.walReplayUnknownRefsTotal,
 			m.wblReplayUnknownRefsTotal,
+			m.corruptionsSkippedTotal,
 		)
 	}
 	return m
@@ -1065,14 +1074,16 @@ func (h *Head) Init(minValidTime int64) error {
 		if err != nil {
 			return fmt.Errorf("segment reader (offset=%d): %w", offset, err)
 		}
-		err = h.loadWAL(wlog.NewReader(sr), syms, multiRef, mmappedChunks, oooMmappedChunks, lastMmapRef)
+		walReader := wlog.NewReader(sr, wlog.Lenient(h.opts.EnableWALLenientReader))
+		err = h.loadWAL(walReader, syms, multiRef, mmappedChunks, oooMmappedChunks, lastMmapRef)
 		if err := sr.Close(); err != nil {
 			h.logger.Warn("Error while closing the wal segments reader", "err", err)
 		}
 		if err != nil {
 			return err
 		}
-		h.logger.Info("WAL segment loaded", "segment", i, "maxSegment", endAt, "duration", time.Since(walSegmentStart).String())
+		h.metrics.corruptionsSkippedTotal.WithLabelValues("wal_replay").Add(float64(walReader.CorruptionsSkipped()))
+		h.logger.Info("WAL segment loaded", "segment", i, "maxSegment", endAt, "duration", time.Since(walSegmentStart).String(), "corruptionsSkipped", walReader.CorruptionsSkipped())
 		h.updateWALReplayStatusRead(i)
 	}
 	walReplayDuration := time.Since(walReplayStart)
