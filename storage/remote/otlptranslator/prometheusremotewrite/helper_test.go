@@ -111,6 +111,40 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 	collisionWithExtraAttrs.PutStr("a.b", "1")
 	collisionWithExtraAttrs.PutStr("a_b", "2")
 	collisionWithExtraAttrs.PutStr("unrelated", "9")
+	// Attributes that do not form a valid label set.
+	utf8Attrs := pcommon.NewMap()
+	utf8Attrs.PutStr("metric.attr", "metric value")
+	utf8Attrs.PutStr("h\u00e9llo", "w\u00f6rld")
+	emptyNameAttrs := pcommon.NewMap()
+	emptyNameAttrs.PutStr("", "metric value")
+	invalidNameAttrs := pcommon.NewMap()
+	invalidNameAttrs.PutStr("metric\xff\xfeattr", "metric value")
+	invalidValueAttrs := pcommon.NewMap()
+	invalidValueAttrs.PutStr("metric.attr", "metric\xff\xfevalue")
+	// A __name__ attribute is always overwritten by the metric name passed in
+	// extras, as it is for target_info, so its own value never reaches a series.
+	nameAttrs := pcommon.NewMap()
+	nameAttrs.PutStr("metric-attr", "metric value")
+	nameAttrs.PutStr(model.MetricNameLabel, "")
+	invalidResource := pcommon.NewResource()
+	invalidResource.Attributes().PutStr("service.name", "service name")
+	invalidResource.Attributes().PutStr("resource.attr", "resource\xff\xfevalue")
+	invalidScope := scope{
+		name:       "scope name",
+		attributes: pcommon.NewMap(),
+	}
+	invalidScope.attributes.PutStr("scope.attr", "scope\xff\xfevalue")
+	invalidNameResource := pcommon.NewResource()
+	invalidNameResource.Attributes().PutStr("service.name", "service name")
+	invalidNameResource.Attributes().PutStr("resource\xff\xfeattr", "resource value")
+	underscoresNameResource := pcommon.NewResource()
+	underscoresNameResource.Attributes().PutStr("service.name", "service name")
+	underscoresNameResource.Attributes().PutStr("__", "resource value")
+	invalidNameScope := scope{
+		name:       "scope name",
+		attributes: pcommon.NewMap(),
+	}
+	invalidNameScope.attributes.PutStr("scope\xff\xfeattr", "scope value")
 
 	testCases := []struct {
 		name                                 string
@@ -124,8 +158,10 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 		ignoreAttrs                          []string
 		labelNameUnderscoreSanitization      bool
 		labelNamePreserveMultipleUnderscores bool
+		allowUTF8                            bool
 		expectedLabels                       labels.Labels
 		expectedCollisionWarnings            []string
+		expectedError                        string
 	}{
 		{
 			name:                      "Successful conversion without resource attribute promotion and without scope promotion",
@@ -483,6 +519,82 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 				`OTLP data point attributes "a.b", "a_b" collide as label "a_b" after name sanitization, values are concatenated with ';'`,
 			},
 		},
+		{
+			name:      "Attribute keys are kept as they are when UTF-8 is allowed",
+			attrs:     utf8Attrs,
+			allowUTF8: true,
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"h\u00e9llo", "w\u00f6rld",
+				"instance", "service ID",
+				"job", "service name",
+				"metric.attr", "metric value",
+			),
+		},
+		{
+			name:          "Empty attribute key is rejected when UTF-8 is allowed",
+			attrs:         emptyNameAttrs,
+			allowUTF8:     true,
+			expectedError: `invalid label name ""`,
+		},
+		{
+			name:          "Empty attribute key is rejected when UTF-8 is not allowed",
+			attrs:         emptyNameAttrs,
+			expectedError: "label name is empty",
+		},
+		{
+			name:  "Attribute named __name__ is overwritten by the metric name",
+			attrs: nameAttrs,
+			expectedLabels: labels.FromStrings(
+				"__name__", "test_metric",
+				"instance", "service ID",
+				"job", "service name",
+				"metric_attr", "metric value",
+			),
+		},
+		{
+			name:          "Attribute key that is not valid UTF-8 is rejected when UTF-8 is allowed",
+			attrs:         invalidNameAttrs,
+			allowUTF8:     true,
+			expectedError: "invalid label name",
+		},
+		{
+			name:          "Attribute value that is not valid UTF-8 is rejected",
+			attrs:         invalidValueAttrs,
+			expectedError: `invalid value "metric\xff\xfevalue" for label "metric.attr"`,
+		},
+		{
+			name:                         "Promoted resource attribute value that is not valid UTF-8 is rejected",
+			resource:                     invalidResource,
+			promoteAllResourceAttributes: true,
+			expectedError:                `invalid value "resource\xff\xfevalue" for label "resource_attr"`,
+		},
+		{
+			name:          "Scope attribute value that is not valid UTF-8 is rejected",
+			scope:         invalidScope,
+			promoteScope:  true,
+			expectedError: `invalid value "scope\xff\xfevalue" for label "otel_scope_scope_attr"`,
+		},
+		{
+			name:                         "Promoted resource attribute key that is not valid UTF-8 is rejected when UTF-8 is allowed",
+			resource:                     invalidNameResource,
+			promoteAllResourceAttributes: true,
+			allowUTF8:                    true,
+			expectedError:                `invalid label name "resource\xff\xfeattr"`,
+		},
+		{
+			name:                         "Promoted resource attribute key that is underscores only is rejected",
+			resource:                     underscoresNameResource,
+			promoteAllResourceAttributes: true,
+			expectedError:                `normalization for label name "__" resulted in invalid name "_"`,
+		},
+		{
+			name:          "Scope attribute key that is not valid UTF-8 is rejected when UTF-8 is allowed",
+			scope:         invalidNameScope,
+			promoteScope:  true,
+			allowUTF8:     true,
+			expectedError: `invalid label name "otel_scope_scope\xff\xfeattr"`,
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -496,6 +608,7 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 				PromoteScopeMetadata:                 tc.promoteScope,
 				LabelNameUnderscoreSanitization:      tc.labelNameUnderscoreSanitization,
 				LabelNamePreserveMultipleUnderscores: tc.labelNamePreserveMultipleUnderscores,
+				AllowUTF8:                            tc.allowUTF8,
 			}
 			// Use test case specific resource/attrs if provided, otherwise use defaults
 			// Check if tc.resource is initialized (non-zero) by trying to get its attributes
@@ -511,10 +624,19 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 				testAttrs = tc.attrs
 			}
 			// Initialize resource and scope context as FromMetrics would.
-			require.NoError(t, c.setResourceContext(testResource, settings))
-			require.NoError(t, c.setScopeContext(tc.scope, settings))
-
-			lbls, err := c.createAttributes(testAttrs, settings, tc.ignoreAttrs, false, metadata.Metadata{}, model.MetricNameLabel, "test_metric")
+			var lbls labels.Labels
+			err := c.setResourceContext(testResource, settings)
+			if err == nil {
+				err = c.setScopeContext(tc.scope, settings)
+			}
+			if err == nil {
+				lbls, err = c.createAttributes(testAttrs, settings, tc.ignoreAttrs, false, metadata.Metadata{}, model.MetricNameLabel, "test_metric")
+			}
+			if tc.expectedError != "" {
+				require.ErrorIs(t, err, ErrInvalidLabels)
+				require.ErrorContains(t, err, tc.expectedError)
+				return
+			}
 			require.NoError(t, err)
 
 			testutil.RequireEqual(t, tc.expectedLabels, lbls)
@@ -710,17 +832,17 @@ func TestPrometheusConverter_createAttributes_Precedence(t *testing.T) {
 		{
 			name:        "empty attribute name fails",
 			attrs:       []string{"", "1"},
-			expectedErr: "label name is empty",
+			expectedErr: "invalid labels: label name is empty",
 		},
 		{
 			name:        "attribute name that sanitizes to underscores fails",
 			attrs:       []string{"~", "1"},
-			expectedErr: `normalization for label name "~" resulted in invalid name "_"`,
+			expectedErr: `invalid labels: normalization for label name "~" resulted in invalid name "_"`,
 		},
 		{
 			name:             "collision before a failing attribute name is reported",
 			attrs:            []string{"~", "1", "a_b", "2", "a.b", "3"},
-			expectedErr:      `normalization for label name "~" resulted in invalid name "_"`,
+			expectedErr:      `invalid labels: normalization for label name "~" resulted in invalid name "_"`,
 			expectedWarnings: []string{collision(`"a.b", "a_b"`, "a_b")},
 		},
 		{
@@ -914,7 +1036,7 @@ func TestPrometheusConverter_createAttributes_Precedence(t *testing.T) {
 			name:             "collision before a failing extra label name is reported",
 			attrs:            []string{"a.b", "1", "a_b", "2"},
 			extras:           []string{"__name__", "m", "..", "x"},
-			expectedErr:      `normalization for label name ".." resulted in invalid name "_"`,
+			expectedErr:      `invalid labels: normalization for label name ".." resulted in invalid name "_"`,
 			expectedWarnings: []string{collision(`"a.b", "a_b"`, "a_b")},
 		},
 	}
@@ -1790,6 +1912,42 @@ func TestGetPromExemplars(t *testing.T) {
 		exemplar.SetTimestamp(pcommon.Timestamp(time.Now().UnixNano()))
 		_, err := c.getPromExemplars(ctx, es)
 		require.Error(t, err)
+	})
+
+	t.Run("Exemplars with filtered attributes that are not valid labels", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			attrs         map[string]any
+			expectedError string
+		}{
+			{
+				name:          "empty attribute key",
+				attrs:         map[string]any{"": "v"},
+				expectedError: `invalid label name ""`,
+			},
+			{
+				name:          "attribute key that is not valid UTF-8",
+				attrs:         map[string]any{"bad\xff\xfename": "v"},
+				expectedError: "invalid label name",
+			},
+			{
+				name:          "attribute value that is not valid UTF-8",
+				attrs:         map[string]any{"okname": "bad\xff\xfevalue"},
+				expectedError: `invalid value "bad\xff\xfevalue" for label "okname"`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				es := pmetric.NewExemplarSlice()
+				ex := es.AppendEmpty()
+				ex.SetTimestamp(pcommon.Timestamp(time.Now().UnixNano()))
+				ex.SetDoubleValue(1)
+				require.NoError(t, ex.FilteredAttributes().FromRaw(tc.attrs))
+
+				_, err := c.getPromExemplars(ctx, es)
+				require.ErrorIs(t, err, ErrInvalidLabels)
+				require.ErrorContains(t, err, tc.expectedError)
+			})
+		}
 	})
 
 	t.Run("Exemplars with filtered attributes colliding with trace context", func(t *testing.T) {
