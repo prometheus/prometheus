@@ -16,6 +16,7 @@ package histogram
 import (
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/common/model"
@@ -36,7 +37,12 @@ func TestConvertNHCBToClassicHistogram(t *testing.T) {
 		nhcb      any
 		labels    labels.Labels
 		expectErr bool
-		expected  []sample
+		// onlyBucketsErr means that only conversions emitting buckets fail,
+		// because only those check the schema and validate the histogram.
+		// expected then holds the count and sum that the other conversions
+		// emit.
+		onlyBucketsErr bool
+		expected       []sample
 	}{
 		{
 			name: "valid histogram",
@@ -168,8 +174,12 @@ func TestConvertNHCBToClassicHistogram(t *testing.T) {
 				Sum:             100.0,
 				Schema:          CustomBucketsSchema,
 			},
-			labels:    labels.FromStrings("__name__", "test_metric_bucket"),
-			expectErr: true,
+			labels:         labels.FromStrings("__name__", "test_metric"),
+			onlyBucketsErr: true,
+			expected: []sample{
+				{lset: labels.FromStrings("__name__", "test_metric_count"), val: 100},
+				{lset: labels.FromStrings("__name__", "test_metric_sum"), val: 100},
+			},
 		},
 		{
 			name: "single series Histogram",
@@ -230,8 +240,12 @@ func TestConvertNHCBToClassicHistogram(t *testing.T) {
 				},
 				NegativeBuckets: []float64{3.1, 3, 1.234e5, 1000},
 			},
-			labels:    labels.FromStrings("__name__", "test_metric_bucket"),
-			expectErr: true,
+			labels:         labels.FromStrings("__name__", "test_metric"),
+			onlyBucketsErr: true,
+			expected: []sample{
+				{lset: labels.FromStrings("__name__", "test_metric_count"), val: 3493.3},
+				{lset: labels.FromStrings("__name__", "test_metric_sum"), val: 2349209.324},
+			},
 		},
 		{
 			name: "sparse histogram",
@@ -324,8 +338,8 @@ func TestConvertNHCBToClassicHistogram(t *testing.T) {
 				emittedSamples = append(emittedSamples, sample{lset: lbls, val: val})
 				return nil
 			})
-			require.Equal(t, tt.expectErr, err != nil, "unexpected error: %v", err)
-			if !tt.expectErr {
+			require.Equal(t, tt.expectErr || tt.onlyBucketsErr, err != nil, "unexpected error: %v", err)
+			if err == nil {
 				require.Len(t, emittedSamples, len(tt.expected))
 				for i, expSample := range tt.expected {
 					require.True(t, labels.Equal(expSample.lset, emittedSamples[i].lset), "labels mismatch at index %d: expected %v, got %v", i, expSample.lset, emittedSamples[i].lset)
@@ -347,6 +361,29 @@ func TestConvertNHCBToClassicHistogram(t *testing.T) {
 					} else {
 						require.Equal(t, s.val, counts[i], "count mismatch at index %d", i)
 					}
+				}
+			}
+
+			// Restricting the output to one suffix must emit exactly the
+			// matching subset of the expected output.
+			for _, suffix := range []string{ClassicSuffixBucket, ClassicSuffixCount, ClassicSuffixSum} {
+				var got []sample
+				err := ConvertNHCBToClassic(tt.nhcb, tt.labels, labelBuilder, suffix, nil, func(lbls labels.Labels, val float64) error {
+					got = append(got, sample{lset: lbls, val: val})
+					return nil
+				})
+				expectErr := tt.expectErr || (tt.onlyBucketsErr && suffix == ClassicSuffixBucket)
+				require.Equal(t, expectErr, err != nil, "suffix %q: unexpected error: %v", suffix, err)
+				if expectErr {
+					continue
+				}
+				want := slices.DeleteFunc(slices.Clone(tt.expected), func(s sample) bool {
+					return !strings.HasSuffix(s.lset.Get(model.MetricNameLabel), suffix)
+				})
+				require.Len(t, got, len(want), "suffix %q", suffix)
+				for i := range want {
+					require.True(t, labels.Equal(want[i].lset, got[i].lset), "suffix %q: labels mismatch at index %d: expected %v, got %v", suffix, i, want[i].lset, got[i].lset)
+					require.Equal(t, math.Float64bits(want[i].val), math.Float64bits(got[i].val), "suffix %q: value mismatch at index %d", suffix, i)
 				}
 			}
 		})
@@ -422,26 +459,33 @@ func BenchmarkConvertNHCBToClassic(b *testing.B) {
 	lset := labels.FromStrings("__name__", "bench_request_duration_seconds", "job", "bench", "instance", "localhost:9090")
 	noop := func(labels.Labels, float64) error { return nil }
 
-	b.Run("no_cache", func(b *testing.B) {
-		lsetBuilder := labels.NewBuilder(labels.EmptyLabels())
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if err := ConvertNHCBToClassic(h, lset, lsetBuilder, "", nil, noop); err != nil {
-				b.Fatal(err)
+	for _, s := range []struct{ name, suffix string }{
+		{"all", ""},
+		{"bucket", ClassicSuffixBucket},
+		{"count", ClassicSuffixCount},
+		{"sum", ClassicSuffixSum},
+	} {
+		b.Run("no_cache/"+s.name, func(b *testing.B) {
+			lsetBuilder := labels.NewBuilder(labels.EmptyLabels())
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := ConvertNHCBToClassic(h, lset, lsetBuilder, s.suffix, nil, noop); err != nil {
+					b.Fatal(err)
+				}
 			}
-		}
-	})
+		})
 
-	b.Run("with_cache", func(b *testing.B) {
-		lsetBuilder := labels.NewBuilder(labels.EmptyLabels())
-		cache := &ClassicSeriesCache{}
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if err := ConvertNHCBToClassic(h, lset, lsetBuilder, "", cache, noop); err != nil {
-				b.Fatal(err)
+		b.Run("with_cache/"+s.name, func(b *testing.B) {
+			lsetBuilder := labels.NewBuilder(labels.EmptyLabels())
+			cache := &ClassicSeriesCache{}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := ConvertNHCBToClassic(h, lset, lsetBuilder, s.suffix, cache, noop); err != nil {
+					b.Fatal(err)
+				}
 			}
-		}
-	})
+		})
+	}
 }
 
 // TestConvertNHCBToClassicIntFloatAgreement checks that an integer NHCB and its

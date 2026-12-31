@@ -198,13 +198,33 @@ func ClassicBucketCounts(nhcb any, buf []float64) (buckets []float64, count, sum
 	return positiveBuckets, count, sum, nil
 }
 
+// classicCountAndSum returns the count and sum of a histogram. Unlike
+// ClassicBucketCounts, it does not look at the schema or the buckets, so it does
+// not validate them and its cost does not grow with the number of buckets. If
+// sum is a stale marker, so is count.
+func classicCountAndSum(h any) (count, sum float64, err error) {
+	switch h := h.(type) {
+	case *Histogram:
+		count, sum = float64(h.Count), h.Sum
+	case *FloatHistogram:
+		count, sum = h.Count, h.Sum
+	default:
+		return 0, 0, fmt.Errorf("unsupported histogram type: %T", h)
+	}
+	if value.IsStaleNaN(sum) {
+		count = sum
+	}
+	return count, sum, nil
+}
+
 // ConvertNHCBToClassic converts Native Histogram Custom Buckets (NHCB) to classic histogram series.
 // This conversion is needed in various scenarios where users need to get NHCB back to classic histogram format,
 // such as Remote Write v1 for external system compatibility and migration use cases.
 //
 // onlySuffix restricts emission to one of ClassicSuffixBucket, ClassicSuffixCount
 // or ClassicSuffixSum, skipping the work of building and emitting the other two
-// series kinds. Pass "" to emit all three, as before.
+// series kinds. Pass "" to emit all three, as before. With ClassicSuffixCount
+// or ClassicSuffixSum, neither the schema nor the buckets are checked.
 //
 // cache, if non-nil, is used to avoid rebuilding label sets that are
 // identical to a previous call for the same series (see ClassicSeriesCache).
@@ -229,26 +249,31 @@ func ConvertNHCBToClassic(nhcb any, lset labels.Labels, lsetBuilder *labels.Buil
 	wantCount := onlySuffix == "" || onlySuffix == ClassicSuffixCount
 	wantSum := onlySuffix == "" || onlySuffix == ClassicSuffixSum
 
-	var buf []float64
-	if cache != nil {
-		buf = cache.positiveBuckets
-	}
-	buckets, count, sum, err := ClassicBucketCounts(nhcb, buf)
-	if err != nil {
-		return err
-	}
-	if cache != nil {
-		cache.positiveBuckets = buckets
-	}
-	var customValues []float64
-	switch h := nhcb.(type) {
-	case *Histogram:
-		customValues = h.CustomValues
-	case *FloatHistogram:
-		customValues = h.CustomValues
-	}
-
+	var (
+		buckets    []float64
+		count, sum float64
+		err        error
+	)
 	if wantBuckets {
+		var buf []float64
+		if cache != nil {
+			buf = cache.positiveBuckets
+		}
+		buckets, count, sum, err = ClassicBucketCounts(nhcb, buf)
+		if err != nil {
+			return err
+		}
+		if cache != nil {
+			cache.positiveBuckets = buckets
+		}
+		var customValues []float64
+		switch h := nhcb.(type) {
+		case *Histogram:
+			customValues = h.CustomValues
+		case *FloatHistogram:
+			customValues = h.CustomValues
+		}
+
 		if cache != nil && !cache.bucketsMatch(customValues) {
 			if !cache.customValuesMatch(customValues) {
 				cache.customValues = append(cache.customValues[:0], customValues...)
@@ -287,6 +312,11 @@ func ConvertNHCBToClassic(nhcb any, lset labels.Labels, lsetBuilder *labels.Buil
 
 		infLabels := bucketLabelsFor(cache, len(customValues), lsetBuilder, lset, baseName, math.Inf(1))
 		if err := emitSeriesFn(infLabels, buckets[len(customValues)]); err != nil {
+			return err
+		}
+	} else {
+		count, sum, err = classicCountAndSum(nhcb)
+		if err != nil {
 			return err
 		}
 	}
