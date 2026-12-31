@@ -574,3 +574,239 @@ func TestUnregisterMetrics(t *testing.T) {
 		require.NoError(t, wl.Close())
 	}
 }
+
+func TestReaderTruncatedHeaderAndPayload(t *testing.T) {
+	t.Run("single_fragment_header_truncated", func(t *testing.T) {
+		for _, comp := range compression.Types() {
+			t.Run(comp, func(t *testing.T) {
+				dir := t.TempDir()
+				w, err := NewSize(nil, nil, dir, 4*pageSize, comp)
+				require.NoError(t, err)
+
+				first := bytes.Repeat([]byte("first-intact-record-"), 10)
+				second := bytes.Repeat([]byte("second-truncated-record-"), 20)
+				require.NoError(t, w.Log(first))
+				require.NoError(t, w.Close())
+
+				// Record the exact on-disk end of the first record by opening a new WAL,
+				// writing a second record to a fresh segment, and truncating that segment to 1 byte.
+				w, err = NewSize(nil, nil, dir, 4*pageSize, comp)
+				require.NoError(t, err)
+				segIdx, err := w.NextSegmentSync()
+				require.NoError(t, err)
+				require.NoError(t, w.Log(second))
+				require.NoError(t, w.Close())
+
+				segPath := SegmentName(dir, segIdx)
+				data, err := os.ReadFile(segPath)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(segPath, data[:1], 0o600))
+
+				sr, err := NewSegmentsReader(dir)
+				require.NoError(t, err)
+				r := NewReader(sr)
+
+				require.True(t, r.Next())
+				require.Equal(t, first, r.Record())
+				require.False(t, r.Next())
+				require.ErrorIs(t, r.Err(), io.ErrUnexpectedEOF)
+				var cerr *WLCorruptionErr
+				require.ErrorAs(t, r.Err(), &cerr)
+				require.Equal(t, segIdx, cerr.Segment)
+				require.NoError(t, sr.Close())
+
+				// Repair should discard the truncated segment and keep the intact first record.
+				w, err = NewSize(nil, nil, dir, 4*pageSize, comp)
+				require.NoError(t, err)
+				require.NoError(t, w.Repair(cerr))
+				require.NoError(t, w.Close())
+
+				sr2, err := NewSegmentsReader(dir)
+				require.NoError(t, err)
+				defer sr2.Close()
+				r2 := NewReader(sr2)
+				require.True(t, r2.Next())
+				require.Equal(t, first, r2.Record())
+				require.False(t, r2.Next())
+				require.NoError(t, r2.Err())
+			})
+		}
+	})
+
+	t.Run("multi_fragment_recLast_header_truncated", func(t *testing.T) {
+		dir := t.TempDir()
+		w, err := NewSize(nil, nil, dir, 4*pageSize, compression.None)
+		require.NoError(t, err)
+
+		rec := make([]byte, pageSize+4096)
+		for i := range rec {
+			rec[i] = byte(i%251 + 1)
+		}
+		require.NoError(t, w.Log(rec))
+		require.NoError(t, w.Close())
+
+		segPath := SegmentName(dir, 0)
+		data, err := os.ReadFile(segPath)
+		require.NoError(t, err)
+		require.Greater(t, len(data), pageSize+1)
+		// Truncate immediately after the recLast type byte on page 1.
+		require.NoError(t, os.WriteFile(segPath, data[:pageSize+1], 0o600))
+
+		sr, err := NewSegmentsReader(dir)
+		require.NoError(t, err)
+		defer sr.Close()
+
+		r := NewReader(sr)
+		require.False(t, r.Next())
+		require.ErrorIs(t, r.Err(), io.ErrUnexpectedEOF)
+	})
+
+	t.Run("zero_payload_truncated_after_header", func(t *testing.T) {
+		dir := t.TempDir()
+		w, err := NewSize(nil, nil, dir, 4*pageSize, compression.None)
+		require.NoError(t, err)
+		require.NoError(t, w.Log(make([]byte, 32)))
+		require.NoError(t, w.Close())
+
+		segPath := SegmentName(dir, 0)
+		data, err := os.ReadFile(segPath)
+		require.NoError(t, err)
+		// Keep only the 7-byte header and drop the entire all-zero payload.
+		require.NoError(t, os.WriteFile(segPath, data[:recordHeaderSize], 0o600))
+
+		sr, err := NewSegmentsReader(dir)
+		require.NoError(t, err)
+		defer sr.Close()
+
+		r := NewReader(sr)
+		require.False(t, r.Next())
+		require.ErrorIs(t, r.Err(), io.ErrUnexpectedEOF)
+	})
+
+	t.Run("plain_reader_eof_mid_record", func(t *testing.T) {
+		// Truncated right after record type byte.
+		r1 := NewReader(bytes.NewReader([]byte{byte(recFull)}))
+		require.False(t, r1.Next())
+		require.ErrorIs(t, r1.Err(), io.ErrUnexpectedEOF)
+
+		// Truncated right after full header with non-zero length and 0 payload bytes.
+		hdr := encodedRecord(recFull, []byte("abc"))[:recordHeaderSize]
+		r2 := NewReader(bytes.NewReader(hdr))
+		require.False(t, r2.Next())
+		require.ErrorIs(t, r2.Err(), io.ErrUnexpectedEOF)
+	})
+
+	t.Run("valid_empty_record_preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		w, err := NewSize(nil, nil, dir, 4*pageSize, compression.None)
+		require.NoError(t, err)
+		require.NoError(t, w.Log([]byte{}))
+		require.NoError(t, w.Close())
+
+		sr, err := NewSegmentsReader(dir)
+		require.NoError(t, err)
+		defer sr.Close()
+
+		r := NewReader(sr)
+		require.True(t, r.Next())
+		require.Empty(t, r.Record())
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+	})
+
+	t.Run("nonzero_offset_repair", func(t *testing.T) {
+		dir := t.TempDir()
+		w, err := NewSize(nil, nil, dir, 4*pageSize, compression.None)
+		require.NoError(t, err)
+
+		r0 := bytes.Repeat([]byte{0xAA}, pageSize-recordHeaderSize)
+		r1 := []byte{0xBB}
+		r2 := []byte{0xCC}
+		require.NoError(t, w.Log(r0))
+		require.NoError(t, w.Log(r1))
+		require.NoError(t, w.Log(r2))
+		require.NoError(t, w.Close())
+
+		// Page 0 holds r0 (32768B); page 1 holds r1 (8B: 32768..32776) and r2 (8B: 32776..32784).
+		// Truncate right after r2's type byte at offset 32777.
+		segPath := SegmentName(dir, 0)
+		data, err := os.ReadFile(segPath)
+		require.NoError(t, err)
+		truncOffset := pageSize + recordHeaderSize + len(r1) + 1
+		require.NoError(t, os.WriteFile(segPath, data[:truncOffset], 0o600))
+
+		s, err := OpenReadSegment(segPath)
+		require.NoError(t, err)
+		sr, err := NewSegmentBufReaderWithOffset(pageSize, s)
+		require.NoError(t, err)
+
+		r := NewReader(sr)
+		require.True(t, r.Next())
+		require.Equal(t, r1, r.Record())
+		require.False(t, r.Next())
+		require.ErrorIs(t, r.Err(), io.ErrUnexpectedEOF)
+		var cerr *WLCorruptionErr
+		require.ErrorAs(t, r.Err(), &cerr)
+		require.Equal(t, int64(truncOffset), cerr.Offset)
+		require.NoError(t, sr.Close())
+
+		// Repair must report the absolute segment offset and keep both r0 and r1 intact.
+		w, err = NewSize(nil, nil, dir, 4*pageSize, compression.None)
+		require.NoError(t, err)
+		require.NoError(t, w.Repair(cerr))
+		require.NoError(t, w.Close())
+
+		sr2, err := NewSegmentsReader(dir)
+		require.NoError(t, err)
+		defer sr2.Close()
+		r2r := NewReader(sr2)
+		require.True(t, r2r.Next())
+		require.Equal(t, r0, r2r.Record())
+		require.True(t, r2r.Next())
+		require.Equal(t, r1, r2r.Record())
+		require.False(t, r2r.Next())
+		require.NoError(t, r2r.Err())
+	})
+
+	t.Run("mid_page_offset_and_short_segment", func(t *testing.T) {
+		dir := t.TempDir()
+		w, err := NewSize(nil, nil, dir, 4*pageSize, compression.None)
+		require.NoError(t, err)
+
+		r0 := []byte("first")
+		r1 := []byte("second")
+		require.NoError(t, w.Log(r0))
+		require.NoError(t, w.Log(r1))
+		// Do not close yet: segment on disk ends at a clean mid-page record boundary (< pageSize).
+		segPath := SegmentName(dir, 0)
+		midOffset := recordHeaderSize + len(r0)
+
+		s, err := OpenReadSegment(segPath)
+		require.NoError(t, err)
+		sr, err := NewSegmentBufReaderWithOffset(midOffset, s)
+		require.NoError(t, err)
+
+		r := NewReader(sr)
+		require.True(t, r.Next())
+		require.Equal(t, r1, r.Record())
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+		require.NoError(t, sr.Close())
+		require.NoError(t, w.Close())
+	})
+
+	t.Run("torn_recFirst_followed_by_padding", func(t *testing.T) {
+		dir := t.TempDir()
+		segPath := SegmentName(dir, 0)
+		// Write a recFirst fragment shorter than a page so segmentBufReader pads the rest with zeros.
+		require.NoError(t, os.WriteFile(segPath, encodedRecord(recFirst, []byte("partial")), 0o600))
+
+		sr, err := NewSegmentsReader(dir)
+		require.NoError(t, err)
+		defer sr.Close()
+
+		r := NewReader(sr)
+		require.False(t, r.Next())
+		require.ErrorContains(t, r.Err(), "last record is torn")
+	})
+}
