@@ -898,7 +898,13 @@ var expectedConf = &Config{
 					AuthenticationMethod: "OAuth",
 					RefreshInterval:      model.Duration(5 * time.Minute),
 					Port:                 9100,
-					HTTPClientConfig:     config.DefaultHTTPClientConfig,
+					HTTPClientConfig: config.HTTPClientConfig{
+						TLSConfig: config.TLSConfig{
+							CAFile: filepath.FromSlash("testdata/valid_ca_file"),
+						},
+						FollowRedirects: true,
+						EnableHTTP2:     true,
+					},
 				},
 			},
 		},
