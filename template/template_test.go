@@ -479,6 +479,18 @@ func TestTemplateExpansion(t *testing.T) {
 			output: "30m0s",
 		},
 		{
+			text:   `{{ ("1s1ms" | parseDuration | toDuration).Milliseconds }}`,
+			output: "1001",
+		},
+		{
+			text:   `{{ ("-1s1ms" | parseDuration | toDuration).Milliseconds }}`,
+			output: "-1001",
+		},
+		{
+			text:   `{{ (0.0001234567 | toDuration).Nanoseconds }}`,
+			output: "123456",
+		},
+		{
 			// now - returns fixed timestamp as float64 seconds.
 			text:   `{{ now }}`,
 			output: "1.353755652e+09",

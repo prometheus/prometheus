@@ -271,6 +271,11 @@ func NewTemplateExpander(
 					return nil, err
 				}
 				d := time.Duration(v * float64(time.Second))
+				// Recover whole milliseconds lost to floating-point truncation in
+				// parseDuration | toDuration, without rounding finer inputs.
+				if ms := d.Round(time.Millisecond); float64(ms)/float64(time.Second) == v {
+					d = ms
+				}
 				return &d, nil
 			},
 			"now": func() float64 {
