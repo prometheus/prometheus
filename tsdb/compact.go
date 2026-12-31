@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -312,7 +313,7 @@ func (c *LeveledCompactor) plan(dms []dirMeta) ([]string, error) {
 	// blocks to resolve overlaps, so the resulting block legitimately
 	// contains in-order data. Their hint is instead propagated by
 	// CompactBlockMetas only when every source block is out-of-order; a
-	// mixed merge correctly drops the hint.
+	// mixed merge drops the hint and records the max time of the in-order data.
 	//
 	// Note: with EnableOverlappingCompaction this means a partial-view block
 	// that overlaps a block of a different class is never co-compacted with
@@ -537,6 +538,11 @@ func CompactBlockMetas(uid ulid.ULID, blocks ...*BlockMeta) *BlockMeta {
 	// merged block wrongly advance the WAL-replay cutoff. See #18379.
 	allOutOfOrder := true
 
+	// A mixed merge drops the from-out-of-order hint. If an out-of-order block
+	// ends last, the in-order samples up to its max time can still be only in the
+	// head and the WAL, so the max time of the in-order data has to be recorded.
+	inOrderMaxt, hasInOrder := int64(math.MinInt64), false
+
 	for _, b := range blocks {
 		if b.MinTime < mint {
 			mint = b.MinTime
@@ -564,6 +570,9 @@ func CompactBlockMetas(uid ulid.ULID, blocks ...*BlockMeta) *BlockMeta {
 		if !b.Compaction.FromOutOfOrder() {
 			allOutOfOrder = false
 		}
+		if t, ok := b.inOrderMaxTime(); ok {
+			inOrderMaxt, hasInOrder = max(inOrderMaxt, t), true
+		}
 		res.Compaction.Parents = append(res.Compaction.Parents, BlockDesc{
 			ULID:    b.ULID,
 			MinTime: b.MinTime,
@@ -572,6 +581,9 @@ func CompactBlockMetas(uid ulid.ULID, blocks ...*BlockMeta) *BlockMeta {
 	}
 	if allOutOfOrder {
 		res.Compaction.SetOutOfOrder()
+	}
+	if hasInOrder && inOrderMaxt < maxt {
+		res.Compaction.InOrderMaxTime = &inOrderMaxt
 	}
 	res.Compaction.Level++
 

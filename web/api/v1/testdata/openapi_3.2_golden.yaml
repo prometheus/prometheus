@@ -6165,6 +6165,9 @@ components:
                     type: array
                     items:
                         type: string
+                inOrderMaxTime:
+                    type: integer
+                    format: int64
             required:
                 - level
             additionalProperties: false

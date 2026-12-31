@@ -2408,6 +2408,40 @@ func TestCompactBlockMetasHints(t *testing.T) {
 		require.False(t, out.Compaction.FromStaleSeries())
 		require.False(t, out.Compaction.FromOutOfOrder())
 	})
+
+	t.Run("in-order max time is recorded when an out-of-order source ends last", func(t *testing.T) {
+		meta := func(m *BlockMeta, mint, maxt int64) *BlockMeta {
+			m.MinTime, m.MaxTime = mint, maxt
+			return m
+		}
+		requireInOrderMaxTime := func(expected int64, m *BlockMeta) {
+			t.Helper()
+			maxt, ok := m.inOrderMaxTime()
+			require.True(t, ok)
+			require.Equal(t, expected, maxt)
+		}
+
+		// The out-of-order source does not end last, there is nothing to record.
+		out := CompactBlockMetas(outUlid, meta(oooMeta(parent1), 0, 1000), meta(plainMeta(parent2), 1000, 2000))
+		require.Nil(t, out.Compaction.InOrderMaxTime)
+		requireInOrderMaxTime(2000, out)
+
+		merged := CompactBlockMetas(outUlid, meta(plainMeta(parent1), 0, 1000), meta(oooMeta(parent2), 1000, 3000))
+		require.Equal(t, int64(3000), merged.MaxTime)
+		requireInOrderMaxTime(1000, merged)
+
+		// It is kept when the block is rewritten, and when it is merged with
+		// another block until in-order data covers the whole block.
+		requireInOrderMaxTime(1000, CompactBlockMetas(outUlid, merged))
+		requireInOrderMaxTime(2000, CompactBlockMetas(outUlid, merged, meta(plainMeta(parent1), 1000, 2000)))
+		out = CompactBlockMetas(outUlid, merged, meta(plainMeta(parent1), 1000, 3000))
+		require.Nil(t, out.Compaction.InOrderMaxTime)
+		requireInOrderMaxTime(3000, out)
+
+		// Without in-order data there is no in-order max time.
+		_, ok := CompactBlockMetas(outUlid, oooMeta(parent1), oooMeta(parent2)).inOrderMaxTime()
+		require.False(t, ok)
+	})
 }
 
 func TestCompactEmptyResultBlockWithTombstone(t *testing.T) {

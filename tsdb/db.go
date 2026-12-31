@@ -2514,16 +2514,16 @@ func (db *DB) Blocks() []*Block {
 	return db.blocks
 }
 
-// inOrderBlocksMaxTime returns the max time among the blocks that were not totally created
-// out of out-of-order data. If the returned boolean is true, it means there is at least
-// one such block.
+// inOrderBlocksMaxTime returns the max time of the in-order data among the blocks that were
+// not totally created out of out-of-order data. If the returned boolean is true, it means
+// there is at least one such block.
 func (db *DB) inOrderBlocksMaxTime() (maxt int64, ok bool) {
 	maxt, ok = int64(math.MinInt64), false
 	// If blocks are overlapping, last block might not have the max time. So check all blocks.
 	for _, b := range db.Blocks() {
-		if !b.meta.Compaction.FromOutOfOrder() && !b.meta.Compaction.FromStaleSeries() && !b.meta.Compaction.FromSelectedSeries() && b.meta.MaxTime > maxt {
+		if t, inOrder := b.meta.inOrderMaxTime(); inOrder && t > maxt {
 			ok = true
-			maxt = b.meta.MaxTime
+			maxt = t
 		}
 	}
 	return maxt, ok
