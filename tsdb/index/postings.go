@@ -768,6 +768,7 @@ type removedPostings struct {
 
 	initialized bool
 	fok, rok    bool
+	exhausted   bool
 }
 
 func newRemovedPostings(full, remove Postings) *removedPostings {
@@ -789,6 +790,7 @@ func (rp *removedPostings) Next() bool {
 	}
 	for {
 		if !rp.fok {
+			rp.exhausted = true
 			return false
 		}
 
@@ -814,7 +816,10 @@ func (rp *removedPostings) Next() bool {
 }
 
 func (rp *removedPostings) Seek(id storage.SeriesRef) bool {
-	if rp.cur >= id {
+	if rp.exhausted {
+		return false
+	}
+	if rp.initialized && rp.cur >= id {
 		return true
 	}
 
@@ -861,10 +866,11 @@ func (it *listPostings) Next() bool {
 
 func (it *listPostings) Seek(x storage.SeriesRef) bool {
 	// If the current value satisfies, then return.
-	if it.cur >= x {
+	if it.cur != 0 && it.cur >= x {
 		return true
 	}
 	if len(it.list) == 0 {
+		it.cur = 0
 		return false
 	}
 
@@ -873,6 +879,7 @@ func (it *listPostings) Seek(x storage.SeriesRef) bool {
 		i, _ = slices.BinarySearch(it.list, x)
 		if i >= len(it.list) { // Off the end - terminate the iterator.
 			it.list = nil
+			it.cur = 0
 			return false
 		}
 	}
@@ -893,8 +900,9 @@ func (it *listPostings) Len() int {
 // bigEndianPostings implements the Postings interface over a byte stream of
 // big endian numbers.
 type bigEndianPostings struct {
-	list []byte
-	cur  uint32
+	list  []byte
+	cur   uint32
+	curOK bool
 }
 
 func newBigEndianPostings(list []byte) *bigEndianPostings {
@@ -909,13 +917,15 @@ func (it *bigEndianPostings) Next() bool {
 	if len(it.list) >= 4 {
 		it.cur = binary.BigEndian.Uint32(it.list)
 		it.list = it.list[4:]
+		it.curOK = true
 		return true
 	}
+	it.curOK = false
 	return false
 }
 
 func (it *bigEndianPostings) Seek(x storage.SeriesRef) bool {
-	if storage.SeriesRef(it.cur) >= x {
+	if it.curOK && storage.SeriesRef(it.cur) >= x {
 		return true
 	}
 
@@ -928,9 +938,11 @@ func (it *bigEndianPostings) Seek(x storage.SeriesRef) bool {
 		j := i * 4
 		it.cur = binary.BigEndian.Uint32(it.list[j:])
 		it.list = it.list[j+4:]
+		it.curOK = true
 		return true
 	}
 	it.list = nil
+	it.curOK = false
 	return false
 }
 
