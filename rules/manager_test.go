@@ -964,8 +964,8 @@ func TestUpdate(t *testing.T) {
 		Context:      context.Background(),
 		Logger:       promslog.NewNopLogger(),
 	})
-	// Do not call ruleManager.start(): TestUpdate mutates
-	// g.seriesInPreviousEval directly and does not evaluate rules.
+	// Start ruleManager only after mutating and asserting g.seriesInPreviousEval
+	// below so background evaluation cannot race with those direct accesses.
 	defer ruleManager.Stop()
 
 	err := ruleManager.Update(10*time.Second, files, labels.EmptyLabels(), "", nil)
@@ -988,6 +988,9 @@ func TestUpdate(t *testing.T) {
 		// Groups are the same because of no updates.
 		require.Equal(t, ogs[h], g)
 	}
+
+	// Unblock groups before subsequent Update calls stop and replace them.
+	ruleManager.start()
 
 	// Groups will be recreated if updated.
 	rgs, errs := rulefmt.ParseFile("fixtures/rules.yaml", false, model.UTF8Validation, testParser, promslog.NewNopLogger())
