@@ -376,6 +376,7 @@ func (h *FloatHistogram) Add(other *FloatHistogram) (res *FloatHistogram, counte
 	if !h.UsesCustomBuckets() {
 		otherZeroCount, _ := h.reconcileZeroBuckets(other, nil)
 		h.ZeroCount += otherZeroCount
+		other = other.trimForResolutionReduction(h)
 	}
 	h.Count += other.Count
 	h.Sum += other.Sum
@@ -448,6 +449,7 @@ func (h *FloatHistogram) KahanAdd(other, c *FloatHistogram) (updatedC *FloatHist
 		otherZeroCount, otherCZeroCount := h.reconcileZeroBuckets(other, c)
 		h.ZeroCount, c.ZeroCount = kahansum.Inc(otherZeroCount, h.ZeroCount, c.ZeroCount)
 		h.ZeroCount, c.ZeroCount = kahansum.Inc(otherCZeroCount, h.ZeroCount, c.ZeroCount)
+		other = other.trimForResolutionReduction(h)
 	}
 	h.Count, c.Count = kahansum.Inc(other.Count, h.Count, c.Count)
 	h.Sum, c.Sum = kahansum.Inc(other.Sum, h.Sum, c.Sum)
@@ -566,6 +568,7 @@ func (h *FloatHistogram) Sub(other *FloatHistogram) (res *FloatHistogram, counte
 	if !h.UsesCustomBuckets() {
 		otherZeroCount, _ := h.reconcileZeroBuckets(other, nil)
 		h.ZeroCount -= otherZeroCount
+		other = other.trimForResolutionReduction(h)
 	}
 	h.Count -= other.Count
 	h.Sum -= other.Sum
@@ -1154,6 +1157,23 @@ func (h *FloatHistogram) reconcileZeroBuckets(other, c *FloatHistogram) (otherZe
 		}
 	}
 	return otherZeroCount, otherCZeroCount
+}
+
+// trimForResolutionReduction must be called after target.reconcileZeroBuckets(h, …)
+// and before the buckets of h are merged to the schema of target. The zero
+// threshold of target can be inside a merged bucket. In that case, the original
+// buckets of h within the zero bucket of target, which are already part of the
+// reconciled zero count, must not be included in the merged bucket. This method
+// returns a copy of h without those buckets, or h itself if there is nothing to
+// trim. It never modifies h. Note that the zero count of the copy is not adjusted.
+func (h *FloatHistogram) trimForResolutionReduction(target *FloatHistogram) *FloatHistogram {
+	if h.Schema <= target.Schema || h.ZeroThreshold >= target.ZeroThreshold {
+		return h
+	}
+	trimmed := h.Copy()
+	trimmed.ZeroThreshold = target.ZeroThreshold
+	trimmed.trimBucketsInZeroBucket(nil)
+	return trimmed
 }
 
 // floatBucketIterator is a low-level constructor for bucket iterators.
