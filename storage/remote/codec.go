@@ -694,8 +694,9 @@ func (s *chunkedSeriesSet) Next() bool {
 			Labels: res.ChunkedSeries[0].Labels,
 			Chunks: res.ChunkedSeries[0].Chunks,
 		},
-		mint: s.mint,
-		maxt: s.maxt,
+		mint:       s.mint,
+		maxt:       s.maxt,
+		queryIndex: res.QueryIndex,
 	}
 
 	return true
@@ -713,9 +714,93 @@ func (*chunkedSeriesSet) Warnings() annotations.Annotations {
 	return nil
 }
 
+// mergedChunkedSeriesSet merges consecutive frames that belong to the same
+// series and query, while keeping the underlying chunkedSeriesSet's
+// frame-by-frame delivery intact.
+type mergedChunkedSeriesSet struct {
+	ss         storage.SeriesSet
+	current    storage.Series
+	pending    storage.Series
+	hasPending bool
+	exhausted  bool
+}
+
+func newMergedChunkedSeriesSet(ss storage.SeriesSet) storage.SeriesSet {
+	return &mergedChunkedSeriesSet{ss: ss}
+}
+
+func (s *mergedChunkedSeriesSet) Next() bool {
+	if s.exhausted {
+		return false
+	}
+
+	var frames []storage.Series
+	if s.hasPending {
+		frames = append(frames, s.pending)
+		s.pending = nil
+		s.hasPending = false
+	} else if s.ss.Next() {
+		frames = append(frames, s.ss.At())
+	} else {
+		s.exhausted = true
+		return false
+	}
+
+	for s.ss.Next() {
+		next := s.ss.At()
+		if !canMergeChunkedSeries(frames[0], next) {
+			s.pending = next
+			s.hasPending = true
+			break
+		}
+		frames = append(frames, next)
+	}
+	if !s.hasPending {
+		s.exhausted = true
+	}
+
+	if len(frames) == 1 {
+		s.current = frames[0]
+	} else {
+		merged := *frames[0].(*chunkedSeries)
+		merged.Chunks = append([]prompb.Chunk(nil), merged.Chunks...)
+		for _, frame := range frames[1:] {
+			merged.Chunks = append(merged.Chunks, frame.(*chunkedSeries).Chunks...)
+		}
+		s.current = &merged
+	}
+	return true
+}
+
+func canMergeChunkedSeries(first, next storage.Series) bool {
+	firstChunked, ok := first.(*chunkedSeries)
+	if !ok {
+		return false
+	}
+	nextChunked, ok := next.(*chunkedSeries)
+	if !ok {
+		return false
+	}
+	return firstChunked.queryIndex == nextChunked.queryIndex &&
+		labels.Equal(firstChunked.Labels(), nextChunked.Labels())
+}
+
+func (s *mergedChunkedSeriesSet) At() storage.Series {
+	return s.current
+}
+
+func (s *mergedChunkedSeriesSet) Err() error {
+	return s.ss.Err()
+}
+
+func (s *mergedChunkedSeriesSet) Warnings() annotations.Annotations {
+	return s.ss.Warnings()
+}
+
 type chunkedSeries struct {
 	prompb.ChunkedSeries
 	mint, maxt int64
+	queryIndex int64
 }
 
 var _ storage.Series = &chunkedSeries{}

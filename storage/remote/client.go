@@ -538,5 +538,5 @@ func (*Client) handleChunkedResponseImpl(s *ChunkedReader, httpResp *http.Respon
 		maxEndTs = max(maxEndTs, query.EndTimestampMs)
 	}
 
-	return NewChunkedSeriesSet(s, httpResp.Body, minStartTs, maxEndTs, onClose)
+	return newMergedChunkedSeriesSet(NewChunkedSeriesSet(s, httpResp.Body, minStartTs, maxEndTs, onClose))
 }
