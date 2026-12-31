@@ -24,9 +24,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/prometheus/prometheus/discovery"
 )
 
 func TestRoleUnmarshalYAML(t *testing.T) {
@@ -747,6 +750,35 @@ func TestSDConfigNullFilter(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			require.ErrorContains(t, yaml.Unmarshal([]byte(tc.in), tc.cfg), "empty or null")
+		})
+	}
+}
+
+// setNameRecorder records the config label that refresh metrics are instantiated with.
+type setNameRecorder struct {
+	discovery.RefreshMetricsInstantiator
+	setName string
+}
+
+func (r *setNameRecorder) Instantiate(mech, setName string) *discovery.RefreshMetrics {
+	r.setName = setName
+	return r.RefreshMetricsInstantiator.Instantiate(mech, setName)
+}
+
+func TestRefreshMetricsSetName(t *testing.T) {
+	t.Parallel()
+	for _, role := range []Role{RoleEC2, RoleECS, RoleElasticache, RoleLightsail, RoleMQ, RoleMSK, RoleRDS} {
+		t.Run(string(role), func(t *testing.T) {
+			t.Parallel()
+			var cfg SDConfig
+			require.NoError(t, yaml.Unmarshal([]byte("role: "+role+"\nregion: us-east-1"), &cfg))
+			rmi := &setNameRecorder{RefreshMetricsInstantiator: discovery.NewRefreshMetrics(prometheus.NewRegistry())}
+			_, err := cfg.NewDiscoverer(discovery.DiscovererOptions{
+				Metrics: cfg.NewDiscovererMetrics(nil, rmi),
+				SetName: "job",
+			})
+			require.NoError(t, err)
+			require.Equal(t, "job", rmi.setName)
 		})
 	}
 }

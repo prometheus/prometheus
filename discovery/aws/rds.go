@@ -338,6 +338,7 @@ func NewRDSDiscovery(conf *RDSSDConfig, opts discovery.DiscovererOptions) (*RDSD
 		refresh.Options{
 			Logger:              opts.Logger,
 			Mech:                "rds",
+			SetName:             opts.SetName,
 			Interval:            time.Duration(d.cfg.RefreshInterval),
 			RefreshF:            d.refresh,
 			MetricsInstantiator: m.refreshMetrics,

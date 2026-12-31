@@ -219,6 +219,7 @@ func NewMSKDiscovery(conf *MSKSDConfig, opts discovery.DiscovererOptions) (*MSKD
 		refresh.Options{
 			Logger:              opts.Logger,
 			Mech:                "msk",
+			SetName:             opts.SetName,
 			Interval:            time.Duration(d.cfg.RefreshInterval),
 			RefreshF:            d.refresh,
 			MetricsInstantiator: m.refreshMetrics,

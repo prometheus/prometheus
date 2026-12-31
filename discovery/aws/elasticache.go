@@ -317,6 +317,7 @@ func NewElasticacheDiscovery(conf *ElasticacheSDConfig, opts discovery.Discovere
 		refresh.Options{
 			Logger:              opts.Logger,
 			Mech:                "elasticache",
+			SetName:             opts.SetName,
 			Interval:            time.Duration(d.cfg.RefreshInterval),
 			RefreshF:            d.refresh,
 			MetricsInstantiator: m.refreshMetrics,
