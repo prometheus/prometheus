@@ -76,15 +76,22 @@ func newTestHead(t testing.TB, chunkRange int64, compressWAL compression.Type, o
 	return newTestHeadWithOptions(t, compressWAL, newTestHeadDefaultOptions(chunkRange, oooEnabled))
 }
 
+// newTestHeadWithOptions creates a Head with a WAL. When out-of-order ingestion is
+// enabled in opts it also creates a write-behind log.
 func newTestHeadWithOptions(t testing.TB, compressWAL compression.Type, opts *HeadOptions) (*Head, *wlog.WL) {
 	dir := t.TempDir()
 	wal, err := wlog.NewSize(nil, nil, filepath.Join(dir, "wal"), 32768, compressWAL)
 	require.NoError(t, err)
+	var wbl *wlog.WL
+	if opts.OutOfOrderTimeWindow.Load() > 0 {
+		wbl, err = wlog.NewSize(nil, nil, filepath.Join(dir, "wbl"), 32768, compressWAL)
+		require.NoError(t, err)
+	}
 
 	// Override the chunks dir with the testing one.
 	opts.ChunkDirRoot = dir
 
-	h, err := NewHead(nil, nil, wal, nil, opts, nil)
+	h, err := NewHead(nil, nil, wal, wbl, opts, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		// Use _ = h.Close() instead of require.NoError because some tests

@@ -361,7 +361,8 @@ func (h *FloatHistogram) Div(scalar float64) *FloatHistogram {
 // If the schemas differ, the histogram with the higher schema has its
 // resolution reduced first. An error is returned if that histogram has an
 // invalid bucket layout, which can happen with invalid stored data. In that
-// case, neither histogram is modified.
+// case, neither histogram is modified. The same applies if one of the zero
+// thresholds is NaN.
 //
 // This method returns a pointer to the receiving histogram for convenience.
 func (h *FloatHistogram) Add(other *FloatHistogram) (res *FloatHistogram, counterResetCollision, nhcbBoundsReconciled bool, err error) {
@@ -988,6 +989,9 @@ func (h *FloatHistogram) Validate() error {
 		}
 		if h.ZeroCount < 0 {
 			return fmt.Errorf("zero bucket has observation count of %v: %w", h.ZeroCount, ErrHistogramNegativeBucketCount)
+		}
+		if math.IsNaN(h.ZeroThreshold) {
+			return ErrHistogramZeroThresholdNaN
 		}
 		if h.CustomValues != nil {
 			return ErrHistogramExpSchemaCustomBounds
@@ -2080,10 +2084,15 @@ func (h *FloatHistogram) newCompensationHistogram() *FloatHistogram {
 }
 
 // checkSchemaAndBounds checks if two histograms are compatible because they
-// both use a standard exponential schema or because they both are NHCBs.
+// both use a standard exponential schema or because they both are NHCBs. It
+// also rejects NaN zero thresholds, which older versions accepted in stored
+// data: they cannot be reconciled, as NaN is not equal to any threshold.
 func (h *FloatHistogram) checkSchemaAndBounds(other *FloatHistogram) error {
 	if h.UsesCustomBuckets() != other.UsesCustomBuckets() {
 		return ErrHistogramsIncompatibleSchema
+	}
+	if math.IsNaN(h.ZeroThreshold) || math.IsNaN(other.ZeroThreshold) {
+		return ErrHistogramZeroThresholdNaN
 	}
 	return nil
 }

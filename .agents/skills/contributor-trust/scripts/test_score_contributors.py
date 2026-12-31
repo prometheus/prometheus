@@ -276,6 +276,26 @@ aliases:
         fresh_member = sc.compute_priority_score(35.0, waiting_days=0.0)
         self.assertGreater(new_waiting_4d, fresh_member)
 
+    def test_format_author_cell_mention_opt_in(self):
+        active_profile = {"role": sc.ROLE_CONTRIBUTOR, "weighted_rma": 2.7}
+        new_profile = {"role": sc.ROLE_NEW_CONTRIBUTOR, "weighted_rma": 0.0}
+        self.assertEqual(
+            sc.format_author_cell("alice", active_profile),
+            "`@alice`<br>*(Contributor, 2.7/mo)*",
+        )
+        self.assertEqual(
+            sc.format_author_cell("alice", active_profile, mention=True),
+            "@alice<br>*(Contributor, 2.7/mo)*",
+        )
+        self.assertEqual(
+            sc.format_author_cell("newbie", new_profile),
+            "`@newbie`<br>*(New Contributor)*",
+        )
+        self.assertEqual(
+            sc.format_author_cell("newbie", new_profile, mention=True),
+            "@newbie<br>*(New Contributor)*",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

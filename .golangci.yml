@@ -97,10 +97,10 @@ linters:
               desc: "Use github.com/grafana/regexp instead of regexp"
             - pkg: "github.com/pkg/errors"
               desc: "Use 'errors' or 'fmt' instead of github.com/pkg/errors"
-            - pkg: "gzip"
-              desc: "Use github.com/klauspost/compress instead of gzip"
-            - pkg: "zlib"
-              desc: "Use github.com/klauspost/compress instead of zlib"
+            - pkg: "compress/gzip"
+              desc: "Use github.com/klauspost/compress/gzip instead of compress/gzip"
+            - pkg: "compress/zlib"
+              desc: "Use github.com/klauspost/compress/zlib instead of compress/zlib"
             - pkg: "golang.org/x/exp/slices"
               desc: "Use 'slices' instead."
             - pkg: "gopkg.in/yaml.v2"
@@ -226,11 +226,6 @@ linters:
         - name: unused-receiver
         - name: var-declaration
         - name: var-naming
-          # TODO(SuperQ): See: https://github.com/prometheus/prometheus/issues/17766
-          arguments:
-            - []
-            - []
-            - - skip-package-name-checks: true
     testifylint:
       disable:
         - float-compare

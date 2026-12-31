@@ -470,7 +470,7 @@ func main() {
 	a.Flag("config.auto-reload-interval", "Specifies the interval for checking and automatically reloading the Prometheus configuration file upon detecting changes. Only used when --config.auto-reload is set.").
 		Default("30s").SetValue(&cfg.autoReloadInterval)
 
-	a.Flag("web.listen-address", "Address to listen on for UI, API, and telemetry. Can be repeated.").
+	a.Flag("web.listen-address", "Address or UNIX domain socket path (prefixed with `unix://`) to listen on for UI, API, and telemetry. Can be repeated. If set to a UNIX domain socket, --web.external-url must be set as well.").
 		Default("0.0.0.0:9090").StringsVar(&cfg.web.ListenAddresses)
 
 	a.Flag("auto-gomaxprocs", "Automatically set GOMAXPROCS to match Linux container CPU quota").
@@ -787,6 +787,11 @@ func main() {
 	localStoragePath := cfg.serverStoragePath
 	if agentMode {
 		localStoragePath = cfg.agentStoragePath
+	}
+
+	if strings.HasPrefix(cfg.web.ListenAddresses[0], "unix://") && cfg.prometheusURL == "" {
+		fmt.Fprintln(os.Stderr, "When using a UNIX domain socket for --web.listen-address, --web.external-url must be set explicitly.")
+		os.Exit(2)
 	}
 
 	cfg.web.ExternalURL, err = computeExternalURL(cfg.prometheusURL, cfg.web.ListenAddresses[0], *webConfig)
@@ -1347,15 +1352,15 @@ func main() {
 		})
 	}
 
-	listeners, err := webHandler.Listeners()
-	if err != nil {
-		logger.Error("Unable to start web listener", "err", err)
-		os.Exit(1)
-	}
-
 	err = toolkit_web.Validate(*webConfig)
 	if err != nil {
 		logger.Error("Unable to validate web configuration file", "err", err)
+		os.Exit(1)
+	}
+
+	listeners, err := webHandler.Listeners()
+	if err != nil {
+		logger.Error("Unable to start web listener", "err", err)
 		os.Exit(1)
 	}
 

@@ -5071,6 +5071,46 @@ func TestGetGlobalURL(t *testing.T) {
 			mustParseURL(t, "http://[::1]:9091"),
 			false,
 		},
+		{
+			mustParseURL(t, "http://127.0.0.1:9100/metrics"),
+			GlobalURLOptions{
+				ListenAddress: "unix:///tmp/prom:1.sock",
+				Host:          "prometheus.io",
+				Scheme:        "https",
+			},
+			mustParseURL(t, "http://prometheus.io:9100/metrics"),
+			false,
+		},
+		{
+			mustParseURL(t, "http://localhost:8080"),
+			GlobalURLOptions{
+				ListenAddress: "unix://C:/prometheus/prom.sock",
+				Host:          "prometheus.io",
+				Scheme:        "https",
+			},
+			mustParseURL(t, "http://prometheus.io:8080"),
+			false,
+		},
+		{
+			mustParseURL(t, "http://localhost:8080"),
+			GlobalURLOptions{
+				ListenAddress: "unix:///tmp/prom.sock",
+				Host:          "prometheus.io",
+				Scheme:        "https",
+			},
+			mustParseURL(t, "http://prometheus.io:8080"),
+			false,
+		},
+		{
+			mustParseURL(t, "http://localhost/metrics"),
+			GlobalURLOptions{
+				ListenAddress: "unix:///tmp/prom.sock",
+				Host:          "prometheus.io",
+				Scheme:        "https",
+			},
+			mustParseURL(t, "http://prometheus.io/metrics"),
+			false,
+		},
 	}
 
 	for i, tc := range testcases {

@@ -846,6 +846,7 @@ func TestCopyState(t *testing.T) {
 			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v2")),
 			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v3")),
 			NewAlertingRule("alert2", nil, 0, 0, labels.FromStrings("l2", "v1"), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil),
+			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v2")),
 		},
 		seriesInPreviousEval: []map[string]trackedSeries{
 			{},
@@ -855,6 +856,7 @@ func TestCopyState(t *testing.T) {
 			{"r3b": {labels: labels.FromStrings("l1", "v2")}},
 			{"r3c": {labels: labels.FromStrings("l1", "v3")}},
 			{"a2": {labels: labels.FromStrings("l2", "v1")}},
+			{"r3d": {labels: labels.FromStrings("l1", "v4")}},
 		},
 		evaluationTime: time.Second,
 	}
@@ -888,7 +890,7 @@ func TestCopyState(t *testing.T) {
 	require.Equal(t, oldGroup.rules[0], newGroup.rules[3])
 	require.Equal(t, oldGroup.evaluationTime, newGroup.evaluationTime)
 	require.Equal(t, oldGroup.lastEvaluation, newGroup.lastEvaluation)
-	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v3")}}, newGroup.staleSeries)
+	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v3")}, {labels: labels.FromStrings("l1", "v4")}}, newGroup.staleSeries)
 }
 
 func TestDeletedRuleMarkedStale(t *testing.T) {
@@ -3130,6 +3132,12 @@ groups:
 		"job:latency_seconds:rate5m": {
 			Type: model.MetricTypeGaugeHistogram,
 		},
+		alertMetricName: {
+			Type: model.MetricTypeGauge,
+		},
+		alertForStateMetricName: {
+			Type: model.MetricTypeGauge,
+		},
 	}
 
 	t.Run("storage=tsdb", func(t *testing.T) {
@@ -3207,6 +3215,12 @@ groups:
 				Type: model.MetricTypeGauge,
 				Unit: "requests_per_second",
 				Help: "Per-job HTTP request rate.",
+			},
+			alertMetricName: {
+				Type: model.MetricTypeGauge,
+			},
+			alertForStateMetricName: {
+				Type: model.MetricTypeGauge,
 			},
 		}, got)
 	})
@@ -3349,12 +3363,14 @@ groups:
 			),
 			alertMetricName: labels.FromStrings(
 				model.MetricNameLabel, alertMetricName,
+				model.MetricTypeLabel, "gauge",
 				labels.AlertName, "HighRequests",
 				alertStateLabel, "firing",
 				"job", "api",
 			),
 			alertForStateMetricName: labels.FromStrings(
 				model.MetricNameLabel, alertForStateMetricName,
+				model.MetricTypeLabel, "gauge",
 				labels.AlertName, "HighRequests",
 				"job", "api",
 			),
@@ -3393,6 +3409,12 @@ groups:
 			},
 			"job:latency_seconds:rate5m": {
 				Type: model.MetricTypeGaugeHistogram,
+			},
+			alertMetricName: {
+				Type: model.MetricTypeGauge,
+			},
+			alertForStateMetricName: {
+				Type: model.MetricTypeGauge,
 			},
 		}, got)
 	})
@@ -3614,7 +3636,7 @@ func TestAlertingRuleSchemaLabelsAndRestoreForState(t *testing.T) {
 		// Restored ActiveAt shifts by downDuration (restoreTime - baseTime = 2m) from baseTime.
 		require.Equal(t, baseTime.Add(2*time.Minute), alerts[0].ActiveAt)
 
-		// Subsequent evaluation writes clean ALERTS and ALERTS_FOR_STATE series without __type__ or __unit__.
+		// Subsequent evaluation writes ALERTS and ALERTS_FOR_STATE with gauge type and no leaked unit.
 		evalTime := restoreTime.Add(time.Minute)
 		restoredGroup.Eval(t.Context(), evalTime)
 
@@ -3625,7 +3647,7 @@ func TestAlertingRuleSchemaLabelsAndRestoreForState(t *testing.T) {
 		for _, metricName := range []string{alertMetricName, alertForStateMetricName} {
 			ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName))
 			require.True(t, ss.Next())
-			require.Empty(t, ss.At().Labels().Get(model.MetricTypeLabel))
+			require.Equal(t, string(model.MetricTypeGauge), ss.At().Labels().Get(model.MetricTypeLabel))
 			require.Empty(t, ss.At().Labels().Get(model.MetricUnitLabel))
 			require.False(t, ss.Next())
 			require.NoError(t, ss.Err())

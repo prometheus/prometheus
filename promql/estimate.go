@@ -406,14 +406,14 @@ const histogramSampleLimit = 50
 // sampleAvgPointCost.
 const fallbackAvgPointCost = 1.0
 
-// histogramSampleWindowMin and histogramSampleWindowMax bound the narrow window
+// histogramSampleMinWindow and histogramSampleMaxWindow bound the narrow window
 // near the selector's end that sampleAvgPointCost samples when the selector has
 // too many series to sample its real window directly. The window is chosen large
 // enough to contain a recent point (a few scrape intervals) yet small enough to
 // limit chunk decoding.
 const (
-	histogramSampleWindowMin = 5 * time.Minute
-	histogramSampleWindowMax = 30 * time.Minute
+	histogramSampleMinWindow = 5 * time.Minute
+	histogramSampleMaxWindow = 30 * time.Minute
 )
 
 // fallbackSampleWindow returns the narrow window the samplers measure over when a
@@ -421,11 +421,11 @@ const (
 // selector's own maxt, so a selector carrying an offset or an @ modifier is
 // measured near the data it actually reads rather than near the query's end. The
 // window spans a few scrape intervals so a point is very likely present, clamped
-// between histogramSampleWindowMin and histogramSampleWindowMax so decoding stays
+// between histogramSampleMinWindow and histogramSampleMaxWindow so decoding stays
 // bounded regardless of the scrape interval.
 func fallbackSampleWindow(endMs int64, scrapeInterval time.Duration) (mint, maxt int64) {
 	// Clamp before multiplying so a very large configured interval cannot overflow.
-	window := max(histogramSampleWindowMin, max(0, min(scrapeInterval, histogramSampleWindowMax/8))*8)
+	window := max(histogramSampleMinWindow, max(0, min(scrapeInterval, histogramSampleMaxWindow/8))*8)
 	if endMs < math.MinInt64+window.Milliseconds() {
 		return math.MinInt64, endMs
 	}

@@ -1556,10 +1556,7 @@ func setupDBForSelectedSeriesBenchmark(tb testing.TB, totalSeries, samplesPerSer
 			require.NoError(tb, err)
 		}
 		refs = append(refs, ref)
-		if (i+1)%appendBatch == 0 {
-			require.NoError(tb, app.Commit())
-			app = db.AppenderV2(context.Background())
-		}
+		app = commitIfBatchIsFull(tb, db, app, int64(i)+1, int64(appendBatch))
 	}
 	require.NoError(tb, app.Commit())
 	return db, refs

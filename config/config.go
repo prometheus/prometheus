@@ -521,7 +521,7 @@ type GlobalConfig struct {
 	ScrapeFailureLogFile string `yaml:"scrape_failure_log_file,omitempty"`
 	// The labels to add to any timeseries that this Prometheus instance scrapes.
 	ExternalLabels labels.Labels `yaml:"external_labels,omitempty"`
-	// An uncompressed response body larger than this many bytes will cause the
+	// An uncompressed response body of this many bytes or larger will cause the
 	// scrape to fail. 0 means no limit.
 	BodySizeLimit units.Base2Bytes `yaml:"body_size_limit,omitempty"`
 	// More than this many samples post metric-relabeling will cause the scrape to
@@ -820,6 +820,11 @@ type ScrapeConfig struct {
 	ScrapeInterval model.Duration `yaml:"scrape_interval,omitempty"`
 	// The timeout for scraping targets of this config.
 	ScrapeTimeout model.Duration `yaml:"scrape_timeout,omitempty"`
+
+	// globalScrapeTimeout keeps the uncapped global timeout when ScrapeTimeout
+	// was inherited. ScrapeTimeout itself remains capped for configuration
+	// output and jobs whose targets do not override the interval.
+	globalScrapeTimeout model.Duration
 	// The protocols to negotiate during a scrape. It tells clients what
 	// protocol are accepted by Prometheus and with what preference (most wanted is first).
 	// Supported values (case sensitive): PrometheusProto, OpenMetricsText0.0.1,
@@ -844,7 +849,7 @@ type ScrapeConfig struct {
 	Scheme string `yaml:"scheme,omitempty"`
 	// Indicator whether to request compressed response from the target.
 	EnableCompression bool `yaml:"enable_compression"`
-	// An uncompressed response body larger than this many bytes will cause the
+	// An uncompressed response body of this many bytes or larger will cause the
 	// scrape to fail. 0 means no limit.
 	BodySizeLimit units.Base2Bytes `yaml:"body_size_limit,omitempty"`
 	// More than this many samples post metric-relabeling will cause the scrape to
@@ -955,6 +960,7 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 		return fmt.Errorf("scrape timeout greater than scrape interval for scrape config with job name %q", c.JobName)
 	}
 	if c.ScrapeTimeout == 0 {
+		c.globalScrapeTimeout = globalConfig.ScrapeTimeout
 		c.ScrapeTimeout = min(globalConfig.ScrapeTimeout, c.ScrapeInterval)
 	}
 	if c.BodySizeLimit == 0 {
@@ -1094,6 +1100,21 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 	}
 
 	return nil
+}
+
+// ScrapeTimeoutForInterval returns the timeout for a target interval.
+// An inherited global timeout is resolved against an interval overridden per target.
+func (c *ScrapeConfig) ScrapeTimeoutForInterval(interval model.Duration) model.Duration {
+	if c.globalScrapeTimeout > 0 && interval > 0 {
+		return min(c.globalScrapeTimeout, interval)
+	}
+	return c.ScrapeTimeout
+}
+
+// ClearScrapeTimeout unsets the timeout, including one inherited from the global config.
+func (c *ScrapeConfig) ClearScrapeTimeout() {
+	c.ScrapeTimeout = 0
+	c.globalScrapeTimeout = 0
 }
 
 // MarshalYAML implements the yaml.Marshaler interface.
@@ -1355,6 +1376,11 @@ func (c *AlertingConfig) UnmarshalYAML(unmarshal func(any) error) error {
 			return errors.New("empty or null alert relabeling rule")
 		}
 	}
+	for _, amcfg := range c.AlertmanagerConfigs {
+		if amcfg == nil {
+			return errors.New("empty or null Alertmanager config section")
+		}
+	}
 	return nil
 }
 
@@ -1572,6 +1598,9 @@ func (c *RemoteWriteConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	if c.URL == nil {
 		return errors.New("url for remote_write is empty")
+	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_write must be positive")
 	}
 	for _, rlcfg := range c.WriteRelabelConfigs {
 		if rlcfg == nil {
@@ -1812,6 +1841,9 @@ func (c *RemoteReadConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	if c.URL == nil {
 		return errors.New("url for remote_read is empty")
+	}
+	if c.RemoteTimeout <= 0 {
+		return errors.New("remote_timeout for remote_read must be positive")
 	}
 	if err := validateHeaders(c.Headers); err != nil {
 		return err

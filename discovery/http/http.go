@@ -11,6 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//nolint:revive // Ingore package name that conflicts with stdlib.
 package http
 
 import (

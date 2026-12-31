@@ -35,6 +35,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1124,4 +1125,57 @@ func TestFeatureRegistry_OTLPResourceConstantLabels(t *testing.T) {
 			require.Equal(t, tc.enabled, reg.Get()[features.OTLPReceiver]["resource_constant_labels"])
 		})
 	}
+}
+
+func TestUnixSocketListenerCleanup(t *testing.T) {
+	t.Parallel()
+
+	newSocketPath := func(t *testing.T) string {
+		t.Helper()
+		dir, err := os.MkdirTemp("", "prom-uds-*")
+		require.NoError(t, err)
+		sock := filepath.Join(dir, "s")
+		if len(sock) >= 100 && runtime.GOOS != "windows" {
+			_ = os.RemoveAll(dir)
+			dir, err = os.MkdirTemp("/tmp", "prom-uds-*")
+			require.NoError(t, err)
+			sock = filepath.Join(dir, "s")
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return sock
+	}
+
+	extURL := &url.URL{Scheme: "http", Host: "example.com", Path: "/"}
+
+	t.Run("Listeners closes opened listeners on error", func(t *testing.T) {
+		t.Parallel()
+		sock := newSocketPath(t)
+		h := New(nil, &Options{
+			ListenAddresses: []string{"unix://" + sock, "127.0.0.1:99999"},
+			ExternalURL:     extURL,
+			RoutePrefix:     "/",
+		})
+		listeners, err := h.Listeners()
+		require.Error(t, err)
+		require.Empty(t, listeners)
+		_, statErr := os.Stat(sock)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("Run closes listeners on canceled context", func(t *testing.T) {
+		t.Parallel()
+		sock := newSocketPath(t)
+		h := New(nil, &Options{
+			ListenAddresses: []string{"unix://" + sock},
+			ExternalURL:     extURL,
+			RoutePrefix:     "/",
+		})
+		listeners, err := h.Listeners()
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.NoError(t, h.Run(ctx, listeners, ""))
+		_, statErr := os.Stat(sock)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+	})
 }

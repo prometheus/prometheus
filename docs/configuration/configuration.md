@@ -126,7 +126,7 @@ global:
   # Reloading the configuration will reopen the file.
   [ scrape_failure_log_file: <string> ]
 
-  # An uncompressed response body larger than this many bytes will cause the
+  # An uncompressed response body of this many bytes or larger will cause the
   # scrape to fail. 0 means no limit. Example: 100MB.
   # This is an experimental feature, this behaviour could
   # change or be removed in the future.
@@ -610,7 +610,7 @@ relabel_configs:
 metric_relabel_configs:
   [ - <relabel_config> ... ]
 
-# An uncompressed response body larger than this many bytes will cause the
+# An uncompressed response body of this many bytes or larger will cause the
 # scrape to fail. 0 means no limit. Example: 100MB.
 # This is an experimental feature, this behaviour could
 # change or be removed in the future.
@@ -3811,7 +3811,12 @@ The `__param_<name>`
 label is set to the value of the first passed URL parameter called `<name>`, as defined in `scrape_config`.
 
 The `__scrape_interval__` and `__scrape_timeout__` labels are set to the target's
-interval and timeout, as specified in `scrape_config`.
+interval and timeout, as specified in `scrape_config`. Service discovery integrations
+that override `__scrape_interval__` should also override `__scrape_timeout__` to keep
+the settings consistent. If a scrape config has no `scrape_timeout` and service discovery
+has not set `__scrape_timeout__`, the global timeout is capped by an interval supplied
+by service discovery, before relabeling. Relabeling `__scrape_interval__` does not
+recalculate `__scrape_timeout__`.
 
 The `__convert_classic_histograms_to_nhcb__` label is set to the target's
 `convert_classic_histograms_to_nhcb` value, as specified in `scrape_config`
@@ -4191,7 +4196,7 @@ url: <string>
 # Read more on https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#modes
 [ mode: <none | stateless | stateless-st> | default = none ]
 
-# Timeout for requests to the remote write endpoint.
+# Timeout for requests to the remote write endpoint. Must be greater than 0s.
 [ remote_timeout: <duration> | default = 30s ]
 
 # Custom HTTP headers to be sent along with each remote write request.
@@ -4425,7 +4430,7 @@ url: <string>
 required_matchers:
   [ <labelname>: <labelvalue> ... ]
 
-# Timeout for requests to the remote read endpoint.
+# Timeout for requests to the remote read endpoint. Must be greater than 0s.
 [ remote_timeout: <duration> | default = 1m ]
 
 # Custom HTTP headers to be sent along with each remote read request.

@@ -727,28 +727,40 @@ func (h *Handler) Reload() <-chan chan error {
 	return h.reloadCh
 }
 
-// Listeners creates the TCP listeners for web requests.
+// Listeners creates the listeners for web requests.
 func (h *Handler) Listeners() ([]net.Listener, error) {
 	var listeners []net.Listener
 	sem := netconnlimit.NewSharedSemaphore(h.options.MaxConnections)
 	for _, address := range h.options.ListenAddresses {
 		listener, err := h.Listener(address, sem)
 		if err != nil {
-			return listeners, err
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			return nil, err
 		}
 		listeners = append(listeners, listener)
 	}
 	return listeners, nil
 }
 
-// Listener creates the TCP listener for web requests.
+// Listener creates a TCP or Unix domain socket listener for web requests.
 func (h *Handler) Listener(address string, sem chan struct{}) (net.Listener, error) {
 	h.logger.Info("Start listening for connections", "address", address)
 
-	listener, err := net.Listen("tcp", address)
+	var listener net.Listener
+	var err error
+
+	if path, ok := strings.CutPrefix(address, "unix://"); ok {
+		listener, err = net.Listen("unix", path)
+	} else {
+		listener, err = net.Listen("tcp", address)
+	}
+
 	if err != nil {
 		return listener, err
 	}
+
 	listener = netconnlimit.SharedLimitListener(listener, sem)
 
 	// Monitor incoming connections with conntrack.
@@ -768,6 +780,11 @@ func (h *Handler) Run(ctx context.Context, listeners []net.Listener, webConfig s
 			return err
 		}
 	}
+	defer func() {
+		for _, l := range listeners {
+			_ = l.Close()
+		}
+	}()
 
 	mux := http.NewServeMux()
 	mux.Handle("/", h.router)
