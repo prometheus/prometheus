@@ -854,22 +854,31 @@ func TestHead_ReadWAL(t *testing.T) {
 						{Ref: 10, Labels: labels.FromStrings("a", "1")},
 						{Ref: 11, Labels: labels.FromStrings("a", "2")},
 						{Ref: 100, Labels: labels.FromStrings("a", "3")},
+						{Ref: 60, Labels: labels.FromStrings("a", "5")},
 					},
 					[]record.RefSample{
 						{Ref: 0, T: 99, V: 1},
 						{Ref: 10, T: 100, V: 2},
 						{Ref: 100, T: 100, V: 3},
 					},
+					[]record.RefHistogramSample{
+						{Ref: 60, T: 100, H: tsdbutil.GenerateTestHistogram(1)},
+					},
 					[]record.RefSeries{
 						{Ref: 50, Labels: labels.FromStrings("a", "4")},
-						// This series has two refs pointing to it.
+						// These series have two refs pointing to them.
 						{Ref: 101, Labels: labels.FromStrings("a", "3")},
+						{Ref: 61, Labels: labels.FromStrings("a", "5")},
 					},
 					[]record.RefSample{
 						{Ref: 10, T: 101, V: 5},
 						{Ref: 50, T: 101, V: 6},
 						// Sample for duplicate series record.
 						{Ref: 101, T: 101, V: 7},
+					},
+					[]record.RefHistogramSample{
+						// Histogram for duplicate series record.
+						{Ref: 61, T: 101, H: tsdbutil.GenerateTestHistogram(2)},
 					},
 					[]tombstones.Stone{
 						{Ref: 0, Intervals: []tombstones.Interval{{Mint: 99, Maxt: 101}}},
@@ -964,6 +973,11 @@ func TestHead_ReadWAL(t *testing.T) {
 				intervals, err := head.tombstones.Get(storage.SeriesRef(s100.ref))
 				require.NoError(t, err)
 				require.Equal(t, tombstones.Intervals{{Mint: 0, Maxt: 100}}, intervals)
+
+				// Only the histogram appended after the duplicate series record counts.
+				require.Nil(t, head.series.getByID(61))
+				require.Equal(t, uint64(1), head.NumNativeHistogramSeries())
+				require.Equal(t, uint64(8), head.NumNativeHistogramBuckets())
 			})
 		}
 	}
@@ -4472,17 +4486,21 @@ func TestHead_NumNativeHistogramSeriesAndBuckets(t *testing.T) {
 		require.Equal(t, uint64(numSeries), head.NumSeries())
 	}
 
-	restartHeadAndVerifyCounts := func(numHistogramSeries, numHistogramBuckets, numSeries int) {
+	reopenHead := func() {
 		t.Helper()
-		verifyCounts(numHistogramSeries, numHistogramBuckets, numSeries)
-
-		require.NoError(t, head.Close())
-
 		wal, err := wlog.NewSize(nil, nil, filepath.Join(head.opts.ChunkDirRoot, "wal"), 32768, compression.None)
 		require.NoError(t, err)
 		head, err = NewHead(nil, nil, wal, nil, head.opts, nil)
 		require.NoError(t, err)
 		require.NoError(t, head.Init(0))
+	}
+
+	restartHeadAndVerifyCounts := func(numHistogramSeries, numHistogramBuckets, numSeries int) {
+		t.Helper()
+		verifyCounts(numHistogramSeries, numHistogramBuckets, numSeries)
+
+		require.NoError(t, head.Close())
+		reopenHead()
 
 		verifyCounts(numHistogramSeries, numHistogramBuckets, numSeries)
 	}
@@ -4549,6 +4567,18 @@ func TestHead_NumNativeHistogramSeriesAndBuckets(t *testing.T) {
 	// This will test restarting with snapshot.
 	head.opts.EnableMemorySnapshotOnShutdown = true
 	restartHeadAndVerifyCounts(1, 8, 2)
+
+	// Restart from a snapshot whose head chunk was m-mapped after it was taken.
+	// The head chunk from the snapshot is dropped in favour of the m-mapped chunk,
+	// and the newer samples are replayed from the WAL.
+	appendFloatHistogram(series2, 130, stdFloatHist[0]) // The counter reset cuts a new chunk.
+	head.mmapHeadChunks()
+	verifyCounts(1, 8, 2)
+	head.opts.EnableMemorySnapshotOnShutdown = false
+	require.NoError(t, head.Close())
+	head.opts.EnableMemorySnapshotOnShutdown = true
+	reopenHead()
+	verifyCounts(1, 8, 2)
 
 	// Garbage collection: a removed native histogram series decrements both gauges.
 	// Keep series2 alive with a fresh sample, then truncate away the older series1.

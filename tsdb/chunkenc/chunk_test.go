@@ -15,12 +15,14 @@ package chunkenc
 
 import (
 	"errors"
+	"math"
 	"math/rand"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/model/value"
 )
 
 type triple struct {
@@ -322,5 +324,123 @@ func TestChunkAppenderAfterReload(t *testing.T) {
 			require.Equal(t, ValNone, it.Next())
 			require.NoError(t, it.Err())
 		})
+	}
+}
+
+func TestAppenderLastValue(t *testing.T) {
+	staleNaN := math.Float64frombits(value.StaleNaN)
+	// The float sequence covers changed and unchanged values around stale
+	// markers, including repeating the last non-stale value after a stale
+	// marker, which XOR2 encodes as unchanged relative to its baseline.
+	floats := []float64{1, 1, staleNaN, staleNaN, 1, 2, staleNaN, 2, 3}
+	// The histogram sequence covers a layout change that recodes the chunk, a
+	// stale marker with buckets and a non-stale sample after it, which cuts a
+	// new chunk.
+	histograms := []*histogram.Histogram{
+		{Count: 2, Sum: 1, PositiveSpans: []histogram.Span{{Offset: 0, Length: 1}}, PositiveBuckets: []int64{2}},
+		{Count: 2, Sum: 1, PositiveSpans: []histogram.Span{{Offset: 0, Length: 1}}, PositiveBuckets: []int64{2}},
+		{Count: 5, Sum: 3, PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{3, -1}},
+		{Count: 5, Sum: staleNaN, PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{3, -1}},
+		{Count: 6, Sum: 4, PositiveSpans: []histogram.Span{{Offset: 0, Length: 2}}, PositiveBuckets: []int64{3, 0}},
+	}
+	// Index of the sample in histograms that recodes the chunk.
+	const recodeIdx = 2
+	stFuncs := map[string]func(ts int64) int64{
+		"no ST":       func(int64) int64 { return 0 },
+		"constant ST": func(int64) int64 { return 1 },
+		"changing ST": func(ts int64) int64 { return ts - 1 },
+	}
+	// Irregular steps exercise both the zero and the non-zero delta-of-delta paths.
+	steps := []int64{10, 10, 10, 13, 13, 7, 10, 10, 10}
+
+	for _, enc := range []Encoding{EncXOR, EncXOR2, EncHistogram, EncFloatHistogram, EncHistogramST, EncFloatHistogramST} {
+		for stName, stFunc := range stFuncs {
+			t.Run(enc.String()+"/"+stName, func(t *testing.T) {
+				c, err := NewEmptyChunk(enc)
+				require.NoError(t, err)
+				app, err := c.Appender()
+				require.NoError(t, err)
+
+				v, h, fh := app.LastValue()
+				require.Zero(t, v)
+				require.Nil(t, h)
+				require.Nil(t, fh)
+
+				ts := int64(0)
+				switch enc {
+				case EncXOR, EncXOR2:
+					for i, f := range floats {
+						ts += steps[i]
+						app.Append(stFunc(ts), ts, f)
+						v, h, fh = app.LastValue()
+						require.Equal(t, math.Float64bits(f), math.Float64bits(v), "sample %d", i)
+						require.Nil(t, h)
+						require.Nil(t, fh)
+
+						// An appender obtained from the chunk restores the last float value.
+						reloaded, err := c.Appender()
+						require.NoError(t, err)
+						v, _, _ = reloaded.LastValue()
+						require.Equal(t, math.Float64bits(f), math.Float64bits(v), "reloaded sample %d", i)
+					}
+				case EncHistogram, EncHistogramST:
+					for i, orig := range histograms {
+						ts += steps[i]
+						in := orig.Copy()
+						var (
+							newChunk Chunk
+							recoded  bool
+						)
+						newChunk, recoded, app, err = app.AppendHistogram(nil, stFunc(ts), ts, in, false)
+						require.NoError(t, err)
+						require.Equal(t, i == recodeIdx, recoded, "sample %d", i)
+						if newChunk != nil {
+							c = newChunk
+						}
+						v, h, fh = app.LastValue()
+						require.Zero(t, v)
+						require.Same(t, in, h, "sample %d", i)
+						require.Nil(t, fh)
+					}
+					reloaded, err := c.Appender()
+					require.NoError(t, err)
+					_, h, _ = reloaded.LastValue()
+					require.Nil(t, h)
+					last := histograms[len(histograms)-1]
+					reloaded.(interface{ SetLastHistogram(*histogram.Histogram) }).SetLastHistogram(last)
+					_, h, _ = reloaded.LastValue()
+					require.Same(t, last, h)
+				case EncFloatHistogram, EncFloatHistogramST:
+					for i, orig := range histograms {
+						ts += steps[i]
+						in := orig.ToFloat(nil)
+						var (
+							newChunk Chunk
+							recoded  bool
+						)
+						newChunk, recoded, app, err = app.AppendFloatHistogram(nil, stFunc(ts), ts, in, false)
+						require.NoError(t, err)
+						require.Equal(t, i == recodeIdx, recoded, "sample %d", i)
+						if newChunk != nil {
+							c = newChunk
+						}
+						v, h, fh = app.LastValue()
+						require.Zero(t, v)
+						require.Nil(t, h)
+						require.Same(t, in, fh, "sample %d", i)
+					}
+					reloaded, err := c.Appender()
+					require.NoError(t, err)
+					_, _, fh = reloaded.LastValue()
+					require.Nil(t, fh)
+					last := histograms[len(histograms)-1].ToFloat(nil)
+					reloaded.(interface {
+						SetLastFloatHistogram(*histogram.FloatHistogram)
+					}).SetLastFloatHistogram(last)
+					_, _, fh = reloaded.LastValue()
+					require.Same(t, last, fh)
+				}
+			})
+		}
 	}
 }
