@@ -735,13 +735,14 @@ func (s *mergedChunkedSeriesSet) Next() bool {
 	}
 
 	var frames []storage.Series
-	if s.hasPending {
+	switch {
+	case s.hasPending:
 		frames = append(frames, s.pending)
 		s.pending = nil
 		s.hasPending = false
-	} else if s.ss.Next() {
+	case s.ss.Next():
 		frames = append(frames, s.ss.At())
-	} else {
+	default:
 		s.exhausted = true
 		return false
 	}
