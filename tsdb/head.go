@@ -392,6 +392,8 @@ func (o *HeadOptions) UseXOR2FloatEncoding() bool {
 // SeriesLifecycleCallback specifies a list of callbacks that will be called during a lifecycle of a series.
 // It is always a no-op in Prometheus and mainly meant for external users who import TSDB.
 // All the callbacks should be safe to be called concurrently.
+// During WAL replay, callbacks for a label set are invoked in lifecycle order.
+// Callbacks must not wait for a later WAL replay lifecycle callback.
 // It is up to the user to implement soft or hard consistency by making the callbacks
 // atomic or non-atomic. Atomic callbacks can cause degradation performance.
 type SeriesLifecycleCallback interface {
@@ -2871,9 +2873,11 @@ func (h *Head) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict 
 	return deleted, logErr
 }
 
-// deleteSeriesByID deletes the series with the given reference.
+// deleteSeriesByID deletes the series with the given reference and returns the
+// payload for the lifecycle callback. The caller must invoke PostDeletion before
+// completing the associated replay-deletion barrier.
 // Only used for WAL replay.
-func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
+func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) map[chunks.HeadSeriesRef]labels.Labels {
 	var (
 		deleted                 = map[storage.SeriesRef]struct{}{}
 		deletedForCallback      = map[chunks.HeadSeriesRef]labels.Labels{}
@@ -2931,13 +2935,22 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 		headChunkCount := series.headChunkCount.Load()
 		chunksRemoved += len(series.mmappedChunks)
 		chunksRemoved += int(headChunkCount)
+		if series.ooo != nil {
+			chunksRemoved += len(series.ooo.oooMmappedChunks)
+			if series.ooo.oooHeadChunk != nil {
+				chunksRemoved++
+			}
+		}
 		if headChunkCount >= 2 {
 			h.series.decMmapReady(series.ref)
 		}
-		// Clear to prevent a double-subtraction from the chunksRemoved gauge if
-		// resetSeriesWithMMappedChunks is queued on the same WAL-replay processor
-		// after this deletion (it would otherwise subtract len(mmappedChunks) again).
+		// Release all chunk data and keep the head-chunk list and count in sync.
+		// A stale reference may remain queued on this WAL-replay processor after
+		// the series has been removed from the lookup maps.
 		series.mmappedChunks = nil
+		series.setHeadChunks(nil, 0)
+		series.app = nil
+		series.ooo = nil
 
 		deleted[storage.SeriesRef(series.ref)] = struct{}{}
 		deletedForCallback[series.ref] = series.lset
@@ -2958,9 +2971,7 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 	// Remove tombstones referring to the deleted series.
 	h.tombstones.DeleteTombstones(deleted)
 
-	if len(deletedForCallback) > 0 {
-		h.series.seriesLifecycleCallback.PostDeletion(deletedForCallback)
-	}
+	return deletedForCallback
 }
 
 // gcSeries walks all series and removes those whose ref is in seriesRefs, whose maxTime is

@@ -61,6 +61,189 @@ type seriesRefSet struct {
 	mtx  sync.Mutex
 }
 
+type walReplayPendingDeletion struct {
+	lset  labels.Labels
+	token uint64
+}
+
+// walReplayPendingDeletions prevents a series record from re-creating a label
+// set until an earlier full deletion and its lifecycle callback have completed.
+type walReplayPendingDeletions struct {
+	// Keep the 64-bit atomic first to guarantee alignment on 32-bit systems.
+	count atomic.Int64
+	mtx   sync.Mutex
+	cond  *sync.Cond
+
+	nextToken  uint64
+	unique     map[uint64]walReplayPendingDeletion
+	collisions map[uint64][]walReplayPendingDeletion
+}
+
+func newWALReplayPendingDeletions(capacity int) *walReplayPendingDeletions {
+	p := &walReplayPendingDeletions{
+		unique:     make(map[uint64]walReplayPendingDeletion, capacity),
+		collisions: make(map[uint64][]walReplayPendingDeletion),
+	}
+	p.cond = sync.NewCond(&p.mtx)
+	return p
+}
+
+func (p *walReplayPendingDeletions) add(hash uint64, lset labels.Labels, token uint64) {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	p.addLocked(hash, lset, token)
+}
+
+func (p *walReplayPendingDeletions) addLocked(hash uint64, lset labels.Labels, token uint64) {
+	if entry, ok := p.unique[hash]; ok {
+		if labels.Equal(entry.lset, lset) {
+			entry.token = token
+			p.unique[hash] = entry
+			return
+		}
+		for i := range p.collisions[hash] {
+			if labels.Equal(p.collisions[hash][i].lset, lset) {
+				p.collisions[hash][i].token = token
+				return
+			}
+		}
+		p.collisions[hash] = append(p.collisions[hash], walReplayPendingDeletion{lset: lset, token: token})
+		p.count.Inc()
+		return
+	}
+	p.unique[hash] = walReplayPendingDeletion{lset: lset, token: token}
+	p.count.Inc()
+}
+
+func (p *walReplayPendingDeletions) register(lsets []labels.Labels) uint64 {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	p.nextToken++
+	token := p.nextToken
+	for _, lset := range lsets {
+		p.addLocked(lset.Hash(), lset, token)
+	}
+	return token
+}
+
+func (p *walReplayPendingDeletions) hasPendingLocked(hash uint64, lset labels.Labels) bool {
+	if entry, ok := p.unique[hash]; ok && labels.Equal(entry.lset, lset) {
+		return true
+	}
+	for i := range p.collisions[hash] {
+		if labels.Equal(p.collisions[hash][i].lset, lset) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *walReplayPendingDeletions) wait(hash uint64, lset labels.Labels) {
+	for {
+		if p.count.Load() == 0 {
+			return
+		}
+		p.mtx.Lock()
+		if !p.hasPendingLocked(hash, lset) {
+			p.mtx.Unlock()
+			return
+		}
+		p.cond.Wait()
+		p.mtx.Unlock()
+	}
+}
+
+func (p *walReplayPendingDeletions) complete(token uint64, lsets []labels.Labels) {
+	if len(lsets) == 0 || p.count.Load() == 0 {
+		return
+	}
+	p.mtx.Lock()
+	changed := false
+	for _, lset := range lsets {
+		changed = p.completeLocked(lset.Hash(), lset, token) || changed
+	}
+	if changed {
+		p.cond.Broadcast()
+	}
+	p.mtx.Unlock()
+}
+
+func (p *walReplayPendingDeletions) completeHash(hash, token uint64, lsets []labels.Labels) {
+	if len(lsets) == 0 || p.count.Load() == 0 {
+		return
+	}
+	p.mtx.Lock()
+	changed := false
+	for _, lset := range lsets {
+		changed = p.completeLocked(hash, lset, token) || changed
+	}
+	if changed {
+		p.cond.Broadcast()
+	}
+	p.mtx.Unlock()
+}
+
+func (p *walReplayPendingDeletions) completeLocked(hash uint64, lset labels.Labels, token uint64) bool {
+	if entry, ok := p.unique[hash]; ok && labels.Equal(entry.lset, lset) {
+		if entry.token != token {
+			return false
+		}
+		entries := p.collisions[hash]
+		if len(entries) == 0 {
+			delete(p.unique, hash)
+		} else {
+			last := len(entries) - 1
+			p.unique[hash] = entries[last]
+			entries = entries[:last]
+			if len(entries) == 0 {
+				delete(p.collisions, hash)
+			} else {
+				p.collisions[hash] = entries
+			}
+		}
+		p.count.Dec()
+		return true
+	}
+	entries := p.collisions[hash]
+	for i := range entries {
+		if !labels.Equal(entries[i].lset, lset) {
+			continue
+		}
+		if entries[i].token != token {
+			return false
+		}
+		last := len(entries) - 1
+		entries[i] = entries[last]
+		entries = entries[:last]
+		if len(entries) == 0 {
+			delete(p.collisions, hash)
+		} else {
+			p.collisions[hash] = entries
+		}
+		p.count.Dec()
+		return true
+	}
+	return false
+}
+
+type walReplayDeletionCompletion struct {
+	registry *walReplayPendingDeletions
+	token    uint64
+}
+
+func (c walReplayDeletionCompletion) complete(lsets []labels.Labels) {
+	if c.registry != nil {
+		c.registry.complete(c.token, lsets)
+	}
+}
+
+type walReplayDeletion struct {
+	refs       []chunks.HeadSeriesRef
+	labels     []labels.Labels
+	shard      int
+	completion walReplayDeletionCompletion
+}
+
 func (s *seriesRefSet) merge(other map[chunks.HeadSeriesRef]struct{}) {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
@@ -106,6 +289,7 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 
 		decoded                      = make(chan any, 10)
 		decodeErr, seriesCreationErr error
+		pendingDeletions             *walReplayPendingDeletions
 	)
 
 	defer func() {
@@ -142,10 +326,10 @@ func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 		var err error
 		defer close(exemplarsDone)
 		for in := range input {
-			if len(in.deletedSeriesRefs) > 0 {
+			if in.deletion != nil {
 				// The exemplars preceding the tombstone have been processed, so the
 				// processor owning the series can delete them.
-				processors[in.shard].input <- walSubsetProcessorInputItem{deletedSeriesRefs: in.deletedSeriesRefs}
+				processors[in.deletion.shard].input <- walSubsetProcessorInputItem{deletion: in.deletion}
 				continue
 			}
 			e := in.exemplar
@@ -272,7 +456,11 @@ Outer:
 		switch v := d.(type) {
 		case []record.RefSeries:
 			for _, walSeries := range v {
-				mSeries, created, err := h.getOrCreateWithOptionalID(walSeries.Ref, walSeries.Labels.Hash(), walSeries.Labels, false)
+				hash := walSeries.Labels.Hash()
+				if pendingDeletions != nil {
+					pendingDeletions.wait(hash, walSeries.Labels)
+				}
+				mSeries, created, err := h.getOrCreateWithOptionalID(walSeries.Ref, hash, walSeries.Labels, false)
 				if err != nil {
 					seriesCreationErr = err
 					break Outer
@@ -329,7 +517,8 @@ Outer:
 			h.wlReplaySamplesPool.Put(v)
 		case []tombstones.Stone:
 			// Tombstone records will be fairly rare, so not trying to optimise the allocations here.
-			deleteSeriesShards := make([][]chunks.HeadSeriesRef, concurrency)
+			deletions := make([]walReplayDeletion, concurrency)
+			numLiveFullDeletions := 0
 			for _, s := range v {
 				// A tombstone means this ref was previously allocated, even if its series record is no
 				// longer in the WAL. Advance lastSeriesID so the ref is not reissued.
@@ -350,7 +539,9 @@ Outer:
 						// samples and exemplars still resolve until the deletion applies.
 						h.series.unlinkHash(series.lset.Hash(), ref)
 						mod := uint64(ref) % uint64(concurrency)
-						deleteSeriesShards[mod] = append(deleteSeriesShards[mod], ref)
+						deletions[mod].refs = append(deletions[mod].refs, ref)
+						deletions[mod].labels = append(deletions[mod].labels, series.labels())
+						numLiveFullDeletions++
 					}
 					continue
 				}
@@ -372,15 +563,30 @@ Outer:
 				}
 			}
 
+			hasLiveFullDeletions := false
 			for i := range concurrency {
-				if len(deleteSeriesShards[i]) > 0 {
+				if len(deletions[i].refs) > 0 {
+					hasLiveFullDeletions = true
+					break
+				}
+			}
+			if hasLiveFullDeletions && pendingDeletions == nil {
+				pendingDeletions = newWALReplayPendingDeletions(numLiveFullDeletions)
+			}
+
+			for i := range concurrency {
+				if len(deletions[i].refs) > 0 {
+					deletions[i].shard = i
+					if len(deletions[i].labels) > 0 {
+						deletions[i].completion = walReplayDeletionCompletion{
+							registry: pendingDeletions,
+							token:    pendingDeletions.register(deletions[i].labels),
+						}
+					}
 					// Exemplars are replayed by a separate worker. Route the deletion
 					// through it, so that the exemplars preceding the tombstone still
-					// find their series. Records following the tombstone for the same
-					// series, which are not expected, may still be applied to the
-					// series before its deletion.
-					exemplarsInput <- exemplarReplayItem{deletedSeriesRefs: deleteSeriesShards[i], shard: i}
-					deleteSeriesShards[i] = nil
+					// find their series.
+					exemplarsInput <- exemplarReplayItem{deletion: &deletions[i]}
 				}
 			}
 
@@ -661,20 +867,19 @@ type walSubsetProcessor struct {
 	histogramsOutput chan []histogramRecord
 }
 
-// exemplarReplayItem is either an exemplar, or series deleted by tombstones that the
-// exemplar worker forwards to the processor of the given shard.
+// exemplarReplayItem is either an exemplar, or series deleted by tombstones
+// that the exemplar worker forwards to the processor of the given shard.
 type exemplarReplayItem struct {
-	exemplar          record.RefExemplar
-	deletedSeriesRefs []chunks.HeadSeriesRef
-	shard             int
+	exemplar record.RefExemplar
+	deletion *walReplayDeletion
 }
 
 type walSubsetProcessorInputItem struct {
-	samples           []record.RefSample
-	histogramSamples  []histogramRecord
-	existingSeries    *memSeries
-	walSeriesRef      chunks.HeadSeriesRef
-	deletedSeriesRefs []chunks.HeadSeriesRef
+	samples          []record.RefSample
+	histogramSamples []histogramRecord
+	existingSeries   *memSeries
+	walSeriesRef     chunks.HeadSeriesRef
+	deletion         *walReplayDeletion
 }
 
 func (wp *walSubsetProcessor) setup() {
@@ -923,8 +1128,15 @@ func (wp *walSubsetProcessor) processWALSamples(h *Head, mmappedChunks, oooMmapp
 		default:
 		}
 
-		if len(in.deletedSeriesRefs) > 0 {
-			h.deleteSeriesByID(in.deletedSeriesRefs)
+		var deletedForCallback map[chunks.HeadSeriesRef]labels.Labels
+		if in.deletion != nil {
+			deletedForCallback = h.deleteSeriesByID(in.deletion.refs)
+		}
+		if len(deletedForCallback) > 0 {
+			h.series.seriesLifecycleCallback.PostDeletion(deletedForCallback)
+		}
+		if in.deletion != nil {
+			in.deletion.completion.complete(in.deletion.labels)
 		}
 	}
 	h.updateMinMaxTime(mint, maxt)
