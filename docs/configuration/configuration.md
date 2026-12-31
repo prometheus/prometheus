@@ -291,7 +291,7 @@ otlp:
   # OpenTelemetry included/excluded wildcard patterns. Intended to replace
   # 'promote_resource_attributes', 'promote_all_resource_attributes', and
   # 'ignore_resource_attributes' in Prometheus 4.0.
-  # Cannot be configured simultaneously with those legacy fields.
+  # Cannot be configured simultaneously with those existing fields.
   # Promoting resource attributes does not remove them from the 'target_info' metric.
   #
   # WARNING: Overly broad patterns (such as 'included: ["*"]', broad prefixes like

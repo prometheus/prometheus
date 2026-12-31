@@ -481,7 +481,7 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 			),
 		},
 		{
-			name: "Legacy promote_resource_attributes does not expand wildcards",
+			name: "promote_resource_attributes does not expand wildcards",
 			resource: func() pcommon.Resource {
 				r := pcommon.NewResource()
 				r.Attributes().PutStr("service.name", "service name")
@@ -499,7 +499,7 @@ func TestPrometheusConverter_createAttributes(t *testing.T) {
 			),
 		},
 		{
-			name: "Legacy ignore_resource_attributes does not expand wildcards",
+			name: "ignore_resource_attributes does not expand wildcards",
 			resource: func() pcommon.Resource {
 				r := pcommon.NewResource()
 				r.Attributes().PutStr("service.name", "service name")

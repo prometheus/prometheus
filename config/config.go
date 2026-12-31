@@ -1928,9 +1928,9 @@ func (c *OTLPConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		return err
 	}
 
-	hasLegacyPromotion := c.PromoteAllResourceAttributes || len(c.PromoteResourceAttributes) > 0 || len(c.IgnoreResourceAttributes) > 0
+	hasExistingPromotion := c.PromoteAllResourceAttributes || len(c.PromoteResourceAttributes) > 0 || len(c.IgnoreResourceAttributes) > 0
 	if c.ResourceConstantLabels != nil {
-		if hasLegacyPromotion {
+		if hasExistingPromotion {
 			return errors.New("'resource_constant_labels' cannot be configured simultaneously with 'promote_resource_attributes', 'promote_all_resource_attributes', or 'ignore_resource_attributes'")
 		}
 		var err error

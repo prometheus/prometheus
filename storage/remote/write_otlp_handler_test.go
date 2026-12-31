@@ -620,7 +620,7 @@ func TestOTLPWriteHandler(t *testing.T) {
 				wantPodUID:  "pod-123",
 			},
 			{
-				name: "switch to legacy default",
+				name: "switch to default config",
 				cfg:  config.DefaultOTLPConfig,
 			},
 			{
@@ -669,7 +669,7 @@ func TestOTLPWriteHandler(t *testing.T) {
 				wantPodUID:  "pod-123",
 			},
 			{
-				name: "switch from legacy back to resource_constant_labels",
+				name: "switch from existing fields back to resource_constant_labels",
 				cfg: withCfg(func(c *config.OTLPConfig) {
 					c.ResourceConstantLabels = &config.OTLPResourceConstantLabels{
 						Included: []string{"host.*"},

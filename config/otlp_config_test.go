@@ -90,7 +90,7 @@ func TestOTLPResourceConstantLabels(t *testing.T) {
 			},
 		},
 		{
-			name: "empty legacy fields alongside resource_constant_labels",
+			name: "empty existing promotion fields alongside resource_constant_labels",
 			input: `otlp:
   promote_all_resource_attributes: false
   promote_resource_attributes: []
