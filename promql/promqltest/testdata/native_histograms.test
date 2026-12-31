@@ -2780,13 +2780,13 @@ clear
 
 # A client that limits its number of buckets may widen the zero bucket and reduce
 # the resolution between two scrapes. The new zero threshold can then be inside a
-# bucket of the new schema (here (1,2] at 1m). This is not a counter reset.
+# bucket of the new schema (here (1,4] at 1m). This is not a counter reset.
 load 1m
-  hist_wider_zero_bucket {{schema:1 count:12 sum:30 z_bucket:2 z_bucket_w:0.5 offset:1 buckets:[1 2 3 4]}} {{schema:0 count:13 sum:33 z_bucket:3 z_bucket_w:1.414213562373095 offset:1 buckets:[2 8]}}
+  hist_wider_zero_bucket {{schema:0 count:12 sum:70 z_bucket:2 z_bucket_w:0.5 offset:1 buckets:[1 2 3 4]}} {{schema:-1 count:13 sum:80 z_bucket:3 z_bucket_w:2 offset:1 buckets:[2 8]}}
 
 eval instant at 1m resets(hist_wider_zero_bucket[2m])
   {} 0
 
 # The count goes up by 1 in 1m, which is extrapolated to 2m.
-eval instant at 1m histogram_count(increase(hist_wider_zero_bucket[2m]))
-  {} 2
+eval instant at 1m increase(hist_wider_zero_bucket[2m])
+  {} {{schema:-1 count:2 sum:20 z_bucket_w:2 offset:2 buckets:[2]}}
