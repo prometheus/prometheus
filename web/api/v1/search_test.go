@@ -2190,8 +2190,8 @@ func TestSearch(t *testing.T) {
 }
 
 func TestSearchBatchSize(t *testing.T) {
-	api := newSearchTestAPI(t)
 	t.Run("oversized batch on all endpoints", func(t *testing.T) {
+		api := newSearchTestAPI(t)
 		for _, path := range []string{"/search/metric_names", "/search/label_names", "/search/label_values"} {
 			t.Run(path, func(t *testing.T) {
 				params := url.Values{
@@ -2214,6 +2214,8 @@ func TestSearchBatchSize(t *testing.T) {
 				require.NoError(t, json.Unmarshal(lines[1], &trailer))
 				require.Equal(t, "success", trailer.Status)
 				require.True(t, trailer.HasMore)
+				require.Equal(t, 1, trailer.Returned)
+				require.Empty(t, trailer.Warnings)
 			})
 		}
 	})
@@ -2223,25 +2225,39 @@ func TestSearchBatchSize(t *testing.T) {
 		batchSize string
 		limit     string
 		maxLimit  int
-		want      int
+		wantBatch int
+		wantLimit int
 	}{
-		{name: "default", want: 100},
-		{name: "small batch", batchSize: "2", want: 2},
-		{name: "default limited by result limit", limit: "1", want: 1},
-		{name: "default limited by operator cap", maxLimit: 3, want: 3},
-		{name: "large batch limited by result limit", batchSize: strconv.Itoa(math.MaxInt), limit: "1", want: 1},
-		{name: "large batch limited by operator cap", batchSize: strconv.Itoa(math.MaxInt), maxLimit: 3, want: 3},
-		{name: "large batch with uncapped limit", batchSize: strconv.Itoa(math.MaxInt), limit: strconv.Itoa(math.MaxInt), want: 1000},
-		{name: "batch at maximum", batchSize: "1000", limit: "2000", want: 1000},
-		{name: "batch above maximum", batchSize: "1001", limit: "2000", want: 1000},
+		{name: "default", wantBatch: 100, wantLimit: 100},
+		{name: "minimum batch", batchSize: "1", wantBatch: 1, wantLimit: 100},
+		{name: "small batch", batchSize: "2", wantBatch: 2, wantLimit: 100},
+		{name: "default limited by result limit", limit: "1", wantBatch: 1, wantLimit: 1},
+		{name: "default limited by operator cap", maxLimit: 3, wantBatch: 3, wantLimit: 3},
+		{name: "large batch limited by result limit", batchSize: strconv.Itoa(math.MaxInt), limit: "1", wantBatch: 1, wantLimit: 1},
+		{name: "large batch limited by operator cap", batchSize: strconv.Itoa(math.MaxInt), maxLimit: 3, wantBatch: 3, wantLimit: 3},
+		{name: "large batch with uncapped limit", batchSize: strconv.Itoa(math.MaxInt), limit: strconv.Itoa(math.MaxInt), wantBatch: 1000, wantLimit: math.MaxInt},
+		{name: "batch at maximum", batchSize: "1000", limit: "2000", wantBatch: 1000, wantLimit: 2000},
+		{name: "batch above maximum", batchSize: "1001", limit: "2000", wantBatch: 1000, wantLimit: 2000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			api := minimalSearchAPI()
 			api.maxSearchLimit = tc.maxLimit
 			params := url.Values{"batch_size": {tc.batchSize}, "limit": {tc.limit}}
 			req := httptest.NewRequest(http.MethodGet, "/search/metric_names?"+params.Encode(), http.NoBody)
 			sp, err := api.parseSearchParams(req)
 			require.Nil(t, err)
-			require.Equal(t, tc.want, sp.batchSize)
+			require.Equal(t, tc.wantBatch, sp.batchSize)
+			require.Equal(t, tc.wantLimit, sp.limit)
+		})
+	}
+
+	for _, value := range []string{"0", "-1", "invalid", strconv.Itoa(math.MaxInt) + "0"} {
+		t.Run("invalid batch "+value, func(t *testing.T) {
+			params := url.Values{"batch_size": {value}}
+			req := httptest.NewRequest(http.MethodGet, "/search/metric_names?"+params.Encode(), http.NoBody)
+			_, err := minimalSearchAPI().parseSearchParams(req)
+			require.NotNil(t, err)
+			require.Equal(t, errorBadData, err.typ)
 		})
 	}
 }
@@ -2829,4 +2845,33 @@ func TestSearchRequestParamsMatchOpenAPI(t *testing.T) {
 
 	wantPost := slices.Sorted(maps.Keys(postProps))
 	require.Equal(t, wantPost, got, "searchRequestParams must match the non-cursor OpenAPI POST form fields on /search/* endpoints")
+}
+
+func TestSearchStreamLimitProbeError(t *testing.T) {
+	for _, batchSize := range []int{2, 3} {
+		t.Run(strconv.Itoa(batchSize), func(t *testing.T) {
+			rs := storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{
+				{Value: "alpha"}, {Value: "beta"}, {Value: "gamma"},
+			}, nil, errors.New("tail failure"))
+			rec := httptest.NewRecorder()
+			streamSearchResults(t.Context(), minimalSearchAPI(), rec, rs, searchParams{batchSize: batchSize, limit: 3}, &searchCursor{}, func(sr storage.SearchResult) string {
+				return sr.Value
+			})
+			require.Equal(t, http.StatusOK, rec.Code)
+			lines := parseNDJSON(t, rec.Body.String())
+			require.Len(t, lines, (3+batchSize-1)/batchSize+1)
+			var values []string
+			for _, line := range lines[:len(lines)-1] {
+				var batch searchBatch[string]
+				require.NoError(t, json.Unmarshal(line, &batch))
+				values = append(values, batch.Results...)
+			}
+			require.Equal(t, []string{"alpha", "beta", "gamma"}, values)
+			var terminal searchErrorResponse
+			require.NoError(t, json.Unmarshal(lines[len(lines)-1], &terminal))
+			require.Equal(t, "error", terminal.Status)
+			require.Equal(t, errorExec.str, terminal.ErrorType)
+			require.Contains(t, terminal.Error, "tail failure")
+		})
+	}
 }
