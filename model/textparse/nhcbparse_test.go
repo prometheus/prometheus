@@ -698,6 +698,42 @@ hist_bucket{c="d",le="1.0"} 2 2000
 	}
 }
 
+func TestNHCBParserKeepsClassicHistogramExemplars(t *testing.T) {
+	input := `# TYPE h histogram
+h_bucket{le="1.0"} 1 # {id="a"} 0.5
+h_bucket{le="+Inf"} 2 # {id="b"} 4
+h_count 2
+h_sum 4.5
+# EOF
+`
+
+	p, err := New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{
+		ConvertClassicHistogramsToNHCB:          true,
+		KeepClassicOnClassicAndNativeHistograms: true,
+	})
+	require.NoError(t, err)
+
+	got := testParse(t, p)
+	classicExemplars := map[string][]exemplar.Exemplar{}
+	var nhcb parsedEntry
+	for _, entry := range got {
+		if entry.shs != nil {
+			nhcb = entry
+			continue
+		}
+		if entry.lset.Has(labels.MetricName) && entry.lset.Get(labels.MetricName) == "h_bucket" {
+			classicExemplars[entry.lset.Get(labels.BucketLabel)] = entry.es
+		}
+	}
+
+	require.Equal(t, []exemplar.Exemplar{{Labels: labels.FromStrings("id", "a"), Value: 0.5}}, classicExemplars["1.0"])
+	require.Equal(t, []exemplar.Exemplar{{Labels: labels.FromStrings("id", "b"), Value: 4}}, classicExemplars["+Inf"])
+	require.Equal(t, []exemplar.Exemplar{
+		{Labels: labels.FromStrings("id", "a"), Value: 0.5},
+		{Labels: labels.FromStrings("id", "b"), Value: 4},
+	}, nhcb.es)
+}
+
 func TestNHCBParser_DoesNotConvertSumOnlyHistogram(t *testing.T) {
 	tests := []struct {
 		name        string
