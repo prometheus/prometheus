@@ -726,12 +726,17 @@ h_sum 4.5
 		}
 	}
 
-	require.Equal(t, []exemplar.Exemplar{{Labels: labels.FromStrings("id", "a"), Value: 0.5}}, classicExemplars["1.0"])
-	require.Equal(t, []exemplar.Exemplar{{Labels: labels.FromStrings("id", "b"), Value: 4}}, classicExemplars["+Inf"])
-	require.Equal(t, []exemplar.Exemplar{
-		{Labels: labels.FromStrings("id", "a"), Value: 0.5},
-		{Labels: labels.FromStrings("id", "b"), Value: 4},
-	}, nhcb.es)
+	require.Len(t, classicExemplars["1.0"], 1)
+	require.Equal(t, map[string]string{"id": "a"}, classicExemplars["1.0"][0].Labels.Map())
+	require.Equal(t, 0.5, classicExemplars["1.0"][0].Value)
+	require.Len(t, classicExemplars["+Inf"], 1)
+	require.Equal(t, map[string]string{"id": "b"}, classicExemplars["+Inf"][0].Labels.Map())
+	require.Equal(t, 4.0, classicExemplars["+Inf"][0].Value)
+	require.Len(t, nhcb.es, 2)
+	require.Equal(t, map[string]string{"id": "a"}, nhcb.es[0].Labels.Map())
+	require.Equal(t, 0.5, nhcb.es[0].Value)
+	require.Equal(t, map[string]string{"id": "b"}, nhcb.es[1].Labels.Map())
+	require.Equal(t, 4.0, nhcb.es[1].Value)
 }
 
 func TestNHCBParser_DoesNotConvertSumOnlyHistogram(t *testing.T) {
