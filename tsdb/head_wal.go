@@ -1295,7 +1295,12 @@ func (wp *wblSubsetProcessor) processWBLSamples(h *Head) (map[chunks.HeadSeriesR
 			// chunk size parameters, we are not taking care of that here.
 			// TODO(codesome): see if there is a way to avoid duplicate m-map chunks if
 			// the size of ooo chunk was reduced between restart.
-			in.mmappedSeries.ooo.oooHeadChunk = nil
+			if in.mmappedSeries.ooo.oooHeadChunk != nil {
+				// The m-map chunks holding these samples are already counted.
+				h.metrics.chunksRemoved.Inc()
+				h.metrics.chunks.Dec()
+				in.mmappedSeries.ooo.oooHeadChunk = nil
+			}
 			continue
 		}
 		for _, s := range in.samples {
