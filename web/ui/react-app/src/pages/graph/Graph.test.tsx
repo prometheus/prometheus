@@ -1,17 +1,15 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render } from '@testing-library/react';
 import $ from 'jquery';
 import Graph, { GraphProps, GraphSeries } from './Graph';
 import { GraphDisplayMode } from './Panel';
+import { useResizeDetector } from 'react-resize-detector';
 
-jest.mock('react-resize-detector', () => {
-  const React = jest.requireActual('react');
-  return {
-    __esModule: true,
-    default: ({ onResize }: { onResize?: () => void }) =>
-      React.createElement('button', { type: 'button', 'data-testid': 'resize-detector', onClick: onResize }, 'Resize'),
-  };
-});
+jest.mock('react-resize-detector', () => ({
+  useResizeDetector: jest.fn(() => ({ ref: jest.fn() })),
+}));
+
+const useResizeDetectorMock = useResizeDetector as jest.MockedFunction<typeof useResizeDetector>;
 
 const data: GraphProps['data'] = {
   resultType: 'matrix',
@@ -62,6 +60,7 @@ describe('Graph', () => {
   let cancelAnimationFrameSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    useResizeDetectorMock.mockClear();
     plot = {
       setData: jest.fn(),
       draw: jest.fn(),
@@ -136,7 +135,11 @@ describe('Graph', () => {
     expect(plot.clearSelection).toHaveBeenCalledTimes(1);
     expect(defaultProps.handleTimeRangeSelection).toHaveBeenCalledWith(100, 200);
 
-    fireEvent.click(screen.getByTestId('resize-detector'));
+    const onResize = useResizeDetectorMock.mock.calls[0][0]?.onResize;
+    expect(onResize).toBeDefined();
+    act(() => {
+      onResize?.({ width: 300, height: 200, entry: {} as ResizeObserverEntry });
+    });
     expect(plot.getData).toHaveBeenCalledTimes(1);
     expect(plotSpy).toHaveBeenCalledTimes(2);
 

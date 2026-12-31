@@ -1,6 +1,6 @@
 import $ from 'jquery';
 import React, { PureComponent } from 'react';
-import ReactResizeDetector from 'react-resize-detector';
+import { useResizeDetector } from 'react-resize-detector';
 
 import { Legend } from './Legend';
 import { ExemplarData, Histogram, Metric, QueryParams } from '../../types/types';
@@ -59,6 +59,22 @@ interface GraphState {
   chartData: GraphData;
   selectedExemplarLabels: { exemplar: { [key: string]: string }; series: { [key: string]: string } };
 }
+
+interface GraphResizeDetectorProps {
+  targetRef: React.RefObject<HTMLDivElement>;
+  onResize: () => void;
+}
+
+const GraphResizeDetector = ({ targetRef, onResize }: GraphResizeDetectorProps): null => {
+  useResizeDetector({
+    targetRef: targetRef as React.MutableRefObject<HTMLDivElement | null>,
+    onResize,
+    handleWidth: true,
+    skipOnMount: true,
+    disableRerender: true,
+  });
+  return null;
+};
 
 class Graph extends PureComponent<GraphProps, GraphState> {
   private chartRef = React.createRef<HTMLDivElement>();
@@ -232,7 +248,7 @@ class Graph extends PureComponent<GraphProps, GraphState> {
     };
     return (
       <div className={`graph-${this.props.id}`}>
-        <ReactResizeDetector handleWidth onResize={this.handleResize} skipOnMount />
+        <GraphResizeDetector targetRef={this.chartRef} onResize={this.handleResize} />
         <div className="graph-chart" ref={this.chartRef} />
         {Object.keys(selectedLabels.exemplar).length > 0 ? (
           <div className="graph-selected-exemplar">

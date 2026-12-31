@@ -110,9 +110,10 @@ override.jest = function overrideJest(config) {
     Object.fromEntries(singletons.map((pkg) => [`^${pkg}$`, `<rootDir>/node_modules/${pkg}`]))
   );
   // Jest 27 does not honor conditional CommonJS exports for these dependencies,
-  // so transpile their ESM entrypoints while leaving other node modules untouched.
+  // and some (e.g. react-resize-detector) are ESM-only, so transpile their ESM
+  // entrypoints while leaving other node modules untouched.
   config.transformIgnorePatterns = [
-    '<rootDir>/node_modules/(?!(@prometheus-io/(codemirror-promql|lezer-promql)|\\.pnpm/(@marijn\\+find-cluster-break|dom-serializer|domelementtype|domhandler|domutils|entities|htmlparser2)@)).+\\.(js|jsx|mjs|cjs|ts|tsx)$',
+    '<rootDir>/node_modules/(?!(@prometheus-io/(codemirror-promql|lezer-promql)|\\.pnpm/(@marijn\\+find-cluster-break|dom-serializer|domelementtype|domhandler|domutils|entities|htmlparser2|react-resize-detector)@)).+\\.(js|jsx|mjs|cjs|ts|tsx)$',
     '^.+\\.module\\.(css|sass|scss)$',
   ];
   return config;
