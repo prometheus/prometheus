@@ -11713,3 +11713,59 @@ func BenchmarkScrapeCacheStaleness(b *testing.B) {
 		})
 	}
 }
+
+func TestScrapeLoopRunCreatesStaleMarkersOnParseFailureAfterSamples(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		testScrapeLoopRunCreatesStaleMarkersOnParseFailureAfterSamples(t, appV2)
+	})
+}
+
+// A scrape that parses some samples and then hits a parse error is rolled
+// back entirely, so the series it parsed must still get stale markers,
+// like a scrape whose first line is bad.
+func testScrapeLoopRunCreatesStaleMarkersOnParseFailureAfterSamples(t *testing.T, appV2 bool) {
+	signal := make(chan struct{}, 1)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	appTest := teststorage.NewAppendable()
+	sl, scraper := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
+		sl.ctx = ctx
+		sl.fallbackScrapeProtocol = "text/plain"
+	})
+
+	numScrapes := 0
+	scraper.scrapeFunc = func(_ context.Context, w io.Writer) error {
+		numScrapes++
+		switch numScrapes {
+		case 1:
+			_, _ = w.Write([]byte("metric_a 42\n"))
+			return nil
+		case 2:
+			_, _ = w.Write([]byte("metric_a 43\n7&-\n"))
+			return nil
+		case 3:
+			cancel()
+		}
+		return errors.New("scrape failed")
+	}
+
+	go func() {
+		sl.run(nil)
+		signal <- struct{}{}
+	}()
+
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Scrape wasn't stopped.")
+	}
+
+	got := appTest.ResultSamples()
+	// 1 successfully scraped sample
+	// 1 stale marker after the parse failure
+	// 3x 5 report samples for each scrape successful or not.
+	require.Len(t, got, 17, "Appended samples not as expected:\n%s", appTest)
+	require.Equal(t, 42.0, got[0].V, "Appended first sample not as expected")
+	require.True(t, value.IsStaleNaN(got[6].V),
+		"Appended second sample not as expected. Wanted: stale NaN Got: %x", math.Float64bits(got[6].V))
+}

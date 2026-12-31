@@ -95,6 +95,16 @@ func (sl *scrapeLoopAppenderV2) append(b []byte, contentType string, ts time.Tim
 	defTime := timestamp.FromTime(ts)
 
 	if len(b) == 0 {
+		if sl.cache.discardCur {
+			// The previous scrape failed and was rolled back; drop the
+			// series it tracked so they are marked stale below.
+			sl.cache.seriesCur = sl.cache.seriesCur[:0]
+			sl.cache.seriesCurSet = nil
+			sl.cache.seriesCurIndexed = 0
+			sl.cache.extraCur = nil
+			sl.cache.shadowedCur = nil
+			sl.cache.discardCur = false
+		}
 		// Empty scrape. Just update the stale makers and swap the cache (but don't flush it).
 		err = sl.updateStaleMarkersV2(sl.AppenderV2, defTime)
 		sl.cache.iterDone(false)
@@ -586,6 +596,13 @@ loop:
 	}
 	if appErrs.numExemplarOutOfOrder > 0 {
 		sl.l.Warn("Error on ingesting out-of-order exemplars", "num_dropped", appErrs.numExemplarOutOfOrder)
+	}
+	if err != nil && err != sampleLimitErr && err != bucketLimitErr {
+		// The scrape failed for a reason other than (only) a limit, so
+		// everything appended here will be rolled back by the caller.
+		// Remember to discard the tracked series when the caller
+		// re-appends an empty scrape to trigger stale markers.
+		sl.cache.discardCur = true
 	}
 	if err == nil {
 		err = sl.updateStaleMarkersV2(app, defTime)

@@ -1091,6 +1091,14 @@ type scrapeCache struct {
 	// untracked entry stored under the same hash in c.series, so
 	// dropShadowedCur removes them before staleness detection.
 	shadowedCur map[uint64]struct{}
+	// discardCur is set when a scrape fails with a non-limit error (for
+	// example a parse error) after some series were already tracked in
+	// seriesCur. The whole scrape is rolled back, so those series were
+	// not actually ingested; the next empty append (which triggers stale
+	// markers) must not treat them as seen. Limit errors do not set it:
+	// a scrape that hit the sample or bucket limit did expose the series
+	// it tracked, so they must not go stale.
+	discardCur bool
 	// Lazily populated only when updateRef changes a non-zero SeriesRef, recording
 	// oldRef -> (newRef, lset) so stale aliases sharing the same label set follow
 	// the rotated reference in forEachStale (cleared in iterDone).
@@ -2547,6 +2555,16 @@ func (sl *scrapeLoopAppender) append(b []byte, contentType string, ts time.Time)
 	defTime := timestamp.FromTime(ts)
 
 	if len(b) == 0 {
+		if sl.cache.discardCur {
+			// The previous scrape failed and was rolled back; drop the
+			// series it tracked so they are marked stale below.
+			sl.cache.seriesCur = sl.cache.seriesCur[:0]
+			sl.cache.seriesCurSet = nil
+			sl.cache.seriesCurIndexed = 0
+			sl.cache.extraCur = nil
+			sl.cache.shadowedCur = nil
+			sl.cache.discardCur = false
+		}
 		// Empty scrape. Just update the stale makers and swap the cache (but don't flush it).
 		err = sl.updateStaleMarkers(sl.Appender, defTime)
 		sl.cache.iterDone(false)
@@ -2871,6 +2889,13 @@ loop:
 	}
 	if appErrs.numExemplarOutOfOrder > 0 {
 		sl.l.Warn("Error on ingesting out-of-order exemplars", "num_dropped", appErrs.numExemplarOutOfOrder)
+	}
+	if err != nil && err != sampleLimitErr && err != bucketLimitErr {
+		// The scrape failed for a reason other than (only) a limit, so
+		// everything appended here will be rolled back by the caller.
+		// Remember to discard the tracked series when the caller
+		// re-appends an empty scrape to trigger stale markers.
+		sl.cache.discardCur = true
 	}
 	if err == nil {
 		err = sl.updateStaleMarkers(app, defTime)
