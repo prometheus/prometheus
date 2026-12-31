@@ -1,0 +1,3 @@
+scrape_configs:
+  - job_name: prometheus
+    native_histogram_min_bucket_factor: .nan

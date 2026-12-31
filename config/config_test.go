@@ -2399,6 +2399,10 @@ var expectedErrors = []struct {
 		errMsg:   `scrape timeout greater than scrape interval`,
 	},
 	{
+		filename: "native_histogram_min_bucket_factor_nan.bad.yml",
+		errMsg:   `native_histogram_min_bucket_factor must not be NaN`,
+	},
+	{
 		filename: "labelname.bad.yml",
 		errMsg:   `"\xff" is not a valid label name`,
 	},
