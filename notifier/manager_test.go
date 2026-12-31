@@ -1621,6 +1621,21 @@ alerting:
 	}
 }
 
+func TestNewManagerDefaultsNonPositiveQueueCapacity(t *testing.T) {
+	for _, capacity := range []int{0, -1} {
+		opts := &Options{QueueCapacity: capacity}
+		n := NewManager(opts, model.UTF8Validation, nil)
+		require.Equal(t, DefaultQueueCapacity, opts.QueueCapacity)
+
+		// A negative capacity used to panic here (make with negative cap)
+		// and a zero capacity dropped every alert in add.
+		s := newSendLoop("http://foo.bar/", nil, nil, opts, slog.New(slog.DiscardHandler), n.metrics)
+		alert := &Alert{Labels: labels.FromStrings("alertname", "test")}
+		s.add(alert)
+		require.Equal(t, []*Alert{alert}, s.queue)
+	}
+}
+
 func newBlackHoleAlertmanager(stop <-chan struct{}) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		// Do nothing, wait to be canceled.
