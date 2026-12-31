@@ -2890,7 +2890,7 @@ loop:
 	if appErrs.numExemplarOutOfOrder > 0 {
 		sl.l.Warn("Error on ingesting out-of-order exemplars", "num_dropped", appErrs.numExemplarOutOfOrder)
 	}
-	if err != nil && err != sampleLimitErr && err != bucketLimitErr {
+	if err != nil && !errors.Is(err, sampleLimitErr) && !errors.Is(err, bucketLimitErr) {
 		// The scrape failed for a reason other than (only) a limit, so
 		// everything appended here will be rolled back by the caller.
 		// Remember to discard the tracked series when the caller
