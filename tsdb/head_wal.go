@@ -283,6 +283,7 @@ Outer:
 				}
 				if !created {
 					multiRef[walSeries.Ref] = mSeries.ref
+					mSeries.addAlias(walSeries.Ref)
 				}
 
 				idx := uint64(mSeries.ref) % uint64(concurrency)
@@ -572,6 +573,20 @@ func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*m
 		}
 	}
 
+	h.mergeSeriesMMappedChunks(mSeries, mmc, oooMmc, lastMmapRef)
+
+	// Any samples replayed till now would already be compacted. Resetting the head chunk.
+	mSeries.nextAt = 0
+	if mSeries.headChunkCount.Load() >= 2 {
+		h.series.decMmapReady(mSeries.ref)
+	}
+	mSeries.setHeadChunks(nil, 0)
+	mSeries.app = nil
+	return overlapped
+}
+
+// mergeSeriesMMappedChunks attaches replay inventories without resetting in-order head chunks.
+func (h *Head) mergeSeriesMMappedChunks(mSeries *memSeries, mmc, oooMmc []*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) {
 	// Preserve chunks that were already on disk at startup, including those
 	// attached through another WAL reference. Chunks written during this replay
 	// belong to the obsolete generation and must still be discarded.
@@ -618,15 +633,6 @@ func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*m
 		}
 		h.updateMinOOOMaxOOOTime(mint, maxt)
 	}
-
-	// Any samples replayed till now would already be compacted. Resetting the head chunk.
-	mSeries.nextAt = 0
-	if mSeries.headChunkCount.Load() >= 2 {
-		h.series.decMmapReady(mSeries.ref)
-	}
-	mSeries.setHeadChunks(nil, 0)
-	mSeries.app = nil
-	return overlapped
 }
 
 // mergeReplayMmappedChunks merges persisted chunks without modifying the replay
@@ -1529,13 +1535,25 @@ func (h *Head) ChunkSnapshot() (*ChunkSnapshotStats, error) {
 		return stats, fmt.Errorf("get last wal segment and offset: %w", err)
 	}
 
-	_, cslast, csoffset, err := LastChunkSnapshot(h.opts.ChunkDirRoot)
+	csdir, cslast, csoffset, err := LastChunkSnapshot(h.opts.ChunkDirRoot)
 	if err != nil && !errors.Is(err, record.ErrNotFound) {
 		return stats, fmt.Errorf("find last chunk snapshot: %w", err)
 	}
 
 	if wlast == cslast && woffset == csoffset {
 		// Nothing has been written to the WAL/Head since the last snapshot.
+		// Materialize or refresh the sidecar for snapshots created without one.
+		if err == nil && csdir != "" {
+			lastSeriesID := h.lastSeriesID.Load()
+			aliases := h.snapshotAliases()
+			data := encodeSnapshotAliases(lastSeriesID, aliases)
+			existing, readErr := os.ReadFile(filepath.Join(csdir, snapshotAliasesFilename))
+			if readErr != nil || !bytes.Equal(existing, data) {
+				if err := writeSnapshotAliases(csdir, lastSeriesID, aliases); err != nil {
+					return stats, fmt.Errorf("write snapshot aliases: %w", err)
+				}
+			}
+		}
 		return stats, nil
 	}
 
@@ -1657,6 +1675,9 @@ func (h *Head) ChunkSnapshot() (*ChunkSnapshotStats, error) {
 	if err := cp.Close(); err != nil {
 		return stats, fmt.Errorf("close chunk snapshot: %w", err)
 	}
+	if err := writeSnapshotAliases(cpdirtmp, h.lastSeriesID.Load(), h.snapshotAliases()); err != nil {
+		return stats, fmt.Errorf("write snapshot aliases: %w", err)
+	}
 	if err := fileutil.Replace(cpdirtmp, cpdir); err != nil {
 		return stats, fmt.Errorf("rename chunk snapshot directory: %w", err)
 	}
@@ -1777,19 +1798,19 @@ func DeleteChunkSnapshots(dir string, maxIndex, maxOffset int) error {
 
 // loadChunkSnapshot replays the chunk snapshot and restores the Head state from it. If there was any error returned,
 // it is the responsibility of the caller to clear the contents of the Head.
-func (h *Head) loadChunkSnapshot() (int, int, map[chunks.HeadSeriesRef]*memSeries, error) {
+func (h *Head) loadChunkSnapshot() (int, int, map[chunks.HeadSeriesRef]*memSeries, []snapshotAliasEntry, uint64, error) {
 	dir, snapIdx, snapOffset, err := LastChunkSnapshot(h.opts.ChunkDirRoot)
 	if err != nil {
 		if errors.Is(err, record.ErrNotFound) {
-			return snapIdx, snapOffset, nil, nil
+			return -1, 0, nil, nil, 0, nil
 		}
-		return snapIdx, snapOffset, nil, fmt.Errorf("find last chunk snapshot: %w", err)
+		return snapIdx, snapOffset, nil, nil, 0, fmt.Errorf("find last chunk snapshot: %w", err)
 	}
 
 	start := time.Now()
 	sr, err := wlog.NewSegmentsReader(dir)
 	if err != nil {
-		return snapIdx, snapOffset, nil, fmt.Errorf("open chunk snapshot: %w", err)
+		return snapIdx, snapOffset, nil, nil, 0, fmt.Errorf("open chunk snapshot: %w", err)
 	}
 	defer func() {
 		if err := sr.Close(); err != nil {
@@ -1976,11 +1997,11 @@ Outer:
 		errs = append(errs, fmt.Errorf("record processing: %w", err))
 	}
 	if err := errors.Join(errs...); err != nil {
-		return -1, -1, nil, err
+		return -1, -1, nil, nil, 0, err
 	}
 
 	if err := r.Err(); err != nil {
-		return -1, -1, nil, fmt.Errorf("read records: %w", err)
+		return -1, -1, nil, nil, 0, fmt.Errorf("read records: %w", err)
 	}
 
 	if len(refSeries) == 0 {
@@ -1991,13 +2012,21 @@ Outer:
 		}
 	}
 
+	lastSeriesID, aliases, err := readSnapshotAliases(dir, refSeries)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			h.logger.Warn("Failed to read chunk snapshot aliases, falling back to WAL history recovery", "err", err)
+		}
+		lastSeriesID, aliases = 0, nil
+	}
+
 	elapsed := time.Since(start)
 	h.logger.Info("chunk snapshot loaded", "dir", dir, "num_series", numSeries, "duration", elapsed.String())
 	if unknownRefs > 0 {
 		h.logger.Warn("unknown series references during chunk snapshot replay", "count", unknownRefs)
 	}
 
-	return snapIdx, snapOffset, refSeries, nil
+	return snapIdx, snapOffset, refSeries, aliases, lastSeriesID, nil
 }
 
 // Name of the file used to store the state.
