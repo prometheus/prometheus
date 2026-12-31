@@ -249,15 +249,6 @@ func newSeriesSetFilter(ss storage.SeriesSet, toFilter []string) storage.SeriesS
 type seriesSetFilter struct {
 	storage.SeriesSet
 	toFilter []string // Label names to remove from result
-	querier  storage.Querier
-}
-
-func (ssf *seriesSetFilter) GetQuerier() storage.Querier {
-	return ssf.querier
-}
-
-func (ssf *seriesSetFilter) SetQuerier(querier storage.Querier) {
-	ssf.querier = querier
 }
 
 func (ssf seriesSetFilter) At() storage.Series {
