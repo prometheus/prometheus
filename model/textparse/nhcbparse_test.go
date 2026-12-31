@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 func TestNHCBParserOnOMParser(t *testing.T) {
@@ -1684,7 +1685,7 @@ h_sum{x="y"} 3
 			continue
 		}
 		seen++
-		require.Equal(t, exp, e.es, "exemplars of %s", e.m)
+		testutil.RequireEqual(t, exp, e.es, "exemplars of %s", e.m)
 	}
 	require.Equal(t, len(want), seen)
 }
