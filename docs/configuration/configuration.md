@@ -312,6 +312,14 @@ otlp:
   # resource attributes to the "target_info" metric, on top of converting
   # them into the "instance" and "job" labels.
   [ keep_identifying_resource_attributes: <boolean> | default = false ]
+  # (EXPERIMENTAL) Treats all OTel resource attributes as identifying instead of deriving
+  # "job" and "instance" from "service.namespace", "service.name" and "service.instance.id".
+  # For every non-empty resource, "instance" is synthesized as a UUIDv5 of all resource attributes,
+  # "job" is empty, and "target_info" retains the service attributes.
+  # Be aware that changes to any resource attribute replace "instance" and cause time series churn.
+  # See https://prometheus.io/docs/prometheus/latest/querying/api/#otlp-resource-identity for
+  # migration guidance and the v1 identity encoding.
+  [ all_resource_attributes_identifying: <boolean> | default = false ]
   # Configures optional translation of OTLP explicit bucket histograms into native histograms with custom buckets.
   [ convert_histograms_to_nhcb: <boolean> | default = false ]
   # Enables promotion of OTel scope metadata (i.e. name, version, schema URL, and attributes) to metric labels.

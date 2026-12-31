@@ -22,6 +22,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -47,8 +48,13 @@ type Settings struct {
 	AllowUTF8                         bool
 	PromoteResourceAttributes         *PromoteResourceAttributes
 	KeepIdentifyingResourceAttributes bool
-	ConvertHistogramsToNHCB           bool
-	AllowDeltaTemporality             bool
+	// AllResourceAttributesIdentifying controls whether to treat all resource
+	// attributes as identifying: for non-empty Resources, the instance label is
+	// synthesized as a UUIDv5 of all resource attributes instead of
+	// service.instance.id, and the job label is empty.
+	AllResourceAttributesIdentifying bool
+	ConvertHistogramsToNHCB          bool
+	AllowDeltaTemporality            bool
 	// LookbackDelta is the PromQL engine lookback delta.
 	LookbackDelta time.Duration
 	// PromoteScopeMetadata controls whether to promote OTel scope metadata to metric labels.
@@ -69,10 +75,14 @@ type Settings struct {
 // cachedResourceLabels holds precomputed labels constant for all datapoints in a ResourceMetrics.
 // These are computed once per ResourceMetrics boundary and reused for all datapoints.
 type cachedResourceLabels struct {
-	jobLabel       string        // from service.name + service.namespace.
-	instanceLabel  string        // from service.instance.id.
+	jobLabel       string        // from service.name + service.namespace, unless instance is synthesized.
+	instanceLabel  string        // from service.instance.id, or synthesized from resource attributes.
 	promotedLabels labels.Labels // promoted resource attributes.
 	externalLabels map[string]string
+	// instanceSynthesized is true if instanceLabel is synthesized from the
+	// Resource identity. Then the job label is empty, whatever the attributes,
+	// so neither job nor instance encodes a Resource attribute.
+	instanceSynthesized bool
 }
 
 // cachedScopeLabels holds precomputed scope metadata labels.
@@ -97,6 +107,9 @@ type PrometheusConverter struct {
 	sortedAttrs []labels.Label
 	labelOps    []labelOp
 	labelOrder  []uint32
+	// identityBuf and identityAttrs are scratch space for appendResourceIdentity.
+	identityBuf   []byte
+	identityAttrs []identityAttr
 	// seenTargetInfo tracks target_info samples within a batch to prevent duplicates.
 	seenTargetInfo map[targetInfoKey]struct{}
 
@@ -504,16 +517,25 @@ func (c *PrometheusConverter) setResourceContext(resource pcommon.Resource, sett
 		PreserveMultipleUnderscores: settings.LabelNamePreserveMultipleUnderscores,
 	}
 
-	if serviceName, ok := resourceAttrs.Get(string(semconv.ServiceNameKey)); ok {
-		val := serviceName.AsString()
-		if serviceNamespace, ok := resourceAttrs.Get(string(semconv.ServiceNamespaceKey)); ok {
-			val = serviceNamespace.AsString() + "/" + val
+	if settings.AllResourceAttributesIdentifying && resourceAttrs.Len() > 0 {
+		// Job and instance still identify the Resource, but job is empty:
+		// it belongs to the mapping from service attributes, which isn't
+		// mixed with the all-attributes identity one.
+		c.identityBuf, c.identityAttrs = appendResourceIdentity(c.identityBuf[:0], c.identityAttrs[:0], resourceAttrs)
+		c.resourceLabels.instanceLabel = uuid.NewSHA1(resourceIdentityNamespace, c.identityBuf).String()
+		c.resourceLabels.instanceSynthesized = true
+	} else {
+		if serviceName, ok := resourceAttrs.Get(string(semconv.ServiceNameKey)); ok {
+			val := serviceName.AsString()
+			if serviceNamespace, ok := resourceAttrs.Get(string(semconv.ServiceNamespaceKey)); ok {
+				val = serviceNamespace.AsString() + "/" + val
+			}
+			c.resourceLabels.jobLabel = val
 		}
-		c.resourceLabels.jobLabel = val
-	}
 
-	if instance, ok := resourceAttrs.Get(string(semconv.ServiceInstanceIDKey)); ok {
-		c.resourceLabels.instanceLabel = instance.AsString()
+		if instance, ok := resourceAttrs.Get(string(semconv.ServiceInstanceIDKey)); ok {
+			c.resourceLabels.instanceLabel = instance.AsString()
+		}
 	}
 
 	if settings.PromoteResourceAttributes != nil {

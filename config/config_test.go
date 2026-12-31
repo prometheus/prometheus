@@ -2114,6 +2114,27 @@ func TestOTLPAllowServiceNameInTargetInfo(t *testing.T) {
 	})
 }
 
+func TestOTLPAllResourceAttributesIdentifying(t *testing.T) {
+	t.Run("good config", func(t *testing.T) {
+		want, err := LoadFile(filepath.Join("testdata", "otlp_all_resource_attributes_identifying.good.yml"), false, promslog.NewNopLogger())
+		require.NoError(t, err)
+
+		out, err := yaml.Marshal(want)
+		require.NoError(t, err)
+		var got Config
+		require.NoError(t, yaml.UnmarshalStrict(out, &got))
+
+		require.True(t, got.OTLPConfig.AllResourceAttributesIdentifying)
+	})
+
+	t.Run("defaults to false", func(t *testing.T) {
+		conf, err := LoadFile(filepath.Join("testdata", "otlp_empty.yml"), false, promslog.NewNopLogger())
+		require.NoError(t, err)
+
+		require.False(t, conf.OTLPConfig.AllResourceAttributesIdentifying)
+	})
+}
+
 func TestOTLPConvertHistogramsToNHCB(t *testing.T) {
 	t.Run("good config", func(t *testing.T) {
 		want, err := LoadFile(filepath.Join("testdata", "otlp_convert_histograms_to_nhcb.good.yml"), false, promslog.NewNopLogger())
