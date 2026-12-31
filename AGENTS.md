@@ -110,8 +110,13 @@ Example:
 
 Maintainers take performance seriously. For any PERF PR:
 
-- Performance improvements require a benchmark that demonstrates the improvement.
-- Run benchmarks before and after the change using `go test -count=6 -benchmem -bench <directory changed in PR>`
+- Performance improvements require benchmark results that demonstrate the
+  improvement. Prefer extending existing package benchmarks over adding
+  new or duplicate benchmarks.
+- Run benchmarks before and after the change using
+  `go test -run='^$' -count=6 -benchmem -bench='<Pattern>' ./<pkg>` (use a
+  focused pattern for large packages like `tsdb` to keep runtime and variance
+  manageable).
 - Always output benchmark results in raw `benchstat` format in the PR body (and review comments), and always include a link to the exact commit(s) (`before` and `after`) that the benchmark refers to. Rerun benchmarks and update the commit link whenever addressing review comments that touch benchmarked code or benchmarks.
 - If a subset of benchmark results show a regression, address this or explain why the case is not important.
 - Reuse allocations in hot paths where possible (slices, buffers). 
@@ -129,7 +134,11 @@ Maintainers take performance seriously. For any PERF PR:
 - State your assumptions.
 - Interface contracts: when ownership or lifetime semantics (e.g. buffer reuse) are important,
   document it at the interface definition, not just in the implementation.
-- All exposed objects must have a doc comment.
+- Add concise doc comments on exported symbols where they clarify public
+  interfaces, user-facing config structs, or non-obvious contracts and
+  invariants; avoid boilerplate comments that merely restate the symbol name
+  (note that `.golangci.yml` excludes `revive`'s missing-comment warning for
+  exported symbols).
 - All comments must start with a capital letter and end with a full stop.
 - Run `make lint` before submitting. The project uses `golangci-lint` including
   `gocritic` rules such as `emptyStringTest` — fix linter findings rather than

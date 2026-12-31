@@ -8,10 +8,14 @@ Prometheus uses GitHub to manage reviews of pull requests.
 
 * If you have a trivial fix or improvement, go ahead and create a pull request.
 
-* If you plan to do something more involved, first discuss your ideas
-  on our [mailing list](https://groups.google.com/forum/?fromgroups#!forum/prometheus-developers).
-  This will avoid unnecessary work and surely give you and us a good deal
-  of inspiration. Also please see our [non-goals issue](https://github.com/prometheus/docs/issues/149) on areas that the Prometheus community doesn't plan to work on.
+* If you plan to do something more involved, first open a GitHub issue or
+  follow the [proposal process](https://github.com/prometheus/proposals)
+  (you can also discuss overarching ideas on the
+  [developer mailing list](https://groups.google.com/g/prometheus-developers)
+  or other [communication channels](https://prometheus.io/docs/guides/contributing/#communication-channels)).
+  This will avoid unnecessary work and help align on the design before
+  implementation. Also please see our [non-goals issue](https://github.com/prometheus/docs/issues/149)
+  on areas that the Prometheus community doesn't plan to work on.
 
 * Relevant coding style guidelines are the [Go Code Review
   Comments](https://go.dev/wiki/CodeReviewComments)
@@ -23,7 +27,7 @@ Prometheus uses GitHub to manage reviews of pull requests.
 
 ## Steps to Contribute
 
-Should you wish to work on an issue, please claim it first by commenting on the GitHub issue that you want to work on it. This is to prevent duplicated efforts from contributors on the same issue.
+Should you wish to work on an issue, check that there is not already an open pull request for it and comment on the GitHub issue first to prevent duplicated effort. Do not start implementing issues targeted at a future major release or issues with unresolved design or deprecation questions until maintainers confirm the change is ready to implement.
 
 Please check the [`good first issue`](https://github.com/prometheus/prometheus/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) and [`help wanted`](https://github.com/prometheus/prometheus/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) labels to find issues that are good for getting started. If you have questions about one of the issues, with or without these labels, please comment on them and one of the maintainers will clarify it. For a quicker response, contact us over [IRC](https://prometheus.io/community).
 
