@@ -16,14 +16,19 @@ package notifier
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
+	config_util "github.com/prometheus/common/config"
+	"github.com/prometheus/sigv4"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/config"
@@ -36,6 +41,7 @@ func TestCustomDo(t *testing.T) {
 
 	var received bool
 	h := sendLoop{
+		cfg: &config.DefaultAlertmanagerConfig,
 		opts: &Options{
 			Do: func(_ context.Context, _ *http.Client, req *http.Request) (*http.Response, error) {
 				received = true
@@ -184,4 +190,82 @@ func TestMetrics(t *testing.T) {
 	// Verify metrics are re-initialized correctly
 	require.Equal(t, 0.0, prom_testutil.ToFloat64(metrics.dropped.WithLabelValues(alertmanagerURL)))
 	require.Equal(t, 0.0, prom_testutil.ToFloat64(metrics.sent.WithLabelValues(alertmanagerURL)))
+}
+
+func TestSendOneBatchReusedConnectionClosed(t *testing.T) {
+	var (
+		mtx      sync.Mutex
+		seen     = map[string]bool{}
+		closed   int
+		accepted []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+
+		mtx.Lock()
+		defer mtx.Unlock()
+		if seen[r.RemoteAddr] {
+			closed++
+			panic(http.ErrAbortHandler)
+		}
+		seen[r.RemoteAddr] = true
+
+		var alerts []*Alert
+		if err != nil || json.Unmarshal(body, &alerts) != nil {
+			return
+		}
+		for _, a := range alerts {
+			accepted = append(accepted, a.Name())
+		}
+	}))
+	defer srv.Close()
+
+	client, err := config_util.NewClientFromConfig(config_util.DefaultHTTPClientConfig, "alertmanager")
+	require.NoError(t, err)
+	defer client.CloseIdleConnections()
+
+	var logs bytes.Buffer
+	s := newSendLoop(
+		srv.URL,
+		client,
+		&config.DefaultAlertmanagerConfig,
+		&Options{QueueCapacity: 10, MaxBatchSize: DefaultMaxBatchSize, Do: do},
+		slog.New(slog.NewTextHandler(&logs, nil)),
+		newAlertMetrics(prometheus.NewRegistry(), nil),
+	)
+
+	s.add(&Alert{Labels: labels.FromStrings("alertname", "first")})
+	s.sendOneBatch()
+	s.add(&Alert{Labels: labels.FromStrings("alertname", "second")})
+	s.sendOneBatch()
+
+	mtx.Lock()
+	defer mtx.Unlock()
+	require.Equal(t, 1, closed, "the second batch must be sent on the reused connection")
+	require.Equal(t, []string{"first", "second"}, accepted, logs.String())
+	require.Equal(t, 2.0, prom_testutil.ToFloat64(s.metrics.sent.WithLabelValues(s.alertmanagerURL)))
+	require.Zero(t, prom_testutil.ToFloat64(s.metrics.dropped.WithLabelValues(s.alertmanagerURL)))
+}
+
+func TestSendOneBatchSigV4SignedHeaders(t *testing.T) {
+	var authorization string
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		authorization = r.Header.Get("Authorization")
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultAlertmanagerConfig
+	cfg.SigV4Config = &sigv4.SigV4Config{Region: "us-east-1", AccessKey: "key", SecretKey: "secret"}
+	opts := &Options{QueueCapacity: 10, MaxBatchSize: DefaultMaxBatchSize, Do: do}
+	metrics := newAlertMetrics(prometheus.NewRegistry(), nil)
+	ams, err := newAlertmanagerSet(&cfg, opts, slog.New(slog.DiscardHandler), metrics)
+	require.NoError(t, err)
+	defer ams.client.CloseIdleConnections()
+
+	s := newSendLoop(srv.URL, ams.client, &cfg, opts, slog.New(slog.DiscardHandler), metrics)
+	s.add(&Alert{Labels: labels.FromStrings("alertname", "first")})
+	s.sendOneBatch()
+
+	require.Contains(t, authorization, "SignedHeaders=")
+	require.NotContains(t, authorization, "idempotency-key")
 }
