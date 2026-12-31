@@ -670,6 +670,90 @@ storage:
 	}
 }
 
+func TestOTLPResourceConstantLabelsStartupValidation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		config      string
+		features    string
+		wantErr     string
+		wantExit    int
+		expectReady bool
+	}{
+		{
+			name: "without feature flag",
+			config: `
+otlp:
+  resource_constant_labels:
+    included:
+      - k8s.*`,
+			wantErr:  "otlp.resource_constant_labels requires --enable-feature=otlp-resource-constant-labels",
+			wantExit: 2,
+		},
+		{
+			name: "empty block without feature flag",
+			config: `
+otlp:
+  resource_constant_labels: {}`,
+			wantErr:  "otlp.resource_constant_labels requires --enable-feature=otlp-resource-constant-labels",
+			wantExit: 2,
+		},
+		{
+			name: "with feature flag",
+			config: `
+otlp:
+  resource_constant_labels:
+    included:
+      - k8s.*
+    excluded:
+      - k8s.pod.uid`,
+			features:    "otlp-resource-constant-labels",
+			expectReady: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			configFile := filepath.Join(tmpDir, "prometheus.yml")
+			require.NoError(t, os.WriteFile(configFile, []byte(tc.config), 0o600))
+
+			if tc.expectReady {
+				port := testutil.RandomUnprivilegedPort(t)
+				prom := prometheusCommandWithLogging(
+					t,
+					configFile,
+					port,
+					"--storage.tsdb.path="+filepath.Join(tmpDir, "data"),
+					"--enable-feature="+tc.features,
+				)
+				require.NoError(t, prom.Start())
+				waitForPrometheusReady(t, port)
+				return
+			}
+
+			args := []string{"-test.main", "--web.listen-address=0.0.0.0:0", "--config.file=" + configFile, "--storage.tsdb.path=" + filepath.Join(tmpDir, "data")}
+			if tc.features != "" {
+				args = append(args, "--enable-feature="+tc.features)
+			}
+			prom := exec.Command(promPath, args...)
+			var stderr bytes.Buffer
+			prom.Stderr = &stderr
+
+			err := prom.Run()
+			require.Error(t, err)
+			var exitError *exec.ExitError
+			require.ErrorAs(t, err, &exitError)
+			status := exitError.Sys().(syscall.WaitStatus)
+			require.Equal(t, tc.wantExit, status.ExitStatus())
+			require.Contains(t, stderr.String(), tc.wantErr)
+		})
+	}
+}
+
 func TestTimeMetrics(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -1247,7 +1331,7 @@ func TestReloadConfigLogLevel(t *testing.T) {
 	logger := promslog.New(&promslog.Config{Level: level, Writer: &output})
 	interval := &safePromQLNoStepSubqueryInterval{}
 
-	require.NoError(t, reloadConfig(configFile, false, logger, interval, level, func(bool) {}))
+	require.NoError(t, reloadConfig(configFile, false, false, logger, interval, level, func(bool) {}))
 	require.Equal(t, "debug", level.String())
 	output.Reset()
 	logger.Debug("debug message")
@@ -1256,7 +1340,7 @@ func TestReloadConfigLogLevel(t *testing.T) {
 	require.NoError(t, os.WriteFile(configFile, []byte(`runtime:
   log_level: error
 `), 0o600))
-	err := reloadConfig(configFile, false, logger, interval, level, func(bool) {}, reloader{
+	err := reloadConfig(configFile, false, false, logger, interval, level, func(bool) {}, reloader{
 		name: "failing",
 		reloader: func(*config.Config) error {
 			return errors.New("failed to apply")
@@ -1268,7 +1352,7 @@ func TestReloadConfigLogLevel(t *testing.T) {
 	logger.Debug("still visible")
 	require.Contains(t, output.String(), "still visible")
 
-	require.NoError(t, reloadConfig(configFile, false, logger, interval, level, func(bool) {}))
+	require.NoError(t, reloadConfig(configFile, false, false, logger, interval, level, func(bool) {}))
 	require.Equal(t, "error", level.String())
 	output.Reset()
 	logger.Warn("hidden warning")
@@ -1277,11 +1361,42 @@ func TestReloadConfigLogLevel(t *testing.T) {
 	require.Contains(t, output.String(), "visible error")
 
 	require.NoError(t, os.WriteFile(configFile, []byte("{}\n"), 0o600))
-	require.NoError(t, reloadConfig(configFile, false, logger, interval, level, func(bool) {}))
+	require.NoError(t, reloadConfig(configFile, false, false, logger, interval, level, func(bool) {}))
 	require.Equal(t, "info", level.String())
 	output.Reset()
 	logger.Info("visible info")
 	require.Contains(t, output.String(), "visible info")
+}
+
+func TestReloadConfig_OTLPResourceConstantLabelsFeatureFlag(t *testing.T) {
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "prometheus.yml")
+	require.NoError(t, os.WriteFile(configFile, []byte(`otlp:
+  resource_constant_labels:
+    included:
+      - k8s.*
+`), 0o600))
+
+	level := promslog.NewLevel()
+	require.NoError(t, level.Set("info"))
+	logger := promslog.NewNopLogger()
+	interval := &safePromQLNoStepSubqueryInterval{}
+
+	reloaderCalls := 0
+	rl := reloader{
+		name: "spy",
+		reloader: func(*config.Config) error {
+			reloaderCalls++
+			return nil
+		},
+	}
+
+	err := reloadConfig(configFile, false, false, logger, interval, level, func(bool) {}, rl)
+	require.ErrorContains(t, err, "otlp.resource_constant_labels requires --enable-feature=otlp-resource-constant-labels")
+	require.Zero(t, reloaderCalls, "no reloaders should run when feature validation fails")
+
+	require.NoError(t, reloadConfig(configFile, false, true, logger, interval, level, func(bool) {}, rl))
+	require.Equal(t, 1, reloaderCalls)
 }
 
 // TestHeadCompactionWhileScraping verifies that running a head compaction
