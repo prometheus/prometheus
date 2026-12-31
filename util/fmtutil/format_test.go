@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -208,6 +209,19 @@ func TestParseAndPushMetricsTextAndFormat(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, expected, writeRequestFixture)
+}
+
+func TestMetricTextToWriteRequestTimestamps(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		input := bytes.NewBufferString("explicit 1 0\nimplicit 2\n")
+		wr, err := MetricTextToWriteRequest(input, nil)
+		require.NoError(t, err)
+		require.Len(t, wr.Timeseries, 2)
+		require.Equal(t, []prompb.Sample{{Value: 1, Timestamp: 0}}, wr.Timeseries[0].Samples)
+		require.Equal(t, []prompb.Sample{{Value: 2, Timestamp: time.Now().UnixMilli()}}, wr.Timeseries[1].Samples)
+	})
 }
 
 func TestMetricTextToWriteRequestErrorParsingFloatValue(t *testing.T) {
