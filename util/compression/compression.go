@@ -58,7 +58,9 @@ func Encode(t Type, src []byte, buf EncodeBuffer) (ret []byte, err error) {
 		if buf != nil {
 			b = buf.get()
 			defer func() {
-				buf.set(ret)
+				if err == nil {
+					buf.set(ret)
+				}
 			}()
 		}
 
@@ -74,7 +76,9 @@ func Encode(t Type, src []byte, buf EncodeBuffer) (ret []byte, err error) {
 		}
 		b := buf.get()
 		defer func() {
-			buf.set(ret)
+			if err == nil {
+				buf.set(ret)
+			}
 		}()
 
 		return buf.zstdEncBuf().EncodeAll(src, b[:0]), nil
@@ -99,7 +103,11 @@ func Decode(t Type, src []byte, buf DecodeBuffer) (ret []byte, err error) {
 		if buf != nil {
 			b = buf.get()
 			defer func() {
-				buf.set(ret)
+				if ret != nil {
+					buf.set(ret)
+				} else {
+					buf.set(b)
+				}
 			}()
 		}
 		// The snappy library uses `len` to calculate if we need a new buffer.
@@ -114,7 +122,11 @@ func Decode(t Type, src []byte, buf DecodeBuffer) (ret []byte, err error) {
 		}
 		b := buf.get()
 		defer func() {
-			buf.set(ret)
+			if ret != nil {
+				buf.set(ret)
+			} else {
+				buf.set(b)
+			}
 		}()
 		return buf.zstdDecBuf().DecodeAll(src, b[:0])
 	}

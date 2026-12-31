@@ -191,3 +191,23 @@ func BenchmarkDecode(b *testing.B) {
 		})
 	}
 }
+
+func TestDecodeErrorPreservesBuffer(t *testing.T) {
+	for _, typ := range []Type{Snappy, Zstd} {
+		t.Run(typ, func(t *testing.T) {
+			buf := NewSyncDecodeBuffer()
+			encoded, err := Encode(typ, []byte(compressible), NewSyncEncodeBuffer())
+			require.NoError(t, err)
+
+			got, err := Decode(typ, encoded, buf)
+			require.NoError(t, err)
+			require.Equal(t, compressible, string(got))
+			cachedCap := cap(buf.get())
+			require.Greater(t, cachedCap, 0)
+
+			_, err = Decode(typ, []byte("invalid-compressed-payload"), buf)
+			require.Error(t, err)
+			require.Equal(t, cachedCap, cap(buf.get()))
+		})
+	}
+}
