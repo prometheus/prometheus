@@ -203,7 +203,7 @@ func TestDecodeErrorPreservesBuffer(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, compressible, string(got))
 			cachedCap := cap(buf.get())
-			require.Greater(t, cachedCap, 0)
+			require.Positive(t, cachedCap)
 
 			_, err = Decode(typ, []byte("invalid-compressed-payload"), buf)
 			require.Error(t, err)
