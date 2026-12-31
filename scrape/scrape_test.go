@@ -57,6 +57,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/common/version"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -6963,6 +6964,41 @@ func TestRequestTraceparentHeader(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	t.Cleanup(func() { _ = resp.Body.Close() })
+}
+
+// TestTargetScraperCustomHTTPHeaders verifies that headers configured through
+// http_headers are sent with the scrape request.
+func TestTargetScraperCustomHTTPHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, []string{"first", "second"}, r.Header.Values("X-Custom-Header"))
+	}))
+	defer server.Close()
+	serverURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	cfg := config_util.DefaultHTTPClientConfig
+	cfg.HTTPHeaders = &config_util.Headers{
+		Headers: map[string]config_util.Header{
+			"X-Custom-Header": {Values: []string{"first", "second"}},
+		},
+	}
+	client, err := newScrapeClient(cfg, "test")
+	require.NoError(t, err)
+
+	ts := &targetScraper{
+		Target: &Target{
+			labels: labels.FromStrings(
+				model.SchemeLabel, serverURL.Scheme,
+				model.AddressLabel, serverURL.Host,
+			),
+			scrapeConfig: &config.ScrapeConfig{},
+		},
+		client: client,
+	}
+
+	resp, err := ts.scrape(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
 }
 
 func TestTargetScraperScrapeOK(t *testing.T) {
