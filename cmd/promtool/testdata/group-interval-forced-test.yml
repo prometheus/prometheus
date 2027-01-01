@@ -1,0 +1,20 @@
+rule_files:
+  - group-interval-rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: src
+        values: '0+1x10'
+    promql_expr_test:
+      # evaluation_interval is set, so the group is evaluated at that
+      # interval even though the group itself sets an interval of 5m:
+      # evaluations at every minute from 0m to 10m give 10 samples in
+      # the range window (0m, 10m].
+      - expr: count_over_time(sampled[10m])
+        eval_time: 10m
+        exp_samples:
+          - labels: '{}'
+            value: 10

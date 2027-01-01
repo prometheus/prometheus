@@ -1,0 +1,11 @@
+groups:
+  - name: every3m
+    interval: 3m
+    rules:
+      - record: sampled3
+        expr: src
+  - name: every5m
+    interval: 5m
+    rules:
+      - record: sampled5
+        expr: src

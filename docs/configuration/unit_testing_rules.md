@@ -20,7 +20,21 @@ You can use `promtool` to test your rules.
 rule_files:
   [ - <file_name> ]
 
-[ evaluation_interval: <duration> | default = 1m ]
+# The interval at which rule groups are evaluated in the tests below.
+# When evaluation_interval is set to a duration, every group is
+# evaluated at that interval, even if the group sets a different
+# interval in its rule file. When it is omitted, it defaults to 1m and
+# every group is evaluated at that interval, as above. When it is set
+# to "auto", each group is evaluated at its own interval instead, so
+# all groups must share the same interval; a group that does not set
+# an interval in its rule file uses the interval of its test group,
+# which defaults to 1m. If the groups' intervals differ, the test
+# fails, and evaluation_interval must be set to a duration to run it.
+# If evaluation_interval is a duration (or omitted) and all groups
+# share a different interval, promtool prints a warning, since the
+# groups are then evaluated more or less often than Prometheus
+# would evaluate them.
+[ evaluation_interval: <duration> | "auto" | default = 1m ]
 
 # Setting fuzzy_compare true will very slightly weaken floating point comparisons.
 # This will (effectively) ignore differences in the last bit of the mantissa.
@@ -40,7 +54,10 @@ tests:
 ### `<test_group>`
 
 ``` yaml
-# Series data
+# Series data. The interval defaults to the evaluation_interval of
+# the test file when that is set to a duration; when
+# evaluation_interval is omitted or set to "auto", it defaults
+# to 1m instead.
 [ interval: <duration> | default = evaluation_interval ]
 input_series:
   [ - <series> ]

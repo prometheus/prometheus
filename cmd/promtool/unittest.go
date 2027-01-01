@@ -101,11 +101,13 @@ func ruleUnitTest(filename string, queryOpts promqltest.LazyLoaderOpts, p parser
 		return []error{err}
 	}
 
-	if unitTestInp.EvaluationInterval == 0 {
-		unitTestInp.EvaluationInterval = model.Duration(1 * time.Minute)
+	// An omitted evaluation_interval keeps its default of 1m. The
+	// "auto" value has no duration; test() derives the evaluation
+	// step from the rule groups in that case.
+	evalInterval := unitTestInp.EvaluationInterval
+	if !evalInterval.auto && evalInterval.duration == 0 {
+		evalInterval.duration = model.Duration(1 * time.Minute)
 	}
-
-	evalInterval := time.Duration(unitTestInp.EvaluationInterval)
 	ts.Settime(time.Now().Format("2006-01-02T15:04:05"))
 	// Giving number for groups mentioned in the file for ordering.
 	// Lower number group should be evaluated before higher number group.
@@ -131,7 +133,16 @@ func ruleUnitTest(filename string, queryOpts promqltest.LazyLoaderOpts, p parser
 		}
 		tc := ts.Case(testname)
 		if t.Interval == 0 {
-			t.Interval = unitTestInp.EvaluationInterval
+			// The test group's interval defaults to the
+			// evaluation_interval, or to 1m when the test file does
+			// not set a duration either (evaluation_interval is
+			// omitted or "auto"). It is the interval at which the
+			// input series are loaded, and the default interval for
+			// rule groups that do not set their own.
+			t.Interval = evalInterval.duration
+			if t.Interval == 0 {
+				t.Interval = model.Duration(1 * time.Minute)
+			}
 		}
 		t.parser = p
 		ers := t.test(testname, evalInterval, groupOrderMap, queryOpts, diffFlag, debug, ignoreUnknownFields, unitTestInp.FuzzyCompare, unitTestInp.RuleFiles...)
@@ -157,13 +168,52 @@ func matchesRun(name string, run *regexp.Regexp) bool {
 	return run.MatchString(name)
 }
 
+// evaluationInterval is the value of the evaluation_interval field of a
+// unit test file: either a duration, or the literal "auto", which derives
+// the evaluation step from the rule groups being tested.
+type evaluationInterval struct {
+	auto     bool
+	duration model.Duration
+}
+
+// UnmarshalYAML implements custom YAML unmarshaling for
+// evaluationInterval. It accepts a duration or the literal "auto".
+func (e *evaluationInterval) UnmarshalYAML(unmarshal func(any) error) error {
+	var s string
+	if err := unmarshal(&s); err != nil {
+		return err
+	}
+	if s == "auto" {
+		e.auto = true
+		return nil
+	}
+	d, err := model.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	e.duration = d
+	return nil
+}
+
+// distinctGroupIntervals returns the distinct evaluation intervals of
+// the given rule groups, in the order they first appear.
+func distinctGroupIntervals(groups []*rules.Group) []time.Duration {
+	var distinct []time.Duration
+	for _, g := range groups {
+		if !slices.Contains(distinct, g.Interval()) {
+			distinct = append(distinct, g.Interval())
+		}
+	}
+	return distinct
+}
+
 // unitTestFile holds the contents of a single unit test file.
 type unitTestFile struct {
-	RuleFiles          []string       `yaml:"rule_files"`
-	EvaluationInterval model.Duration `yaml:"evaluation_interval,omitempty"`
-	GroupEvalOrder     []string       `yaml:"group_eval_order"`
-	Tests              []testGroup    `yaml:"tests"`
-	FuzzyCompare       bool           `yaml:"fuzzy_compare,omitempty"`
+	RuleFiles          []string           `yaml:"rule_files"`
+	EvaluationInterval evaluationInterval `yaml:"evaluation_interval,omitempty"`
+	GroupEvalOrder     []string           `yaml:"group_eval_order"`
+	Tests              []testGroup        `yaml:"tests"`
+	FuzzyCompare       bool               `yaml:"fuzzy_compare,omitempty"`
 }
 
 // resolveAndGlobFilepaths joins all relative paths in a configuration
@@ -226,7 +276,7 @@ type testGroup struct {
 }
 
 // test performs the unit tests.
-func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrderMap map[string]int, queryOpts promqltest.LazyLoaderOpts, diffFlag, debug, ignoreUnknownFields, fuzzyCompare bool, ruleFiles ...string) (outErr []error) {
+func (tg *testGroup) test(testname string, evalInterval evaluationInterval, groupOrderMap map[string]int, queryOpts promqltest.LazyLoaderOpts, diffFlag, debug, ignoreUnknownFields, fuzzyCompare bool, ruleFiles ...string) (outErr []error) {
 	if debug {
 		testStart := time.Now()
 		fmt.Fprintf(os.Stderr, "DEBUG: Starting test %s\n", testname)
@@ -250,7 +300,7 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 			outErr = append(outErr, err)
 		}
 	}()
-	suite.SubqueryInterval = evalInterval
+	suite.SubqueryInterval = time.Duration(evalInterval.duration)
 
 	// Load the rule files.
 	opts := &rules.ManagerOptions{
@@ -267,6 +317,40 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 		return ers
 	}
 	groups := orderedGroups(groupsMap, groupOrderMap)
+
+	// The interval at which the test steps through time. When the test
+	// file sets evaluation_interval to a duration, or omits it (which
+	// defaults to 1m), that interval is used as-is and every group is
+	// evaluated at every step, whatever interval the group itself has.
+	// When evaluation_interval is "auto", the step is derived from the
+	// groups instead: all groups must share the same interval, which
+	// becomes the step, and each group is evaluated at its own interval.
+	// If the groups' intervals differ, there is no unambiguous step, so
+	// the test fails and asks for an explicit evaluation_interval.
+	step := time.Duration(evalInterval.duration)
+	if evalInterval.auto {
+		step = time.Minute
+		if len(groups) > 0 {
+			distinct := distinctGroupIntervals(groups)
+			if len(distinct) > 1 {
+				slices.Sort(distinct)
+				parts := make([]string, len(distinct))
+				for i, d := range distinct {
+					parts[i] = shortDuration(model.Duration(d))
+				}
+				return []error{fmt.Errorf("evaluation_interval is \"auto\" and the rule groups have different intervals (%s); set evaluation_interval to a duration in the test file", strings.Join(parts, ", "))}
+			}
+			step = distinct[0]
+		}
+		suite.SubqueryInterval = step
+	} else if distinct := distinctGroupIntervals(groups); len(distinct) == 1 && distinct[0] != step {
+		// All the groups share one interval, but it is not the
+		// evaluation_interval, so they will be evaluated at the
+		// evaluation_interval here rather than at their own interval
+		// as Prometheus would. That is the reported #21071 case, so
+		// warn about it and point at the "auto" opt-in.
+		fmt.Fprintf(os.Stderr, "  WARNING: the rule groups have an interval of %s, which differs from evaluation_interval (%s); they will be evaluated at evaluation_interval, not at their own interval. Consider setting evaluation_interval to \"auto\".\n", shortDuration(model.Duration(distinct[0])), shortDuration(model.Duration(step)))
+	}
 
 	// Bounds for evaluating the rules.
 	var mint time.Time
@@ -332,7 +416,7 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 	}
 
 	var errs []error
-	for ts := mint; ts.Before(maxt) || ts.Equal(maxt); ts = ts.Add(evalInterval) {
+	for ts := mint; ts.Before(maxt) || ts.Equal(maxt); ts = ts.Add(step) {
 		// Collects the alerts asked for unit testing.
 		var evalErrs []error
 		suite.WithSamplesTill(ts, func(err error) {
@@ -341,6 +425,17 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 				return
 			}
 			for _, g := range groups {
+				// When the step was derived from the groups
+				// (evaluation_interval: auto), evaluate each group
+				// only when the elapsed time since the start of the
+				// test is a multiple of the group's own interval.
+				// Otherwise every group is evaluated at every step,
+				// as before.
+				if evalInterval.auto {
+					if interval := g.Interval(); interval > 0 && ts.Sub(mint)%interval != 0 {
+						continue
+					}
+				}
 				g.Eval(suite.Context(), ts)
 				for _, r := range g.Rules() {
 					if r.LastError() != nil {
@@ -358,9 +453,9 @@ func (tg *testGroup) test(testname string, evalInterval time.Duration, groupOrde
 		}
 
 		for curr < len(alertEvalTimes) && ts.Sub(mint) <= time.Duration(alertEvalTimes[curr]) &&
-			time.Duration(alertEvalTimes[curr]) < ts.Add(evalInterval).Sub(mint) {
+			time.Duration(alertEvalTimes[curr]) < ts.Add(step).Sub(mint) {
 			// We need to check alerts for this time.
-			// If 'ts <= `eval_time=alertEvalTimes[curr]` < ts+evalInterval'
+			// If 'ts <= `eval_time=alertEvalTimes[curr]` < ts+step'
 			// then we compare alerts with the Eval at `ts`.
 			t := alertEvalTimes[curr]
 
