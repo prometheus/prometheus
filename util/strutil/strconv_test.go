@@ -87,6 +87,11 @@ func TestSanitizeLabelName(t *testing.T) {
 			expected: "barClient_LABEL____",
 		},
 		{
+			name:     "leading digits and invalid UTF-8",
+			input:    "9.\xff東京",
+			expected: "9____",
+		},
+		{
 			name:     "label starting with digit",
 			input:    "123label",
 			expected: "123label",
@@ -323,6 +328,17 @@ func BenchmarkSanitizeFullLabelName(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
 				_ = SanitizeFullLabelName(bc.input)
+			}
+		})
+	}
+}
+
+func BenchmarkSanitizeLabelName(b *testing.B) {
+	for _, name := range []string{"environment", "app.kubernetes.io/name", "topology.kubernetes.io/zone", "region_東京"} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				SanitizeLabelName(name)
 			}
 		})
 	}
