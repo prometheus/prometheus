@@ -294,6 +294,7 @@ func NewMQDiscovery(conf *MQSDConfig, opts discovery.DiscovererOptions) (*MQDisc
 		refresh.Options{
 			Logger:              opts.Logger,
 			Mech:                "mq",
+			SetName:             opts.SetName,
 			Interval:            time.Duration(d.cfg.RefreshInterval),
 			RefreshF:            d.refresh,
 			MetricsInstantiator: m.refreshMetrics,
