@@ -4649,6 +4649,23 @@ func TestChunkQuerierOOOQuery_AppendV2(t *testing.T) {
 		h.PositiveBuckets[0] = 1
 		return h
 	}
+	nBucketFloatHistogram := func(n int64) *histogram.FloatHistogram {
+		fh := &histogram.FloatHistogram{
+			Count:           float64(n),
+			Sum:             float64(n),
+			PositiveSpans:   []histogram.Span{},
+			PositiveBuckets: []float64{},
+		}
+		if n == 0 {
+			return fh
+		}
+		fh.PositiveSpans = []histogram.Span{{Offset: 0, Length: uint32(n)}}
+		fh.PositiveBuckets = make([]float64, n)
+		for i := range fh.PositiveBuckets {
+			fh.PositiveBuckets[i] = 1
+		}
+		return fh
+	}
 
 	scenarios := map[string]struct {
 		appendFunc       func(app storage.AppenderV2, ts int64, counterReset bool) (storage.SeriesRef, error)
@@ -4707,6 +4724,20 @@ func TestChunkQuerierOOOQuery_AppendV2(t *testing.T) {
 			sampleFunc: func(ts int64) chunks.Sample {
 				n := ts / time.Minute.Milliseconds()
 				return sample{t: ts, h: nBucketHistogram(n)}
+			},
+			// Only check in-use buckets for this scenario.
+			// Recoding adds empty buckets.
+			checkInUseBucket: true,
+		},
+		"float histogram with recode": {
+			// Histograms have increasing number of buckets so their chunks are recoded.
+			appendFunc: func(app storage.AppenderV2, ts int64, _ bool) (storage.SeriesRef, error) {
+				n := ts / time.Minute.Milliseconds()
+				return app.Append(0, labels.FromStrings("foo", "bar1"), 0, ts, 0, nil, nBucketFloatHistogram(n), storage.AOptions{})
+			},
+			sampleFunc: func(ts int64) chunks.Sample {
+				n := ts / time.Minute.Milliseconds()
+				return sample{t: ts, fh: nBucketFloatHistogram(n)}
 			},
 			// Only check in-use buckets for this scenario.
 			// Recoding adds empty buckets.

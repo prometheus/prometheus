@@ -814,12 +814,20 @@ func (it *mockSampleIterator) At() (int64, float64) {
 	return it.s[it.idx].T(), it.s[it.idx].F()
 }
 
-func (it *mockSampleIterator) AtHistogram(*histogram.Histogram) (int64, *histogram.Histogram) {
-	return it.s[it.idx].T(), it.s[it.idx].H()
+func (it *mockSampleIterator) AtHistogram(h *histogram.Histogram) (int64, *histogram.Histogram) {
+	if h == nil {
+		return it.s[it.idx].T(), it.s[it.idx].H()
+	}
+	it.s[it.idx].H().CopyTo(h)
+	return it.s[it.idx].T(), h
 }
 
-func (it *mockSampleIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
-	return it.s[it.idx].T(), it.s[it.idx].FH()
+func (it *mockSampleIterator) AtFloatHistogram(fh *histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
+	if fh == nil {
+		return it.s[it.idx].T(), it.s[it.idx].FH()
+	}
+	it.s[it.idx].FH().CopyTo(fh)
+	return it.s[it.idx].T(), fh
 }
 
 func (it *mockSampleIterator) AtT() int64 {
@@ -1198,6 +1206,72 @@ func TestPopulateWithTombSeriesIterators(t *testing.T) {
 				}),
 			},
 			expectedMinMaxTimes: []minMaxTimes{{1, 3}},
+		},
+		{
+			name: "histogram chunks with different layouts intersect with deletion intervals",
+			samples: [][]chunks.Sample{
+				{
+					sample{0, 1, 0, tsdbutil.GenerateTestHistogram(1), nil},
+					sample{0, 2, 0, tsdbutil.GenerateTestHistogram(2), nil},
+					sample{0, 3, 0, tsdbutil.GenerateTestHistogram(3), nil},
+				},
+				{
+					sample{0, 7, 0, tsdbutil.GenerateTestCustomBucketsHistogram(7), nil},
+					sample{0, 8, 0, tsdbutil.GenerateTestCustomBucketsHistogram(8), nil},
+					sample{0, 9, 0, tsdbutil.GenerateTestCustomBucketsHistogram(9), nil},
+				},
+			},
+			intervals: tombstones.Intervals{{Mint: 1, Maxt: 1}, {Mint: 7, Maxt: 7}},
+			expected: []chunks.Sample{
+				sample{0, 2, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(2)), nil},
+				sample{0, 3, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(3)), nil},
+				sample{0, 8, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(8)), nil},
+				sample{0, 9, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(9)), nil},
+			},
+			expectedChks: []chunks.Meta{
+				assureChunkFromSamples(t, []chunks.Sample{
+					sample{0, 2, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(2)), nil},
+					sample{0, 3, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(3)), nil},
+				}),
+				assureChunkFromSamples(t, []chunks.Sample{
+					sample{0, 8, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(8)), nil},
+					sample{0, 9, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(9)), nil},
+				}),
+			},
+			expectedMinMaxTimes: []minMaxTimes{{2, 3}, {8, 9}},
+		},
+		{
+			name: "float histogram chunks with different layouts intersect with deletion intervals",
+			samples: [][]chunks.Sample{
+				{
+					sample{0, 1, 0, nil, tsdbutil.GenerateTestFloatHistogram(1)},
+					sample{0, 2, 0, nil, tsdbutil.GenerateTestFloatHistogram(2)},
+					sample{0, 3, 0, nil, tsdbutil.GenerateTestFloatHistogram(3)},
+				},
+				{
+					sample{0, 7, 0, nil, tsdbutil.GenerateTestCustomBucketsFloatHistogram(7)},
+					sample{0, 8, 0, nil, tsdbutil.GenerateTestCustomBucketsFloatHistogram(8)},
+					sample{0, 9, 0, nil, tsdbutil.GenerateTestCustomBucketsFloatHistogram(9)},
+				},
+			},
+			intervals: tombstones.Intervals{{Mint: 1, Maxt: 1}, {Mint: 7, Maxt: 7}},
+			expected: []chunks.Sample{
+				sample{0, 2, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestFloatHistogram(2))},
+				sample{0, 3, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestFloatHistogram(3))},
+				sample{0, 8, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsFloatHistogram(8))},
+				sample{0, 9, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsFloatHistogram(9))},
+			},
+			expectedChks: []chunks.Meta{
+				assureChunkFromSamples(t, []chunks.Sample{
+					sample{0, 2, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestFloatHistogram(2))},
+					sample{0, 3, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestFloatHistogram(3))},
+				}),
+				assureChunkFromSamples(t, []chunks.Sample{
+					sample{0, 8, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsFloatHistogram(8))},
+					sample{0, 9, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsFloatHistogram(9))},
+				}),
+			},
+			expectedMinMaxTimes: []minMaxTimes{{2, 3}, {8, 9}},
 		},
 		{
 			name: "one float histogram chunk",
@@ -3909,6 +3983,76 @@ func BenchmarkHeadChunkQuerier(b *testing.B) {
 		}
 		_ = total
 		require.NoError(b, ss.Err())
+	}
+}
+
+func BenchmarkHeadChunkQuerierReencode(b *testing.B) {
+	const (
+		numSeries  = 100
+		numSamples = 120
+		interval   = int64(15 * time.Second / time.Millisecond)
+		queryRange = int64(5 * time.Minute / time.Millisecond)
+	)
+	// Queries the last 5m of 30m series, so the chunk covering the query start gets trimmed and re-encoded.
+	maxt := (numSamples - 1) * interval
+	mint := maxt - queryRange
+
+	for _, tc := range []struct {
+		name   string
+		append func(app storage.AppenderV2, lbls labels.Labels, i int) error
+	}{
+		{
+			name: "float",
+			append: func(app storage.AppenderV2, lbls labels.Labels, i int) error {
+				_, err := app.Append(0, lbls, 0, int64(i)*interval, float64(i), nil, nil, storage.AOptions{})
+				return err
+			},
+		},
+		{
+			name: "histogram",
+			append: func(app storage.AppenderV2, lbls labels.Labels, i int) error {
+				_, err := app.Append(0, lbls, 0, int64(i)*interval, 0, tsdbutil.GenerateTestHistogram(int64(i)), nil, storage.AOptions{})
+				return err
+			},
+		},
+		{
+			name: "float histogram",
+			append: func(app storage.AppenderV2, lbls labels.Labels, i int) error {
+				_, err := app.Append(0, lbls, 0, int64(i)*interval, 0, nil, tsdbutil.GenerateTestFloatHistogram(int64(i)), storage.AOptions{})
+				return err
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			db := newTestDB(b)
+			app := db.AppenderV2(b.Context())
+			for i := range numSamples {
+				for j := range numSeries {
+					require.NoError(b, tc.append(app, labels.FromStrings("foo", fmt.Sprintf("bar%d", j)), i))
+				}
+			}
+			require.NoError(b, app.Commit())
+
+			querier, err := db.ChunkQuerier(mint, maxt)
+			require.NoError(b, err)
+			b.Cleanup(func() { require.NoError(b, querier.Close()) })
+
+			var it chunks.Iterator
+			b.ReportAllocs()
+			for b.Loop() {
+				ss := querier.Select(b.Context(), false, nil, labels.MustNewMatcher(labels.MatchRegexp, "foo", "bar.*"))
+				total := 0
+				for ss.Next() {
+					it = ss.At().Iterator(it)
+					for it.Next() {
+						total += it.At().Chunk.NumSamples()
+					}
+					require.NoError(b, it.Err())
+				}
+				require.NoError(b, ss.Err())
+				require.Equal(b, numSeries*int(queryRange/interval+1), total)
+			}
+		})
 	}
 }
 
