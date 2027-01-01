@@ -4,17 +4,17 @@ const funcDocs: Record<string, React.ReactNode> = {
   abs: (
     <>
       <p>
-        <code>abs(v instant-vector)</code> returns a vector containing all float samples in the input vector converted
-        to their absolute value. Histogram samples in the input vector are ignored silently.
+        <code>abs(v instant-vector): instant-vector</code> returns a vector containing all float samples in the input
+        vector converted to their absolute value. Histogram samples in the input vector are ignored silently.
       </p>
     </>
   ),
   absent: (
     <>
       <p>
-        <code>absent(v instant-vector)</code> returns an empty vector if the vector passed to it has any elements (float
-        samples or histogram samples) and a 1-element vector with the value 1 if the vector passed to it has no
-        elements.
+        <code>absent(v instant-vector): instant-vector</code> returns an empty vector if the vector passed to it has any
+        elements (float samples or histogram samples) and a 1-element vector with the value 1 if the vector passed to it
+        has no elements.
       </p>
 
       <p>This is useful for alerting on when no time series exist for a given metric name and label combination.</p>
@@ -38,9 +38,9 @@ const funcDocs: Record<string, React.ReactNode> = {
   absent_over_time: (
     <>
       <p>
-        <code>absent_over_time(v range-vector)</code> returns an empty vector if the range vector passed to it has any
-        elements (float samples or histogram samples) and a 1-element vector with the value 1 if the range vector passed
-        to it has no elements.
+        <code>absent_over_time(v range-vector): instant-vector</code> returns an empty vector if the range vector passed
+        to it has any elements (float samples or histogram samples) and a 1-element vector with the value 1 if the range
+        vector passed to it has no elements.
       </p>
 
       <p>
@@ -70,52 +70,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -123,13 +123,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -140,52 +142,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -193,13 +195,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -210,52 +214,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -263,13 +267,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -280,52 +286,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -333,13 +339,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -350,52 +358,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -403,13 +411,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -420,52 +430,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -473,13 +483,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -493,42 +505,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -540,22 +556,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -596,9 +614,9 @@ const funcDocs: Record<string, React.ReactNode> = {
   ceil: (
     <>
       <p>
-        <code>ceil(v instant-vector)</code> returns a vector containing all float samples in the input vector rounded up
-        to the nearest integer value greater than or equal to their original value. Histogram samples in the input
-        vector are ignored silently.
+        <code>ceil(v instant-vector): instant-vector</code> returns a vector containing all float samples in the input
+        vector rounded up to the nearest integer value greater than or equal to their original value. Histogram samples
+        in the input vector are ignored silently.
       </p>
 
       <ul>
@@ -620,18 +638,18 @@ const funcDocs: Record<string, React.ReactNode> = {
   changes: (
     <>
       <p>
-        For each input time series, <code>changes(v range-vector)</code> returns the number of times its value has
-        changed within the provided time range as an instant vector. A float sample followed by a histogram sample, or
-        vice versa, counts as a change. A counter histogram sample followed by a gauge histogram sample with otherwise
-        exactly the same values, or vice versa, does not count as a change.
+        For each input time series, <code>changes(v range-vector): instant-vector</code> returns the number of times its
+        value has changed within the provided time range as an instant vector. A float sample followed by a histogram
+        sample, or vice versa, counts as a change. A counter histogram sample followed by a gauge histogram sample with
+        otherwise exactly the same values, or vice versa, does not count as a change.
       </p>
     </>
   ),
   clamp: (
     <>
       <p>
-        <code>clamp(v instant-vector, min scalar, max scalar)</code> clamps the values of all float samples in{" "}
-        <code>v</code> to have a lower limit of <code>min</code> and an upper limit of
+        <code>clamp(v instant-vector, min scalar, max scalar): instant-vector</code> clamps the values of all float
+        samples in <code>v</code> to have a lower limit of <code>min</code> and an upper limit of
         <code>max</code>. Histogram samples in the input vector are ignored silently.
       </p>
 
@@ -653,8 +671,9 @@ const funcDocs: Record<string, React.ReactNode> = {
   clamp_max: (
     <>
       <p>
-        <code>clamp_max(v instant-vector, max scalar)</code> clamps the values of all float samples in <code>v</code> to
-        have an upper limit of <code>max</code>. Histogram samples in the input vector are ignored silently.
+        <code>clamp_max(v instant-vector, max scalar): instant-vector</code> clamps the values of all float samples in{" "}
+        <code>v</code> to have an upper limit of <code>max</code>. Histogram samples in the input vector are ignored
+        silently.
       </p>
 
       <p>Special cases:</p>
@@ -675,8 +694,9 @@ const funcDocs: Record<string, React.ReactNode> = {
   clamp_min: (
     <>
       <p>
-        <code>clamp_min(v instant-vector, min scalar)</code> clamps the values of all float samples in <code>v</code> to
-        have a lower limit of <code>min</code>. Histogram samples in the input vector are ignored silently.
+        <code>clamp_min(v instant-vector, min scalar): instant-vector</code> clamps the values of all float samples in{" "}
+        <code>v</code> to have a lower limit of <code>min</code>. Histogram samples in the input vector are ignored
+        silently.
       </p>
 
       <p>Special cases:</p>
@@ -700,52 +720,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -753,13 +773,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -770,52 +792,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -823,13 +845,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -843,42 +867,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -890,22 +918,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -946,7 +976,7 @@ const funcDocs: Record<string, React.ReactNode> = {
   day_of_month: (
     <>
       <p>
-        <code>day_of_month(v=vector(time()) instant-vector)</code> interprets float samples in
+        <code>day_of_month(v=vector(time()) instant-vector): instant-vector</code> interprets float samples in
         <code>v</code> as timestamps (number of seconds since January 1, 1970 UTC) and returns the day of the month (in
         UTC) for each of those timestamps. Returned values are from 1 to 31. Histogram samples in the input vector are
         ignored silently.
@@ -956,7 +986,8 @@ const funcDocs: Record<string, React.ReactNode> = {
   day_of_week: (
     <>
       <p>
-        <code>day_of_week(v=vector(time()) instant-vector)</code> interprets float samples in <code>v</code>
+        <code>day_of_week(v=vector(time()) instant-vector): instant-vector</code> interprets float samples in{" "}
+        <code>v</code>
         as timestamps (number of seconds since January 1, 1970 UTC) and returns the day of the week (in UTC) for each of
         those timestamps. Returned values are from 0 to 6, where 0 means Sunday etc. Histogram samples in the input
         vector are ignored silently.
@@ -966,7 +997,8 @@ const funcDocs: Record<string, React.ReactNode> = {
   day_of_year: (
     <>
       <p>
-        <code>day_of_year(v=vector(time()) instant-vector)</code> interprets float samples in <code>v</code>
+        <code>day_of_year(v=vector(time()) instant-vector): instant-vector</code> interprets float samples in{" "}
+        <code>v</code>
         as timestamps (number of seconds since January 1, 1970 UTC) and returns the day of the year (in UTC) for each of
         those timestamps. Returned values are from 1 to 365 for non-leap years, and 1 to 366 in leap years. Histogram
         samples in the input vector are ignored silently.
@@ -976,7 +1008,7 @@ const funcDocs: Record<string, React.ReactNode> = {
   days_in_month: (
     <>
       <p>
-        <code>days_in_month(v=vector(time()) instant-vector)</code> interprets float samples in
+        <code>days_in_month(v=vector(time()) instant-vector): instant-vector</code> interprets float samples in
         <code>v</code> as timestamps (number of seconds since January 1, 1970 UTC) and returns the number of days in the
         month of each of those timestamps (in UTC). Returned values are from 28 to 31. Histogram samples in the input
         vector are ignored silently.
@@ -989,52 +1021,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -1042,13 +1074,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -1056,8 +1090,8 @@ const funcDocs: Record<string, React.ReactNode> = {
   delta: (
     <>
       <p>
-        <code>delta(v range-vector)</code> calculates the difference between the first and last value of each time
-        series element in a range vector <code>v</code>, returning an instant vector with the given deltas and
+        <code>delta(v range-vector): instant-vector</code> calculates the difference between the first and last value of
+        each time series element in a range vector <code>v</code>, returning an instant vector with the given deltas and
         equivalent labels. The delta is extrapolated to cover the full time range as specified in the range vector
         selector, so that it is possible to get a non-integer result even if the sample values are all integers.
       </p>
@@ -1085,8 +1119,8 @@ const funcDocs: Record<string, React.ReactNode> = {
   deriv: (
     <>
       <p>
-        <code>deriv(v range-vector)</code> calculates the per-second derivative of each float time series in the range
-        vector <code>v</code>, using{" "}
+        <code>deriv(v range-vector): instant-vector</code> calculates the per-second derivative of each float time
+        series in the range vector <code>v</code>, using{" "}
         <a href="https://en.wikipedia.org/wiki/Simple_linear_regression">simple linear regression</a>. The range vector
         must have at least two float samples in order to perform the calculation. When <code>+Inf</code> or{" "}
         <code>-Inf</code> are found in the range vector, the slope and offset value calculated will be <code>NaN</code>.
@@ -1110,10 +1144,10 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>double_exponential_smoothing(v range-vector, sf scalar, tf scalar)</code> produces a smoothed value for
-        each float time series in the range in <code>v</code>. The lower the smoothing factor <code>sf</code>, the more
-        importance is given to old data. The higher the trend factor <code>tf</code>, the more trends in the data is
-        considered. Both <code>sf</code> and
+        <code>double_exponential_smoothing(v range-vector, sf scalar, tf scalar): instant-vector</code> produces a
+        smoothed value for each float time series in the range in <code>v</code>. The lower the smoothing factor{" "}
+        <code>sf</code>, the more importance is given to old data. The higher the trend factor <code>tf</code>, the more
+        trends in the data is considered. Both <code>sf</code> and
         <code>tf</code> must be between 0 and 1. For additional details, refer to{" "}
         <a href="https://www.itl.nist.gov/div898/handbook/pmc/section4/pmc433.htm">
           NIST Engineering Statistics Handbook
@@ -1142,16 +1176,16 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>end()</code> returns the end timestamp of the current query range evaluation as the number of seconds
-        since January 1, 1970 UTC. For instant queries, this is equal to the evaluation timestamp.
+        <code>end(): scalar</code> returns the end timestamp of the current query range evaluation as the number of
+        seconds since January 1, 1970 UTC. For instant queries, this is equal to the evaluation timestamp.
       </p>
     </>
   ),
   exp: (
     <>
       <p>
-        <code>exp(v instant-vector)</code> calculates the exponential function for all float samples in <code>v</code>.
-        Histogram samples are ignored silently. Special cases are:
+        <code>exp(v instant-vector): instant-vector</code> calculates the exponential function for all float samples in{" "}
+        <code>v</code>. Histogram samples are ignored silently. Special cases are:
       </p>
 
       <ul>
@@ -1173,42 +1207,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -1220,22 +1258,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -1276,9 +1316,9 @@ const funcDocs: Record<string, React.ReactNode> = {
   floor: (
     <>
       <p>
-        <code>floor(v instant-vector)</code> returns a vector containing all float samples in the input vector rounded
-        down to the nearest integer value smaller than or equal to their original value. Histogram samples in the input
-        vector are ignored silently.
+        <code>floor(v instant-vector): instant-vector</code> returns a vector containing all float samples in the input
+        vector rounded down to the nearest integer value smaller than or equal to their original value. Histogram
+        samples in the input vector are ignored silently.
       </p>
 
       <ul>
@@ -1300,8 +1340,9 @@ const funcDocs: Record<string, React.ReactNode> = {
   histogram_avg: (
     <>
       <p>
-        <code>histogram_avg(v instant-vector)</code> returns the arithmetic average of observed values stored in each
-        native histogram sample in <code>v</code>. Float samples are ignored and do not show up in the returned vector.
+        <code>histogram_avg(v instant-vector): instant-vector</code> returns the arithmetic average of observed values
+        stored in each native histogram sample in <code>v</code>. Float samples are ignored and do not show up in the
+        returned vector.
       </p>
 
       <p>
@@ -1327,13 +1368,13 @@ const funcDocs: Record<string, React.ReactNode> = {
   histogram_count: (
     <>
       <p>
-        <code>histogram_count(v instant-vector)</code> returns the count of observations stored in each native histogram
-        sample in <code>v</code>. Float samples are ignored and do not show up in the returned vector.
+        <code>histogram_count(v instant-vector): instant-vector</code> returns the count of observations stored in each
+        native histogram sample in <code>v</code>. Float samples are ignored and do not show up in the returned vector.
       </p>
 
       <p>
-        Similarly, <code>histogram_sum(v instant-vector)</code> returns the sum of observations stored in each native
-        histogram sample.
+        Similarly, <code>histogram_sum(v instant-vector): instant-vector</code> returns the sum of observations stored
+        in each native histogram sample.
       </p>
 
       <p>
@@ -1349,12 +1390,12 @@ const funcDocs: Record<string, React.ReactNode> = {
   histogram_fraction: (
     <>
       <p>
-        <code>histogram_fraction(lower scalar, upper scalar, b instant-vector)</code> returns the estimated fraction of
-        observations between the provided lower and upper values for each classic or native histogram contained in{" "}
-        <code>b</code>. Float samples in <code>b</code> are considered the counts of observations in each bucket of one
-        or more classic histograms, while native histogram samples in <code>b</code> are treated each individually as a
-        separate histogram. This works in the same way as for <code>histogram_quantile()</code>. (See there for more
-        details.)
+        <code>histogram_fraction(lower scalar, upper scalar, b instant-vector): instant-vector</code> returns the
+        estimated fraction of observations between the provided lower and upper values for each classic or native
+        histogram contained in <code>b</code>. Float samples in <code>b</code> are considered the counts of observations
+        in each bucket of one or more classic histograms, while native histogram samples in <code>b</code> are treated
+        each individually as a separate histogram. This works in the same way as for <code>histogram_quantile()</code>.
+        (See there for more details.)
       </p>
 
       <p>
@@ -1409,10 +1450,10 @@ const funcDocs: Record<string, React.ReactNode> = {
   histogram_quantile: (
     <>
       <p>
-        <code>histogram_quantile(φ scalar, b instant-vector)</code> calculates the φ-quantile (0 ≤ φ ≤ 1) from a{" "}
-        <a href="https://prometheus.io/docs/concepts/metric_types/#histogram">classic histogram</a> or from a native
-        histogram. (See <a href="https://prometheus.io/docs/practices/histograms">histograms and summaries</a> for a
-        detailed explanation of φ-quantiles and the usage of the (classic) histogram metric type in general.)
+        <code>histogram_quantile(φ scalar, b instant-vector): instant-vector</code> calculates the φ-quantile (0 ≤ φ ≤
+        1) from a <a href="https://prometheus.io/docs/concepts/metric_types/#histogram">classic histogram</a> or from a
+        native histogram. (See <a href="https://prometheus.io/docs/practices/histograms">histograms and summaries</a>{" "}
+        for a detailed explanation of φ-quantiles and the usage of the (classic) histogram metric type in general.)
       </p>
 
       <p>
@@ -1598,7 +1639,9 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>histogram_quantiles(v instant-vector, quantile_label string, φ_1 scalar, φ_2 scalar, ...)</code>{" "}
+        <code>
+          histogram_quantiles(v instant-vector, quantile_label string, φ_1 scalar, φ_2 scalar, ...): instant-vector
+        </code>{" "}
         calculates multiple (between 1 and 10) φ-quantiles (0 ≤ φ ≤ 1) from a{" "}
         <a href="https://prometheus.io/docs/concepts/metric_types/#histogram">classic histogram</a> or from a native
         histogram. Quantile calculation works the same way as in <code>histogram_quantile()</code>. The second argument
@@ -1617,45 +1660,45 @@ const funcDocs: Record<string, React.ReactNode> = {
   histogram_stddev: (
     <>
       <p>
-        <code>histogram_stddev(v instant-vector)</code> returns the estimated standard deviation of observations for
-        each native histogram sample in <code>v</code>. For this estimation, all observations in a bucket are assumed to
-        have the value of the mean of the bucket boundaries. For the zero bucket and for buckets with custom boundaries,
-        the arithmetic mean is used. For the usual exponential buckets, the geometric mean is used. Float samples are
-        ignored and do not show up in the returned vector.
+        <code>histogram_stddev(v instant-vector): instant-vector</code> returns the estimated standard deviation of
+        observations for each native histogram sample in <code>v</code>. For this estimation, all observations in a
+        bucket are assumed to have the value of the mean of the bucket boundaries. For the zero bucket and for buckets
+        with custom boundaries, the arithmetic mean is used. For the usual exponential buckets, the geometric mean is
+        used. Float samples are ignored and do not show up in the returned vector.
       </p>
 
       <p>
-        Similarly, <code>histogram_stdvar(v instant-vector)</code> returns the estimated variance of observations for
-        each native histogram sample in <code>v</code>.
+        Similarly, <code>histogram_stdvar(v instant-vector): instant-vector</code> returns the estimated variance of
+        observations for each native histogram sample in <code>v</code>.
       </p>
     </>
   ),
   histogram_stdvar: (
     <>
       <p>
-        <code>histogram_stddev(v instant-vector)</code> returns the estimated standard deviation of observations for
-        each native histogram sample in <code>v</code>. For this estimation, all observations in a bucket are assumed to
-        have the value of the mean of the bucket boundaries. For the zero bucket and for buckets with custom boundaries,
-        the arithmetic mean is used. For the usual exponential buckets, the geometric mean is used. Float samples are
-        ignored and do not show up in the returned vector.
+        <code>histogram_stddev(v instant-vector): instant-vector</code> returns the estimated standard deviation of
+        observations for each native histogram sample in <code>v</code>. For this estimation, all observations in a
+        bucket are assumed to have the value of the mean of the bucket boundaries. For the zero bucket and for buckets
+        with custom boundaries, the arithmetic mean is used. For the usual exponential buckets, the geometric mean is
+        used. Float samples are ignored and do not show up in the returned vector.
       </p>
 
       <p>
-        Similarly, <code>histogram_stdvar(v instant-vector)</code> returns the estimated variance of observations for
-        each native histogram sample in <code>v</code>.
+        Similarly, <code>histogram_stdvar(v instant-vector): instant-vector</code> returns the estimated variance of
+        observations for each native histogram sample in <code>v</code>.
       </p>
     </>
   ),
   histogram_sum: (
     <>
       <p>
-        <code>histogram_count(v instant-vector)</code> returns the count of observations stored in each native histogram
-        sample in <code>v</code>. Float samples are ignored and do not show up in the returned vector.
+        <code>histogram_count(v instant-vector): instant-vector</code> returns the count of observations stored in each
+        native histogram sample in <code>v</code>. Float samples are ignored and do not show up in the returned vector.
       </p>
 
       <p>
-        Similarly, <code>histogram_sum(v instant-vector)</code> returns the sum of observations stored in each native
-        histogram sample.
+        Similarly, <code>histogram_sum(v instant-vector): instant-vector</code> returns the sum of observations stored
+        in each native histogram sample.
       </p>
 
       <p>
@@ -1671,20 +1714,20 @@ const funcDocs: Record<string, React.ReactNode> = {
   hour: (
     <>
       <p>
-        <code>hour(v=vector(time()) instant-vector)</code> interprets float samples in <code>v</code> as timestamps
-        (number of seconds since January 1, 1970 UTC) and returns the hour of the day (in UTC) for each of those
-        timestamps. Returned values are from 0 to 23. Histogram samples in the input vector are ignored silently.
+        <code>hour(v=vector(time()) instant-vector): instant-vector</code> interprets float samples in <code>v</code> as
+        timestamps (number of seconds since January 1, 1970 UTC) and returns the hour of the day (in UTC) for each of
+        those timestamps. Returned values are from 0 to 23. Histogram samples in the input vector are ignored silently.
       </p>
     </>
   ),
   idelta: (
     <>
       <p>
-        <code>idelta(v range-vector)</code> calculates the difference between the last two samples in the range vector{" "}
-        <code>v</code>, returning an instant vector with the given deltas and equivalent labels. Both samples must be
-        either float samples or histogram samples. Elements in <code>v</code> where one of the last two samples is a
-        float sample and the other is a histogram sample will be omitted from the result vector, flagged by a warn-level
-        annotation.
+        <code>idelta(v range-vector): instant-vector</code> calculates the difference between the last two samples in
+        the range vector <code>v</code>, returning an instant vector with the given deltas and equivalent labels. Both
+        samples must be either float samples or histogram samples. Elements in <code>v</code> where one of the last two
+        samples is a float sample and the other is a histogram sample will be omitted from the result vector, flagged by
+        a warn-level annotation.
       </p>
 
       <p>
@@ -1695,10 +1738,10 @@ const funcDocs: Record<string, React.ReactNode> = {
   increase: (
     <>
       <p>
-        <code>increase(v range-vector)</code> calculates the increase in the time series in the range vector. Breaks in
-        monotonicity (such as counter resets due to target restarts) are automatically adjusted for. The increase is
-        extrapolated to cover the full time range as specified in the range vector selector, so that it is possible to
-        get a non-integer result even if a counter increases only by integer increments.
+        <code>increase(v range-vector): instant-vector</code> calculates the increase in the time series in the range
+        vector. Breaks in monotonicity (such as counter resets due to target restarts) are automatically adjusted for.
+        The increase is extrapolated to cover the full time range as specified in the range vector selector, so that it
+        is possible to get a non-integer result even if a counter increases only by integer increments.
       </p>
 
       <p>
@@ -1741,9 +1784,9 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>info(v instant-vector, [data-label-selector instant-vector])</code> finds, for each time series in{" "}
-        <code>v</code>, all info series with matching <em>identifying</em> labels (more on this later), and adds the
-        union of their <em>data</em> (i.e., non-identifying) labels to the time series. The second argument{" "}
+        <code>info(v instant-vector, [data-label-selector instant-vector]): instant-vector</code> finds, for each time
+        series in <code>v</code>, all info series with matching <em>identifying</em> labels (more on this later), and
+        adds the union of their <em>data</em> (i.e., non-identifying) labels to the time series. The second argument{" "}
         <code>data-label-selector</code> is optional. It is not a real instant vector, but uses a subset of its syntax.
         It must start and end with curly braces (
         <code>
@@ -1906,11 +1949,11 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>integral(v range-vector, strategy=2 scalar)</code> calculates the integral of the time series over time in
-        seconds. The optional <code>strategy</code> controls which quadrature rule is used for each interval:{" "}
-        <code>0</code> for the left-point rectangle rule, <code>1</code> for the right-point rectangle rule, and{" "}
-        <code>2</code> for the trapezoidal rule using the average of the adjacent samples. The default is <code>2</code>
-        .
+        <code>integral(v range-vector, strategy=2 scalar): instant-vector</code> calculates the integral of the time
+        series over time in seconds. The optional <code>strategy</code> controls which quadrature rule is used for each
+        interval: <code>0</code> for the left-point rectangle rule, <code>1</code> for the right-point rectangle rule,
+        and <code>2</code> for the trapezoidal rule using the average of the adjacent samples. The default is{" "}
+        <code>2</code>.
       </p>
 
       <p>
@@ -1929,11 +1972,11 @@ const funcDocs: Record<string, React.ReactNode> = {
   irate: (
     <>
       <p>
-        <code>irate(v range-vector)</code> calculates the per-second instant rate of increase of the time series in the
-        range vector. This is based on the last two data points. Breaks in monotonicity (such as counter resets due to
-        target restarts) are automatically adjusted for. Both samples must be either float samples or histogram samples.
-        Elements in <code>v</code> where one of the last two samples is a float sample and the other is a histogram
-        sample will be omitted from the result vector, flagged by a warn-level annotation.
+        <code>irate(v range-vector): instant-vector</code> calculates the per-second instant rate of increase of the
+        time series in the range vector. This is based on the last two data points. Breaks in monotonicity (such as
+        counter resets due to target restarts) are automatically adjusted for. Both samples must be either float samples
+        or histogram samples. Elements in <code>v</code> where one of the last two samples is a float sample and the
+        other is a histogram sample will be omitted from the result vector, flagged by a warn-level annotation.
       </p>
 
       <p>
@@ -1970,7 +2013,8 @@ const funcDocs: Record<string, React.ReactNode> = {
       <p>
         For each timeseries in <code>v</code>,{" "}
         <code>
-          label_join(v instant-vector, dst_label string, separator string, src_label_1 string, src_label_2 string, ...)
+          label_join(v instant-vector, dst_label string, separator string, src_label_1 string, src_label_2 string, ...):
+          instant-vector
         </code>{" "}
         joins all the values of all the <code>src_labels</code>
         using <code>separator</code> and returns the timeseries with the label <code>dst_label</code> containing the
@@ -1999,7 +2043,8 @@ const funcDocs: Record<string, React.ReactNode> = {
       <p>
         For each timeseries in <code>v</code>,{" "}
         <code>
-          label_replace(v instant-vector, dst_label string, replacement string, src_label string, regex string)
+          label_replace(v instant-vector, dst_label string, replacement string, src_label string, regex string):
+          instant-vector
         </code>
         matches the <a href="./basics.md#regular-expressions">regular expression</a> <code>regex</code> against the
         value of the label <code>src_label</code>. If it matches, the value of the label <code>dst_label</code> in the
@@ -2047,42 +2092,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -2094,22 +2143,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -2150,8 +2201,8 @@ const funcDocs: Record<string, React.ReactNode> = {
   ln: (
     <>
       <p>
-        <code>ln(v instant-vector)</code> calculates the natural logarithm for all float samples in <code>v</code>.
-        Histogram samples in the input vector are ignored silently. Special cases are:
+        <code>ln(v instant-vector): instant-vector</code> calculates the natural logarithm for all float samples in{" "}
+        <code>v</code>. Histogram samples in the input vector are ignored silently. Special cases are:
       </p>
 
       <ul>
@@ -2173,18 +2224,18 @@ const funcDocs: Record<string, React.ReactNode> = {
   log10: (
     <>
       <p>
-        <code>log10(v instant-vector)</code> calculates the decimal logarithm for all float samples in <code>v</code>.
-        Histogram samples in the input vector are ignored silently. The special cases are equivalent to those in{" "}
-        <code>ln</code>.
+        <code>log10(v instant-vector): instant-vector</code> calculates the decimal logarithm for all float samples in{" "}
+        <code>v</code>. Histogram samples in the input vector are ignored silently. The special cases are equivalent to
+        those in <code>ln</code>.
       </p>
     </>
   ),
   log2: (
     <>
       <p>
-        <code>log2(v instant-vector)</code> calculates the binary logarithm for all float samples in <code>v</code>.
-        Histogram samples in the input vector are ignored silently. The special cases are equivalent to those in{" "}
-        <code>ln</code>.
+        <code>log2(v instant-vector): instant-vector</code> calculates the binary logarithm for all float samples in{" "}
+        <code>v</code>. Histogram samples in the input vector are ignored silently. The special cases are equivalent to
+        those in <code>ln</code>.
       </p>
     </>
   ),
@@ -2197,42 +2248,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -2244,22 +2299,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -2308,7 +2365,7 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>max_of(a scalar, b scalar)</code> returns the larger of the two scalar values <code>a</code>
+        <code>max_of(a scalar, b scalar): scalar</code> returns the larger of the two scalar values <code>a</code>
         and <code>b</code>. <code>NaN</code> is only returned if both <code>a</code> and <code>b</code> are{" "}
         <code>NaN</code>, like for the{" "}
         <a href="operators.md#min-and-max">
@@ -2327,42 +2384,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -2374,22 +2435,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -2438,7 +2501,7 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>min_of(a scalar, b scalar)</code> returns the smaller of the two scalar values <code>a</code>
+        <code>min_of(a scalar, b scalar): scalar</code> returns the smaller of the two scalar values <code>a</code>
         and <code>b</code>. <code>NaN</code> is only returned if both <code>a</code> and <code>b</code> are{" "}
         <code>NaN</code>, like for the{" "}
         <a href="operators.md#min-and-max">
@@ -2457,42 +2520,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -2504,22 +2571,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -2560,19 +2629,20 @@ const funcDocs: Record<string, React.ReactNode> = {
   minute: (
     <>
       <p>
-        <code>minute(v=vector(time()) instant-vector)</code> interprets float samples in <code>v</code> as timestamps
-        (number of seconds since January 1, 1970 UTC) and returns the minute of the hour (in UTC) for each of those
-        timestamps. Returned values are from 0 to 59. Histogram samples in the input vector are ignored silently.
+        <code>minute(v=vector(time()) instant-vector): instant-vector</code> interprets float samples in <code>v</code>{" "}
+        as timestamps (number of seconds since January 1, 1970 UTC) and returns the minute of the hour (in UTC) for each
+        of those timestamps. Returned values are from 0 to 59. Histogram samples in the input vector are ignored
+        silently.
       </p>
     </>
   ),
   month: (
     <>
       <p>
-        <code>month(v=vector(time()) instant-vector)</code> interprets float samples in <code>v</code> as timestamps
-        (number of seconds since January 1, 1970 UTC) and returns the month of the year (in UTC) for each of those
-        timestamps. Returned values are from 1 to 12, where 1 means January etc. Histogram samples in the input vector
-        are ignored silently.
+        <code>month(v=vector(time()) instant-vector): instant-vector</code> interprets float samples in <code>v</code>{" "}
+        as timestamps (number of seconds since January 1, 1970 UTC) and returns the month of the year (in UTC) for each
+        of those timestamps. Returned values are from 1 to 12, where 1 means January etc. Histogram samples in the input
+        vector are ignored silently.
       </p>
     </>
   ),
@@ -2582,52 +2652,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -2635,13 +2705,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -2649,7 +2721,7 @@ const funcDocs: Record<string, React.ReactNode> = {
   predict_linear: (
     <>
       <p>
-        <code>predict_linear(v range-vector, t scalar)</code> predicts the value of time series
+        <code>predict_linear(v range-vector, t scalar): instant-vector</code> predicts the value of time series
         <code>t</code> seconds from now, based on the range vector <code>v</code>, using{" "}
         <a href="https://en.wikipedia.org/wiki/Simple_linear_regression">simple linear regression</a>. The range vector
         must have at least two float samples in order to perform the calculation. When <code>+Inf</code> or{" "}
@@ -2672,42 +2744,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -2719,22 +2795,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -2781,42 +2859,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -2828,22 +2910,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -2887,52 +2971,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -2940,13 +3024,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -2962,7 +3048,7 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>range()</code> returns the range duration of the current query range evaluation in seconds and is
+        <code>range(): scalar</code> returns the range duration of the current query range evaluation in seconds and is
         equivalent to <code>end() - start()</code>. For instant queries, this returns <code>0</code>.
       </p>
     </>
@@ -2970,10 +3056,10 @@ const funcDocs: Record<string, React.ReactNode> = {
   rate: (
     <>
       <p>
-        <code>rate(v range-vector)</code> calculates the per-second average rate of increase of the time series in the
-        range vector. Breaks in monotonicity (such as counter resets due to target restarts) are automatically adjusted
-        for. Also, the calculation extrapolates to the ends of the time range, allowing for missed scrapes or imperfect
-        alignment of scrape cycles with the range&rsquo;s time period.
+        <code>rate(v range-vector): instant-vector</code> calculates the per-second average rate of increase of the time
+        series in the range vector. Breaks in monotonicity (such as counter resets due to target restarts) are
+        automatically adjusted for. Also, the calculation extrapolates to the ends of the time range, allowing for
+        missed scrapes or imperfect alignment of scrape cycles with the range&rsquo;s time period.
       </p>
 
       <p>
@@ -3010,12 +3096,12 @@ const funcDocs: Record<string, React.ReactNode> = {
   resets: (
     <>
       <p>
-        For each input time series, <code>resets(v range-vector)</code> returns the number of counter resets within the
-        provided time range as an instant vector. Any decrease in the value between two consecutive float samples is
-        interpreted as a counter reset. A reset in a native histogram is detected in a more complex way: Any decrease in
-        any bucket, including the zero bucket, or in the count of observation constitutes a counter reset, but also the
-        disappearance of any previously populated bucket, a decrease of the zero-bucket width, or any schema change that
-        is not a compatible decrease of resolution.
+        For each input time series, <code>resets(v range-vector): instant-vector</code> returns the number of counter
+        resets within the provided time range as an instant vector. Any decrease in the value between two consecutive
+        float samples is interpreted as a counter reset. A reset in a native histogram is detected in a more complex
+        way: Any decrease in any bucket, including the zero bucket, or in the count of observation constitutes a counter
+        reset, but also the disappearance of any previously populated bucket, a decrease of the zero-bucket width, or
+        any schema change that is not a compatible decrease of resolution.
       </p>
 
       <p>
@@ -3032,10 +3118,10 @@ const funcDocs: Record<string, React.ReactNode> = {
   round: (
     <>
       <p>
-        <code>round(v instant-vector, to_nearest=1 scalar)</code> rounds the sample values of all elements in{" "}
-        <code>v</code> to the nearest integer. Ties are resolved by rounding up. The optional <code>to_nearest</code>{" "}
-        argument allows specifying the nearest multiple to which the sample values should be rounded. This multiple may
-        also be a fraction. Histogram samples in the input vector are ignored silently.
+        <code>round(v instant-vector, to_nearest=1 scalar): instant-vector</code> rounds the sample values of all
+        elements in <code>v</code> to the nearest integer. Ties are resolved by rounding up. The optional{" "}
+        <code>to_nearest</code> argument allows specifying the nearest multiple to which the sample values should be
+        rounded. This multiple may also be a fraction. Histogram samples in the input vector are ignored silently.
       </p>
     </>
   ),
@@ -3043,18 +3129,18 @@ const funcDocs: Record<string, React.ReactNode> = {
     <>
       <p>
         Given an input vector that contains only one element with a float sample,
-        <code>scalar(v instant-vector)</code> returns the sample value of that float sample as a scalar. If the input
-        vector does not have exactly one element with a float sample, <code>scalar</code> will return <code>NaN</code>.
-        Histogram samples in the input vector are ignored silently.
+        <code>scalar(v instant-vector): scalar</code> returns the sample value of that float sample as a scalar. If the
+        input vector does not have exactly one element with a float sample, <code>scalar</code> will return{" "}
+        <code>NaN</code>. Histogram samples in the input vector are ignored silently.
       </p>
     </>
   ),
   sgn: (
     <>
       <p>
-        <code>sgn(v instant-vector)</code> returns a vector with all float sample values converted to their sign,
-        defined as this: 1 if v is positive, -1 if v is negative and 0 if v is equal to zero. Histogram samples in the
-        input vector are ignored silently.
+        <code>sgn(v instant-vector): instant-vector</code> returns a vector with all float sample values converted to
+        their sign, defined as this: 1 if v is positive, -1 if v is negative and 0 if v is equal to zero. Histogram
+        samples in the input vector are ignored silently.
       </p>
     </>
   ),
@@ -3064,52 +3150,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -3117,13 +3203,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -3134,52 +3222,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -3187,13 +3275,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -3201,8 +3291,8 @@ const funcDocs: Record<string, React.ReactNode> = {
   sort: (
     <>
       <p>
-        <code>sort(v instant-vector)</code> returns vector elements sorted by their float sample values, in ascending
-        order. Histogram samples in the input vector are ignored silently.
+        <code>sort(v instant-vector): instant-vector</code> returns vector elements sorted by their float sample values,
+        in ascending order. Histogram samples in the input vector are ignored silently.
       </p>
 
       <p>
@@ -3222,9 +3312,9 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>sort_by_label(v instant-vector, label string, ...)</code> returns vector elements sorted by the values of
-        the given labels in ascending order. In case these label values are equal, elements are sorted by their full
-        label sets.
+        <code>sort_by_label(v instant-vector, label string, ...): instant-vector</code> returns vector elements sorted
+        by the values of the given labels in ascending order. In case these label values are equal, elements are sorted
+        by their full label sets.
         <code>sort_by_label</code> acts on float and histogram samples in the same way.
       </p>
 
@@ -3264,7 +3354,7 @@ const funcDocs: Record<string, React.ReactNode> = {
   sqrt: (
     <>
       <p>
-        <code>sqrt(v instant-vector)</code> calculates the square root of all float samples in
+        <code>sqrt(v instant-vector): instant-vector</code> calculates the square root of all float samples in
         <code>v</code>. Histogram samples in the input vector are ignored silently.
       </p>
     </>
@@ -3280,17 +3370,17 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>start()</code> returns the start timestamp of the current query range evaluation as the number of seconds
-        since January 1, 1970 UTC. For instant queries, this is equal to the evaluation timestamp.
+        <code>start(): scalar</code> returns the start timestamp of the current query range evaluation as the number of
+        seconds since January 1, 1970 UTC. For instant queries, this is equal to the evaluation timestamp.
       </p>
     </>
   ),
   start_timestamp: (
     <>
       <p>
-        <code>start_timestamp(v instant-vector)</code> returns the start timestamp of each of the samples of the given
-        vector as the number of seconds since January 1, 1970 UTC. It acts on float and histogram samples in the same
-        way.
+        <code>start_timestamp(v instant-vector): instant-vector</code> returns the start timestamp of each of the
+        samples of the given vector as the number of seconds since January 1, 1970 UTC. It acts on float and histogram
+        samples in the same way.
       </p>
 
       <p>
@@ -3309,42 +3399,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -3356,22 +3450,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -3418,42 +3514,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -3465,22 +3565,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -3529,8 +3631,8 @@ const funcDocs: Record<string, React.ReactNode> = {
       </p>
 
       <p>
-        <code>step()</code> returns the query resolution step as the number of seconds. For instant queries, this
-        returns <code>0</code>.
+        <code>step(): scalar</code> returns the query resolution step as the number of seconds. For instant queries,
+        this returns <code>0</code>.
       </p>
     </>
   ),
@@ -3543,42 +3645,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -3590,22 +3696,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -3649,52 +3757,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -3702,13 +3810,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -3719,52 +3829,52 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>acos(v instant-vector)</code>: calculates the arccosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Acos">special cases</a>).
+          <code>acos(v instant-vector): instant-vector</code>: calculates the arccosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Acos">special cases</a>).
         </li>
         <li>
-          <code>acosh(v instant-vector)</code>: calculates the inverse hyperbolic cosine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
+          <code>acosh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic cosine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Acosh">special cases</a>).
         </li>
         <li>
-          <code>asin(v instant-vector)</code>: calculates the arcsine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Asin">special cases</a>).
+          <code>asin(v instant-vector): instant-vector</code>: calculates the arcsine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Asin">special cases</a>).
         </li>
         <li>
-          <code>asinh(v instant-vector)</code>: calculates the inverse hyperbolic sine of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
+          <code>asinh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic sine of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Asinh">special cases</a>).
         </li>
         <li>
-          <code>atan(v instant-vector)</code>: calculates the arctangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Atan">special cases</a>).
+          <code>atan(v instant-vector): instant-vector</code>: calculates the arctangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Atan">special cases</a>).
         </li>
         <li>
-          <code>atanh(v instant-vector)</code>: calculates the inverse hyperbolic tangent of all float samples in{" "}
-          <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
+          <code>atanh(v instant-vector): instant-vector</code>: calculates the inverse hyperbolic tangent of all float
+          samples in <code>v</code> (<a href="https://pkg.go.dev/math#Atanh">special cases</a>).
         </li>
         <li>
-          <code>cos(v instant-vector)</code>: calculates the cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cos">special cases</a>).
+          <code>cos(v instant-vector): instant-vector</code>: calculates the cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cos">special cases</a>).
         </li>
         <li>
-          <code>cosh(v instant-vector)</code>: calculates the hyperbolic cosine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Cosh">special cases</a>).
+          <code>cosh(v instant-vector): instant-vector</code>: calculates the hyperbolic cosine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Cosh">special cases</a>).
         </li>
         <li>
-          <code>sin(v instant-vector)</code>: calculates the sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sin">special cases</a>).
+          <code>sin(v instant-vector): instant-vector</code>: calculates the sine of all float samples in <code>v</code>{" "}
+          (<a href="https://pkg.go.dev/math#Sin">special cases</a>).
         </li>
         <li>
-          <code>sinh(v instant-vector)</code>: calculates the hyperbolic sine of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Sinh">special cases</a>).
+          <code>sinh(v instant-vector): instant-vector</code>: calculates the hyperbolic sine of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Sinh">special cases</a>).
         </li>
         <li>
-          <code>tan(v instant-vector)</code>: calculates the tangent of all float samples in <code>v</code> (
-          <a href="https://pkg.go.dev/math#Tan">special cases</a>).
+          <code>tan(v instant-vector): instant-vector</code>: calculates the tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tan">special cases</a>).
         </li>
         <li>
-          <code>tanh(v instant-vector)</code>: calculates the hyperbolic tangent of all float samples in <code>v</code>{" "}
-          (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
+          <code>tanh(v instant-vector): instant-vector</code>: calculates the hyperbolic tangent of all float samples in{" "}
+          <code>v</code> (<a href="https://pkg.go.dev/math#Tanh">special cases</a>).
         </li>
       </ul>
 
@@ -3772,13 +3882,15 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>deg(v instant-vector)</code>: converts radians to degrees for all float samples in <code>v</code>.
+          <code>deg(v instant-vector): instant-vector</code>: converts radians to degrees for all float samples in{" "}
+          <code>v</code>.
         </li>
         <li>
-          <code>pi()</code>: returns pi.
+          <code>pi(): scalar</code>: returns pi.
         </li>
         <li>
-          <code>rad(v instant-vector)</code>: converts degrees to radians for all float samples in <code>v</code>.
+          <code>rad(v instant-vector): instant-vector</code>: converts degrees to radians for all float samples in{" "}
+          <code>v</code>.
         </li>
       </ul>
     </>
@@ -3786,16 +3898,17 @@ const funcDocs: Record<string, React.ReactNode> = {
   time: (
     <>
       <p>
-        <code>time()</code> returns the number of seconds since January 1, 1970 UTC. Note that this does not actually
-        return the current time, but the time at which the expression is to be evaluated.
+        <code>time(): scalar</code> returns the number of seconds since January 1, 1970 UTC. Note that this does not
+        actually return the current time, but the time at which the expression is to be evaluated.
       </p>
     </>
   ),
   timestamp: (
     <>
       <p>
-        <code>timestamp(v instant-vector)</code> returns the timestamp of each of the samples of the given vector as the
-        number of seconds since January 1, 1970 UTC. It acts on float and histogram samples in the same way.
+        <code>timestamp(v instant-vector): instant-vector</code> returns the timestamp of each of the samples of the
+        given vector as the number of seconds since January 1, 1970 UTC. It acts on float and histogram samples in the
+        same way.
       </p>
     </>
   ),
@@ -3808,42 +3921,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -3855,22 +3972,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -3917,42 +4036,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -3964,22 +4087,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -4026,42 +4151,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -4073,22 +4202,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -4135,42 +4266,46 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>avg_over_time(range-vector)</code>: the average value of all float or histogram samples in the specified
-          interval (see details below).
+          <code>avg_over_time(range-vector): instant-vector</code>: the average value of all float or histogram samples
+          in the specified interval (see details below).
         </li>
         <li>
-          <code>min_over_time(range-vector)</code>: the minimum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>max_over_time(range-vector)</code>: the maximum value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>sum_over_time(range-vector)</code>: the sum of all float or histogram samples in the specified interval
-          (see details below).
-        </li>
-        <li>
-          <code>count_over_time(range-vector)</code>: the count of all samples in the specified interval.
-        </li>
-        <li>
-          <code>quantile_over_time(scalar, range-vector)</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float samples in the
+          <code>min_over_time(range-vector): instant-vector</code>: the minimum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stddev_over_time(range-vector)</code>: the population standard deviation of all float samples in the
+          <code>max_over_time(range-vector): instant-vector</code>: the maximum value of all float samples in the
           specified interval.
         </li>
         <li>
-          <code>stdvar_over_time(range-vector)</code>: the population variance of all float samples in the specified
+          <code>sum_over_time(range-vector): instant-vector</code>: the sum of all float or histogram samples in the
+          specified interval (see details below).
+        </li>
+        <li>
+          <code>count_over_time(range-vector): instant-vector</code>: the count of all samples in the specified
           interval.
         </li>
         <li>
-          <code>last_over_time(range-vector)</code>: the most recent sample in the specified interval.
+          <code>quantile_over_time(scalar, range-vector): instant-vector</code>: the φ-quantile (0 ≤ φ ≤ 1) of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>first_over_time(range-vector)</code>: the oldest sample in the specified interval.
+          <code>stddev_over_time(range-vector): instant-vector</code>: the population standard deviation of all float
+          samples in the specified interval.
         </li>
         <li>
-          <code>present_over_time(range-vector)</code>: the value 1 for any series in the specified interval.
+          <code>stdvar_over_time(range-vector): instant-vector</code>: the population variance of all float samples in
+          the specified interval.
+        </li>
+        <li>
+          <code>last_over_time(range-vector): instant-vector</code>: the most recent sample in the specified interval.
+        </li>
+        <li>
+          <code>first_over_time(range-vector): instant-vector</code>: the oldest sample in the specified interval.
+        </li>
+        <li>
+          <code>present_over_time(range-vector): instant-vector</code>: the value 1 for any series in the specified
+          interval.
         </li>
       </ul>
 
@@ -4182,22 +4317,24 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <ul>
         <li>
-          <code>mad_over_time(range-vector)</code>: the median absolute deviation of all float samples in the specified
+          <code>mad_over_time(range-vector): instant-vector</code>: the median absolute deviation of all float samples
+          in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_min_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the minimum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_max_over_time(range-vector): instant-vector</code>: the timestamp of the last float sample that
+          has the maximum value of all float samples in the specified interval.
+        </li>
+        <li>
+          <code>ts_of_last_over_time(range-vector): instant-vector</code>: the timestamp of last sample in the specified
           interval.
         </li>
         <li>
-          <code>ts_of_min_over_time(range-vector)</code>: the timestamp of the last float sample that has the minimum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_max_over_time(range-vector)</code>: the timestamp of the last float sample that has the maximum
-          value of all float samples in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_last_over_time(range-vector)</code>: the timestamp of last sample in the specified interval.
-        </li>
-        <li>
-          <code>ts_of_first_over_time(range-vector)</code>: the timestamp of earliest sample in the specified interval.
+          <code>ts_of_first_over_time(range-vector): instant-vector</code>: the timestamp of earliest sample in the
+          specified interval.
         </li>
       </ul>
 
@@ -4238,16 +4375,16 @@ const funcDocs: Record<string, React.ReactNode> = {
   vector: (
     <>
       <p>
-        <code>vector(s scalar)</code> converts the scalar <code>s</code> to a float sample and returns it as a
-        single-element instant vector with no labels.
+        <code>vector(s scalar): instant-vector</code> converts the scalar <code>s</code> to a float sample and returns
+        it as a single-element instant vector with no labels.
       </p>
     </>
   ),
   year: (
     <>
       <p>
-        <code>year(v=vector(time()) instant-vector)</code> returns the year for each of the given times in UTC.
-        Histogram samples in the input vector are ignored silently.
+        <code>year(v=vector(time()) instant-vector): instant-vector</code> returns the year for each of the given times
+        in UTC. Histogram samples in the input vector are ignored silently.
       </p>
     </>
   ),
