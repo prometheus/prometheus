@@ -346,8 +346,9 @@ func (d *DockerDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, er
 
 				// Containers in host networking mode don't have ports,
 				// so they only end up here, not in the previous loop.
+				// This includes containers sharing the network of such a container.
 				var addr string
-				if c.HostConfig.NetworkMode != "host" {
+				if containerNetworkMode != "host" {
 					addr = net.JoinHostPort(ipAddr, strconv.FormatUint(uint64(d.port), 10))
 				} else {
 					addr = d.hostNetworkingHost

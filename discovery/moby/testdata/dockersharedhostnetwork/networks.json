@@ -1,0 +1,13 @@
+[
+  {
+    "Name": "host",
+    "Id": "80c4459fa193c5c8b57e90e117d2f899d1a86708e548738149d62e03df0ec35c",
+    "Scope": "local",
+    "Driver": "host",
+    "Internal": false,
+    "Ingress": false,
+    "Containers": {},
+    "Options": {},
+    "Labels": {}
+  }
+]
