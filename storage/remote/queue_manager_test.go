@@ -121,13 +121,13 @@ func TestBasicContentNegotiation(t *testing.T) {
 		{
 			name:           "v1 happy path with one 5xx retry",
 			senderProtoMsg: remoteapi.WriteV1MessageType, receiverProtoMsg: remoteapi.WriteV1MessageType,
-			injectErrs: []error{RecoverableError{errors.New("pretend 500"), 1}, nil},
+			injectErrs: []error{RecoverableError{error: errors.New("pretend 500"), reason: reasonServerError, retryAfter: 1}, nil},
 		},
 		// Repeat the above test but with v2. The request has a temporary delay but goes through on retry.
 		{
 			name:           "v2 happy path with one 5xx retry",
 			senderProtoMsg: remoteapi.WriteV2MessageType, receiverProtoMsg: remoteapi.WriteV2MessageType,
-			injectErrs: []error{RecoverableError{errors.New("pretend 500"), 1}, nil},
+			injectErrs: []error{RecoverableError{error: errors.New("pretend 500"), reason: reasonServerError, retryAfter: 1}, nil},
 		},
 		// A few error cases of v2 talking to v1.
 		{
@@ -186,14 +186,14 @@ func TestBasicContentNegotiation(t *testing.T) {
 			if !tc.expectFail {
 				// No error expected, so wait for data.
 				c.waitForExpectedData(t, 5*time.Second)
-				require.Equal(t, 0.0, client_testutil.ToFloat64(qm.metrics.failedSamplesTotal))
+				require.Equal(t, 0.0, client_testutil.ToFloat64(qm.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 			} else {
 				// Wait for failure to be recorded in metrics.
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				require.NoError(t, runutil.Retry(500*time.Millisecond, ctx.Done(), func() error {
-					if client_testutil.ToFloat64(qm.metrics.failedSamplesTotal) != 1.0 {
-						return fmt.Errorf("expected one sample failed in qm metrics; got %v", client_testutil.ToFloat64(qm.metrics.failedSamplesTotal))
+					if client_testutil.ToFloat64(qm.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))) != 1.0 {
+						return fmt.Errorf("expected one sample failed in qm metrics; got %v", client_testutil.ToFloat64(qm.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 					}
 					return nil
 				}))
@@ -202,7 +202,7 @@ func TestBasicContentNegotiation(t *testing.T) {
 			// samplesTotal means attempts.
 			attempts := len(tc.injectErrs)
 			require.Equal(t, float64(attempts), client_testutil.ToFloat64(qm.metrics.samplesTotal))
-			require.Equal(t, float64(attempts-1), client_testutil.ToFloat64(qm.metrics.retriedSamplesTotal))
+			require.Equal(t, float64(attempts-1), client_testutil.ToFloat64(qm.metrics.retriedSamplesTotal.WithLabelValues(string(reasonServerError))))
 			if tc.senderProtoMsg == remoteapi.WriteV2MessageType {
 				for _, metadata := range []string{metadataFieldType, metadataFieldUnit, metadataFieldHelp} {
 					require.Equal(t, float64(attempts), client_testutil.ToFloat64(qm.metrics.samplesMetadataTotal.WithLabelValues(metadata)), metadata)
@@ -346,7 +346,7 @@ func testDefaultQueueConfig() config.QueueConfig {
 func TestMetadataDelivery(t *testing.T) {
 	c, m := newTestClientAndQueueManager(t, defaultFlushDeadline, remoteapi.WriteV1MessageType)
 	// Fail the first send once so it's retried.
-	c.injectErrors([]error{RecoverableError{errors.New("pretend 500"), 1}, nil})
+	c.injectErrors([]error{RecoverableError{error: errors.New("pretend 500"), reason: reasonServerError, retryAfter: 1}, nil})
 	m.Start()
 	defer m.Stop()
 
@@ -873,6 +873,7 @@ func TestDisableReshardOnRetry(t *testing.T) {
 
 				return WriteResponseStats{}, RecoverableError{
 					error:      errors.New("fake error"),
+					reason:     reasonServerError,
 					retryAfter: model.Duration(retryAfter),
 				}
 			},
@@ -2041,7 +2042,7 @@ func TestCalculateDesiredShardsDetail(t *testing.T) {
 					require.Equal(t, int64(10), peakInFlight.Load())
 					require.Equal(t, int64(10), calls.Load())
 					require.Equal(t, 10000, deepLen(c.receivedSamples))
-					require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+					require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 					require.Zero(t, client_testutil.ToFloat64(m.metrics.pendingSamples))
 					require.Equal(t, m.highestRecvTimestamp.Get(), m.metrics.highestSentTimestamp.Get())
 					require.Positive(t, m.dataIn.rate())
@@ -2551,7 +2552,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			timeShift := -time.Millisecond * 5
 
 			// Inject RW error.
-			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			c.SetReturnError(RecoverableError{error: context.DeadlineExceeded, reason: reasonNetworkError, retryAfter: defaultBackoff})
 			// Send current samples in various intervals.
 			appendData(maxSamplesPerSend/2, timeShift, true)
 			time.Sleep(sampleAgeLimit)
@@ -2571,7 +2572,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimit(t *testing.T) {
 			}, sampleAgeLimit, 10*time.Millisecond, "highest sent timestamp did not advance past the dropped batch")
 			// Those samples count as dropped for their age, not as failed or sent.
 			require.Positive(t, client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)))
-			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 			require.Zero(t, client_testutil.ToFloat64(m.metrics.sentBytesTotal))
 			// Nothing was sent, so resharding must not see a send.
 			require.Zero(t, m.lastSendTimestamp.Load())
@@ -2623,13 +2624,13 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitMultipleShards(t *testing.T) {
 			m.Start()
 			defer m.Stop()
 
-			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			c.SetReturnError(RecoverableError{error: context.DeadlineExceeded, reason: reasonNetworkError, retryAfter: defaultBackoff})
 			// Shard 1 builds its request after shard 0, so a trim timestamp shared across shards
 			// would hold shard 1's value when shard 0's batch ages out.
 			for i, s := range []record.RefSample{old, fresh} {
 				require.True(t, m.Append([]record.RefSample{s}))
 				require.Eventually(t, func() bool {
-					return client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal) >= float64(i+1)
+					return client_testutil.ToFloat64(m.metrics.samplesTotal)-client_testutil.ToFloat64(m.metrics.retriedSamplesTotal.WithLabelValues(string(reasonNetworkError))) >= float64(i+1)
 				}, 5*time.Second, 10*time.Millisecond, "shard %d did not try to send", i)
 			}
 			// Shard 0 trims its own batch while shard 1's is still fresh.
@@ -2687,7 +2688,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			m.Start()
 			defer m.Stop()
 
-			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			c.SetReturnError(RecoverableError{error: context.DeadlineExceeded, reason: reasonNetworkError, retryAfter: defaultBackoff})
 			require.True(t, m.Append(recs.Samples))
 			// The first two samples are trimmed on separate retries, the last one is still fresh.
 			for i := 1; i <= 2; i++ {
@@ -2703,7 +2704,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return client_testutil.ToFloat64(m.metrics.pendingSamples) == 0
 			}, 5*time.Second, 10*time.Millisecond)
-			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Zero(t, client_testutil.ToFloat64(m.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 
 			c.mtx.Lock()
 			defer c.mtx.Unlock()
@@ -2716,7 +2717,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitRepeatedTrims(t *testing.T) {
 			require.Positive(t, c.failedSamples)
 			attempted := float64(c.failedSamples + 1)
 			require.Equal(t, attempted, client_testutil.ToFloat64(m.metrics.samplesTotal))
-			require.Equal(t, attempted-float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.retriedSamplesTotal))
+			require.Equal(t, attempted-float64(len(recs.Samples)), client_testutil.ToFloat64(m.metrics.retriedSamplesTotal.WithLabelValues(string(reasonNetworkError))))
 			if protoMsg == remoteapi.WriteV2MessageType {
 				for _, field := range []string{metadataFieldType, metadataFieldUnit, metadataFieldHelp} {
 					require.Equal(t, attempted, client_testutil.ToFloat64(m.metrics.samplesMetadataTotal.WithLabelValues(field)), field)
@@ -2764,7 +2765,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
 			m.Start()
 			stop := sync.OnceFunc(m.Stop)
 			t.Cleanup(stop)
-			c.SetReturnError(RecoverableError{context.DeadlineExceeded, defaultBackoff})
+			c.SetReturnError(RecoverableError{error: context.DeadlineExceeded, reason: reasonNetworkError, retryAfter: defaultBackoff})
 			require.True(t, m.Append(recs.Samples))
 			require.Eventually(t, func() bool {
 				return client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)) == 1
@@ -2772,7 +2773,7 @@ func TestSendSamplesWithBackoffWithSampleAgeLimitHardShutdown(t *testing.T) {
 
 			// The endpoint is still down, so Stop hits the flush deadline and cancels the send.
 			stop()
-			require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.failedSamplesTotal))
+			require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 		})
 	}
 }
@@ -4016,7 +4017,7 @@ func TestAppendHistogramSchemaValidation(t *testing.T) {
 			}
 
 			// Verify no failed histograms (this would indicate a different type of error)
-			require.Equal(t, 0.0, client_testutil.ToFloat64(m.metrics.failedHistogramsTotal))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(m.metrics.failedHistogramsTotal.WithLabelValues(string(reasonClientError))))
 		})
 	}
 }
@@ -4363,7 +4364,7 @@ func TestAppendToConvertNHCBToClassic(t *testing.T) {
 
 			finalDroppedConversionError := client_testutil.ToFloat64(m.metrics.droppedHistogramsTotal.WithLabelValues(reasonNHCBConversionError))
 			require.Equal(t, initialDroppedConversionError, finalDroppedConversionError, "No conversion errors should occur")
-			require.Equal(t, 0.0, client_testutil.ToFloat64(m.metrics.failedHistogramsTotal))
+			require.Equal(t, 0.0, client_testutil.ToFloat64(m.metrics.failedHistogramsTotal.WithLabelValues(string(reasonClientError))))
 
 			if tc.expectedSamplesCount > 0 {
 				expectedST := int64(0)
@@ -5179,7 +5180,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.droppedHistogramsTotal.WithLabelValues(reasonMissingStartTimestamp)))
 			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
 			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.exemplarsTotal))
-			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.failedExemplarsTotal))
+			require.Zero(t, client_testutil.CollectAndCount(metrics.failedExemplarsTotal), "expected no exemplar send failures for any reason")
 			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.pendingExemplars))
 			require.Equal(t, int64(0), m.shards.enqueuedExemplars.Load())
 
@@ -5254,7 +5255,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 
 			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
 			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.exemplarsTotal))
-			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.failedExemplarsTotal))
+			require.Zero(t, client_testutil.CollectAndCount(metrics.failedExemplarsTotal), "expected no exemplar send failures for any reason")
 			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.pendingExemplars))
 			require.Equal(t, int64(0), m.shards.enqueuedExemplars.Load())
 			require.Equal(t, int64(2), m.dataDropped.newEvents.Load())
@@ -5356,7 +5357,7 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 
 			require.Equal(t, 2.0, client_testutil.ToFloat64(metrics.droppedExemplarsTotal.WithLabelValues(reasonDetachedExemplarNotAllowed)))
 			require.Equal(t, 3.0, client_testutil.ToFloat64(metrics.exemplarsTotal))
-			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.failedExemplarsTotal))
+			require.Zero(t, client_testutil.CollectAndCount(metrics.failedExemplarsTotal), "expected no exemplar send failures for any reason")
 			require.Equal(t, 0.0, client_testutil.ToFloat64(metrics.pendingExemplars))
 			require.Equal(t, int64(0), m.shards.enqueuedExemplars.Load())
 

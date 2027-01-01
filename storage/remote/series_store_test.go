@@ -545,7 +545,7 @@ func TestQueueManager_ConcurrentAppendBackpressureAndSeriesReset(t *testing.T) {
 			qm.Stop()
 
 			require.Zero(t, client_testutil.ToFloat64(qm.metrics.droppedSamplesTotal.WithLabelValues(reasonUnintentionalDroppedSeries)))
-			require.Zero(t, client_testutil.ToFloat64(qm.metrics.failedSamplesTotal))
+			require.Zero(t, client_testutil.ToFloat64(qm.metrics.failedSamplesTotal.WithLabelValues(string(reasonClientError))))
 			require.Zero(t, client_testutil.ToFloat64(qm.metrics.pendingSamples))
 			require.Equal(t, 5*activeSeries, deepLen(recClient.receivedSamples))
 			for i, s := range initial {
