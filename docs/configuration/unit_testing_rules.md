@@ -201,6 +201,10 @@ labels: <string>
 
 # The expected value of the PromQL expression.
 value: <number>
+
+# The expected native histogram, in the native histogram notation described
+# in <series>, e.g. '{{sum:5 count:2}}'. Set it instead of 'value'.
+[ histogram: <string> ]
 ```
 
 ## Example
