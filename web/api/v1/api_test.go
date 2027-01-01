@@ -4046,6 +4046,8 @@ func assertAPIResponseMetadataLen(t *testing.T, got any, expLen int) {
 type fakeDB struct {
 	err        error
 	blockMetas []tsdb.BlockMeta
+	// head, if set, is the head Stats reports on, instead of an empty one.
+	head *tsdb.Head
 }
 
 func (f *fakeDB) CleanTombstones() error { return f.err }
@@ -4055,7 +4057,10 @@ func (f *fakeDB) BlockMetas() ([]tsdb.BlockMeta, error) {
 }
 func (f *fakeDB) Delete(context.Context, int64, int64, ...*labels.Matcher) error { return f.err }
 func (f *fakeDB) Snapshot(string, bool) error                                    { return f.err }
-func (*fakeDB) Stats(statsByLabelName string, limit int) (_ *tsdb.Stats, retErr error) {
+func (f *fakeDB) Stats(statsByLabelName string, limit int) (_ *tsdb.Stats, retErr error) {
+	if f.head != nil {
+		return f.head.Stats(statsByLabelName, limit), nil
+	}
 	dbDir, err := os.MkdirTemp("", "tsdb-api-ready")
 	if err != nil {
 		return nil, err
@@ -4760,7 +4765,45 @@ func TestOptionsMethod(t *testing.T) {
 }
 
 func TestTSDBStatus(t *testing.T) {
+	// A head with exemplars for 3 series of 2 metrics, and a series without any.
+	opts := tsdb.DefaultHeadOptions()
+	opts.ChunkRange = 1000
+	opts.ChunkDirRoot = t.TempDir()
+	opts.EnableExemplarStorage = true
+	opts.MaxExemplars.Store(100)
+	head, err := tsdb.NewHead(nil, nil, nil, nil, opts, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, head.Close()) })
+
+	app := head.AppenderV2(t.Context())
+	for _, s := range []struct {
+		lset      labels.Labels
+		exemplars int
+	}{
+		{labels.FromStrings(labels.MetricName, "http_request_duration_seconds_bucket", "path", "/a"), 1},
+		{labels.FromStrings(labels.MetricName, "http_request_duration_seconds_bucket", "path", "/b"), 1},
+		{labels.FromStrings(labels.MetricName, "rpc_duration_seconds_bucket"), 3},
+		{labels.FromStrings(labels.MetricName, "up"), 0},
+	} {
+		// At least one sample per series, each exemplar with its own sample.
+		for i := range max(s.exemplars, 1) {
+			var aOpts storage.AOptions
+			if i < s.exemplars {
+				aOpts.Exemplars = []exemplar.Exemplar{{
+					Labels: labels.FromStrings("trace_id", strconv.Itoa(i)),
+					Value:  float64(i),
+					Ts:     int64(i),
+					HasTs:  true,
+				}}
+			}
+			_, err := app.Append(0, s.lset, 0, int64(i), float64(i), nil, nil, aOpts)
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, app.Commit())
+
 	tsdb := &fakeDB{}
+	tsdbWithExemplars := &fakeDB{head: head}
 	tsdbStatusAPI := func(api *API) apiFunc { return api.serveTSDBStatus }
 
 	for i, tc := range []struct {
@@ -4770,18 +4813,54 @@ func TestTSDBStatus(t *testing.T) {
 		values   url.Values
 
 		errType errorType
+		// The exemplar statistics expected in a successful response.
+		wantNumExemplars           uint64
+		wantNumSeriesWithExemplars uint64
+		wantExemplarCount          []TSDBStat
+		wantSeriesWithExemplars    []TSDBStat
 	}{
 		// Tests for the TSDB Status endpoint.
 		{
-			db:       tsdb,
-			endpoint: tsdbStatusAPI,
-			errType:  errorNone,
+			// Exemplar storage is disabled: the lists are empty, not null.
+			db:                      tsdb,
+			endpoint:                tsdbStatusAPI,
+			errType:                 errorNone,
+			wantExemplarCount:       []TSDBStat{},
+			wantSeriesWithExemplars: []TSDBStat{},
 		},
 		{
-			db:       tsdb,
-			endpoint: tsdbStatusAPI,
-			values:   map[string][]string{"limit": {"20"}},
-			errType:  errorNone,
+			db:                      tsdb,
+			endpoint:                tsdbStatusAPI,
+			values:                  map[string][]string{"limit": {"20"}},
+			errType:                 errorNone,
+			wantExemplarCount:       []TSDBStat{},
+			wantSeriesWithExemplars: []TSDBStat{},
+		},
+		{
+			db:                         tsdbWithExemplars,
+			endpoint:                   tsdbStatusAPI,
+			errType:                    errorNone,
+			wantNumExemplars:           5,
+			wantNumSeriesWithExemplars: 3,
+			wantExemplarCount: []TSDBStat{
+				{Name: "rpc_duration_seconds_bucket", Value: 3},
+				{Name: "http_request_duration_seconds_bucket", Value: 2},
+			},
+			wantSeriesWithExemplars: []TSDBStat{
+				{Name: "http_request_duration_seconds_bucket", Value: 2},
+				{Name: "rpc_duration_seconds_bucket", Value: 1},
+			},
+		},
+		{
+			// The limit applies to the lists, not to the totals.
+			db:                         tsdbWithExemplars,
+			endpoint:                   tsdbStatusAPI,
+			values:                     map[string][]string{"limit": {"1"}},
+			errType:                    errorNone,
+			wantNumExemplars:           5,
+			wantNumSeriesWithExemplars: 3,
+			wantExemplarCount:          []TSDBStat{{Name: "rpc_duration_seconds_bucket", Value: 3}},
+			wantSeriesWithExemplars:    []TSDBStat{{Name: "http_request_duration_seconds_bucket", Value: 2}},
 		},
 		{
 			db:       tsdb,
@@ -4790,10 +4869,12 @@ func TestTSDBStatus(t *testing.T) {
 			errType:  errorBadData,
 		},
 		{
-			db:       tsdb,
-			endpoint: tsdbStatusAPI,
-			values:   map[string][]string{"limit": {"10000"}},
-			errType:  errorNone,
+			db:                      tsdb,
+			endpoint:                tsdbStatusAPI,
+			values:                  map[string][]string{"limit": {"10000"}},
+			errType:                 errorNone,
+			wantExemplarCount:       []TSDBStat{},
+			wantSeriesWithExemplars: []TSDBStat{},
 		},
 		{
 			db:       tsdb,
@@ -4809,6 +4890,16 @@ func TestTSDBStatus(t *testing.T) {
 			require.NoError(t, err, "Error when creating test request")
 			res := endpoint(req)
 			assertAPIError(t, res.err, tc.errType)
+			if tc.errType != errorNone {
+				return
+			}
+
+			status, ok := res.data.(TSDBStatus)
+			require.True(t, ok, "expected TSDBStatus, got %T", res.data)
+			require.Equal(t, tc.wantNumExemplars, status.HeadStats.NumExemplars)
+			require.Equal(t, tc.wantNumSeriesWithExemplars, status.HeadStats.NumSeriesWithExemplars)
+			require.Equal(t, tc.wantExemplarCount, status.ExemplarCountByMetricName)
+			require.Equal(t, tc.wantSeriesWithExemplars, status.SeriesWithExemplarsCountByMetricName)
 		})
 	}
 }
