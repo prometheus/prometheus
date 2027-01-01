@@ -2362,7 +2362,8 @@ func testDiskFillingUpAfterDisablingOOO(t *testing.T, scenario sampleTypeScenari
 	// Verify that WBL is empty.
 	files, err := os.ReadDir(db.head.wbl.Dir())
 	require.NoError(t, err)
-	require.Len(t, files, 1) // Last empty file after compaction.
+	require.Len(t, files, 2)
+	require.Equal(t, compactedRefsDir, files[1].Name())
 	finfo, err := files[0].Info()
 	require.NoError(t, err)
 	require.Equal(t, int64(0), finfo.Size())

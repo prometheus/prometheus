@@ -348,12 +348,13 @@ func (cr *HeadAndOOOChunkReader) Close() error {
 }
 
 type OOOCompactionHead struct {
-	head        *Head
-	lastMmapRef chunks.ChunkDiskMapperRef
-	lastWBLFile int
-	postings    []storage.SeriesRef
-	chunkRange  int64
-	mint, maxt  int64 // Among all the compactable chunks.
+	head            *Head
+	lastMmapRef     chunks.ChunkDiskMapperRef
+	lastWBLFile     int
+	postings        []storage.SeriesRef
+	compactedSeries []chunks.HeadSeriesRef
+	chunkRange      int64
+	mint, maxt      int64 // Among all the compactable chunks.
 }
 
 // NewOOOCompactionHead does the following:
@@ -438,6 +439,9 @@ func (ch *OOOCompactionHead) mmapOOOSeriesChunk(ms *memSeries, seriesRef storage
 	}
 	if len(ms.ooo.oooMmappedChunks) > 0 {
 		ch.postings = append(ch.postings, seriesRef)
+		if head.wbl != nil {
+			ch.compactedSeries = append(ch.compactedSeries, ms.ref)
+		}
 		for _, c := range ms.ooo.oooMmappedChunks {
 			if c.minTime < ch.mint {
 				ch.mint = c.minTime
