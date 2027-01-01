@@ -80,33 +80,33 @@ const AlertsContent: FC<AlertsProps> = ({ groups = [], statsCount }) => {
     });
   };
 
-  const handleSearchChange = useCallback(
-    (value: string) => {
-      setQuerySearchFilter(value);
-      if (value !== '') {
-        const pattern = value.trim();
-        const result: RuleGroup[] = [];
-        for (const group of groups) {
-          const ruleFilterList = kvSearchRule.filter(pattern, group.rules);
-          if (ruleFilterList.length > 0) {
-            result.push({
-              file: group.file,
-              name: group.name,
-              interval: group.interval,
-              rules: ruleFilterList.map((value) => value.original),
-              labels: group.labels,
-            });
-          }
-        }
-        setGroupList(result);
-      } else {
-        setGroupList(groups);
-      }
-    },
-    [groups]
-  );
-
   const defaultValue = useMemo(getQuerySearchFilter, []);
+  const [searchQuery, setSearchQuery] = useState(defaultValue);
+  const handleSearchChange = useCallback((value: string) => {
+    setQuerySearchFilter(value);
+    setSearchQuery(value);
+  }, []);
+
+  useEffect(() => {
+    if (searchQuery === '') {
+      setGroupList(groups);
+      return;
+    }
+    const result: RuleGroup[] = [];
+    for (const group of groups) {
+      const ruleFilterList = kvSearchRule.filter(searchQuery.trim(), group.rules);
+      if (ruleFilterList.length > 0) {
+        result.push({
+          file: group.file,
+          name: group.name,
+          interval: group.interval,
+          rules: ruleFilterList.map((value) => value.original),
+          labels: group.labels,
+        });
+      }
+    }
+    setGroupList(result);
+  }, [groups, searchQuery]);
 
   useEffect(() => {
     const result: RuleGroup[] = [];
