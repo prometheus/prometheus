@@ -524,6 +524,149 @@ func TestForStateRestoreHoldDuration(t *testing.T) {
 	}
 }
 
+// selectCountingQueryable counts the Select calls made on its queriers.
+type selectCountingQueryable struct {
+	storage.Queryable
+	selects *atomic.Int64
+}
+
+func (q selectCountingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
+	querier, err := q.Queryable.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return selectCountingQuerier{Querier: querier, selects: q.selects}, nil
+}
+
+type selectCountingQuerier struct {
+	storage.Querier
+	selects *atomic.Int64
+}
+
+func (q selectCountingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	q.selects.Inc()
+	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
+}
+
+func TestForStateRestoreQueriesOnlyRulesWithActiveAlerts(t *testing.T) {
+	st := teststorage.New(t)
+	activeExpr, err := testParser.ParseExpr(`vector(1)`)
+	require.NoError(t, err)
+	inactiveExpr, err := testParser.ParseExpr(`vector(1) < 0`)
+	require.NoError(t, err)
+	baseTime := time.Unix(1_700_000_000, 0).UTC()
+	restoreTime := baseTime.Add(25 * time.Minute)
+	// The alert of this expression is active up to 30s before the restore
+	// time. After the restart, it fires on the first evaluation and resolves
+	// on the second, so the rule only keeps a resolved alert.
+	resolvingExpr, err := testParser.ParseExpr(
+		fmt.Sprintf(`vector(time()) < %d`, restoreTime.Add(-30*time.Second).Unix()),
+	)
+	require.NoError(t, err)
+	opts := &ManagerOptions{
+		QueryFunc:       EngineQueryFunc(testEngine(t), st),
+		AppendableV2:    st,
+		Queryable:       st,
+		Context:         context.Background(),
+		Logger:          promslog.NewNopLogger(),
+		NotifyFunc:      func(context.Context, string, ...*Alert) {},
+		OutageTolerance: 30 * time.Minute,
+		ForGracePeriod:  10 * time.Minute,
+	}
+	ruleSpecs := []struct {
+		name         string
+		holdDuration time.Duration
+		active       bool
+		resolves     bool
+	}{
+		{"ZeroForActive", 0, true, false},
+		{"ShortForActive", 5 * time.Minute, true, false},
+		{"LongForActive", 15 * time.Minute, true, false},
+		{"ZeroForInactive", 0, false, false},
+		{"ShortForInactive", 5 * time.Minute, false, false},
+		{"LongForInactive", 15 * time.Minute, false, false},
+		{"ZeroForResolved", 0, false, true},
+	}
+	newGroup := func(restored bool, queryable storage.Queryable) (*Group, []*AlertingRule) {
+		groupOpts := *opts
+		groupOpts.Queryable = queryable
+		var alertingRules []*AlertingRule
+		var rules []Rule
+		for _, spec := range ruleSpecs {
+			expr := inactiveExpr
+			switch {
+			case spec.active:
+				expr = activeExpr
+			case spec.resolves:
+				expr = resolvingExpr
+			}
+			rule := NewAlertingRule(
+				spec.name, expr, spec.holdDuration, 0,
+				labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", restored, nil,
+			)
+			alertingRules = append(alertingRules, rule)
+			rules = append(rules, rule)
+		}
+		return NewGroup(GroupOptions{
+			Name:          "default",
+			Interval:      time.Minute,
+			Rules:         rules,
+			ShouldRestore: !restored,
+			Opts:          &groupOpts,
+		}), alertingRules
+	}
+
+	group, rulesBeforeRestart := newGroup(true, st)
+	for _, evaluation := range []time.Duration{0, 16 * time.Minute, 20 * time.Minute} {
+		group.Eval(context.Background(), baseTime.Add(evaluation))
+	}
+	for i, spec := range ruleSpecs {
+		if spec.active || spec.resolves {
+			// All active alerts are firing before the restart.
+			require.Equal(t, StateFiring, rulesBeforeRestart[i].State(), spec.name)
+		}
+	}
+
+	selects := atomic.NewInt64(0)
+	restoredGroup, restoredRules := newGroup(false, selectCountingQueryable{Queryable: st, selects: selects})
+	// Group.run evaluates twice before restoring state after a restart.
+	restoredGroup.Eval(context.Background(), restoreTime.Add(-time.Minute))
+	restoredGroup.Eval(context.Background(), restoreTime)
+	for i, spec := range ruleSpecs {
+		if spec.resolves {
+			// The rule keeps the resolved alert, but it has no active alert.
+			require.Equal(t, 1, restoredRules[i].ActiveAlertsCount(), spec.name)
+			require.Empty(t, restoredRules[i].ActiveAlerts(), spec.name)
+			require.Equal(t, StateInactive, restoredRules[i].State(), spec.name)
+		}
+	}
+	restoredGroup.RestoreForState(restoreTime)
+
+	// Only the rules with pending or firing alerts query ALERTS_FOR_STATE.
+	require.Equal(t, int64(3), selects.Load())
+	nextEvaluation := restoreTime.Add(time.Minute)
+	restoredGroup.Eval(context.Background(), nextEvaluation)
+	for i, spec := range ruleSpecs {
+		rule := restoredRules[i]
+		require.True(t, rule.Restored(), spec.name)
+		if !spec.active {
+			require.Empty(t, rule.ActiveAlerts(), spec.name)
+			continue
+		}
+		require.Len(t, rule.ActiveAlerts(), 1, spec.name)
+		alert := rule.ActiveAlerts()[0]
+		// Alerts that were firing before the restart keep their ActiveAt and fire
+		// again on the next evaluation, also when for is shorter than the grace period.
+		require.Equal(t, baseTime, alert.ActiveAt, spec.name)
+		require.Equal(t, StateFiring, alert.State, spec.name)
+		expectedFiredAt := nextEvaluation
+		if spec.holdDuration == 0 {
+			expectedFiredAt = restoreTime.Add(-time.Minute)
+		}
+		require.Equal(t, expectedFiredAt, alert.FiredAt, spec.name)
+	}
+}
+
 func TestForStateRestore(t *testing.T) {
 	for _, queryOffset := range []time.Duration{0, time.Minute} {
 		t.Run(fmt.Sprintf("queryOffset %s", queryOffset.String()), func(t *testing.T) {
