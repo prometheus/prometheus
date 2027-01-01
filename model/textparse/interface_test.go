@@ -355,3 +355,38 @@ func testParse(t *testing.T, p Parser) (ret []parsedEntry) {
 	}
 	return ret
 }
+
+// TestLabelsDoNotReferenceInput checks that returned labels stay valid after
+// the parsed buffer is reused.
+// See https://github.com/prometheus/prometheus/issues/16490
+func TestLabelsDoNotReferenceInput(t *testing.T) {
+	input := []byte("# TYPE foo counter\nfoo_total{a=\"b\"} 1 # {trace_id=\"abc\"} 1\n# EOF\n")
+	p := NewOpenMetricsParser(input, labels.NewSymbolTable())
+	testLabelsAfterReuse(t, p, input, labels.FromStrings("trace_id", "abc"))
+
+	input = []byte("# TYPE foo_total counter\nfoo_total{a=\"b\"} 1\n")
+	p = NewPromParser(input, labels.NewSymbolTable(), false)
+	testLabelsAfterReuse(t, p, input, labels.EmptyLabels())
+}
+
+func testLabelsAfterReuse(t *testing.T, p Parser, input []byte, wantExemplar labels.Labels) {
+	t.Helper()
+	for {
+		entry, err := p.Next()
+		require.NoError(t, err)
+		if entry == EntrySeries {
+			break
+		}
+	}
+	var (
+		lset labels.Labels
+		e    exemplar.Exemplar
+	)
+	p.Labels(&lset)
+	p.Exemplar(&e)
+	for i := range input {
+		input[i] = '#'
+	}
+	testutil.RequireEqual(t, labels.FromStrings("__name__", "foo_total", "a", "b"), lset)
+	testutil.RequireEqual(t, wantExemplar, e.Labels)
+}

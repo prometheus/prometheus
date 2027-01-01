@@ -218,9 +218,11 @@ type PromParser struct {
 
 // NewPromParser returns a new parser of the byte slice.
 func NewPromParser(b []byte, st *labels.SymbolTable, enableTypeAndUnitLabels bool) Parser {
+	builder := labels.NewScratchBuilderWithSymbolTable(st, 16)
+	builder.SetUnsafeAdd(true)
 	return &PromParser{
 		l:                       &promlexer{b: ensureEndsWithNewline(b)},
-		builder:                 labels.NewScratchBuilderWithSymbolTable(st, 16),
+		builder:                 builder,
 		enableTypeAndUnitLabels: enableTypeAndUnitLabels,
 	}
 }
@@ -284,9 +286,9 @@ func (p *PromParser) Comment() []byte {
 
 // Labels writes the labels of the current sample into the passed labels.
 func (p *PromParser) Labels(l *labels.Labels) {
-	// Defensive copy in case the following keeps a reference.
-	// See https://github.com/prometheus/prometheus/issues/16490
-	s := string(p.series)
+	// p.builder has SetUnsafeAdd(true), so yoloString is safe across all labels
+	// implementations without allocating an intermediate string copy.
+	s := yoloString(p.series)
 	p.builder.Reset()
 	metricName := unreplace(s[p.offsets[0]-p.start : p.offsets[1]-p.start])
 
