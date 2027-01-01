@@ -329,6 +329,104 @@ func TestWALSeriesRecordsBeforePayloads(t *testing.T) {
 	}
 }
 
+// TestExactDuplicateNotLoggedToWAL verifies that an exact duplicate of the
+// series' newest sample is not queued or written to the WAL. The head keeps a
+// single sample, Append succeeds, and the drop is reported through the duplicate
+// metric and CommitStats as before.
+func TestExactDuplicateNotLoggedToWAL(t *testing.T) {
+	for name, scenario := range sampleTypeScenarios {
+		t.Run(name, func(t *testing.T) {
+			opts := newTestHeadDefaultOptions(10000, false)
+			opts.EnableCommitStats = true
+			h, wal := newTestHeadWithOptions(t, compression.None, opts)
+			lbls := labels.FromStrings("metric", "duplicate")
+
+			app := h.AppenderV2(t.Context())
+			ref, _, err := scenario.appendFunc(app, lbls, 1000, 1)
+			require.NoError(t, err)
+			_, _, err = scenario.appendFunc(app, lbls, 2000, 2)
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			recsAfterFirst := readTestWAL(t, wal.Dir())
+			require.Len(t, recsAfterFirst, 2, "series record plus one sample record")
+
+			// Commit the same newest sample three more times in separate appenders.
+			for range 3 {
+				app = h.AppenderV2(t.Context())
+				dupRef, _, err := scenario.appendFunc(app, lbls, 2000, 2)
+				require.NoError(t, err)
+				require.Equal(t, ref, dupRef)
+				require.NoError(t, app.Commit())
+				stats := app.(storage.CommitStatsReporter).CommitStats().DiscardedSamples
+				require.Equal(t, 1, stats.TotalSameValue(), "duplicate must be reported in CommitStats")
+				require.Zero(t, stats.TotalDifferentValue())
+			}
+
+			require.Equal(t, 3.0, prom_testutil.ToFloat64(h.metrics.duplicateSamples.WithLabelValues(scenario.sampleType)))
+			require.Equal(t, 2.0, prom_testutil.ToFloat64(h.metrics.samplesAppended.WithLabelValues(scenario.sampleType)))
+			require.Equal(t, recsAfterFirst, readTestWAL(t, wal.Dir()),
+				"dropped duplicates must not add WAL records")
+
+			s := h.series.getByID(chunks.HeadSeriesRef(ref))
+			require.NotNil(t, s)
+			s.Lock()
+			require.Zero(t, s.pendingCommitCount(), "all reservations must be released")
+			s.Unlock()
+			h.gc()
+			require.Zero(t, prom_testutil.ToFloat64(h.metrics.pendingCommitUnderflow))
+
+			q, err := NewBlockQuerier(h, math.MinInt64, math.MaxInt64)
+			require.NoError(t, err)
+			got := query(t, q, labels.MustNewMatcher(labels.MatchEqual, "metric", "duplicate"))
+			require.Len(t, got, 1)
+			for _, samples := range got {
+				require.Len(t, samples, 2)
+			}
+		})
+	}
+
+	t.Run("v1 floats and histograms", func(t *testing.T) {
+		opts := newTestHeadDefaultOptions(10000, false)
+		h, wal := newTestHeadWithOptions(t, compression.None, opts)
+		lbls := labels.FromStrings("metric", "v1_duplicate")
+
+		// Float.
+		app := h.Appender(t.Context())
+		_, err := app.Append(0, lbls, 1000, 1)
+		require.NoError(t, err)
+		_, err = app.Append(0, lbls, 2000, 2)
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		recsFloat := readTestWAL(t, wal.Dir())
+		require.Len(t, recsFloat, 2)
+
+		app = h.Appender(t.Context())
+		_, err = app.Append(0, lbls, 2000, 2)
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		require.Equal(t, recsFloat, readTestWAL(t, wal.Dir()), "duplicate float must not be logged")
+		require.Equal(t, 1.0, prom_testutil.ToFloat64(h.metrics.duplicateSamples.WithLabelValues(sampleMetricTypeFloat)))
+
+		// Histogram.
+		hLbls := labels.FromStrings("metric", "v1_duplicate_hist")
+		hist := tsdbutil.GenerateTestHistogram(1)
+		app = h.Appender(t.Context())
+		_, err = app.AppendHistogram(0, hLbls, 1000, hist, nil)
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		recsHist := readTestWAL(t, wal.Dir())
+		require.Len(t, recsHist, 4, "series + sample records for both series")
+
+		app = h.Appender(t.Context())
+		_, err = app.AppendHistogram(0, hLbls, 1000, tsdbutil.GenerateTestHistogram(1), nil)
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		require.Equal(t, recsHist, readTestWAL(t, wal.Dir()), "duplicate histogram must not be logged")
+		require.Equal(t, 1.0, prom_testutil.ToFloat64(h.metrics.duplicateSamples.WithLabelValues(sampleMetricTypeHistogram)))
+	})
+}
+
 func TestWALSeriesRecordRetryAndDeduplication(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {

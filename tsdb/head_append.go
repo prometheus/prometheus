@@ -440,6 +440,17 @@ type headAppenderBase struct {
 	useXOR2                         bool // Whether XOR2 encoding is used for float chunks in this append.
 	useHistogramST                  bool // Whether ST-capable histogram chunk encoding is used in this append.
 
+	// Samples that exactly duplicate the latest in-order sample and so are not
+	// queued. Counted in CommitStats and the duplicate metric when Commit succeeds.
+	appendFloatDuplicatesDropped int
+	appendHistoDuplicatesDropped int
+	appendDroppedExactDup        []storage.DiscardedSeriesSamples
+	appendDroppedExactDupRefs    []chunks.HeadSeriesRef
+	appendDroppedExactDupIdx     map[chunks.HeadSeriesRef]int
+	// Series that had an exact duplicate skipped at Append but still need
+	// append-ID cleanup at Commit/Rollback.
+	exactDupSeries []*memSeries
+
 	// commitStats is populated at the end of Commit, readable via CommitStats.
 	commitStats storage.CommitStats
 }
@@ -501,6 +512,10 @@ func (a *headAppender) Append(ref storage.SeriesRef, lset labels.Labels, t int64
 	// TODO(codesome): If we definitely know at this point that the sample is ooo, then optimise
 	// to skip that sample from the WAL and write only in the WBL.
 	isOOO, delta, err := s.appendable(t, v, a.headMaxt, a.minValidTime, a.oooTimeWindow, a.head)
+	if errors.Is(err, errExactDuplicateSample) {
+		a.recordExactDuplicateAtAppend(s, sampleMetricTypeFloat)
+		return storage.SeriesRef(s.ref), nil
+	}
 	if err == nil {
 		if isOOO && a.hints != nil && a.hints.DiscardOutOfOrder {
 			a.head.metrics.outOfOrderSamples.WithLabelValues(sampleMetricTypeFloat).Inc()
@@ -557,6 +572,11 @@ func (a *headAppender) AppendSTZeroSample(ref storage.SeriesRef, lset labels.Lab
 		return 0, err
 	}
 	isOOO, _, err := s.appendable(st, 0, a.headMaxt, a.minValidTime, a.oooTimeWindow, a.head)
+	if errors.Is(err, errExactDuplicateSample) {
+		a.recordExactDuplicateAtAppend(s, sampleMetricTypeFloat)
+		s.Unlock()
+		return storage.SeriesRef(s.ref), nil
+	}
 	if err != nil {
 		s.Unlock()
 		return 0, err
@@ -774,8 +794,8 @@ func (s *memSeries) appendable(t int64, v float64, headMaxt, minValidTime, oooTi
 				if math.Float64bits(lastValue) != math.Float64bits(v) {
 					return false, 0, storage.NewDuplicateFloatErr(t, lastValue, v)
 				}
-				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.
-				return false, 0, nil
+				// Sample is identical (ts + value) with the latest in-order sample.
+				return false, 0, errExactDuplicateSample
 			}
 			// The last sample could not be read back, so duplicates cannot be
 			// detected. Fall through to the out-of-order checks.
@@ -821,8 +841,8 @@ func (s *memSeries) appendableHistogram(t int64, h *histogram.Histogram, headMax
 				if !h.Equals(lastHistogramValue) {
 					return false, 0, storage.ErrDuplicateSampleForTimestamp
 				}
-				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.
-				return false, 0, nil
+				// Sample is identical (ts + value) with the latest in-order sample.
+				return false, 0, errExactDuplicateSample
 			}
 			// The last sample could not be read back, so duplicates cannot be
 			// detected. Fall through to the out-of-order checks.
@@ -868,8 +888,8 @@ func (s *memSeries) appendableFloatHistogram(t int64, fh *histogram.FloatHistogr
 				if !fh.Equals(lastFloatHistogramValue) {
 					return false, 0, storage.ErrDuplicateSampleForTimestamp
 				}
-				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.
-				return false, 0, nil
+				// Sample is identical (ts + value) with the latest in-order sample.
+				return false, 0, errExactDuplicateSample
 			}
 			// The last sample could not be read back, so duplicates cannot be
 			// detected. Fall through to the out-of-order checks.
@@ -998,6 +1018,11 @@ func (a *headAppender) AppendHistogram(ref storage.SeriesRef, lset labels.Labels
 		// TODO(codesome): If we definitely know at this point that the sample is ooo, then optimise
 		// to skip that sample from the WAL and write only in the WBL.
 		_, delta, err := s.appendableHistogram(t, h, a.headMaxt, a.minValidTime, a.oooTimeWindow, a.head)
+		if errors.Is(err, errExactDuplicateSample) {
+			a.recordExactDuplicateAtAppend(s, sampleMetricTypeHistogram)
+			s.Unlock()
+			return storage.SeriesRef(s.ref), nil
+		}
 		if err == nil {
 			s.markPendingCommit()
 			a.trackSeriesRecord(s)
@@ -1034,6 +1059,11 @@ func (a *headAppender) AppendHistogram(ref storage.SeriesRef, lset labels.Labels
 		// TODO(codesome): If we definitely know at this point that the sample is ooo, then optimise
 		// to skip that sample from the WAL and write only in the WBL.
 		_, delta, err := s.appendableFloatHistogram(t, fh, a.headMaxt, a.minValidTime, a.oooTimeWindow, a.head)
+		if errors.Is(err, errExactDuplicateSample) {
+			a.recordExactDuplicateAtAppend(s, sampleMetricTypeHistogram)
+			s.Unlock()
+			return storage.SeriesRef(s.ref), nil
+		}
 		if err == nil {
 			s.markPendingCommit()
 			a.trackSeriesRecord(s)
@@ -1098,6 +1128,11 @@ func (a *headAppender) AppendHistogramSTZeroSample(ref storage.SeriesRef, lset l
 		// For STZeroSamples OOO is not allowed.
 		// We set it to true to make this implementation as close as possible to the float implementation.
 		isOOO, _, err := s.appendableHistogram(st, zeroHistogram, a.headMaxt, a.minValidTime, a.oooTimeWindow, a.head)
+		if errors.Is(err, errExactDuplicateSample) {
+			a.recordExactDuplicateAtAppend(s, sampleMetricTypeHistogram)
+			s.Unlock()
+			return storage.SeriesRef(s.ref), nil
+		}
 		if err != nil {
 			s.Unlock()
 			if errors.Is(err, storage.ErrOutOfOrderSample) {
@@ -1143,6 +1178,11 @@ func (a *headAppender) AppendHistogramSTZeroSample(ref storage.SeriesRef, lset l
 		}
 		// We set it to true to make this implementation as close as possible to the float implementation.
 		isOOO, _, err := s.appendableFloatHistogram(st, zeroFloatHistogram, a.headMaxt, a.minValidTime, a.oooTimeWindow, a.head) // OOO is not allowed for STZeroSamples.
+		if errors.Is(err, errExactDuplicateSample) {
+			a.recordExactDuplicateAtAppend(s, sampleMetricTypeHistogram)
+			s.Unlock()
+			return storage.SeriesRef(s.ref), nil
+		}
 		if err != nil {
 			s.Unlock()
 			if errors.Is(err, storage.ErrOutOfOrderSample) {
@@ -1551,6 +1591,11 @@ func (acc *appenderCommitContext) collectOOORecords(a *headAppenderBase) {
 // per-sample commit path would box it onto the heap on every call; the pre-boxed copy avoids that.
 var errConflictingSample error = storage.ErrDuplicateSampleForTimestamp
 
+// errExactDuplicateSample is returned by the appendable* methods when the sample
+// exactly duplicates the series' latest in-order sample. It is not a rejection:
+// Append succeeds without queueing the sample, and Commit counts it as dropped.
+var errExactDuplicateSample = errors.New("exact duplicate of the latest in-order sample")
+
 // handleAppendableError processes errors encountered during sample appending and updates
 // the provided counters accordingly.
 //
@@ -1669,6 +1714,8 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 		if err != nil {
 			if errors.Is(err, errConflictingSample) {
 				acc.recordDroppedConflict(series, &acc.floatDuplicatesDropped)
+			} else if errors.Is(err, errExactDuplicateSample) {
+				acc.recordDroppedExactDup(series, &acc.floatDuplicatesDropped)
 			}
 			handleAppendableError(err, &acc.floatsAppended, &acc.floatOOORejected, &acc.floatOOBRejected, &acc.floatTooOldRejected)
 		}
@@ -1775,6 +1822,8 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 		if err != nil {
 			if errors.Is(err, errConflictingSample) {
 				acc.recordDroppedConflict(series, &acc.histoDuplicatesDropped)
+			} else if errors.Is(err, errExactDuplicateSample) {
+				acc.recordDroppedExactDup(series, &acc.histoDuplicatesDropped)
 			}
 			handleAppendableError(err, &acc.histogramsAppended, &acc.histoOOORejected, &acc.histoOOBRejected, &acc.histoTooOldRejected)
 		}
@@ -1880,6 +1929,8 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 		if err != nil {
 			if errors.Is(err, errConflictingSample) {
 				acc.recordDroppedConflict(series, &acc.histoDuplicatesDropped)
+			} else if errors.Is(err, errExactDuplicateSample) {
+				acc.recordDroppedExactDup(series, &acc.histoDuplicatesDropped)
 			}
 			handleAppendableError(err, &acc.histogramsAppended, &acc.histoOOORejected, &acc.histoOOBRejected, &acc.histoTooOldRejected)
 		}
@@ -2048,6 +2099,7 @@ func (a *headAppenderBase) Commit() (err error) {
 		},
 		collectCommitStats: h.opts.EnableCommitStats,
 	}
+	acc.mergeAppendDroppedExactDup(a)
 
 	for _, b := range a.batches {
 		acc.floatsAppended += len(b.floats)
@@ -2073,6 +2125,7 @@ func (a *headAppenderBase) Commit() (err error) {
 		a.commitFloatHistograms(b, acc)
 		a.commitMetadata(b)
 	}
+	a.cleanupExactDupSeries()
 	// Release the reservations that protected newly indexed series before their first sample was queued.
 	a.releaseCreatedSeriesReservations()
 
@@ -2569,6 +2622,7 @@ func (a *headAppenderBase) Rollback() error {
 	}()
 
 	var series *memSeries
+	a.cleanupExactDupSeries()
 	for _, b := range a.batches {
 		for i := range b.floats {
 			series = b.floatSeries[i]
