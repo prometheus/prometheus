@@ -17,6 +17,8 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"runtime"
+	"runtime/debug"
 	"testing"
 	"time"
 
@@ -24,9 +26,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/timestamp"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/prometheus/prometheus/util/stats"
 )
@@ -589,4 +596,449 @@ func TestFloatWinScanAppendEvent(t *testing.T) {
 		got := getWinEventSeqs(16)
 		require.LessOrEqual(t, cap(got), maxWinEventSeqsPoolCap)
 	})
+}
+
+type poolTestSeriesSet struct {
+	series   storage.Series
+	consumed bool
+}
+
+func (s *poolTestSeriesSet) Next() bool {
+	if s.consumed {
+		return false
+	}
+	s.consumed = true
+	return true
+}
+
+func (s *poolTestSeriesSet) At() storage.Series              { return s.series }
+func (*poolTestSeriesSet) Err() error                        { return nil }
+func (*poolTestSeriesSet) Warnings() annotations.Annotations { return nil }
+
+type poolTestSamples []chunks.Sample
+
+func (s poolTestSamples) Get(i int) chunks.Sample { return s[i] }
+func (s poolTestSamples) Len() int                { return len(s) }
+
+type poolTestSample struct {
+	t  int64
+	f  float64
+	fh *histogram.FloatHistogram
+}
+
+func (s poolTestSample) T() int64                      { return s.t }
+func (poolTestSample) ST() int64                       { return 0 }
+func (s poolTestSample) F() float64                    { return s.f }
+func (poolTestSample) H() *histogram.Histogram         { return nil }
+func (s poolTestSample) FH() *histogram.FloatHistogram { return s.fh }
+func (s poolTestSample) Copy() chunks.Sample           { return s }
+func (s poolTestSample) Type() chunkenc.ValueType {
+	if s.fh != nil {
+		return chunkenc.ValFloatHistogram
+	}
+	return chunkenc.ValFloat
+}
+
+func TestPointSlicePools(t *testing.T) {
+	// Pin to one OS thread and pause GC so sync.Pool behavior is repeatable;
+	// loops account for random pool drops enabled by the race detector.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+
+	const attempts = 64
+
+	drainFPool := func() {
+		for fPointPool.Get() != nil {
+		}
+	}
+	drainHPool := func() {
+		for hPointPool.Get() != nil {
+		}
+	}
+	drainMatrixHPool := func() {
+		for matrixSelectorHPool.Get() != nil {
+		}
+	}
+
+	t.Run("putFPointSlice drops zero-capacity slices", func(t *testing.T) {
+		drainFPool()
+		for range attempts {
+			putFPointSlice(make([]FPoint, 0))
+			got := getFPointSlice(16)
+			require.Equal(t, 16, cap(got))
+		}
+	})
+
+	t.Run("putFPointSlice drops oversized slices", func(t *testing.T) {
+		drainFPool()
+		for range attempts {
+			putFPointSlice(make([]FPoint, 0, maxPointsSlicePoolCap+1))
+			got := getFPointSlice(16)
+			require.LessOrEqual(t, cap(got), maxPointsSlicePoolCap)
+		}
+	})
+
+	t.Run("putFPointSlice reuses slices at maxPointsSlicePoolCap", func(t *testing.T) {
+		drainFPool()
+		reused := false
+		for range attempts {
+			putFPointSlice(make([]FPoint, 0, maxPointsSlicePoolCap))
+			if got := getFPointSlice(16); cap(got) == maxPointsSlicePoolCap {
+				reused = true
+				break
+			}
+		}
+		require.True(t, reused)
+	})
+
+	t.Run("putHPointSlice drops zero-capacity slices", func(t *testing.T) {
+		drainHPool()
+		for range attempts {
+			putHPointSlice(make([]HPoint, 0))
+			got := getHPointSlice(16)
+			require.Equal(t, 16, cap(got))
+		}
+	})
+
+	t.Run("putHPointSlice drops oversized slices", func(t *testing.T) {
+		drainHPool()
+		for range attempts {
+			s := make([]HPoint, 1, maxPointsSlicePoolCap+1)
+			s[0] = HPoint{T: 1000, H: &histogram.FloatHistogram{Count: 1}}
+			putHPointSlice(s)
+			require.NotNil(t, s[0].H)
+			got := getHPointSlice(16)
+			require.LessOrEqual(t, cap(got), maxPointsSlicePoolCap)
+		}
+	})
+
+	t.Run("putHPointSlice clears histogram pointers on reuse", func(t *testing.T) {
+		drainHPool()
+		reused := false
+		for range attempts {
+			s := make([]HPoint, 1, maxPointsSlicePoolCap)
+			s[0] = HPoint{T: 1000, H: &histogram.FloatHistogram{Count: 1}}
+			putHPointSlice(s)
+			if got := getHPointSlice(16); cap(got) == maxPointsSlicePoolCap {
+				require.Nil(t, got[:cap(got)][0].H)
+				reused = true
+				break
+			}
+		}
+		require.True(t, reused)
+	})
+
+	t.Run("putHPointSlice clears tail pointers when resliced to zero", func(t *testing.T) {
+		drainHPool()
+		reused := false
+		for range attempts {
+			s := make([]HPoint, 4, maxPointsSlicePoolCap)
+			for i := range s {
+				s[i] = HPoint{T: int64(i+1) * 1000, H: &histogram.FloatHistogram{Count: float64(i + 1)}}
+			}
+			putHPointSlice(s[:0])
+			if got := getHPointSlice(16); cap(got) == maxPointsSlicePoolCap {
+				for i, hp := range got[:cap(got)] {
+					require.Nil(t, hp.H, "index %d retained histogram pointer", i)
+				}
+				reused = true
+				break
+			}
+		}
+		require.True(t, reused)
+	})
+
+	t.Run("putHPointSlice clears tail pointers when resliced to one", func(t *testing.T) {
+		drainHPool()
+		reused := false
+		for range attempts {
+			s := make([]HPoint, 4, maxPointsSlicePoolCap)
+			for i := range s {
+				s[i] = HPoint{T: int64(i+1) * 1000, H: &histogram.FloatHistogram{Count: float64(i + 1)}}
+			}
+			putHPointSlice(s[:1])
+			if got := getHPointSlice(16); cap(got) == maxPointsSlicePoolCap {
+				for i, hp := range got[:cap(got)] {
+					require.Nil(t, hp.H, "index %d retained histogram pointer", i)
+				}
+				reused = true
+				break
+			}
+		}
+		require.True(t, reused)
+	})
+
+	t.Run("putMatrixSelectorHPointSlice drops zero-capacity slices", func(t *testing.T) {
+		drainMatrixHPool()
+		for range attempts {
+			putMatrixSelectorHPointSlice(make([]HPoint, 0))
+			got := getMatrixSelectorHPoints()
+			require.Equal(t, matrixSelectorSliceSize, cap(got))
+		}
+	})
+
+	t.Run("putMatrixSelectorHPointSlice drops oversized slices", func(t *testing.T) {
+		drainMatrixHPool()
+		for range attempts {
+			putMatrixSelectorHPointSlice(make([]HPoint, 0, maxPointsSliceSize+1))
+			got := getMatrixSelectorHPoints()
+			require.LessOrEqual(t, cap(got), maxPointsSliceSize)
+		}
+	})
+
+	t.Run("putMatrixSelectorHPointSlice preserves reusable histograms within limit", func(t *testing.T) {
+		drainMatrixHPool()
+		reused := false
+		for range attempts {
+			h := &histogram.FloatHistogram{Count: 3}
+			s := make([]HPoint, 1, maxPointsSliceSize)
+			s[0] = HPoint{T: 1000, H: h}
+			putMatrixSelectorHPointSlice(s)
+			if got := getMatrixSelectorHPoints(); cap(got) == maxPointsSliceSize {
+				require.Same(t, h, got[:cap(got)][0].H)
+				reused = true
+				break
+			}
+		}
+		require.True(t, reused)
+	})
+
+	const (
+		numPoints     = maxPointsSlicePoolCap + 1000
+		numHistWindow = maxPointsSliceSize + 2000
+	)
+	newQueryable := func(samples []chunks.Sample) storage.Queryable {
+		lset := labels.FromStrings("__name__", "metric")
+		return &storage.MockQueryable{
+			MockQuerier: &storage.MockQuerier{
+				SelectMockFunction: func(bool, *storage.SelectHints, ...*labels.Matcher) storage.SeriesSet {
+					// Use a copying iterator so matrixSelectorHPool reuses its own
+					// FloatHistogram buffers instead of mutating test fixtures.
+					return &poolTestSeriesSet{
+						series: &storage.SeriesEntry{
+							Lset: lset,
+							SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
+								return storage.NewListSeriesIteratorWithCopy(poolTestSamples(samples))
+							},
+						},
+					}
+				},
+			},
+		}
+	}
+	ng := NewEngine(EngineOpts{
+		MaxSamples: 50_000_000,
+		Timeout:    time.Minute,
+	})
+	floatSamples := make([]chunks.Sample, numPoints+1)
+	histSamples := make([]chunks.Sample, numPoints+1)
+	for i := range numPoints + 1 {
+		ts := int64(i) * 1000
+		floatSamples[i] = poolTestSample{t: ts, f: float64(i)}
+		histSamples[i] = poolTestSample{t: ts, fh: &histogram.FloatHistogram{Count: 1, Sum: float64(i)}}
+	}
+	start := time.Unix(0, 0)
+	end := time.Unix(numPoints, 0)
+
+	t.Run("large subquery does not pollute fPointPool", func(t *testing.T) {
+		drainFPool()
+		q := newQueryable(floatSamples)
+		for range 8 {
+			qry, err := ng.NewInstantQuery(t.Context(), q, nil, "count_over_time(metric[5h:1s])", end)
+			require.NoError(t, err)
+			res := qry.Exec(t.Context())
+			require.NoError(t, res.Err)
+			vec, err := res.Vector()
+			require.NoError(t, err)
+			require.Len(t, vec, 1)
+			require.Equal(t, float64(numPoints+1), vec[0].F)
+			qry.Close()
+
+			for p := fPointPool.Get(); p != nil; p = fPointPool.Get() {
+				require.LessOrEqual(t, cap(p), maxPointsSlicePoolCap)
+			}
+		}
+	})
+
+	t.Run("large histogram range query does not pollute hPointPool", func(t *testing.T) {
+		drainHPool()
+		q := newQueryable(histSamples)
+		for range 8 {
+			qry, err := ng.NewRangeQuery(t.Context(), q, nil, "metric", start, end, time.Second)
+			require.NoError(t, err)
+			res := qry.Exec(t.Context())
+			require.NoError(t, res.Err)
+			mat, err := res.Matrix()
+			require.NoError(t, err)
+			require.Len(t, mat, 1)
+			require.Len(t, mat[0].Histograms, numPoints+1)
+			qry.Close()
+
+			for p := hPointPool.Get(); p != nil; p = hPointPool.Get() {
+				require.LessOrEqual(t, cap(p), maxPointsSlicePoolCap)
+			}
+		}
+	})
+
+	t.Run("large histogram window does not pollute matrixSelectorHPool", func(t *testing.T) {
+		drainMatrixHPool()
+		q := newQueryable(histSamples[:numHistWindow+1])
+		histEnd := time.Unix(numHistWindow, 0)
+		for range 8 {
+			qry, err := ng.NewInstantQuery(t.Context(), q, nil, "count_over_time(metric[2h])", histEnd)
+			require.NoError(t, err)
+			res := qry.Exec(t.Context())
+			require.NoError(t, res.Err)
+			vec, err := res.Vector()
+			require.NoError(t, err)
+			require.Len(t, vec, 1)
+			require.Equal(t, float64(numHistWindow+1), vec[0].F)
+			qry.Close()
+
+			for p := matrixSelectorHPool.Get(); p != nil; p = matrixSelectorHPool.Get() {
+				require.LessOrEqual(t, cap(p), maxPointsSliceSize)
+			}
+		}
+	})
+
+	warmSamples := make([]chunks.Sample, 10)
+	for i := range warmSamples {
+		warmSamples[i] = poolTestSample{
+			t:  int64(i+1) * 5000,
+			fh: &histogram.FloatHistogram{Count: 1, Sum: float64(i + 1)},
+		}
+	}
+	oneHistSample := []chunks.Sample{
+		poolTestSample{t: 60_000, fh: &histogram.FloatHistogram{Count: 1, Sum: 42}},
+	}
+	staleHistSample := []chunks.Sample{
+		poolTestSample{t: 30_000, fh: &histogram.FloatHistogram{Sum: math.Float64frombits(value.StaleNaN)}},
+	}
+	qWarm := newQueryable(warmSamples)
+	qOne := newQueryable(oneHistSample)
+	qStale := newQueryable(staleHistSample)
+	histQueryEnd := time.Unix(60, 0)
+
+	t.Run("matrixSelector 1-sample Close clears tail pointers in hPointPool", func(t *testing.T) {
+		drainMatrixHPool()
+		drainHPool()
+		sawPooled := false
+		for range attempts {
+			// Populate matrixSelectorHPool with 10 live FloatHistogram pointers.
+			qry1, err := ng.NewInstantQuery(t.Context(), qWarm, nil, "count_over_time(metric[1m])", histQueryEnd)
+			require.NoError(t, err)
+			res1 := qry1.Exec(t.Context())
+			require.NoError(t, res1.Err)
+			vec, err := res1.Vector()
+			require.NoError(t, err)
+			require.Len(t, vec, 1)
+			require.Equal(t, float64(10), vec[0].F)
+			qry1.Close()
+
+			drainHPool()
+
+			qry2, err := ng.NewInstantQuery(t.Context(), qOne, nil, "metric[1m]", histQueryEnd)
+			require.NoError(t, err)
+			res2 := qry2.Exec(t.Context())
+			require.NoError(t, res2.Err)
+			mat, err := res2.Matrix()
+			require.NoError(t, err)
+			require.Len(t, mat, 1)
+			require.Len(t, mat[0].Histograms, 1)
+			qry2.Close()
+
+			for p := hPointPool.Get(); p != nil; p = hPointPool.Get() {
+				if cap(p) == matrixSelectorSliceSize {
+					sawPooled = true
+				}
+				for i, hp := range p[:cap(p)] {
+					require.Nil(t, hp.H, "index %d retained histogram pointer in hPointPool", i)
+				}
+			}
+		}
+		require.True(t, sawPooled)
+	})
+
+	t.Run("matrixSelector stale histogram clears pointers in hPointPool", func(t *testing.T) {
+		drainMatrixHPool()
+		drainHPool()
+		sawPooled := false
+		for range attempts {
+			// Populate matrixSelectorHPool with 10 live FloatHistogram pointers.
+			qry1, err := ng.NewInstantQuery(t.Context(), qWarm, nil, "count_over_time(metric[1m])", histQueryEnd)
+			require.NoError(t, err)
+			res1 := qry1.Exec(t.Context())
+			require.NoError(t, res1.Err)
+			vec, err := res1.Vector()
+			require.NoError(t, err)
+			require.Len(t, vec, 1)
+			require.Equal(t, float64(10), vec[0].F)
+			qry1.Close()
+
+			drainHPool()
+
+			qry2, err := ng.NewInstantQuery(t.Context(), qStale, nil, "metric[1m]", histQueryEnd)
+			require.NoError(t, err)
+			res2 := qry2.Exec(t.Context())
+			require.NoError(t, res2.Err)
+			mat, err := res2.Matrix()
+			require.NoError(t, err)
+			require.Empty(t, mat)
+			qry2.Close()
+
+			for p := hPointPool.Get(); p != nil; p = hPointPool.Get() {
+				if cap(p) == matrixSelectorSliceSize {
+					sawPooled = true
+				}
+				for i, hp := range p[:cap(p)] {
+					require.Nil(t, hp.H, "index %d retained histogram pointer in hPointPool", i)
+				}
+			}
+		}
+		require.True(t, sawPooled)
+	})
+}
+
+func BenchmarkLargeSubqueryPoolRetention(b *testing.B) {
+	// Size the subquery well past maxPointsSlicePoolCap so unfixed pools hand
+	// an oversized backing slice to the next small query.
+	const numPoints = maxPointsSlicePoolCap*2 + 1000
+	lset := labels.FromStrings("__name__", "metric")
+	samples := make([]chunks.Sample, numPoints+1)
+	for i := range numPoints + 1 {
+		samples[i] = poolTestSample{t: int64(i) * 1000, f: float64(i)}
+	}
+	q := &storage.MockQueryable{
+		MockQuerier: &storage.MockQuerier{
+			SelectMockFunction: func(bool, *storage.SelectHints, ...*labels.Matcher) storage.SeriesSet {
+				return &poolTestSeriesSet{series: storage.NewListSeries(lset, samples)}
+			},
+		},
+	}
+	ng := NewEngine(EngineOpts{
+		MaxSamples: 50_000_000,
+		Timeout:    time.Minute,
+	})
+	end := time.Unix(numPoints, 0)
+
+	var maxRetainedCap int
+	b.ReportAllocs()
+	for b.Loop() {
+		for fPointPool.Get() != nil {
+		}
+		qry, err := ng.NewInstantQuery(b.Context(), q, nil, "count_over_time(metric[10h:1s])", end)
+		require.NoError(b, err)
+		res := qry.Exec(b.Context())
+		require.NoError(b, res.Err)
+		qry.Close()
+
+		for p := fPointPool.Get(); p != nil; p = fPointPool.Get() {
+			if cap(p) > maxRetainedCap {
+				maxRetainedCap = cap(p)
+			}
+		}
+	}
+	b.ReportMetric(float64(maxRetainedCap), "max-retained-fpoint-cap")
 }
