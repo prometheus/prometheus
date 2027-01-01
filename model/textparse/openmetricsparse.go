@@ -620,10 +620,9 @@ func (p *OpenMetricsParser) parseComment() error {
 		if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
 			return fmt.Errorf("%w while parsing: %q", err, p.l.b[p.start:p.l.i])
 		}
-		if math.IsNaN(ts) || math.IsInf(ts, 0) {
-			return fmt.Errorf("invalid exemplar timestamp %f", ts)
+		if p.exemplarTs, err = openMetricsTimestampMillis(ts, "exemplar timestamp"); err != nil {
+			return err
 		}
-		p.exemplarTs = int64(ts * 1000)
 		switch t3 := p.nextToken(); t3 {
 		case tLinebreak:
 		default:
@@ -742,10 +741,9 @@ func (p *OpenMetricsParser) parseSeriesEndOfLine(t token) error {
 		if ts, err = parseFloat(yoloString(p.l.buf()[1:])); err != nil {
 			return fmt.Errorf("%w while parsing: %q", err, p.l.b[p.start:p.l.i])
 		}
-		if math.IsNaN(ts) || math.IsInf(ts, 0) {
-			return fmt.Errorf("invalid timestamp %f", ts)
+		if p.ts, err = openMetricsTimestampMillis(ts, "timestamp"); err != nil {
+			return err
 		}
-		p.ts = int64(ts * 1000)
 		switch t3 := p.nextToken(); t3 {
 		case tLinebreak:
 		case tComment:
@@ -785,4 +783,25 @@ func normalizeFloatsInLabelValues(t model.MetricType, l, v string) string {
 		}
 	}
 	return v
+}
+
+const (
+	// minTimestampMillisFloat and maxTimestampMillisFloat bound float64 millisecond
+	// values that convert to int64 without overflowing. float64(math.MaxInt64) rounds
+	// up to 2^63, so values >= 2^63 must be rejected.
+	minTimestampMillisFloat = float64(math.MinInt64)
+	maxTimestampMillisFloat = 0x1p63
+)
+
+// openMetricsTimestampMillis converts an OpenMetrics timestamp in seconds to
+// milliseconds, rejecting NaN, Inf, and values that overflow int64.
+func openMetricsTimestampMillis(ts float64, kind string) (int64, error) {
+	if math.IsNaN(ts) || math.IsInf(ts, 0) {
+		return 0, fmt.Errorf("invalid %s %f", kind, ts)
+	}
+	ms := ts * 1000
+	if ms < minTimestampMillisFloat || ms >= maxTimestampMillisFloat {
+		return 0, fmt.Errorf("%s out of range %f", kind, ts)
+	}
+	return int64(ms), nil
 }

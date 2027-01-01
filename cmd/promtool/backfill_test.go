@@ -756,3 +756,14 @@ after_eof 1 2
 		})
 	}
 }
+
+func TestBackfillOpenMetricsTimestampOverflow(t *testing.T) {
+	for _, input := range []string{
+		"a 1 1700000000000000000\n# EOF\n",
+		"a 1 1e300\n# EOF\n",
+	} {
+		err := backfill(5000, []byte(input), t.TempDir(), false, false, 2*time.Hour, nil)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "out of range")
+	}
+}
