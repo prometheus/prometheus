@@ -262,6 +262,23 @@ func TestRulesUnitTestRun(t *testing.T) {
 			want: 1,
 		},
 		{
+			name: "Test invalid run regular expression",
+			args: args{
+				run:   []string{"("},
+				files: []string{"./testdata/rules_run.yml"},
+			},
+			want: 1,
+		},
+		{
+			// Each pattern is invalid, although they join into the valid "(|)".
+			name: "Test invalid run regular expressions joining into a valid one",
+			args: args{
+				run:   []string{"(", ")"},
+				files: []string{"./testdata/rules_run.yml"},
+			},
+			want: 1,
+		},
+		{
 			name: "Test all with extra fields",
 			args: args{
 				files: []string{"./testdata/rules_run_extrafields.yml"},
