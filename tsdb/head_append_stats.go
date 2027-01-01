@@ -56,6 +56,67 @@ func (acc *appenderCommitContext) recordDroppedConflict(s *memSeries, dropped *i
 	acc.droppedConflict, acc.droppedConflictIdx = recordDroppedSample(acc.droppedConflict, acc.droppedConflictIdx, s)
 }
 
+// recordExactDuplicateAtAppend accounts for a sample that exactly duplicates the
+// series' latest in-order sample and is therefore not queued or logged to the WAL.
+// Append still succeeds; the count reaches the duplicate metric and CommitStats
+// when Commit succeeds. Callers must hold s's lock.
+func (a *headAppenderBase) recordExactDuplicateAtAppend(s *memSeries, sampleType string) {
+	if sampleType == sampleMetricTypeFloat {
+		a.appendFloatDuplicatesDropped++
+	} else {
+		a.appendHistoDuplicatesDropped++
+	}
+	s.markPendingCommit()
+	a.exactDupSeries = append(a.exactDupSeries, s)
+	if !a.head.opts.EnableCommitStats {
+		return
+	}
+	if at, ok := a.appendDroppedExactDupIdx[s.ref]; ok {
+		a.appendDroppedExactDup[at].Count++
+		return
+	}
+	if a.appendDroppedExactDupIdx == nil {
+		a.appendDroppedExactDupIdx = map[chunks.HeadSeriesRef]int{}
+	}
+	a.appendDroppedExactDupIdx[s.ref] = len(a.appendDroppedExactDup)
+	a.appendDroppedExactDup = append(a.appendDroppedExactDup, storage.DiscardedSeriesSamples{Labels: s.lset, Count: 1})
+	a.appendDroppedExactDupRefs = append(a.appendDroppedExactDupRefs, s.ref)
+}
+
+// cleanupExactDupSeries releases the reservations taken for skipped exact
+// duplicates and runs their append-ID cleanup, as the queued samples would have.
+func (a *headAppenderBase) cleanupExactDupSeries() {
+	for _, s := range a.exactDupSeries {
+		s.Lock()
+		s.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
+		a.releasePendingCommit(s)
+		s.Unlock()
+	}
+	a.exactDupSeries = a.exactDupSeries[:0]
+}
+
+// mergeAppendDroppedExactDup folds the append-time duplicate drops into the
+// commit context's stats and duplicate counters.
+func (acc *appenderCommitContext) mergeAppendDroppedExactDup(a *headAppenderBase) {
+	acc.floatDuplicatesDropped += a.appendFloatDuplicatesDropped
+	acc.histoDuplicatesDropped += a.appendHistoDuplicatesDropped
+	if !acc.collectCommitStats || len(a.appendDroppedExactDup) == 0 {
+		return
+	}
+	if acc.droppedExactDupIdx == nil {
+		acc.droppedExactDupIdx = make(map[chunks.HeadSeriesRef]int, len(a.appendDroppedExactDup))
+	}
+	for i, d := range a.appendDroppedExactDup {
+		ref := a.appendDroppedExactDupRefs[i]
+		if at, ok := acc.droppedExactDupIdx[ref]; ok {
+			acc.droppedExactDup[at].Count += d.Count
+			continue
+		}
+		acc.droppedExactDupIdx[ref] = len(acc.droppedExactDup)
+		acc.droppedExactDup = append(acc.droppedExactDup, d)
+	}
+}
+
 // recordDroppedExactDup records a commit-time drop that exactly duplicated the
 // stored same-timestamp sample. Callers must hold s's lock.
 func (acc *appenderCommitContext) recordDroppedExactDup(s *memSeries, dropped *int) {
