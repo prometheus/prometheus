@@ -14,6 +14,8 @@
 package parser
 
 import (
+	"bytes"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -419,6 +421,19 @@ func BenchmarkExprString(b *testing.B) {
 		`label_replace(testmetric, "dst", "destination-value-$1", "src", "source-value-(.*)")`,
 	}
 
+	// A machine-generated expression with a long chain of binary operators.
+	// Printing copies each subtree once per level, so the cost of this case is
+	// quadratic in the number of operators.
+	deep := "metric_0"
+	for i := 1; i < 128; i++ {
+		deep += fmt.Sprintf(" + metric_%d", i)
+	}
+	inputs = append(inputs, deep)
+
+	// A binary expression whose vector matching clause has to be printed, so the
+	// cost of building that clause is measured alongside the tree walk.
+	inputs = append(inputs, `a * on(job) group_left(version) b`)
+
 	for _, test := range inputs {
 		b.Run(readable(test), func(b *testing.B) {
 			expr, err := testParser.ParseExpr(test)
@@ -427,6 +442,47 @@ func BenchmarkExprString(b *testing.B) {
 				_ = expr.String()
 			}
 		})
+	}
+}
+
+// TestMatchingStrLen pins the invariant estimateSize relies on: the length
+// helper must agree with the string it stands in for, or the print buffer is
+// sized wrong.
+func TestMatchingStrLen(t *testing.T) {
+	for _, ss := range [][]string{{}, {"job"}, {"job", "instance"}, {"weird.label"}} {
+		var b bytes.Buffer
+		writeLabels(&b, ss, false)
+		require.Equal(t, b.Len(), labelsLen(ss, false), "labels %v", ss)
+	}
+
+	for _, in := range []string{
+		`a + b`,
+		`a + on(job) b`,
+		`a + ignoring(job, instance) b`,
+		`a * on(job) group_left(version) b`,
+		`a * ignoring(instance) group_right b`,
+		`a / on() group_left(version, job) b`,
+		`a > bool on(job) b`,
+		`a + on(job) group_left() b`,
+		`a + on(job) b + ignoring(instance) c`,
+	} {
+		expr, err := testParser.ParseExpr(in)
+		require.NoError(t, err)
+
+		var check func(e Expr)
+		check = func(e Expr) {
+			switch node := e.(type) {
+			case *BinaryExpr:
+				require.Equal(t, len(node.getMatchingStr()), node.matchingStrLen(), "expression %q", in)
+				check(node.LHS)
+				check(node.RHS)
+			case *ParenExpr:
+				check(node.Expr)
+			case *UnaryExpr:
+				check(node.Expr)
+			}
+		}
+		check(expr)
 	}
 }
 
