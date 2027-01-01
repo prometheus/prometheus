@@ -91,7 +91,7 @@ func (h *headIndexReader) LabelValues(ctx context.Context, name string, hints *s
 	}
 
 	if len(matchers) == 0 {
-		return h.head.postings.LabelValues(ctx, name, hints), nil
+		return h.head.postings.LabelValues(ctx, name, hints)
 	}
 
 	return labelValuesWithMatchers(ctx, h, name, hints, matchers...)

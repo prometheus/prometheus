@@ -189,7 +189,7 @@ func (oh *HeadAndOOOIndexReader) LabelValues(ctx context.Context, name string, h
 	}
 
 	if len(matchers) == 0 {
-		return oh.head.postings.LabelValues(ctx, name, hints), nil
+		return oh.head.postings.LabelValues(ctx, name, hints)
 	}
 
 	return labelValuesWithMatchers(ctx, oh, name, hints, matchers...)

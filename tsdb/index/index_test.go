@@ -97,16 +97,6 @@ func (mockIndex) Close() error {
 	return nil
 }
 
-func (m mockIndex) LabelValues(_ context.Context, name string) ([]string, error) {
-	values := []string{}
-	for l := range m.postings {
-		if l.Name == name {
-			values = append(values, l.Value)
-		}
-	}
-	return values, nil
-}
-
 func (m mockIndex) Postings(ctx context.Context, name string, values ...string) (Postings, error) {
 	p := []Postings{}
 	for _, value := range values {

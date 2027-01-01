@@ -74,12 +74,14 @@ func (f *FakeQuerier) Select(_ context.Context, _ bool, _ *storage.SelectHints, 
 	return &FakeSeriesSet{series: f.series, idx: -1}
 }
 
-func (f *FakeQuerier) LabelValues(_ context.Context, name string, _ *storage.LabelHints, _ ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+func (f *FakeQuerier) LabelValues(_ context.Context, name string, hints *storage.LabelHints, _ ...*labels.Matcher) ([]string, annotations.Annotations, error) {
 	valuesMap := make(map[string]struct{})
 	for _, s := range f.series {
 		lbls := s.Labels()
 		if val := lbls.Get(name); val != "" {
-			valuesMap[val] = struct{}{}
+			if hints == nil || hints.ValueFilter == nil || hints.ValueFilter(val) {
+				valuesMap[val] = struct{}{}
+			}
 		}
 	}
 	values := make([]string, 0, len(valuesMap))
@@ -117,12 +119,14 @@ func (f *FakeChunkQuerier) Select(_ context.Context, _ bool, _ *storage.SelectHi
 	return &FakeChunkSeriesSet{series: f.series, idx: -1}
 }
 
-func (f *FakeChunkQuerier) LabelValues(_ context.Context, name string, _ *storage.LabelHints, _ ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+func (f *FakeChunkQuerier) LabelValues(_ context.Context, name string, hints *storage.LabelHints, _ ...*labels.Matcher) ([]string, annotations.Annotations, error) {
 	valuesMap := make(map[string]struct{})
 	for _, s := range f.series {
 		lbls := s.Labels()
 		if val := lbls.Get(name); val != "" {
-			valuesMap[val] = struct{}{}
+			if hints == nil || hints.ValueFilter == nil || hints.ValueFilter(val) {
+				valuesMap[val] = struct{}{}
+			}
 		}
 	}
 	values := make([]string, 0, len(valuesMap))
