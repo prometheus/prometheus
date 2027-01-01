@@ -2302,11 +2302,6 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 			bytesRead = len(b)
 		} else {
 			sl.l.Debug("Scrape failed", "err", scrapeErr)
-			sl.scrapeFailureLoggerMtx.RLock()
-			if sl.scrapeFailureLogger != nil {
-				slog.New(sl.scrapeFailureLogger).Error(scrapeErr.Error())
-			}
-			sl.scrapeFailureLoggerMtx.RUnlock()
 			if errors.Is(scrapeErr, errBodySizeLimit) {
 				bytesRead = -1
 			}
@@ -3094,6 +3089,12 @@ func (sl *scrapeLoop) report(app scrapeLoopAppendAdapter, start time.Time, durat
 	var health float64
 	if scrapeErr == nil {
 		health = 1
+	} else {
+		sl.scrapeFailureLoggerMtx.RLock()
+		if sl.scrapeFailureLogger != nil {
+			slog.New(sl.scrapeFailureLogger).Error(scrapeErr.Error())
+		}
+		sl.scrapeFailureLoggerMtx.RUnlock()
 	}
 	b := labels.NewBuilderWithSymbolTable(sl.symbolTable)
 
