@@ -26,7 +26,9 @@ import (
 
 // NOTE(bwplotka): This file's code is tested in /prompb/rwcommon.
 
-// ToLabels return model labels.Labels from timeseries' remote labels.
+// ToLabels returns model labels.Labels from timeseries' remote labels.
+// It requires labels to be sorted lexicographically by name with no duplicate label names,
+// per the Remote Write 2.0 specification.
 func (m TimeSeries) ToLabels(b *labels.ScratchBuilder, symbols []string) (labels.Labels, error) {
 	return desymbolizeLabels(b, m.GetLabelsRefs(), symbols)
 }
@@ -219,6 +221,9 @@ func spansToSpansProto(s []histogram.Span) []BucketSpan {
 	return spans
 }
 
+// ToExemplar returns model exemplar.Exemplar from the remote exemplar.
+// It requires exemplar labels to be sorted lexicographically by name with no duplicate label names,
+// per the Remote Write 2.0 specification.
 func (m Exemplar) ToExemplar(b *labels.ScratchBuilder, symbols []string) (exemplar.Exemplar, error) {
 	timestamp := m.Timestamp
 

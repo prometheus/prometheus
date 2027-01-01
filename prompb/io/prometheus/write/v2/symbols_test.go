@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 func TestSymbolsTable(t *testing.T) {
@@ -89,5 +90,102 @@ func BenchmarkSymbolsTable(b *testing.B) {
 			_ = st.Symbolize("")
 		}
 		st.Reset()
+	}
+}
+
+func TestToLabelsAndToExemplar(t *testing.T) {
+	symbols := []string{"", "__name__", "test_metric", "foo", "bar", "f", "g", "b", "c"}
+	b := labels.NewScratchBuilder(0)
+
+	for _, tc := range []struct {
+		name        string
+		refs        []uint32
+		expected    labels.Labels
+		expectedErr string
+	}{
+		{
+			name:     "valid sorted labels",
+			refs:     []uint32{1, 2, 7, 8, 3, 4},
+			expected: labels.FromStrings("__name__", "test_metric", "b", "c", "foo", "bar"),
+		},
+		{
+			name:     "sorted strings with decreasing symbol refs",
+			refs:     []uint32{1, 2, 7, 8, 5, 6},
+			expected: labels.FromStrings("__name__", "test_metric", "b", "c", "f", "g"),
+		},
+		{
+			name:        "unsorted labels",
+			refs:        []uint32{1, 2, 3, 4, 7, 8},
+			expectedErr: "labels are not sorted lexicographically: b is not after foo",
+		},
+		{
+			name:        "duplicate label names",
+			refs:        []uint32{1, 2, 3, 4, 3, 6},
+			expectedErr: "duplicate label with name: foo",
+		},
+		{
+			name:        "odd number of label refs",
+			refs:        []uint32{1, 2, 3},
+			expectedErr: "invalid labelRefs length 3",
+		},
+		{
+			name:        "symbol ref out of bounds",
+			refs:        []uint32{1, 2, 99, 2},
+			expectedErr: "labelRefs 99 (name) = 2 (value) outside of symbols table (size 9)",
+		},
+		{
+			name:        "32-bit overflow symbol ref",
+			refs:        []uint32{1, 2, 0x80000001, 2},
+			expectedErr: "labelRefs 2147483649 (name) = 2 (value) outside of symbols table (size 9)",
+		},
+		{
+			name:     "empty label refs",
+			refs:     []uint32{},
+			expected: labels.EmptyLabels(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("TimeSeries.ToLabels", func(t *testing.T) {
+				lbls, err := (TimeSeries{LabelsRefs: tc.refs}).ToLabels(&b, symbols)
+				if tc.expectedErr != "" {
+					require.EqualError(t, err, tc.expectedErr)
+					return
+				}
+				require.NoError(t, err)
+				testutil.RequireEqual(t, tc.expected, lbls)
+			})
+			t.Run("Exemplar.ToExemplar", func(t *testing.T) {
+				ex, err := (Exemplar{LabelsRefs: tc.refs}).ToExemplar(&b, symbols)
+				if tc.expectedErr != "" {
+					require.EqualError(t, err, tc.expectedErr)
+					return
+				}
+				require.NoError(t, err)
+				testutil.RequireEqual(t, tc.expected, ex.Labels)
+			})
+		})
+	}
+}
+
+func BenchmarkTimeSeries_ToLabels(b *testing.B) {
+	symbols := []string{"", "__name__", "http_requests_total", "method", "POST", "handler", "/api/v1/query", "status", "200", "instance", "localhost:9090", "job", "prometheus"}
+	ts := TimeSeries{
+		// Sorted: __name__, handler, instance, job, method, status
+		LabelsRefs: []uint32{1, 2, 5, 6, 9, 10, 11, 12, 3, 4, 7, 8},
+	}
+	builder := labels.NewScratchBuilder(0)
+
+	var lbls labels.Labels
+	var err error
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		lbls, err = ts.ToLabels(&builder, symbols)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	if lbls.Len() != 6 {
+		b.Fatalf("unexpected labels length %d", lbls.Len())
 	}
 }
