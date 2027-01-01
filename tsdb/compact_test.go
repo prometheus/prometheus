@@ -14,6 +14,7 @@
 package tsdb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -448,6 +449,43 @@ func TestLeveledCompactor(t *testing.T) {
 				},
 				expected: []string{"1", "2"},
 			},
+			"Blocks whose compacted index fits in the 64GiB limit are compacted": {
+				metas: []dirMeta{
+					metaRangeWithIndexSize("1", 0, 20, 20<<30),
+					metaRangeWithIndexSize("2", 20, 40, 20<<30),
+					metaRangeWithIndexSize("3", 40, 60, 20<<30),
+					metaRangeWithIndexSize("4", 60, 80, 20<<30),
+				},
+				expected: []string{"1", "2", "3"},
+			},
+			"Blocks whose compacted index could exceed the 64GiB limit are not compacted": {
+				metas: []dirMeta{
+					metaRangeWithIndexSize("1", 0, 20, 30<<30),
+					metaRangeWithIndexSize("2", 20, 40, 30<<30),
+					metaRangeWithIndexSize("3", 40, 60, 30<<30),
+					metaRangeWithIndexSize("4", 60, 80, 30<<30),
+				},
+				expected: nil,
+			},
+			"Range over the index size limit is skipped and the next range is compacted": {
+				metas: []dirMeta{
+					metaRangeWithIndexSize("1", 0, 20, 30<<30),
+					metaRangeWithIndexSize("2", 20, 40, 30<<30),
+					metaRangeWithIndexSize("3", 40, 60, 30<<30),
+					metaRangeWithIndexSize("4", 60, 80, 1<<30),
+					metaRangeWithIndexSize("5", 80, 100, 1<<30),
+					metaRangeWithIndexSize("6", 100, 120, 1<<30),
+					metaRangeWithIndexSize("7", 120, 140, 1<<30),
+				},
+				expected: []string{"4", "5", "6"},
+			},
+			"Overlapping blocks are compacted whatever their index size": {
+				metas: []dirMeta{
+					metaRangeWithIndexSize("1", 0, 20, 40<<30),
+					metaRangeWithIndexSize("2", 10, 30, 40<<30),
+				},
+				expected: []string{"1", "2"},
+			},
 		}
 
 		for title, c := range cases {
@@ -459,6 +497,24 @@ func TestLeveledCompactor(t *testing.T) {
 				return
 			}
 		}
+	})
+
+	// Index format V4 has no 64GiB limit on the index file, so the index
+	// size does not stop a compaction.
+	t.Run("index format V4", func(t *testing.T) {
+		c, err := NewLeveledCompactorWithOptions(context.Background(), nil, nil, []int64{20, 60, 180}, nil, LeveledCompactorOptions{
+			IndexFormatVersion: index.FormatV4,
+		})
+		require.NoError(t, err)
+
+		res, err := c.plan([]dirMeta{
+			metaRangeWithIndexSize("1", 0, 20, 30<<30),
+			metaRangeWithIndexSize("2", 20, 40, 30<<30),
+			metaRangeWithIndexSize("3", 40, 60, 30<<30),
+			metaRangeWithIndexSize("4", 60, 80, 30<<30),
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"1", "2", "3"}, res)
 	})
 
 	// Tests for the public Plan() method.
@@ -515,6 +571,44 @@ func TestLeveledCompactor(t *testing.T) {
 			require.Len(t, evaluatedBlocks, 2, "Expected only 2 blocks to be evaluated")
 			require.Contains(t, evaluatedBlocks, block1ULID)
 			require.Contains(t, evaluatedBlocks, block2ULID)
+		})
+
+		// Verify that Plan reads the index sizes from disk and does not select
+		// blocks whose compacted index could exceed the limit.
+		t.Run("index size limit", func(t *testing.T) {
+			dir := t.TempDir()
+			for i := range 4 {
+				mint := int64(i * 20)
+				createBlock(t, dir, genSeries(10, 3, mint, mint+20))
+			}
+
+			var logs bytes.Buffer
+			c, err := NewLeveledCompactor(context.Background(), nil, slog.New(slog.NewTextHandler(&logs, nil)), []int64{20, 60, 180}, nil, nil)
+			require.NoError(t, err)
+
+			plan, err := c.Plan(dir)
+			require.NoError(t, err)
+			require.Len(t, plan, 3)
+
+			var indexSize int64
+			for _, blockDir := range plan {
+				fi, err := os.Stat(filepath.Join(blockDir, indexFilename))
+				require.NoError(t, err)
+				indexSize += fi.Size()
+			}
+
+			c.maxIndexSize = indexSize
+			plan, err = c.Plan(dir)
+			require.NoError(t, err)
+			require.Len(t, plan, 3, "the limit is inclusive")
+
+			c.maxIndexSize = indexSize - 1
+			for range 2 {
+				plan, err = c.Plan(dir)
+				require.NoError(t, err)
+				require.Empty(t, plan)
+			}
+			require.Equal(t, 1, strings.Count(logs.String(), "level=WARN"), "the warning is logged once per range")
 		})
 	})
 }
@@ -595,6 +689,12 @@ func metaRange(name string, mint, maxt int64, stats *BlockStats) dirMeta {
 		dir:  name,
 		meta: meta,
 	}
+}
+
+func metaRangeWithIndexSize(name string, mint, maxt, indexSize int64) dirMeta {
+	dm := metaRange(name, mint, maxt, nil)
+	dm.indexSize = indexSize
+	return dm
 }
 
 type erringBReader struct{}

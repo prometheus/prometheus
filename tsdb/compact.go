@@ -20,9 +20,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -91,7 +94,19 @@ type LeveledCompactor struct {
 	indexFormatVersion          int
 	postingsDecoderFactory      PostingsDecoderFactory
 	enableOverlappingCompaction bool
+
+	// maxIndexSize is the largest estimated index size, in bytes, of a block
+	// created by a leveled compaction. Zero disables the check. See selectDirs.
+	maxIndexSize int64
+	// indexSizeWarned holds the block ranges already logged as too large to
+	// compact, so that the warning is not repeated on every Plan call.
+	indexSizeWarnedMtx sync.Mutex
+	indexSizeWarned    map[string]struct{}
 }
+
+// maxV2IndexFileSize is the largest index file the V2 index writer can write.
+// See index.ErrIndexExceeds64GiB.
+const maxV2IndexFileSize int64 = 16 * math.MaxUint32
 
 type CompactorMetrics struct {
 	Ran               prometheus.Counter
@@ -237,6 +252,12 @@ func NewLeveledCompactorWithOptions(ctx context.Context, r prometheus.Registerer
 	if opts.Metrics == nil {
 		opts.Metrics = NewCompactorMetrics(r)
 	}
+	// Only the V2 index format limits the size of the whole index file. V4
+	// limits only where series entries start, which Plan does not estimate.
+	var maxIndexSize int64
+	if opts.IndexFormatVersion != index.FormatV4 {
+		maxIndexSize = maxV2IndexFileSize
+	}
 	return &LeveledCompactor{
 		ranges:                      ranges,
 		chunkPool:                   pool,
@@ -251,12 +272,16 @@ func NewLeveledCompactorWithOptions(ctx context.Context, r prometheus.Registerer
 		postingsDecoderFactory:      opts.PD,
 		enableOverlappingCompaction: opts.EnableOverlappingCompaction,
 		blockExcludeFunc:            opts.BlockExcludeFilter,
+		maxIndexSize:                maxIndexSize,
+		indexSizeWarned:             map[string]struct{}{},
 	}, nil
 }
 
 type dirMeta struct {
 	dir  string
 	meta *BlockMeta
+	// indexSize is the size of the block's index file in bytes.
+	indexSize int64
 }
 
 // Plan returns a list of compactable blocks in the provided directory.
@@ -285,9 +310,29 @@ func (c *LeveledCompactor) Plan(dir string) ([]string, error) {
 			// then you will compact in a non-continuous way, leaving gaps of individual un-compacted blocks.
 			break
 		}
-		dms = append(dms, dirMeta{dir, meta})
+		dm := dirMeta{dir: dir, meta: meta}
+		if c.maxIndexSize > 0 {
+			if dm.indexSize, err = indexFileSize(dir); err != nil {
+				return nil, err
+			}
+		}
+		dms = append(dms, dm)
 	}
 	return c.plan(dms)
+}
+
+// indexFileSize returns the size in bytes of the index file of the block in dir.
+// It returns 0 if there is no index file, so that one corrupted block does not
+// stop the compaction of the other blocks.
+func indexFileSize(dir string) (int64, error) {
+	fi, err := os.Stat(filepath.Join(dir, indexFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get index size of block %s: %w", dir, err)
+	}
+	return fi.Size(), nil
 }
 
 func (c *LeveledCompactor) plan(dms []dirMeta) ([]string, error) {
@@ -423,11 +468,13 @@ func (c *LeveledCompactor) selectDirs(ds []dirMeta) []dirMeta {
 
 	Outer:
 		for _, p := range parts {
-			// Do not select the range if it has a block whose compaction failed.
+			var indexSize int64
 			for _, dm := range p {
+				// Do not select the range if it has a block whose compaction failed.
 				if dm.meta.Compaction.Failed {
 					continue Outer
 				}
+				indexSize += dm.indexSize
 			}
 
 			mint := p[0].meta.MinTime
@@ -437,12 +484,42 @@ func (c *LeveledCompactor) selectDirs(ds []dirMeta) []dirMeta {
 			// This ensures we don't compact blocks prematurely when another one of the same
 			// size still fits in the range.
 			if (maxt-mint == iv || maxt <= highTime) && len(p) > 1 {
+				// Do not select the range if the index of the compacted block could
+				// exceed the limit. The sum of the source index sizes is only an
+				// estimate. It is usually too high, as blocks share symbols and series.
+				if c.maxIndexSize > 0 && indexSize > c.maxIndexSize {
+					c.warnIndexSizeExceeded(p, indexSize)
+					continue
+				}
 				return p
 			}
 		}
 	}
 
 	return nil
+}
+
+// warnIndexSizeExceeded logs, once per range, that a range of blocks is not
+// compacted because the index of the compacted block could be too large.
+func (c *LeveledCompactor) warnIndexSizeExceeded(p []dirMeta, indexSize int64) {
+	blocks := make([]string, 0, len(p))
+	for _, dm := range p {
+		blocks = append(blocks, filepath.Base(dm.dir))
+	}
+	key := strings.Join(blocks, ",")
+
+	c.indexSizeWarnedMtx.Lock()
+	defer c.indexSizeWarnedMtx.Unlock()
+	if _, ok := c.indexSizeWarned[key]; ok {
+		return
+	}
+	c.indexSizeWarned[key] = struct{}{}
+	c.logger.Warn(
+		"not compacting blocks, the index of the compacted block could exceed the size limit",
+		"blocks", key,
+		"estimated_index_bytes", indexSize,
+		"max_index_bytes", c.maxIndexSize,
+	)
 }
 
 // selectOverlappingDirs returns all dirs with overlapping time ranges.

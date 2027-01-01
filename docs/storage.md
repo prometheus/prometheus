@@ -86,6 +86,10 @@ or 31 days, whichever is smaller. Because both the source blocks and the new com
 must coexist on disk, on-disk size can briefly exceed `storage.tsdb.retention.size`; the
 excess is released when the next retention cleanup removes the source blocks.
 
+Compaction does not merge non-overlapping blocks whose index files add up to more
+than 64 GiB, the index size limit of the default index format. These blocks stay
+as they are.
+
 ### Operational aspects
 
 Prometheus has several flags that configure local storage. The most important are:
