@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -65,6 +66,7 @@ import (
 	"github.com/prometheus/prometheus/discovery/zookeeper"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/relabel"
+	"github.com/prometheus/prometheus/storage/remote/azuread"
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
@@ -3985,4 +3987,293 @@ remote_write:
 			require.Equal(t, tc.expectSendNativeHistograms, cfg.RemoteWriteConfigs[0].SendNativeHistograms)
 		})
 	}
+}
+
+func TestRemoteWriteConfigSetDirectory(t *testing.T) {
+	cfgDir := t.TempDir()
+	otherDir := t.TempDir()
+	t.Chdir(otherDir)
+
+	absCreds := filepath.Join(t.TempDir(), "creds.json")
+	absCert := filepath.Join(t.TempDir(), "client.pem")
+	absKey := filepath.Join(t.TempDir(), "client.key")
+	absToken := filepath.Join(t.TempDir(), "token")
+	const (
+		clientID = "00000000-0000-0000-0000-000000000001"
+		tenantID = "00000000-0000-0000-0000-000000000002"
+	)
+
+	cases := []struct {
+		name     string
+		envSet   bool
+		envValue string
+		yaml     string
+		check    func(t *testing.T, rw *RemoteWriteConfig)
+	}{
+		{
+			name: "google_iam relative credentials_file is joined with config dir",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    google_iam:
+      credentials_file: creds/sa.json
+`,
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Equal(t, filepath.Join(cfgDir, "creds", "sa.json"), rw.GoogleIAMConfig.CredentialsFile)
+			},
+		},
+		{
+			name: "google_iam absolute credentials_file is unchanged",
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    google_iam:
+      credentials_file: %q
+`, absCreds),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Equal(t, absCreds, rw.GoogleIAMConfig.CredentialsFile)
+			},
+		},
+		{
+			name: "google_iam empty credentials_file stays empty",
+			yaml: `
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    google_iam: {}
+`,
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Empty(t, rw.GoogleIAMConfig.CredentialsFile)
+			},
+		},
+		{
+			name: "azuread certificate relative paths are joined with config dir",
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      certificate:
+        client_id: %s
+        tenant_id: %s
+        certificate_path: certs/client.pem
+        certificate_key_path: certs/client.key
+`, clientID, tenantID),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Equal(t, filepath.Join(cfgDir, "certs", "client.pem"), rw.AzureADConfig.Certificate.CertificatePath)
+				require.Equal(t, filepath.Join(cfgDir, "certs", "client.key"), rw.AzureADConfig.Certificate.CertificateKeyPath)
+			},
+		},
+		{
+			name: "azuread certificate absolute paths and empty key path are unchanged",
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      certificate:
+        client_id: %s
+        tenant_id: %s
+        certificate_path: %q
+`, clientID, tenantID, absCert),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Equal(t, absCert, rw.AzureADConfig.Certificate.CertificatePath)
+				require.Empty(t, rw.AzureADConfig.Certificate.CertificateKeyPath)
+			},
+		},
+		{
+			name: "azuread certificate absolute key path is unchanged",
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      certificate:
+        client_id: %s
+        tenant_id: %s
+        certificate_path: certs/client.pem
+        certificate_key_path: %q
+`, clientID, tenantID, absKey),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Equal(t, filepath.Join(cfgDir, "certs", "client.pem"), rw.AzureADConfig.Certificate.CertificatePath)
+				require.Equal(t, absKey, rw.AzureADConfig.Certificate.CertificateKeyPath)
+			},
+		},
+		{
+			name: "azuread workload_identity relative token_file_path is joined with config dir",
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      workload_identity:
+        client_id: %s
+        tenant_id: %s
+        token_file_path: tokens/azure.jwt
+`, clientID, tenantID),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Equal(t, filepath.Join(cfgDir, "tokens", "azure.jwt"), rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+			},
+		},
+		{
+			name: "azuread workload_identity absolute token_file_path is unchanged",
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      workload_identity:
+        client_id: %s
+        tenant_id: %s
+        token_file_path: %q
+`, clientID, tenantID, absToken),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Equal(t, absToken, rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+			},
+		},
+		{
+			name:     "azuread workload_identity explicit token_file_path equal to env var is joined with config dir",
+			envSet:   true,
+			envValue: filepath.Join("env", "token"),
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      workload_identity:
+        client_id: %s
+        tenant_id: %s
+        token_file_path: %s
+`, clientID, tenantID, filepath.Join("env", "token")),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Equal(t, filepath.Join(cfgDir, "env", "token"), rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+			},
+		},
+		{
+			name:     "azuread workload_identity omitted token_file_path stays empty under relative env var",
+			envSet:   true,
+			envValue: filepath.Join("env", "azure.jwt"),
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      workload_identity:
+        client_id: %s
+        tenant_id: %s
+`, clientID, tenantID),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Empty(t, rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+			},
+		},
+		{
+			name: "azuread workload_identity omitted token_file_path stays empty without env var",
+			yaml: fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      workload_identity:
+        client_id: %s
+        tenant_id: %s
+`, clientID, tenantID),
+			check: func(t *testing.T, rw *RemoteWriteConfig) {
+				require.Empty(t, rw.AzureADConfig.WorkloadIdentity.TokenFilePath)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envSet {
+				t.Setenv(azuread.AzureFederatedTokenFileEnvVar, tc.envValue)
+			} else {
+				prev, ok := os.LookupEnv(azuread.AzureFederatedTokenFileEnvVar)
+				require.NoError(t, os.Unsetenv(azuread.AzureFederatedTokenFileEnvVar))
+				t.Cleanup(func() {
+					if ok {
+						_ = os.Setenv(azuread.AzureFederatedTokenFileEnvVar, prev)
+					}
+				})
+			}
+
+			cfgPath := filepath.Join(cfgDir, "prometheus.yml")
+			require.NoError(t, os.WriteFile(cfgPath, []byte(tc.yaml), 0o600))
+
+			cfg, err := LoadFile(cfgPath, false, promslog.NewNopLogger())
+			require.NoError(t, err)
+			require.Len(t, cfg.RemoteWriteConfigs, 1)
+			tc.check(t, cfg.RemoteWriteConfigs[0])
+		})
+	}
+
+	t.Run("all four relative paths resolved via single LoadFile from another working directory", func(t *testing.T) {
+		yamlContent := fmt.Sprintf(`
+remote_write:
+  - url: http://localhost:9090/api/v1/write
+    google_iam:
+      credentials_file: creds/sa.json
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      certificate:
+        client_id: %s
+        tenant_id: %s
+        certificate_path: certs/client.pem
+        certificate_key_path: certs/client.key
+  - url: http://localhost:9090/api/v1/write
+    azuread:
+      workload_identity:
+        client_id: %s
+        tenant_id: %s
+        token_file_path: tokens/azure.jwt
+`, clientID, tenantID, clientID, tenantID)
+		cfgPath := filepath.Join(cfgDir, "all-paths.yml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte(yamlContent), 0o600))
+
+		cfg, err := LoadFile(cfgPath, false, promslog.NewNopLogger())
+		require.NoError(t, err)
+		require.Len(t, cfg.RemoteWriteConfigs, 3)
+		require.Equal(t, filepath.Join(cfgDir, "creds", "sa.json"), cfg.RemoteWriteConfigs[0].GoogleIAMConfig.CredentialsFile)
+		require.Equal(t, filepath.Join(cfgDir, "certs", "client.pem"), cfg.RemoteWriteConfigs[1].AzureADConfig.Certificate.CertificatePath)
+		require.Equal(t, filepath.Join(cfgDir, "certs", "client.key"), cfg.RemoteWriteConfigs[1].AzureADConfig.Certificate.CertificateKeyPath)
+		require.Equal(t, filepath.Join(cfgDir, "tokens", "azure.jwt"), cfg.RemoteWriteConfigs[2].AzureADConfig.WorkloadIdentity.TokenFilePath)
+	})
+
+	t.Run("azuread workload_identity YAML round-trip and override with env var", func(t *testing.T) {
+		envToken := filepath.Join("env", "token")
+		t.Setenv(azuread.AzureFederatedTokenFileEnvVar, envToken)
+
+		raw := fmt.Sprintf(`
+remote_write:
+  - url: https://example.org/env
+    azuread:
+      workload_identity:
+        client_id: %s
+        tenant_id: %s
+`, clientID, tenantID)
+
+		cfg1, err := Load(raw, promslog.NewNopLogger())
+		require.NoError(t, err)
+
+		out, err := yaml.Marshal(cfg1)
+		require.NoError(t, err)
+		require.NotContains(t, string(out), "token_file_path")
+
+		cfg2, err := Load(string(out), promslog.NewNopLogger())
+		require.NoError(t, err)
+		require.Equal(t, cfg1, cfg2)
+		require.True(t, reflect.DeepEqual(cfg1, cfg2))
+
+		// Direct RemoteWriteConfig YAML round-trip preserves equality on both outer and nested Azure structs.
+		rw1 := cfg1.RemoteWriteConfigs[0]
+		rwBytes, err := yaml.Marshal(rw1)
+		require.NoError(t, err)
+		var rw2 RemoteWriteConfig
+		require.NoError(t, yaml.Unmarshal(rwBytes, &rw2))
+		require.True(t, reflect.DeepEqual(*rw1, rw2))
+		require.True(t, reflect.DeepEqual(rw1.AzureADConfig, rw2.AzureADConfig))
+
+		// Calling SetDirectory on the round-tripped config leaves the unset path empty so env/token is not rewritten.
+		cfg2.SetDirectory(cfgDir)
+		require.Empty(t, cfg2.RemoteWriteConfigs[0].AzureADConfig.WorkloadIdentity.TokenFilePath)
+
+		// Programmatically overriding TokenFilePath after env load is joined with cfgDir.
+		cfg3, err := Load(raw, promslog.NewNopLogger())
+		require.NoError(t, err)
+		cfg3.RemoteWriteConfigs[0].AzureADConfig.WorkloadIdentity.TokenFilePath = "override"
+		require.NoError(t, cfg3.RemoteWriteConfigs[0].AzureADConfig.Validate())
+		cfg3.SetDirectory(cfgDir)
+		require.Equal(t, filepath.Join(cfgDir, "override"), cfg3.RemoteWriteConfigs[0].AzureADConfig.WorkloadIdentity.TokenFilePath)
+	})
 }

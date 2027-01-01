@@ -31,6 +31,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/storage/remote/azuread"
 	"github.com/prometheus/prometheus/util/logging"
 )
 
@@ -234,10 +235,32 @@ func labelsToEqualityMatchers(ls model.LabelSet) []*labels.Matcher {
 
 // Used for hashing configs and diff'ing hashes in ApplyConfig.
 func toHash(data any) (string, error) {
+	switch rwConf := data.(type) {
+	case *config.RemoteWriteConfig:
+		data = remoteWriteConfigForHash(rwConf)
+	case config.RemoteWriteConfig:
+		data = remoteWriteConfigForHash(&rwConf)
+	}
 	bytes, err := yaml.Marshal(data)
 	if err != nil {
 		return "", err
 	}
 	hash := md5.Sum(bytes)
 	return hex.EncodeToString(hash[:]), nil
+}
+
+// remoteWriteConfigForHash fills an omitted Azure workload identity token file path
+// on a shallow copy so queue identity hashes match the effective credential path
+// without mutating the caller's config or changing serialized YAML output.
+func remoteWriteConfigForHash(rwConf *config.RemoteWriteConfig) *config.RemoteWriteConfig {
+	if rwConf == nil || rwConf.AzureADConfig == nil || rwConf.AzureADConfig.WorkloadIdentity == nil || rwConf.AzureADConfig.WorkloadIdentity.TokenFilePath != "" {
+		return rwConf
+	}
+	cfgCopy := *rwConf
+	azureCopy := *rwConf.AzureADConfig
+	workloadCopy := *rwConf.AzureADConfig.WorkloadIdentity
+	workloadCopy.TokenFilePath = azuread.ResolveWorkloadIdentityTokenFilePath(workloadCopy.TokenFilePath)
+	azureCopy.WorkloadIdentity = &workloadCopy
+	cfgCopy.AzureADConfig = &azureCopy
+	return &cfgCopy
 }

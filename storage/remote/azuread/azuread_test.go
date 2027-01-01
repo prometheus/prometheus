@@ -15,13 +15,17 @@ package azuread
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -544,6 +548,12 @@ func TestWorkloadIdentityTokenFilePath(t *testing.T) {
 			expectedTokenPath: DefaultWorkloadIdentityTokenPath,
 		},
 		{
+			name:              "falls back to the default path when the environment variable is empty",
+			envValue:          "",
+			envSet:            true,
+			expectedTokenPath: DefaultWorkloadIdentityTokenPath,
+		},
+		{
 			name:              "an explicit token_file_path takes precedence over the environment variable",
 			envValue:          envTokenPath,
 			envSet:            true,
@@ -557,7 +567,8 @@ func TestWorkloadIdentityTokenFilePath(t *testing.T) {
 			if c.envSet {
 				t.Setenv(AzureFederatedTokenFileEnvVar, c.envValue)
 			} else {
-				// t.Setenv with an empty value still sets the variable, so unset it explicitly.
+				// t.Setenv with an empty value still sets the variable, so register cleanup via t.Setenv before unsetting.
+				t.Setenv(AzureFederatedTokenFileEnvVar, "")
 				require.NoError(t, os.Unsetenv(AzureFederatedTokenFileEnvVar))
 			}
 
@@ -571,7 +582,94 @@ func TestWorkloadIdentityTokenFilePath(t *testing.T) {
 			}
 
 			require.NoError(t, cfg.Validate())
-			require.Equal(t, c.expectedTokenPath, cfg.WorkloadIdentity.TokenFilePath)
+			// Validate must not overwrite TokenFilePath with the environment or default fallback,
+			// so SetDirectory and YAML round-trips preserve whether the user configured a path.
+			require.Equal(t, c.configTokenPath, cfg.WorkloadIdentity.TokenFilePath)
+			require.Equal(t, c.expectedTokenPath, ResolveWorkloadIdentityTokenFilePath(cfg.WorkloadIdentity.TokenFilePath))
+		})
+	}
+}
+
+func TestWorkloadIdentityCredentialUsesResolvedTokenFilePath(t *testing.T) {
+	cfgDir := t.TempDir()
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	relEnvPath := filepath.Join("env", "token")
+	t.Setenv(AzureFederatedTokenFileEnvVar, relEnvPath)
+
+	noNetOpts := &azcore.ClientOptions{
+		Cloud: cloud.AzurePublic,
+		Retry: policy.RetryOptions{MaxRetries: -1},
+		Transport: &http.Client{
+			Transport: promhttp.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				base := "https://" + req.URL.Host + "/" + dummyTenantID
+				var body string
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/discovery/instance"):
+					body = `{"tenant_discovery_endpoint":"` + base + `/v2.0/.well-known/openid-configuration","api-version":"1.1","metadata":[{"preferred_network":"` + req.URL.Host + `","preferred_cache":"` + req.URL.Host + `","aliases":["` + req.URL.Host + `"]}]}`
+				case strings.HasSuffix(req.URL.Path, "/openid-configuration"):
+					body = `{"token_endpoint":"` + base + `/oauth2/v2.0/token","issuer":"` + base + `/v2.0","authorization_endpoint":"` + base + `/oauth2/v2.0/authorize"}`
+				default:
+					return nil, errors.New("unexpected network request: " + req.URL.String())
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    req,
+				}, nil
+			}),
+		},
+	}
+
+	cases := []struct {
+		name            string
+		configTokenPath string
+		wantPathInErr   string
+		rejectPathInErr string
+	}{
+		{
+			name:            "omitted token_file_path uses relative env path unchanged after SetDirectory",
+			configTokenPath: "",
+			wantPathInErr:   relEnvPath,
+			rejectPathInErr: cfgDir,
+		},
+		{
+			name:            "explicit token_file_path equal to env var is joined with config dir",
+			configTokenPath: relEnvPath,
+			wantPathInErr:   filepath.Join(cfgDir, relEnvPath),
+		},
+		{
+			name:            "override after load is joined with config dir",
+			configTokenPath: "override",
+			wantPathInErr:   filepath.Join(cfgDir, "override"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &AzureADConfig{
+				Cloud: "AzurePublic",
+				WorkloadIdentity: &WorkloadIdentityConfig{
+					ClientID:      dummyClientID,
+					TenantID:      dummyTenantID,
+					TokenFilePath: tc.configTokenPath,
+				},
+			}
+			require.NoError(t, cfg.Validate())
+			cfg.SetDirectory(cfgDir)
+
+			cred, err := newWorkloadIdentityTokenCredential(noNetOpts, cfg.WorkloadIdentity)
+			require.NoError(t, err)
+			_, err = cred.GetToken(context.Background(), policy.TokenRequestOptions{
+				Scopes: []string{IngestionPublicAudience},
+			})
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantPathInErr)
+			if tc.rejectPathInErr != "" {
+				require.NotContains(t, err.Error(), tc.rejectPathInErr)
+			}
 		})
 	}
 }
