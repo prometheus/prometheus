@@ -117,6 +117,9 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 // SetDirectory joins any relative file paths with dir.
 func (c *SDConfig) SetDirectory(dir string) {
 	c.HTTPClientConfig.SetDirectory(dir)
+	c.ServiceAccountKeyPath = config.JoinDir(dir, c.ServiceAccountKeyPath)
+	c.PrivateKeyPath = config.JoinDir(dir, c.PrivateKeyPath)
+	c.CredentialsFilePath = config.JoinDir(dir, c.CredentialsFilePath)
 }
 
 // Discovery periodically performs STACKIT API requests. It implements
