@@ -192,9 +192,9 @@ see the raw metric names it exposes. Then enter one of them, such as
 `node_cpu_seconds_total`, into the expression browser and click "Execute". This
 should return one time series per CPU and mode for each instance, for example:
 
-​```
+```
 node_cpu_seconds_total{cpu="0",group="production",instance="localhost:8080",job="node",mode="idle"}
-​```
+```
 
 To browse every metric name that is currently available, open the query options
 menu (the three-dots button to the right of the expression input) and select
