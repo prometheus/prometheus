@@ -203,8 +203,9 @@ type ChunkDiskMapper struct {
 
 	// The values in evtlPos represent the file position which will eventually be
 	// reached once the content of the write queue has been fully processed.
-	evtlPosMtx sync.Mutex
-	evtlPos    chunkPos
+	evtlPosMtx   sync.Mutex
+	evtlPos      chunkPos
+	oooFileMints map[int]int64
 
 	byteBuf      [MaxHeadChunkMetaSize]byte // Buffer used to write the header of the chunk.
 	chkWriter    *bufio.Writer              // Writer for the current open file.
@@ -265,6 +266,7 @@ func NewChunkDiskMapper(reg prometheus.Registerer, dir string, pool chunkenc.Poo
 		writeBufferSize: writeBufferSize,
 		crc32:           newCRC32(),
 		chunkBuffer:     newChunkBuffer(),
+		oooFileMints:    make(map[int]int64),
 	}
 
 	if writeQueueSize > 0 {
@@ -476,6 +478,12 @@ func (cdm *ChunkDiskMapper) WriteChunk(seriesRef HeadSeriesRef, mint, maxt int64
 	cdm.evtlPosMtx.Lock()
 	defer cdm.evtlPosMtx.Unlock()
 	ref, cutFile := cdm.evtlPos.getNextChunkRef(chk)
+	if isOOO {
+		seq, _ := ref.Unpack()
+		if fileMint, ok := cdm.oooFileMints[seq]; !ok || mint < fileMint {
+			cdm.oooFileMints[seq] = mint
+		}
+	}
 
 	if cdm.writeQueue != nil {
 		return cdm.writeChunkViaQueue(ref, isOOO, cutFile, seriesRef, mint, maxt, chk, callback)
@@ -849,6 +857,8 @@ func (cdm *ChunkDiskMapper) Chunk(ref ChunkDiskMapperRef) (chunkenc.Chunk, error
 // NOTE: This method needs to be called at least once after creating ChunkDiskMapper
 // to set the maxt of all files.
 func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chunkRef ChunkDiskMapperRef, mint, maxt int64, numSamples uint16, encoding chunkenc.Encoding, isOOO bool) error) (err error) {
+	cdm.evtlPosMtx.Lock()
+	defer cdm.evtlPosMtx.Unlock()
 	cdm.writePathMtx.Lock()
 	defer cdm.writePathMtx.Unlock()
 
@@ -941,6 +951,11 @@ func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chu
 				mmapFile.maxt = maxt
 			}
 			isOOO := cdm.IsOutOfOrderChunk(chkEnc)
+			if isOOO {
+				if fileMint, ok := cdm.oooFileMints[segID]; !ok || mint < fileMint {
+					cdm.oooFileMints[segID] = mint
+				}
+			}
 			// Extract the encoding from the byte. ChunkDiskMapper uses only the last 7 bits for the encoding.
 			chkEnc = cdm.RemoveMasks(chkEnc)
 			if err := f(seriesRef, chunkRef, mint, maxt, numSamples, chkEnc, isOOO); err != nil {
@@ -964,6 +979,19 @@ func (cdm *ChunkDiskMapper) IterateAllChunks(f func(seriesRef HeadSeriesRef, chu
 	}
 
 	return nil
+}
+
+// MinOOOTime returns the earliest timestamp of out-of-order chunks in the
+// mapper's files and write queue, or math.MaxInt64 when none exist.
+func (cdm *ChunkDiskMapper) MinOOOTime() int64 {
+	cdm.evtlPosMtx.Lock()
+	defer cdm.evtlPosMtx.Unlock()
+
+	mint := int64(math.MaxInt64)
+	for _, fileMint := range cdm.oooFileMints {
+		mint = min(mint, fileMint)
+	}
+	return mint
 }
 
 // Truncate deletes the head chunk files with numbers less than the given fileNo.
@@ -1028,6 +1056,9 @@ func (cdm *ChunkDiskMapper) deleteFiles(removedFiles []int) ([]int, error) {
 		if err := os.Remove(segmentFile(cdm.dir.Name(), seq)); err != nil {
 			return removedFiles[i:], err
 		}
+		cdm.evtlPosMtx.Lock()
+		delete(cdm.oooFileMints, seq)
+		cdm.evtlPosMtx.Unlock()
 	}
 
 	return nil, nil

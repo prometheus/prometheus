@@ -457,8 +457,9 @@ func (ch *OOOCompactionHead) Chunks() (ChunkReader, error) {
 	return NewHeadAndOOOChunkReader(ch.head, ch.mint, ch.maxt, nil, nil, ch.lastMmapRef), nil
 }
 
-func (*OOOCompactionHead) Tombstones() (tombstones.Reader, error) {
-	return tombstones.NewMemTombstones(), nil
+// Tombstones returns a reader over the head's tombstones.
+func (ch *OOOCompactionHead) Tombstones() (tombstones.Reader, error) {
+	return ch.head.Tombstones()
 }
 
 var oooCompactionHeadULID = ulid.MustParse("0000000000XX000COMPACTHEAD")

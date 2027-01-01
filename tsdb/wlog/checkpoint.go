@@ -158,6 +158,13 @@ const (
 //
 // The checkpoint starts with the minimum valid time, readable with ReadMinValidTime.
 func Checkpoint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.HeadSeriesRef) bool, mint int64, enableSTStorage bool) (*CheckpointStats, error) {
+	return CheckpointWithTombstoneMint(logger, w, from, to, keep, mint, mint, enableSTStorage)
+}
+
+// CheckpointWithTombstoneMint is like Checkpoint but uses tombstoneMint to decide
+// which tombstones to drop. Out-of-order samples can still need tombstones
+// older than the minimum timestamp of the in-order WAL samples.
+func CheckpointWithTombstoneMint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.HeadSeriesRef) bool, mint, tombstoneMint int64, enableSTStorage bool) (*CheckpointStats, error) {
 	stats := &CheckpointStats{}
 	var sgmReader io.ReadCloser
 
@@ -404,7 +411,7 @@ func Checkpoint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.He
 					continue
 				}
 				for _, iv := range s.Intervals {
-					if iv.Maxt >= mint {
+					if iv.Maxt >= tombstoneMint {
 						repl = append(repl, s)
 						break
 					}

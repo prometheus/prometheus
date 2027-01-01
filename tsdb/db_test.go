@@ -2238,6 +2238,126 @@ func TestOOOSampleLossOnWALCheckpointBeforeOOOCompaction(t *testing.T) {
 	}
 }
 
+func TestDeleteOutOfOrderSamples(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		mint, maxt     int64
+		oooOnly        bool
+		oooDisabled    bool
+		compactOOO     bool
+		compactInOrder bool
+		checkpoint     bool
+		reopen         bool
+		snapshot       bool
+		want           []int64
+	}{
+		{name: "mmapped only", mint: 50, maxt: 50, want: []int64{60, 70, 100, 110}},
+		{name: "in memory only", mint: 70, maxt: 70, want: []int64{50, 60, 100, 110}},
+		{name: "spans in order and out of order", mint: 60, maxt: 100, want: []int64{50, 110}},
+		{name: "deletes all samples", mint: math.MinInt64, maxt: math.MaxInt64},
+		{name: "out of order only series", mint: 50, maxt: 60, oooOnly: true, want: []int64{70}},
+		{name: "out of order compaction", mint: 50, maxt: 60, compactOOO: true, want: []int64{70, 100, 110}},
+		{name: "in order compaction", mint: 50, maxt: 70, compactInOrder: true, want: []int64{100, 110}},
+		{name: "WAL and WBL replay", mint: 60, maxt: 70, reopen: true, want: []int64{50, 100, 110}},
+		{name: "WAL checkpoint replay", mint: 60, maxt: 70, checkpoint: true, compactInOrder: true, reopen: true, want: []int64{50, 100, 110}},
+		{name: "checkpoint after out of order compaction", mint: 50, maxt: 60, compactOOO: true, checkpoint: true, compactInOrder: true, reopen: true, want: []int64{70, 100, 110}},
+		{name: "shutdown snapshot after out of order compaction", mint: 50, maxt: 60, compactOOO: true, reopen: true, snapshot: true, want: []int64{70, 100, 110}},
+		{name: "out of order disabled", mint: 50, maxt: 100, oooDisabled: true, want: []int64{110}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			dir := t.TempDir()
+			opts := DefaultOptions()
+			opts.WALSegmentSize = 32 * 1024
+			opts.WALCompression = compression.None
+			opts.EnableMemorySnapshotOnShutdown = tc.snapshot
+			if !tc.oooDisabled {
+				opts.OutOfOrderTimeWindow = 100
+				opts.OutOfOrderCapMax = 2
+			}
+			db := newTestDB(t, withDir(dir), withOpts(opts))
+			db.DisableCompactions()
+
+			series := labels.FromStrings("foo", "bar")
+			matcher := labels.MustNewMatcher(labels.MatchEqual, "foo", "bar")
+			appendSamples := func(lbls labels.Labels, timestamps ...int64) {
+				for _, ts := range timestamps {
+					app := db.Appender(ctx)
+					_, err := app.Append(0, lbls, ts, float64(ts))
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+				}
+			}
+			readSamples := func() []int64 {
+				q, err := db.Querier(0, 110)
+				require.NoError(t, err)
+				var timestamps []int64
+				for _, s := range query(t, q, matcher)[series.String()] {
+					timestamps = append(timestamps, s.T())
+				}
+				return timestamps
+			}
+
+			anchor := labels.FromStrings("foo", "anchor")
+			appendSamples(anchor, 90)
+			require.NoError(t, db.CompactHead(NewRangeHead(db.Head(), 90, 90)))
+			before := []int64{100, 110}
+			if tc.oooOnly {
+				appendSamples(anchor, before...)
+				before = nil
+			} else {
+				appendSamples(series, before...)
+			}
+			if !tc.oooDisabled {
+				require.Greater(t, db.Head().MinTime(), int64(70))
+				appendSamples(series, 50, 60, 70)
+				before = append([]int64{50, 60, 70}, before...)
+			}
+			require.Equal(t, before, readSamples())
+			require.NoError(t, db.Delete(ctx, tc.mint, tc.maxt, matcher))
+			require.Equal(t, tc.want, readSamples())
+
+			cq, err := db.ChunkQuerier(0, 110)
+			require.NoError(t, err)
+			var chunkTimestamps []int64
+			for _, chk := range queryAndExpandChunks(t, cq, matcher)[series.String()] {
+				for _, s := range chk {
+					chunkTimestamps = append(chunkTimestamps, s.T())
+				}
+			}
+			require.Equal(t, tc.want, chunkTimestamps)
+
+			if tc.compactOOO {
+				require.NoError(t, db.CompactOOOHead(ctx))
+				require.Len(t, db.Blocks(), 2)
+				require.Equal(t, tc.want, readSamples())
+			}
+			if tc.checkpoint {
+				padding := string(bytes.Repeat([]byte("x"), 8192))
+				for i := range 24 {
+					appendSamples(labels.FromStrings("foo", "pad", "id", strconv.Itoa(i), "padding", padding), 210)
+				}
+			}
+			if tc.compactInOrder {
+				require.NoError(t, db.CompactHead(NewRangeHead(db.Head(), db.Head().MinTime(), 100)))
+				require.Equal(t, tc.want, readSamples())
+			}
+			if tc.checkpoint {
+				_, _, err := wlog.LastCheckpoint(filepath.Join(dir, "wal"))
+				require.NoError(t, err)
+			}
+			if tc.reopen {
+				require.NoError(t, db.Close())
+				db = newTestDB(t, withDir(dir), withOpts(opts))
+				db.DisableCompactions()
+				require.Equal(t, tc.want, readSamples())
+			}
+		})
+	}
+}
+
 func copyWithCounterReset(s sample, hint histogram.CounterResetHint) sample {
 	if s.h != nil {
 		h := s.h.Copy()
