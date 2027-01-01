@@ -12,7 +12,14 @@ tests:
         values: 2.9999999999999996
       - series: test_high
         values: 3.0000000000000004
+      - series: test_nan
+        values: NaN
     promql_expr_test:
+      - expr: test_nan
+        eval_time: 0
+        exp_samples:
+          - labels: test_nan
+            value: .nan
       - expr: test_low
         eval_time: 0
         exp_samples:
