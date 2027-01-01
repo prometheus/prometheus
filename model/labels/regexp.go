@@ -21,7 +21,6 @@ import (
 
 	"github.com/grafana/regexp"
 	"github.com/grafana/regexp/syntax"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -957,7 +956,7 @@ func (m *equalMultiStringSliceMatcher) Matches(s string) bool {
 // or against a set of prefix matchers.
 type equalMultiStringMapMatcher struct {
 	// values contains values to match a string against. If the matching is case insensitive,
-	// the values here must be lowercase.
+	// the values here must be keys returned by toCaseFoldedKey.
 	values map[string]struct{}
 	// lengthsMask is a bitmask of the lengths of the strings in values.
 	// If the bit at position i is set, it means that there's at least one string of length i in values.
@@ -966,17 +965,20 @@ type equalMultiStringMapMatcher struct {
 	// This can be used to filter case-sensitive values.
 	// Case-insensitive Unicode strings can have different lengths when case folded.
 	lengthsMask uint64
-	// prefixes maps strings, all of length minPrefixLen, to sets of matchers to check the rest of the string.
-	// If the matching is case insensitive, prefixes are all lowercase.
+	// prefixes maps the leading minPrefixLen bytes, or runes, of a string to sets of matchers to check the
+	// rest of the string.
+	// If the matching is case insensitive, prefixes are all keys returned by toCaseFoldedPrefixKey.
 	prefixes map[string][]StringMatcher
-	// minPrefixLen can be zero, meaning there are no prefix matchers.
+	// minPrefixLen is a number of bytes when the matching is case sensitive and a number of runes when it
+	// is not, because simple case folding does not preserve the encoded length of a rune, so a prefix can
+	// only be taken rune by rune. It can be zero, meaning there are no prefix matchers.
 	minPrefixLen  int
 	caseSensitive bool
 }
 
 func (m *equalMultiStringMapMatcher) add(s string) {
 	if !m.caseSensitive {
-		s = toNormalisedLower(s, nil) // Don't pass a stack buffer here - it will always escape to heap.
+		s = toCaseFoldedKey(s, nil) // Don't pass a stack buffer here - it will always escape to heap.
 	} else {
 		m.lengthsMask |= lengthMask(s)
 	}
@@ -988,16 +990,22 @@ func (m *equalMultiStringMapMatcher) addPrefix(prefix string, prefixCaseSensitiv
 	if m.minPrefixLen == 0 {
 		panic("addPrefix called when no prefix length defined")
 	}
-	if len(prefix) < m.minPrefixLen {
-		panic("addPrefix called with a too short prefix")
-	}
 	if m.caseSensitive != prefixCaseSensitive {
 		panic("addPrefix called with a prefix whose case sensitivity is different than the expected one")
 	}
 
-	s := prefix[:m.minPrefixLen]
-	if !m.caseSensitive {
-		s = strings.ToLower(s)
+	var s string
+	if m.caseSensitive {
+		if len(prefix) < m.minPrefixLen {
+			panic("addPrefix called with a too short prefix")
+		}
+		s = prefix[:m.minPrefixLen]
+	} else {
+		var ok bool
+		s, ok = toCaseFoldedPrefixKey(prefix, m.minPrefixLen, nil) // Don't pass a stack buffer here - it will always escape to heap.
+		if !ok {
+			panic("addPrefix called with a too short prefix")
+		}
 	}
 
 	m.prefixes[s] = append(m.prefixes[s], matcher)
@@ -1023,46 +1031,57 @@ func (m *equalMultiStringMapMatcher) Matches(s string) bool {
 		sNorm := s
 		var a [32]byte
 		if !m.caseSensitive {
-			sNorm = toNormalisedLower(s, a[:])
+			sNorm = toCaseFoldedKey(s, a[:])
 		}
 		if _, ok := m.values[sNorm]; ok {
 			return true
 		}
 	}
 
-	if m.minPrefixLen > 0 && len(s) >= m.minPrefixLen {
-		prefix := s[:m.minPrefixLen]
+	if m.minPrefixLen > 0 {
+		var (
+			prefix string
+			ok     bool
+		)
 		var a [32]byte
-		if !m.caseSensitive {
-			prefix = toNormalisedLower(s[:m.minPrefixLen], a[:])
+		if m.caseSensitive {
+			if ok = len(s) >= m.minPrefixLen; ok {
+				prefix = s[:m.minPrefixLen]
+			}
+		} else {
+			prefix, ok = toCaseFoldedPrefixKey(s, m.minPrefixLen, a[:])
 		}
-		for _, matcher := range m.prefixes[prefix] {
-			if matcher.Matches(s) {
-				return true
+		if ok {
+			for _, matcher := range m.prefixes[prefix] {
+				if matcher.Matches(s) {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
-// toNormalisedLower normalise the input string using "Unicode Normalization Form D" and then convert
-// it to lower case.
-func toNormalisedLower(s string, a []byte) string {
+// toCaseFoldedKey returns a key that is equal for two strings exactly when the
+// strings are equal under Unicode simple case folding, the folding the regexp
+// engine applies for case-insensitive matching. Bytes that are not valid UTF-8
+// become the replacement character, which is also how the engine decodes them.
+func toCaseFoldedKey(s string, a []byte) string {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= utf8.RuneSelf {
-			return strings.Map(unicode.ToLower, norm.NFKD.String(s))
+			return strings.Map(foldRune, s)
 		}
 		if 'A' <= c && c <= 'Z' {
-			return toNormalisedLowerSlow(s, i, a)
+			return toCaseFoldedKeySlow(s, i, a)
 		}
 	}
 	return s
 }
 
-// toNormalisedLowerSlow is split from toNormalisedLower because having a call
+// toCaseFoldedKeySlow is split from toCaseFoldedKey because having a call
 // to `copy` slows it down even when it is not called.
-func toNormalisedLowerSlow(s string, i int, a []byte) string {
+func toCaseFoldedKeySlow(s string, i int, a []byte) string {
 	var buf []byte
 	if cap(a) > len(s) {
 		buf = a[:len(s)]
@@ -1073,13 +1092,53 @@ func toNormalisedLowerSlow(s string, i int, a []byte) string {
 	for ; i < len(s); i++ {
 		c := s[i]
 		if c >= utf8.RuneSelf {
-			return strings.Map(unicode.ToLower, norm.NFKD.String(s))
+			return strings.Map(foldRune, s)
 		}
 		if 'A' <= c && c <= 'Z' {
 			buf[i] = c + 'a' - 'A'
 		}
 	}
 	return yoloString(buf)
+}
+
+// foldRune returns the single rune that every rune of one Unicode simple case
+// folding orbit maps to, so two runes fold equal if and only if foldRune
+// returns the same rune for both. That rune is the lowest of the orbit, put in
+// ASCII lower case when the orbit holds an ASCII letter, which keeps it equal
+// to what the loops above produce for the same letter.
+func foldRune(r rune) rune {
+	lowest := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f < lowest {
+			lowest = f
+		}
+	}
+	if 'A' <= lowest && lowest <= 'Z' {
+		return lowest + 'a' - 'A'
+	}
+	return lowest
+}
+
+// toCaseFoldedPrefixKey returns the key, as toCaseFoldedKey defines it, of the
+// first n runes of s, and whether s holds that many runes. The prefix is
+// counted in runes and not in bytes because simple case folding does not
+// preserve the encoded length of a rune, e.g. 'K' (the Kelvin sign, U+212A,
+// three bytes) folds with 'k' (one byte). Slicing s by the byte length of a
+// prefix it folds equal to would cut a rune in half.
+func toCaseFoldedPrefixKey(s string, n int, a []byte) (string, bool) {
+	i := 0
+	for ; n > 0 && i < len(s); n-- {
+		if s[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+	}
+	if n > 0 {
+		return "", false
+	}
+	return toCaseFoldedKey(s[:i], a), true
 }
 
 // anyStringWithoutNewlineMatcher is a stringMatcher which matches any string
@@ -1178,8 +1237,14 @@ func optimizeEqualOrPrefixStringMatchers(input StringMatcher, threshold int) Str
 			caseSensitive = prefixCaseSensitive
 			caseSensitiveSet = true
 		}
-		if numPrefixes == 0 || len(prefix) < minPrefixLength {
-			minPrefixLength = len(prefix)
+		// Case-insensitive prefixes are counted in runes, see
+		// equalMultiStringMapMatcher.minPrefixLen.
+		prefixLen := len(prefix)
+		if !prefixCaseSensitive {
+			prefixLen = utf8.RuneCountInString(prefix)
+		}
+		if numPrefixes == 0 || prefixLen < minPrefixLength {
+			minPrefixLength = prefixLen
 		}
 
 		numPrefixes++
