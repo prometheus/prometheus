@@ -87,8 +87,15 @@ type NHCBParser struct {
 	lsetNHCB  labels.Labels
 	exemplars []exemplar.Exemplar
 	stNHCB    int64
-	tsNHCB    int64
-	hasTSNHCB bool
+
+	// Exemplars drained from the underlying parser for the classic
+	// histogram series currently being passed through when
+	// keepClassicHistograms is enabled.
+	classicExemplars       []exemplar.Exemplar
+	classicExemplarCount   int
+	classicExemplarsActive bool
+	tsNHCB                 int64
+	hasTSNHCB              bool
 
 	// Collates values from the classic histogram series to build
 	// the converted histogram later.
@@ -171,6 +178,15 @@ func (p *NHCBParser) Exemplar(ex *exemplar.Exemplar) bool {
 		}
 		*ex = p.exemplars[0]
 		p.exemplars = p.exemplars[1:]
+		return true
+	}
+	if p.classicExemplarsActive {
+		if p.classicExemplarCount >= len(p.classicExemplars) {
+			p.classicExemplarsActive = false
+			return false
+		}
+		*ex = p.classicExemplars[p.classicExemplarCount]
+		p.classicExemplarCount++
 		return true
 	}
 	return p.parser.Exemplar(ex)
@@ -349,7 +365,11 @@ func (p *NHCBParser) processClassicHistogramSeries(lset labels.Labels, name stri
 		p.state = stateCollecting
 		p.tempLsetNHCB = lset
 	}
+	exemplarStart := p.tempExemplarCount
 	p.storeExemplars()
+	p.classicExemplars = p.tempExemplars[exemplarStart:p.tempExemplarCount]
+	p.classicExemplarCount = 0
+	p.classicExemplarsActive = true
 	updateHist(&p.tempNHCB)
 }
 
@@ -384,6 +404,9 @@ func (p *NHCBParser) processNHCB() bool {
 	if p.state != stateCollecting {
 		return false
 	}
+	p.classicExemplars = nil
+	p.classicExemplarCount = 0
+	p.classicExemplarsActive = false
 	h, fh, err := p.tempNHCB.Convert()
 	if err == nil {
 		p.hNHCB = h

@@ -698,6 +698,47 @@ hist_bucket{c="d",le="1.0"} 2 2000
 	}
 }
 
+func TestNHCBParserKeepsClassicHistogramExemplars(t *testing.T) {
+	input := `# TYPE h histogram
+h_bucket{le="1.0"} 1 # {id="a"} 0.5
+h_bucket{le="+Inf"} 2 # {id="b"} 4
+h_count 2
+h_sum 4.5
+# EOF
+`
+
+	p, err := New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{
+		ConvertClassicHistogramsToNHCB:          true,
+		KeepClassicOnClassicAndNativeHistograms: true,
+	})
+	require.NoError(t, err)
+
+	got := testParse(t, p)
+	classicExemplars := map[string][]exemplar.Exemplar{}
+	var nhcb parsedEntry
+	for _, entry := range got {
+		if entry.shs != nil {
+			nhcb = entry
+			continue
+		}
+		if entry.lset.Has(labels.MetricName) && entry.lset.Get(labels.MetricName) == "h_bucket" {
+			classicExemplars[entry.lset.Get(labels.BucketLabel)] = entry.es
+		}
+	}
+
+	require.Len(t, classicExemplars["1.0"], 1)
+	require.Equal(t, map[string]string{"id": "a"}, classicExemplars["1.0"][0].Labels.Map())
+	require.Equal(t, 0.5, classicExemplars["1.0"][0].Value)
+	require.Len(t, classicExemplars["+Inf"], 1)
+	require.Equal(t, map[string]string{"id": "b"}, classicExemplars["+Inf"][0].Labels.Map())
+	require.Equal(t, 4.0, classicExemplars["+Inf"][0].Value)
+	require.Len(t, nhcb.es, 2)
+	require.Equal(t, map[string]string{"id": "a"}, nhcb.es[0].Labels.Map())
+	require.Equal(t, 0.5, nhcb.es[0].Value)
+	require.Equal(t, map[string]string{"id": "b"}, nhcb.es[1].Labels.Map())
+	require.Equal(t, 4.0, nhcb.es[1].Value)
+}
+
 func TestNHCBParser_DoesNotConvertSumOnlyHistogram(t *testing.T) {
 	tests := []struct {
 		name        string
