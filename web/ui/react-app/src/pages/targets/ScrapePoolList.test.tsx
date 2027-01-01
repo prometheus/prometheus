@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { sampleApiResponse } from './__testdata__/testdata';
 import ScrapePoolList from './ScrapePoolList';
 import { PathPrefixContext } from '../../contexts/PathPrefixContext';
@@ -47,6 +47,23 @@ describe('ScrapePoolList', () => {
     const healthy = screen.getByRole('checkbox', { name: 'healthy' }) as HTMLInputElement;
     fireEvent.click(healthy);
     expect(healthy.checked).toBe(false);
+  });
+
+  it('keeps discovered labels open when another scrape pool is collapsed', async () => {
+    fetchMock.mockResponse(JSON.stringify(sampleApiResponse));
+    renderList();
+
+    const blackbox = await screen.findByRole('heading', { name: /blackbox/ });
+    const target = screen.getByRole('row', { name: /node_exporter/ });
+    fireEvent.click(within(target).getByTitle('Show discovered (pre-relabeling) labels'));
+    expect(screen.getByText('__address__="localhost:9100"')).toBeTruthy();
+
+    fireEvent.click(within(blackbox).getByRole('button', { name: 'show less' }));
+    expect(within(blackbox).getByRole('button', { name: 'show more' })).toBeTruthy();
+    expect(screen.getByText('__address__="localhost:9100"')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'healthy' }));
+    expect(screen.queryByRole('row', { name: /node_exporter/ })).toBeNull();
   });
 
   it('opens the scrape-pool dropdown and selects a pool', async () => {

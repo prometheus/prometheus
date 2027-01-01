@@ -2,7 +2,7 @@ import { KVSearch } from '@nexucis/kvsearch';
 import { usePathPrefix } from '../../contexts/PathPrefixContext';
 import { useFetch } from '../../hooks/useFetch';
 import { API_PATH } from '../../constants/constants';
-import { filterTargetsByHealth, groupTargets, ScrapePool, ScrapePools, Target } from './target';
+import { filterTargetsByHealth, groupTargets, ScrapePool, ScrapePools, Target, TargetHealthFilters } from './target';
 import { withStatusIndicator } from '../../components/withStatusIndicator';
 import { FC, useCallback, useEffect, useMemo, useState } from 'react';
 import { Badge, Col, Collapse, Dropdown, DropdownItem, DropdownMenu, DropdownToggle, Input, Row } from 'reactstrap';
@@ -82,12 +82,19 @@ const kvSearch = new KVSearch<Target>({
 interface PanelProps {
   scrapePool: string;
   targetGroup: ScrapePool;
+  healthFilters: TargetHealthFilters;
   expanded: boolean;
   toggleExpanded: () => void;
 }
 
 export const ScrapePoolPanel: FC<PanelProps> = (props: PanelProps) => {
-  const modifier = props.targetGroup.upCount < props.targetGroup.targets.length ? 'danger' : 'normal';
+  const { targetGroup, healthFilters } = props;
+  // A new targets array resets infinite scroll and remounts the target rows.
+  const targets = useMemo(
+    () => targetGroup.targets.filter((target) => filterTargetsByHealth(target.health, healthFilters)),
+    [targetGroup.targets, healthFilters]
+  );
+  const modifier = targetGroup.upCount < targets.length ? 'danger' : 'normal';
   const id = `pool-${props.scrapePool}`;
   const anchorProps = {
     href: `#${id}`,
@@ -97,11 +104,11 @@ export const ScrapePoolPanel: FC<PanelProps> = (props: PanelProps) => {
     <div>
       <ToggleMoreLess event={props.toggleExpanded} showMore={props.expanded}>
         <a className={styles[modifier]} {...anchorProps}>
-          {`${props.scrapePool} (${props.targetGroup.upCount}/${props.targetGroup.targets.length} up)`}
+          {`${props.scrapePool} (${targetGroup.upCount}/${targets.length} up)`}
         </a>
       </ToggleMoreLess>
       <Collapse isOpen={props.expanded}>
-        <ScrapePoolContent targets={props.targetGroup.targets} />
+        <ScrapePoolContent targets={targets} />
       </Collapse>
     </div>
   );
@@ -218,10 +225,8 @@ const ScrapePoolListContent: FC<ScrapePoolListContentProps> = ({
           <ScrapePoolPanel
             key={scrapePool}
             scrapePool={scrapePool}
-            targetGroup={{
-              upCount: poolList[scrapePool].upCount,
-              targets: poolList[scrapePool].targets.filter((target) => filterTargetsByHealth(target.health, healthFilters)),
-            }}
+            targetGroup={poolList[scrapePool]}
+            healthFilters={healthFilters}
             expanded={expanded[scrapePool]}
             toggleExpanded={(): void => setExpanded({ ...expanded, [scrapePool]: !expanded[scrapePool] })}
           />
