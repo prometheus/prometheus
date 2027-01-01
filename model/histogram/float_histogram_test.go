@@ -4915,3 +4915,70 @@ func TestFloatHistogramTrimBucketsInPlace(t *testing.T) {
 		require.NotEqual(t, h, trimmed)
 	})
 }
+
+func TestFloatHistogramScaleCustomBuckets(t *testing.T) {
+	scales := map[string]func(*FloatHistogram, float64) *FloatHistogram{
+		"mul": (*FloatHistogram).Mul,
+		"div": (*FloatHistogram).Div,
+	}
+	for name, scale := range scales {
+		for _, factor := range []float64{0, math.Copysign(0, -1), 1, -2, math.NaN(), math.Inf(1), math.Inf(-1)} {
+			t.Run(fmt.Sprintf("%s/%g", name, factor), func(t *testing.T) {
+				h := scale(&FloatHistogram{
+					Schema:          CustomBucketsSchema,
+					Count:           4,
+					Sum:             5,
+					PositiveSpans:   []Span{{Offset: 0, Length: 3}},
+					PositiveBuckets: []float64{1, 2, 1},
+					CustomValues:    []float64{5, 10},
+				}, factor)
+
+				require.Zero(t, h.ZeroCount)
+				require.NotErrorIs(t, h.Validate(), ErrHistogramCustomBucketsZeroCount)
+				require.NotPanics(t, func() { _ = h.String() })
+			})
+		}
+	}
+
+	t.Run("exponential buckets still scale the zero bucket", func(t *testing.T) {
+		require.Equal(t, 6.0, (&FloatHistogram{ZeroCount: 3}).Mul(2).ZeroCount)
+		require.Equal(t, 1.5, (&FloatHistogram{ZeroCount: 3}).Div(2).ZeroCount)
+		require.True(t, math.IsNaN((&FloatHistogram{}).Div(0).ZeroCount))
+	})
+}
+
+func TestFloatHistogramStringInvalidZeroCount(t *testing.T) {
+	h := &FloatHistogram{Schema: CustomBucketsSchema, ZeroCount: math.NaN(), Count: 1, Sum: 2, CustomValues: []float64{5}}
+	require.Equal(t, "{count:1, sum:2}", h.String())
+}
+
+func FuzzFloatHistogramScale(f *testing.F) {
+	for _, factor := range []float64{0, 1, -2, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		for _, custom := range []bool{false, true} {
+			f.Add(custom, false, factor, 1.0, 1.0, 2.0)
+			f.Add(custom, true, factor, 1.0, 0.0, math.Inf(1))
+		}
+	}
+	f.Fuzz(func(t *testing.T, custom, div bool, factor, factor2, bucket1, bucket2 float64) {
+		h := &FloatHistogram{
+			Count:           bucket1 + bucket2,
+			Sum:             bucket1,
+			PositiveSpans:   []Span{{Offset: 0, Length: 2}},
+			PositiveBuckets: []float64{bucket1, bucket2},
+		}
+		if custom {
+			h.Schema = CustomBucketsSchema
+			h.CustomValues = []float64{5, 10}
+		}
+		if div {
+			h.Div(factor).Mul(factor2)
+		} else {
+			h.Mul(factor).Div(factor2)
+		}
+		if custom {
+			require.Zero(t, h.ZeroCount)
+		}
+		_ = h.String()
+		_ = h.TestExpression()
+	})
+}
