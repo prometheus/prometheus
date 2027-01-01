@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -46,6 +47,14 @@ func TestJunitOutput(t *testing.T) {
 
 	if cases != 7 {
 		t.Errorf("JUnit output had %d testcase; expected 7\n", cases)
+	}
+
+	mixed := test.Suites[1]
+	if mixed.FailureCount != 1 {
+		t.Errorf("mixed suite reported %d failures for one failed test case", mixed.FailureCount)
+	}
+	if got := mixed.Cases[1].Failures; !slices.Equal(got, []string{"once", "twice"}) {
+		t.Errorf("expected both failure messages, got %v", got)
 	}
 }
 
