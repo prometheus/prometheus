@@ -689,3 +689,71 @@ oauth2:
 		})
 	}
 }
+
+func TestWatchResetsIndexWhenBackwards(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"watchServices", "watch"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var indexes []string
+			stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				indexes = append(indexes, r.URL.Query().Get("index"))
+				if len(indexes) == 1 {
+					w.Header().Set("X-Consul-Index", "100")
+				} else {
+					w.Header().Set("X-Consul-Index", "50")
+				}
+				switch r.URL.Path {
+				case "/v1/catalog/services":
+					w.Write([]byte(`{}`))
+				case "/v1/health/service/test":
+					w.Write([]byte(`[]`))
+				default:
+					t.Errorf("Unhandled consul call: %s", r.URL)
+				}
+			}))
+			t.Cleanup(stub.Close)
+
+			stuburl, err := url.Parse(stub.URL)
+			require.NoError(t, err)
+			d := newDiscovery(t, &SDConfig{
+				Server:          stuburl.Host,
+				RefreshInterval: model.Duration(1 * time.Second),
+			})
+
+			ctx := context.Background()
+			ch := make(chan []*targetgroup.Group, 3)
+			var lastIndex uint64
+
+			watch := func() {
+				if name == "watchServices" {
+					d.watchServices(ctx, ch, &lastIndex, make(map[string]func()))
+					return
+				}
+				srv := &consulService{
+					discovery:          d,
+					client:             d.client,
+					name:               "test",
+					tagSeparator:       d.tagSeparator,
+					logger:             d.logger,
+					rpcFailuresCount:   d.metrics.rpcFailuresCount,
+					serviceRPCDuration: d.metrics.serviceRPCDuration,
+				}
+				srv.watch(ctx, ch, d.client.Health(), &lastIndex)
+			}
+
+			watch()
+			require.Equal(t, uint64(100), lastIndex)
+			watch()
+			require.Equal(t, uint64(0), lastIndex)
+			watch()
+
+			// The Consul client omits the index query parameter when the wait index is 0.
+			require.Equal(t, []string{"", "100", ""}, indexes)
+			// Each stub response is processed, including the backwards index response.
+			require.Len(t, ch, 3)
+		})
+	}
+}
