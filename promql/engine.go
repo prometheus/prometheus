@@ -1647,10 +1647,10 @@ func extractGroupsFromPath(p []parser.Node) (bool, []string) {
 // series total would exceed it, expansion stops early and evaluation panics
 // with ErrTooManySeries via the evaluator's error handler before the whole set
 // is materialized.
-func (ev *evaluator) checkAndExpandSeriesSet(ctx context.Context, expr parser.Expr) (annotations.Annotations, error) {
+func (ev *evaluator) checkAndExpandSeriesSet(ctx context.Context, expr parser.Expr, keepGaugeBuckets bool) (annotations.Annotations, error) {
 	switch e := expr.(type) {
 	case *parser.MatrixSelector:
-		return ev.checkAndExpandSeriesSet(ctx, e.VectorSelector)
+		return ev.checkAndExpandSeriesSet(ctx, e.VectorSelector, keepGaugeBuckets)
 	case *parser.VectorSelector:
 		if e.Series != nil {
 			return nil, nil
@@ -1663,7 +1663,7 @@ func (ev *evaluator) checkAndExpandSeriesSet(ctx context.Context, expr parser.Ex
 		series, ws, err := ev.expandSeriesSet(ctx, e.UnexpandedSeriesSet)
 		if e.SkipHistogramBuckets {
 			for i := range series {
-				series[i] = newHistogramStatsSeries(series[i])
+				series[i] = newHistogramStatsSeries(series[i], keepGaugeBuckets)
 			}
 		}
 		e.Series = series
@@ -2933,7 +2933,8 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 			}
 		}
 
-		ws, err := ev.checkAndExpandSeriesSet(ctx, sel)
+		_, detectsCounterResets := counterResetFunctions[e.Func.Name]
+		ws, err := ev.checkAndExpandSeriesSet(ctx, sel, detectsCounterResets)
 		warnings.Merge(ws)
 		if err != nil {
 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
@@ -3099,6 +3100,9 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 
 				// Make the function call.
 				outVec, annos := call(vectorVals, inMatrix, e.Args, enh)
+				if detectsCounterResets && selVS.SkipHistogramBuckets {
+					dropGaugeHistogramBuckets(outVec, annos)
+				}
 				warnings.Merge(annos)
 				// Subquery consumption was already merged in evalSubquery; its
 				// materialized points do not add underlying sample consumption.
@@ -3297,7 +3301,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 		return String{V: e.Val, T: ev.startTimestamp}, nil
 
 	case *parser.VectorSelector:
-		ws, err := ev.checkAndExpandSeriesSet(ctx, e)
+		ws, err := ev.checkAndExpandSeriesSet(ctx, e, false)
 		if err != nil {
 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), ws})
 		}
@@ -3471,7 +3475,7 @@ func (ev *evaluator) evalInPlaceFloatUnary(ctx context.Context, arg parser.Expr,
 }
 
 func (ev *evaluator) rangeEvalTimestampFunctionOverVectorSelector(ctx context.Context, vs *parser.VectorSelector, e *parser.Call) (parser.Value, annotations.Annotations) {
-	ws, err := ev.checkAndExpandSeriesSet(ctx, vs)
+	ws, err := ev.checkAndExpandSeriesSet(ctx, vs, false)
 	if err != nil {
 		ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), ws})
 	}
@@ -3827,7 +3831,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 		retrieveStartTimestamps = true
 	}
 	it := ev.newMatrixIterator(ctx, bufferRange)
-	ws, err := ev.checkAndExpandSeriesSet(ctx, node)
+	ws, err := ev.checkAndExpandSeriesSet(ctx, node, false)
 	if err != nil {
 		ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), ws})
 	}
@@ -5750,7 +5754,8 @@ func detectHistogramStatsDecoding(expr parser.Expr) {
 // histogram statistics function they always give an empty result.
 var histogramStatsSafeFunctions = map[string]struct{}{
 	// Counter reset detection, where needed, happens in
-	// HistogramStatsIterator, which still sees the buckets.
+	// HistogramStatsIterator, which still sees the buckets. Gauge
+	// histograms are handled separately, see counterResetFunctions.
 	"rate":     {},
 	"increase": {},
 	"irate":    {},
@@ -5775,6 +5780,36 @@ var histogramStatsSafeFunctions = map[string]struct{}{
 	// info only adds labels from the info series, and passes the
 	// histograms through unchanged.
 	"info": {},
+}
+
+// counterResetFunctions lists those histogramStatsSafeFunctions that look for
+// counter resets between samples. They need the buckets of gauge histograms even
+// if SkipHistogramBuckets is set, see HistogramStatsIterator.AtFloatHistogram.
+var counterResetFunctions = map[string]struct{}{
+	"rate":     {},
+	"increase": {},
+	"irate":    {},
+}
+
+// dropGaugeHistogramBuckets removes what counterResetFunctions leave behind if
+// buckets of gauge histograms were kept for them: the buckets in vec, and the info
+// annotation about reconciled buckets in annos. Neither matters to a query that
+// only needs count and sum. The histograms in vec are modified in place.
+func dropGaugeHistogramBuckets(vec Vector, annos annotations.Annotations) {
+	for _, s := range vec {
+		if s.H == nil {
+			continue
+		}
+		*s.H = histogram.FloatHistogram{
+			CounterResetHint: s.H.CounterResetHint,
+			Schema:           s.H.Schema,
+			Count:            s.H.Count,
+			Sum:              s.H.Sum,
+		}
+	}
+	maps.DeleteFunc(annos, func(_ string, err error) bool {
+		return errors.Is(err, annotations.MismatchedCustomBucketsHistogramsInfo)
+	})
 }
 
 // canSkipHistogramBuckets reports whether a vector selector with the given
@@ -5939,20 +5974,23 @@ func (*HashRatioSampler) AddRatioSampleWithOffset(ratioLimit, sampleOffset float
 
 type histogramStatsSeries struct {
 	storage.Series
+	keepGaugeBuckets bool
 }
 
-func newHistogramStatsSeries(series storage.Series) *histogramStatsSeries {
-	return &histogramStatsSeries{Series: series}
+func newHistogramStatsSeries(series storage.Series, keepGaugeBuckets bool) *histogramStatsSeries {
+	return &histogramStatsSeries{Series: series, keepGaugeBuckets: keepGaugeBuckets}
 }
 
 func (s histogramStatsSeries) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
 	// Try to reuse the iterator if we can.
-	if statsIterator, ok := it.(*HistogramStatsIterator); ok {
+	statsIterator, ok := it.(*HistogramStatsIterator)
+	if ok {
 		statsIterator.Reset(s.Series.Iterator(statsIterator.Iterator))
-		return statsIterator
+	} else {
+		statsIterator = NewHistogramStatsIterator(s.Series.Iterator(it))
 	}
-
-	return NewHistogramStatsIterator(s.Series.Iterator(it))
+	statsIterator.keepGaugeBuckets = s.keepGaugeBuckets
+	return statsIterator
 }
 
 // gatherVector gathers a Vector for ts from the series in input.

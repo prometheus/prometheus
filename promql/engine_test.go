@@ -5839,6 +5839,11 @@ load 1m
   hist{job="a"} {{schema:0 count:4 sum:10 buckets:[1 2 1]}} {{schema:0 count:6 sum:14 buckets:[2 3 1]}} {{schema:0 count:7 sum:15 buckets:[4 1 2]}} {{schema:0 count:9 sum:20 buckets:[5 2 2]}} {{schema:0 count:12 sum:26 buckets:[6 3 3]}}
   hist{job="b"} {{schema:1 count:4 sum:10 buckets:[1 1 1 1]}} {{schema:1 count:6 sum:14 buckets:[1 2 1 2]}} {{schema:1 count:7 sum:15 buckets:[2 2 1 2]}} {{schema:1 count:9 sum:20 buckets:[3 2 2 2]}} {{schema:1 count:12 sum:26 buckets:[5 1 2 4]}}
   gauge {{schema:0 count:4 sum:10 buckets:[1 2 1] counter_reset_hint:gauge}} {{schema:0 count:3 sum:5 buckets:[2 0 1] counter_reset_hint:gauge}} {{schema:0 count:6 sum:12 buckets:[1 4 1] counter_reset_hint:gauge}} {{schema:0 count:2 sum:3 buckets:[0 1 1] counter_reset_hint:gauge}} {{schema:0 count:5 sum:9 buckets:[3 1 1] counter_reset_hint:gauge}}
+  gauge_to_counter {{schema:0 count:4 sum:10 buckets:[1 2 1] counter_reset_hint:gauge}} {{schema:0 count:6 sum:14 buckets:[2 3 1] counter_reset_hint:gauge}} {{schema:0 count:8 sum:18 buckets:[3 4 1]}} {{schema:0 count:12 sum:26 buckets:[5 5 2]}} {{schema:0 count:16 sum:30 buckets:[7 6 3]}}
+  counter_to_gauge {{schema:0 count:4 sum:10 buckets:[1 2 1]}} {{schema:0 count:6 sum:14 buckets:[2 3 1]}} {{schema:0 count:8 sum:18 buckets:[2 5 1] counter_reset_hint:gauge}} {{schema:0 count:12 sum:26 buckets:[5 5 2] counter_reset_hint:gauge}} {{schema:0 count:16 sum:30 buckets:[7 7 2]}}
+  nhcb_counter_to_gauge {{schema:-53 count:4 sum:10 custom_values:[1 2 3] buckets:[1 2 1]}} {{schema:-53 count:6 sum:12 custom_values:[1 2 3] buckets:[2 3 1] counter_reset_hint:gauge}} {{schema:-53 count:8 sum:14 custom_values:[1 2 3] buckets:[3 4 1] counter_reset_hint:gauge}} {{schema:-53 count:9 sum:16 custom_values:[1 2 3] buckets:[1 6 2] counter_reset_hint:gauge}}
+  nhcb_mixed{job="a"} {{schema:-53 count:4 sum:10 custom_values:[1 2 3] buckets:[1 2 1]}} {{schema:-53 count:6 sum:12 custom_values:[1 2 3] buckets:[2 3 1]}} {{schema:-53 count:8 sum:14 custom_values:[1 2 3] buckets:[3 4 1]}}
+  nhcb_mixed{job="b"} {{schema:-53 count:4 sum:10 custom_values:[1 2 3] buckets:[1 2 1] counter_reset_hint:gauge}} {{schema:-53 count:6 sum:12 custom_values:[1 2 3] buckets:[2 3 1] counter_reset_hint:gauge}} {{schema:-53 count:8 sum:14 custom_values:[1 2 5] buckets:[3 4 1] counter_reset_hint:gauge}}
   target_info{job="a", env="prod"} 1x4
   target_info{job="b", env="dev"} 1x4
 `)
@@ -5849,6 +5854,25 @@ load 1m
 		`histogram_count(rate(hist[2m]))`,
 		`histogram_sum(increase(hist[3m]))`,
 		`histogram_count(irate(hist[2m]))`,
+		`histogram_count(rate(gauge[2m]))`,
+		`histogram_sum(increase(gauge[3m]))`,
+		`histogram_count(irate(gauge[2m]))`,
+		`histogram_count(increase(gauge[90s] offset 30s anchored))`,
+		`histogram_count(increase(gauge[90s] offset 30s smoothed))`,
+		// Series switching between gauge and counter histograms.
+		`histogram_count(rate(gauge_to_counter[2m]))`,
+		`histogram_count(increase(gauge_to_counter[90s] offset 30s anchored))`,
+		`histogram_count(increase(gauge_to_counter[90s] offset 30s smoothed))`,
+		`histogram_count(rate(counter_to_gauge[2m]))`,
+		`histogram_count(increase(counter_to_gauge[90s] offset 30s anchored))`,
+		`histogram_count(increase(counter_to_gauge[90s] offset 30s smoothed))`,
+		// Custom buckets, with and without bounds dropped or changing.
+		`histogram_count(rate(nhcb_counter_to_gauge[2m]))`,
+		`histogram_count(irate(nhcb_counter_to_gauge[2m]))`,
+		`histogram_count(increase(nhcb_counter_to_gauge[90s] offset 30s anchored))`,
+		`histogram_count(increase(nhcb_counter_to_gauge[90s] offset 30s smoothed))`,
+		`histogram_count(sum(rate(nhcb_mixed[2m])))`,
+		`histogram_sum(avg(increase(nhcb_mixed[2m])))`,
 		`histogram_avg(delta(gauge[3m]))`,
 		`histogram_count(idelta(gauge[2m]))`,
 		`histogram_count(sum_over_time(hist[2m]))`,
@@ -5888,6 +5912,12 @@ load 1m
 				res := q.Exec(t.Context())
 				require.NoError(t, res.Err)
 				require.NotEmpty(t, res.Value.(promql.Matrix))
+				if skipBuckets {
+					// Count and sum do not depend on the bucket boundaries.
+					for _, w := range res.Warnings {
+						require.NotErrorIs(t, w, annotations.MismatchedCustomBucketsHistogramsInfo)
+					}
+				}
 				return res.Value
 			}
 			// Compare string representations, as reflection does not

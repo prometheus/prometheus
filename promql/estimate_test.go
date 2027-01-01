@@ -582,6 +582,8 @@ func TestEstimateCostHistogramMatchesActual(t *testing.T) {
 load 10s
   nh{a="1"} {{schema:0 sum:5 count:4 buckets:[1 2 1]}}+{{schema:0 sum:5 count:4 buckets:[1 2 1]}}x2000
   nh{a="2"} {{schema:0 sum:5 count:4 buckets:[1 2 1]}}+{{schema:0 sum:5 count:4 buckets:[1 2 1]}}x2000
+  gauge{a="1"} {{schema:0 sum:5 count:4 buckets:[1 2 1] counter_reset_hint:gauge}}x2000
+  gauge{a="2"} {{schema:0 sum:5 count:4 buckets:[1 2 1] counter_reset_hint:gauge}}x2000
 `)
 	t.Cleanup(func() { store.Close() })
 
@@ -642,6 +644,18 @@ load 10s
 			query: `histogram_sum(rate(nh[5m]))`,
 			start: time.Unix(4000, 0), end: time.Unix(5800, 0), step: time.Minute,
 			delta: 24,
+		},
+		{
+			name:  "gauge histogram count without buckets",
+			query: `histogram_count(gauge)`,
+			start: time.Unix(5000, 0), end: time.Unix(5000, 0),
+			delta: 0,
+		},
+		{
+			name:  "gauge histogram sum of a range function with buckets",
+			query: `histogram_sum(rate(gauge[5m]))`,
+			start: time.Unix(4000, 0), end: time.Unix(5800, 0), step: time.Minute,
+			delta: 28,
 		},
 	}
 

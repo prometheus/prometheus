@@ -110,22 +110,53 @@ func TestHistogramStatsDecoding(t *testing.T) {
 				histogram.CounterReset,
 			},
 		},
+		{
+			name: "gauge histograms",
+			histograms: []*histogram.Histogram{
+				tsdbutil.GenerateTestHistogramWithHint(2, histogram.GaugeType),
+				tsdbutil.GenerateTestHistogramWithHint(1, histogram.GaugeType),
+			},
+			expectedHints: []histogram.CounterResetHint{
+				histogram.GaugeType,
+				histogram.GaugeType,
+			},
+		},
+		{
+			name: "counter, gauge, stale, and counter again",
+			histograms: []*histogram.Histogram{
+				tsdbutil.GenerateTestHistogramWithHint(1, histogram.UnknownCounterReset),
+				tsdbutil.GenerateTestHistogramWithHint(2, histogram.GaugeType),
+				{Sum: math.Float64frombits(value.StaleNaN)},
+				tsdbutil.GenerateTestHistogramWithHint(3, histogram.UnknownCounterReset),
+				tsdbutil.GenerateTestHistogramWithHint(1, histogram.UnknownCounterReset),
+			},
+			expectedHints: []histogram.CounterResetHint{
+				histogram.UnknownCounterReset,
+				histogram.GaugeType,
+				histogram.UnknownCounterReset,
+				histogram.NotCounterReset,
+				histogram.CounterReset,
+			},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			check := func(statsIterator *HistogramStatsIterator) {
 				decodedStats := make([]*histogram.FloatHistogram, 0)
+				reused := tsdbutil.GenerateTestCustomBucketsFloatHistogram(1)
 				for typ := statsIterator.Next(); typ != chunkenc.ValNone; typ = statsIterator.Next() {
 					require.Equal(t, chunkenc.ValFloatHistogram, typ)
 					t1, h1 := statsIterator.AtFloatHistogram(nil)
-					// Call AtFloatHistogram again to check for idempotency.
-					t2, h2 := statsIterator.AtFloatHistogram(nil)
+					// Call AtFloatHistogram again to check for idempotency,
+					// and that nothing is left over in a reused histogram.
+					t2, h2 := statsIterator.AtFloatHistogram(reused)
 					require.Equal(t, t1, t2)
 					require.True(t, h1.Equals(h2)) // require.Equal does not work with sum=NaN.
 					decodedStats = append(decodedStats, h1)
 				}
 				require.NoError(t, statsIterator.Err())
+				gaugeSeen := false
 				for i := 0; i < len(tc.histograms); i++ {
 					require.Equal(t, tc.expectedHints[i], decodedStats[i].CounterResetHint)
 					fh := tc.histograms[i].ToFloat(nil)
@@ -135,6 +166,15 @@ func TestHistogramStatsDecoding(t *testing.T) {
 					} else {
 						require.Equal(t, fh.Count, decodedStats[i].Count)
 						require.Equal(t, fh.Sum, decodedStats[i].Sum)
+						gaugeSeen = gaugeSeen || tc.expectedHints[i] == histogram.GaugeType
+						if statsIterator.keepGaugeBuckets && gaugeSeen {
+							require.True(t, fh.Equals(decodedStats[i]))
+						} else {
+							require.Empty(t, decodedStats[i].PositiveSpans)
+							require.Empty(t, decodedStats[i].PositiveBuckets)
+							require.Empty(t, decodedStats[i].NegativeSpans)
+							require.Empty(t, decodedStats[i].NegativeBuckets)
+						}
 					}
 				}
 			}
@@ -146,8 +186,43 @@ func TestHistogramStatsDecoding(t *testing.T) {
 			// Check that we get the same results if we reset and reuse that iterator.
 			statsIterator.Reset(newHistogramSeries(tc.histograms).Iterator(nil))
 			check(statsIterator)
+
+			// Check that buckets are kept from the first gauge histogram
+			// onwards for selectors that need them, and that Reset forgets
+			// about gauge histograms seen in the previous series.
+			statsIterator.keepGaugeBuckets = true
+			for range 2 {
+				statsIterator.Reset(newHistogramSeries(tc.histograms).Iterator(nil))
+				check(statsIterator)
+			}
 		})
 	}
+}
+
+func TestHistogramStatsKeepGaugeBucketsAfterSeek(t *testing.T) {
+	histograms := []*histogram.Histogram{
+		tsdbutil.GenerateTestHistogramWithHint(1, histogram.GaugeType),
+		tsdbutil.GenerateTestHistogramWithHint(2, histogram.UnknownCounterReset),
+		tsdbutil.GenerateTestHistogramWithHint(3, histogram.UnknownCounterReset),
+		tsdbutil.GenerateTestHistogramWithHint(4, histogram.UnknownCounterReset),
+	}
+	statsIterator := NewHistogramStatsIterator(newHistogramSeries(histograms).Iterator(nil))
+	statsIterator.keepGaugeBuckets = true
+
+	require.Equal(t, chunkenc.ValFloatHistogram, statsIterator.Next())
+	_, fh := statsIterator.AtFloatHistogram(nil)
+	require.True(t, histograms[0].ToFloat(nil).Equals(fh))
+
+	// The previous sample is not known after Seek, but the buckets are kept.
+	require.Equal(t, chunkenc.ValFloatHistogram, statsIterator.Seek(2))
+	_, fh = statsIterator.AtFloatHistogram(nil)
+	require.True(t, histograms[2].ToFloat(nil).Equals(fh))
+	require.Equal(t, histogram.UnknownCounterReset, fh.CounterResetHint)
+
+	require.Equal(t, chunkenc.ValFloatHistogram, statsIterator.Next())
+	_, fh = statsIterator.AtFloatHistogram(nil)
+	require.True(t, histograms[3].ToFloat(nil).Equals(fh))
+	require.Equal(t, histogram.NotCounterReset, fh.CounterResetHint)
 }
 
 func TestHistogramStatsMixedUse(t *testing.T) {
@@ -221,19 +296,23 @@ func (h *histogramIterator) Next() chunkenc.ValueType {
 	return chunkenc.ValNone
 }
 
-func (*histogramIterator) Seek(int64) chunkenc.ValueType { panic("not implemented") }
+// Seek uses the index of a histogram as its timestamp.
+func (h *histogramIterator) Seek(t int64) chunkenc.ValueType {
+	h.i = max(h.i, int(t)-1)
+	return h.Next()
+}
 
 func (*histogramIterator) At() (int64, float64) { panic("not implemented") }
 
 func (h *histogramIterator) AtHistogram(*histogram.Histogram) (int64, *histogram.Histogram) {
-	return 0, h.histograms[h.i]
+	return h.AtT(), h.histograms[h.i]
 }
 
 func (h *histogramIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
-	return 0, h.histograms[h.i].ToFloat(nil)
+	return h.AtT(), h.histograms[h.i].ToFloat(nil)
 }
 
-func (*histogramIterator) AtT() int64 { return 0 }
+func (h *histogramIterator) AtT() int64 { return int64(h.i) }
 
 func (*histogramIterator) AtST() int64 { return 0 }
 
