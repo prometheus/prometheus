@@ -125,6 +125,11 @@ func writeLabels(b *bytes.Buffer, ss []string, unquotedUTF8Names bool) {
 }
 
 func labelNameRequiresQuoting(s string, unquotedUTF8Names bool) bool {
+	// In grouping and vector matching lists, the lexer reads these names
+	// as numbers or a keyword that maybe_label does not accept.
+	if strings.EqualFold(s, "inf") || strings.EqualFold(s, "nan") || strings.EqualFold(s, "without") {
+		return true
+	}
 	if !unquotedUTF8Names {
 		return !model.LegacyValidation.IsValidLabelName(s)
 	}
