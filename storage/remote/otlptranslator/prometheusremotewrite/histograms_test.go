@@ -632,6 +632,29 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 			wantErrMessage: "cannot convert exponential to native histogram: sum is not set",
 		},
 		{
+			name: "convert exp. to native histogram with NoRecordedValue keeps no buckets",
+			exponentialHist: func() pmetric.ExponentialHistogramDataPoint {
+				pt := pmetric.NewExponentialHistogramDataPoint()
+				pt.SetStartTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetScale(1)
+				pt.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				pt.Positive().BucketCounts().FromRaw([]uint64{1, 2})
+				pt.Positive().SetOffset(1)
+				pt.Negative().BucketCounts().FromRaw([]uint64{3})
+				pt.Negative().SetOffset(1)
+				pt.SetZeroCount(4)
+				return pt
+			},
+			wantNativeHist: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count:  0,
+					Sum:    math.Float64frombits(value.StaleNaN),
+					Schema: 1,
+				}
+			},
+		},
+		{
 			name: "convert exp. to native histogram with no sum and NoRecordedValue",
 			exponentialHist: func() pmetric.ExponentialHistogramDataPoint {
 				pt := pmetric.NewExponentialHistogramDataPoint()
@@ -643,7 +666,7 @@ func TestExponentialToNativeHistogram(t *testing.T) {
 			},
 			wantNativeHist: func() *histogram.Histogram {
 				return &histogram.Histogram{
-					Count:  value.StaleNaN,
+					Count:  0,
 					Sum:    math.Float64frombits(value.StaleNaN),
 					Schema: 1,
 				}
@@ -1180,7 +1203,7 @@ func TestPrometheusConverter_addExponentialHistogramDataPoints(t *testing.T) {
 						T:  0,
 						ST: 0,
 						H: &histogram.Histogram{
-							Count:  value.StaleNaN,
+							Count:  0,
 							Sum:    math.Float64frombits(value.StaleNaN),
 							Schema: 1,
 						},
@@ -1451,10 +1474,29 @@ func TestHistogramToCustomBucketsHistogram(t *testing.T) {
 			},
 			wantNativeHist: func() *histogram.Histogram {
 				return &histogram.Histogram{
-					Count:        value.StaleNaN,
-					Sum:          math.Float64frombits(value.StaleNaN),
-					Schema:       -53,
-					CustomValues: []float64{0, 1},
+					Count:  0,
+					Sum:    math.Float64frombits(value.StaleNaN),
+					Schema: -53,
+				}
+			},
+		},
+		{
+			name: "convert hist to custom buckets hist with NoRecordedValue and invalid bounds",
+			hist: func() pmetric.HistogramDataPoint {
+				pt := pmetric.NewHistogramDataPoint()
+				pt.SetStartTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(100)))
+				pt.SetTimestamp(pcommon.NewTimestampFromTime(time.UnixMilli(500)))
+				pt.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				// Unrecorded points can carry bounds that are not increasing, which
+				// Histogram.Validate() rejects as long as CustomValues is set.
+				pt.ExplicitBounds().FromRaw([]float64{1, 0})
+				return pt
+			},
+			wantNativeHist: func() *histogram.Histogram {
+				return &histogram.Histogram{
+					Count:  0,
+					Sum:    math.Float64frombits(value.StaleNaN),
+					Schema: -53,
 				}
 			},
 		},
@@ -1477,6 +1519,8 @@ func TestHistogramToCustomBucketsHistogram(t *testing.T) {
 			require.Empty(t, annots)
 			want := tt.wantNativeHist()
 			if pt.Flags().NoRecordedValue() {
+				// A stale marker still goes through Histogram.Validate() on ingest.
+				require.NoError(t, got.Validate())
 				require.True(t, value.IsStaleNaN(got.Sum))
 				require.True(t, want.Equals(got))
 				require.Equal(t, want.CounterResetHint, got.CounterResetHint)
@@ -1828,10 +1872,9 @@ func TestPrometheusConverter_addCustomBucketsHistogramDataPoints(t *testing.T) {
 						T:  0,
 						ST: 0,
 						H: &histogram.Histogram{
-							Count:        value.StaleNaN,
-							Sum:          math.Float64frombits(value.StaleNaN),
-							Schema:       -53,
-							CustomValues: []float64{0, 1},
+							Count:  0,
+							Sum:    math.Float64frombits(value.StaleNaN),
+							Schema: -53,
 						},
 					},
 				}
