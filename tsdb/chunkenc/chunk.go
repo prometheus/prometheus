@@ -393,6 +393,9 @@ func NewPool() Pool {
 }
 
 func (p *pool) Get(e Encoding, b []byte) (Chunk, error) {
+	if err := checkChunkHeader(e, b); err != nil {
+		return nil, err
+	}
 	var c Chunk
 	switch e {
 	case EncXOR:
@@ -452,10 +455,35 @@ func (p *pool) Put(c Chunk) error {
 	return nil
 }
 
+// checkChunkHeader returns an error when d is too short to hold the fixed-size
+// header that a chunk of encoding e starts with. The iterators read that header
+// without bounds checks, so shorter data must not reach them. An unknown
+// encoding is left for the caller to reject.
+func checkChunkHeader(e Encoding, d []byte) error {
+	var n int
+	switch e {
+	case EncXOR:
+		n = chunkHeaderSize
+	case EncXOR2:
+		n = chunkHeaderSize + chunkSTHeaderSize
+	case EncHistogram, EncFloatHistogram, EncHistogramST, EncFloatHistogramST:
+		n = histogramHeaderSize
+	default:
+		return nil
+	}
+	if len(d) < n {
+		return fmt.Errorf("%q chunk of %d bytes is shorter than its %d byte header", e, len(d), n)
+	}
+	return nil
+}
+
 // FromData returns a chunk from a byte slice of chunk data.
 // This is there so that users of the library can easily create chunks from
 // bytes.
 func FromData(e Encoding, d []byte) (Chunk, error) {
+	if err := checkChunkHeader(e, d); err != nil {
+		return nil, err
+	}
 	switch e {
 	case EncXOR:
 		return &XORChunk{b: bstream{count: 0, stream: d}}, nil
