@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
@@ -749,4 +750,44 @@ func TestSDConfigNullFilter(t *testing.T) {
 			require.ErrorContains(t, yaml.Unmarshal([]byte(tc.in), tc.cfg), "empty or null")
 		})
 	}
+}
+
+func TestSDConfigHTTPClientDefaults(t *testing.T) {
+	for _, role := range []Role{RoleEC2, RoleECS, RoleElasticache, RoleLightsail, RoleMQ, RoleMSK, RoleRDS} {
+		t.Run(role.String(), func(t *testing.T) {
+			var c SDConfig
+			require.NoError(t, yaml.Unmarshal([]byte("role: "+role.String()+"\nregion: us-east-1\nauthorization:\n  credentials: secret\n"), &c))
+
+			var got config.HTTPClientConfig
+			switch role {
+			case RoleEC2:
+				got = c.EC2SDConfig.HTTPClientConfig
+			case RoleECS:
+				got = c.ECSSDConfig.HTTPClientConfig
+			case RoleElasticache:
+				got = c.ElasticacheSDConfig.HTTPClientConfig
+			case RoleLightsail:
+				got = c.LightsailSDConfig.HTTPClientConfig
+			case RoleMQ:
+				got = c.MQSDConfig.HTTPClientConfig
+			case RoleMSK:
+				got = c.MSKSDConfig.HTTPClientConfig
+			case RoleRDS:
+				got = c.RDSSDConfig.HTTPClientConfig
+			}
+			require.True(t, got.FollowRedirects)
+			require.True(t, got.EnableHTTP2)
+			require.Equal(t, "Bearer", got.Authorization.Type)
+		})
+	}
+}
+
+func TestSDConfigHTTPClientOptions(t *testing.T) {
+	var c SDConfig
+	require.NoError(t, yaml.Unmarshal([]byte("role: ec2\nfollow_redirects: false\nenable_http2: false\n"), &c))
+	require.False(t, c.EC2SDConfig.HTTPClientConfig.FollowRedirects)
+	require.False(t, c.EC2SDConfig.HTTPClientConfig.EnableHTTP2)
+
+	err := yaml.Unmarshal([]byte("role: ec2\nbearer_token: a\nbasic_auth:\n  username: b\n"), &SDConfig{})
+	require.ErrorContains(t, err, "at most one of")
 }
