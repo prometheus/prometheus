@@ -16,6 +16,8 @@ package textparse
 import (
 	"fmt"
 	"io"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/common/model"
@@ -629,6 +631,26 @@ func TestPromNullByteHandling(t *testing.T) {
 		}
 
 		require.EqualError(t, err, c.err, "test %d", i)
+	}
+}
+
+func TestParseTimestampMilliseconds(t *testing.T) {
+	cases := []struct {
+		input string
+		want  int64
+	}{
+		{input: "1.001", want: 1001},
+		{input: "1700000000.12345678901", want: 1700000000123},
+		{input: "1.0009999999999999999", want: 1000},
+		{input: "0." + strings.Repeat("0", 1000) + "1e1001", want: 1000},
+		{input: "1e99999999999999999999", want: math.MaxInt64},
+		{input: "-1e99999999999999999999", want: math.MinInt64},
+		{input: "0e99999999999999999999", want: 0},
+		{input: "1e-99999999999999999999", want: 0},
+		{input: "-1.0019", want: -1001},
+	}
+	for _, c := range cases {
+		require.Equal(t, c.want, parseTimestampMilliseconds(c.input), "input %q", c.input)
 	}
 }
 
