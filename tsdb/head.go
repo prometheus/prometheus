@@ -1018,7 +1018,27 @@ func (h *Head) Init(minValidTime int64) error {
 
 	syms := labels.NewSymbolTable() // One table for the whole WAL.
 	multiRef := map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{}
-	if err == nil && startFrom >= snapIdx {
+
+	hasCheckpoint := err == nil && startFrom >= snapIdx
+	walStartFrom := startFrom
+	if hasCheckpoint {
+		walStartFrom++
+	}
+	if snapIdx > walStartFrom {
+		walStartFrom = snapIdx
+	}
+
+	var liveRefs *seriesRefBitmap
+	if minValidTime > math.MinInt64 && (hasCheckpoint || walStartFrom <= endAt) {
+		scanStart := time.Now()
+		liveRefs, err = h.collectLiveWALRefs(hasCheckpoint, dir, walStartFrom, endAt, snapIdx, snapOffset, syms, mmappedChunks, oooMmappedChunks, lastMmapRef, minValidTime)
+		if err != nil {
+			return err
+		}
+		h.logger.Info("WAL live series scan completed", "duration", time.Since(scanStart).String())
+	}
+
+	if hasCheckpoint {
 		sr, err := wlog.NewSegmentsReader(dir)
 		if err != nil {
 			return fmt.Errorf("open checkpoint: %w", err)
@@ -1031,22 +1051,18 @@ func (h *Head) Init(minValidTime int64) error {
 
 		// A corrupted checkpoint is a hard error for now and requires user
 		// intervention. There's likely little data that can be recovered anyway.
-		if err := h.loadWAL(wlog.NewReader(sr), syms, multiRef, mmappedChunks, oooMmappedChunks, lastMmapRef); err != nil {
+		if err := h.loadWAL(wlog.NewReader(sr), syms, multiRef, liveRefs, mmappedChunks, oooMmappedChunks, lastMmapRef); err != nil {
 			return fmt.Errorf("backfill checkpoint: %w", err)
 		}
 		h.updateWALReplayStatusRead(startFrom)
-		startFrom++
 		h.logger.Info("WAL checkpoint loaded")
 	}
 	checkpointReplayDuration := time.Since(checkpointReplayStart)
 
 	walReplayStart := time.Now()
 
-	if snapIdx > startFrom {
-		startFrom = snapIdx
-	}
 	// Backfill segments from the most recent checkpoint onwards.
-	for i := startFrom; i <= endAt; i++ {
+	for i := walStartFrom; i <= endAt; i++ {
 		walSegmentStart := time.Now()
 		s, err := wlog.OpenReadSegment(wlog.SegmentName(h.wal.Dir(), i))
 		if err != nil {
@@ -1065,7 +1081,7 @@ func (h *Head) Init(minValidTime int64) error {
 		if err != nil {
 			return fmt.Errorf("segment reader (offset=%d): %w", offset, err)
 		}
-		err = h.loadWAL(wlog.NewReader(sr), syms, multiRef, mmappedChunks, oooMmappedChunks, lastMmapRef)
+		err = h.loadWAL(wlog.NewReader(sr), syms, multiRef, liveRefs, mmappedChunks, oooMmappedChunks, lastMmapRef)
 		if err := sr.Close(); err != nil {
 			h.logger.Warn("Error while closing the wal segments reader", "err", err)
 		}

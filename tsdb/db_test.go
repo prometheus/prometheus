@@ -2191,6 +2191,21 @@ func TestOOOSampleLossOnWALCheckpointBeforeOOOCompaction(t *testing.T) {
 			fillWALSegments(db)
 			require.NoError(t, db.Close())
 
+			// Keep evictedRef eligible across the compaction cutoff so replay
+			// exercises multiRef aliasing with recreatedRef and WBL pinning.
+			// Without this, replay skips the obsolete evictedRef and keeps
+			// recreatedRef directly.
+			{
+				w, err := wlog.NewSize(nil, nil, filepath.Join(dir, "wal"), 32*1024, compression.None)
+				require.NoError(t, err)
+				var enc record.Encoder
+				keepAliveTs := inOrderTime - 1
+				require.NoError(t, w.Log(enc.Tombstones([]tombstones.Stone{
+					{Ref: storage.SeriesRef(evictedRef), Intervals: tombstones.Intervals{{Mint: keepAliveTs, Maxt: keepAliveTs}}},
+				}, nil)))
+				require.NoError(t, w.Close())
+			}
+
 			// Replaying the WAL maps the newer reference onto the evicted one. The
 			// mapping only exists in memory, and the out-of-order sample recovered from
 			// the WBL does not extend the newer reference's WAL retention.
