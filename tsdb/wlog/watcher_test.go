@@ -142,7 +142,7 @@ func (wtm *writeToMock) StoreSeries(series []record.RefSeries, index int) {
 	time.Sleep(wtm.delay)
 }
 
-func (wtm *writeToMock) StoreMetadata(meta []record.RefMetadata) {
+func (wtm *writeToMock) StoreMetadata(meta []record.RefMetadata, _ int) {
 	wtm.mu.Lock()
 	defer wtm.mu.Unlock()
 

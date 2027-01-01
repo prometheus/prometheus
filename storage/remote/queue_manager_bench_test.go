@@ -255,7 +255,7 @@ func BenchmarkQueueManagerShardScaling(b *testing.B) {
 						record.NewBuffersPool(), false, false, -1, false,
 					)
 					qm.StoreSeries(fix.series, 0)
-					qm.StoreMetadata(fix.meta)
+					qm.StoreMetadata(fix.meta, 0)
 					qm.Start()
 
 					// Warm up shard goroutines and reusable batch/encoding buffers before timing.
@@ -344,7 +344,7 @@ func BenchmarkQueueManagerCheckpointGCContention(b *testing.B) {
 		record.NewBuffersPool(), false, false, -1, false,
 	)
 	qm.StoreSeries(fix.series, 0)
-	qm.StoreMetadata(fix.meta)
+	qm.StoreMetadata(fix.meta, 0)
 	qm.Start()
 
 	var wg sync.WaitGroup
