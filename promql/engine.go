@@ -2395,9 +2395,7 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 // smoothSeries is a helper function that smooths the series by interpolating the values
 // based on values before and after the timestamp.
 func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, offset time.Duration, pos posrange.PositionRange) (Matrix, annotations.Annotations) {
-	dur := ev.endTimestamp - ev.startTimestamp
-
-	it := ev.newMatrixIterator(ctx, dur+2*durationMilliseconds(ev.lookbackDelta))
+	it := ev.newMatrixIterator(ctx)
 
 	offMS := offset.Milliseconds()
 	step := ev.interval
@@ -2425,7 +2423,7 @@ func (ev *evaluator) smoothSeries(ctx context.Context, series []storage.Series, 
 			matrixEnd := dataTS + lb
 
 			var floats []FPoint
-			floats, hists, _ = ev.matrixIterSlice(ctx, it, matrixStart, matrixEnd, &floatsWin, hists, nil, int((evalTS-ev.startTimestamp)/ev.interval))
+			floats, hists, _ = ev.matrixIterSlice(it, matrixStart, matrixEnd, &floatsWin, hists, nil, int((evalTS-ev.startTimestamp)/ev.interval))
 			if len(floats) == 0 && len(hists) == 0 {
 				continue
 			}
@@ -2942,16 +2940,6 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 		offset := durationMilliseconds(selVS.Offset)
 		selRange := durationMilliseconds(sel.Range)
 
-		var stepRange int64
-		switch {
-		case selVS.Anchored:
-			stepRange = min(selRange+durationMilliseconds(ev.lookbackDelta), ev.interval)
-		case selVS.Smoothed:
-			stepRange = min(selRange+durationMilliseconds(2*ev.lookbackDelta), ev.interval)
-		default:
-			stepRange = min(selRange, ev.interval)
-		}
-
 		// Reuse objects across steps to save memory allocations.
 		var localFloatsWin floatWindow
 		floatsWin := &localFloatsWin
@@ -2972,18 +2960,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 			}
 		}
 		// Process all the calls for one time series at a time.
-		// For anchored and smoothed selectors, we need to iterate over a
-		// larger range than the query range to account for the lookback delta.
-		// For standard range queries, we iterate over the query range.
-		bufferRange := selRange
-		switch {
-		case selVS.Anchored:
-			bufferRange += durationMilliseconds(ev.lookbackDelta)
-		case selVS.Smoothed:
-			bufferRange += durationMilliseconds(2 * ev.lookbackDelta)
-		}
-
-		it := ev.newMatrixIterator(ctx, bufferRange)
+		it := ev.newMatrixIterator(ctx)
 		var chkIter chunkenc.Iterator
 
 		var startTimestamps *StartTimestamps
@@ -3068,7 +3045,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 					if matrixFromSubquery {
 						readStep = -1
 					}
-					floats, histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, floatsWin, histograms, startTimestamps, readStep)
+					floats, histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, floatsWin, histograms, startTimestamps, readStep)
 				}
 				if len(floats)+len(histograms) == 0 {
 					continue
@@ -3124,8 +3101,6 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 						ss.Histograms = append(ss.Histograms, HPoint{H: outVec[0].H, T: ts})
 					}
 				}
-				// Only buffer stepRange milliseconds from the second step on.
-				it.ReduceDelta(stepRange)
 			}
 			histSamples := totalHPointSize(ss.Histograms)
 
@@ -3809,24 +3784,21 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 		// matrixMint keeps the original mint for smoothed and anchored selectors.
 		matrixMint = mint
 		// matrixMaxt keeps the original maxt for smoothed and anchored selectors.
-		matrixMaxt  = maxt
-		matrix      = make(Matrix, 0, len(vs.Series))
-		bufferRange = durationMilliseconds(node.Range)
+		matrixMaxt = maxt
+		matrix     = make(Matrix, 0, len(vs.Series))
 
 		retrieveStartTimestamps = false
 	)
 	switch {
 	case vs.Anchored:
-		bufferRange += durationMilliseconds(ev.lookbackDelta)
 		mint -= durationMilliseconds(ev.lookbackDelta)
 		retrieveStartTimestamps = true
 	case vs.Smoothed:
-		bufferRange += 2 * durationMilliseconds(ev.lookbackDelta)
 		mint -= durationMilliseconds(ev.lookbackDelta)
 		maxt += durationMilliseconds(ev.lookbackDelta)
 		retrieveStartTimestamps = true
 	}
-	it := ev.newMatrixIterator(ctx, bufferRange)
+	it := ev.newMatrixIterator(ctx)
 	ws, err := ev.checkAndExpandSeriesSet(ctx, node)
 	if err != nil {
 		ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), ws})
@@ -3849,7 +3821,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 			startTimestamps = &StartTimestamps{}
 		}
 		var floatsWin floatWindow
-		ss.Floats, ss.Histograms, startTimestamps = ev.matrixIterSlice(ctx, it, mint, maxt, &floatsWin, nil, startTimestamps, 0)
+		ss.Floats, ss.Histograms, startTimestamps = ev.matrixIterSlice(it, mint, maxt, &floatsWin, nil, startTimestamps, 0)
 		switch {
 		case vs.Anchored:
 			if ss.Histograms != nil {
@@ -3892,7 +3864,7 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 // As an optimization, the matrix vector may already contain points of the same
 // time series from the evaluation of an earlier step (with lower mint and maxt
 // values). Any such points falling before mint are discarded; points that fall
-// into the [mint, maxt] range are retained; only points with later timestamps
+// into the (mint, maxt] range are retained; only points with later timestamps
 // are populated from the iterator.
 //
 // This function will also optionally track corresponding StartTimestamps for
@@ -3906,11 +3878,10 @@ func (ev *evaluator) matrixSelector(ctx context.Context, node *parser.MatrixSele
 // A negative value skips charging matrices materialized by a subquery, which
 // already charged its storage reads during evaluation.
 func (ev *evaluator) matrixIterSlice(
-	ctx context.Context, it *matrixIterator, mint, maxt int64,
+	it *matrixIterator, mint, maxt int64,
 	floatsWin *floatWindow, histograms []HPoint, startTimestamps *StartTimestamps, readStep int,
 ) ([]FPoint, []HPoint, *StartTimestamps) {
-	it.beginFrame(ctx, readStep)
-	mintFloats, mintHistograms := mint, mint
+	it.checkContext()
 	floats := floatsWin.activeSlice()
 
 	// First floats...
@@ -3925,9 +3896,6 @@ func (ev *evaluator) matrixIterSlice(
 		}
 		ev.currentSamples -= drop
 		floatsWin.drop(drop, startTimestamps)
-		floats = floatsWin.activeSlice()
-		// Only append points with timestamps after the last timestamp we have.
-		mintFloats = floats[len(floats)-1].T
 	} else {
 		ev.currentSamples -= len(floats)
 		floatsWin.reset(startTimestamps)
@@ -3952,8 +3920,6 @@ func (ev *evaluator) matrixIterSlice(
 		copy(histograms[len(histograms)-drop:], tail)
 		histograms = histograms[:len(histograms)-drop]
 		ev.currentSamples -= droppedSize
-		// Only append points with timestamps after the last timestamp we have.
-		mintHistograms = histograms[len(histograms)-1].T
 
 		if startTimestamps != nil {
 			// Truncate startTimestamps at the same drop point.
@@ -3977,106 +3943,47 @@ func (ev *evaluator) matrixIterSlice(
 		return floatsWin.activeSlice(), histograms, startTimestamps
 	}
 
-	soughtValueType := it.seek(mintFloats, mintHistograms, maxt)
-	if soughtValueType == chunkenc.ValNone {
-		if it.Err() != nil {
-			ev.error(it.Err())
-		}
-	}
-
-	buf := it.Buffer()
-loop:
-	for {
-		it.checkContext()
-		switch buf.Next() {
-		case chunkenc.ValNone:
-			break loop
+	it.startWindow(mint)
+	for ; it.vt != chunkenc.ValNone && it.t <= maxt; it.position(it.Next()) {
+		t := it.t
+		switch it.vt {
 		case chunkenc.ValFloatHistogram, chunkenc.ValHistogram:
-			t := buf.AtT()
-			// Values in the buffer are guaranteed to be smaller than maxt.
-			if t > mintHistograms {
-				if histograms == nil {
-					histograms = getMatrixSelectorHPoints()
-				}
-				n := len(histograms)
-				if n < cap(histograms) {
-					histograms = histograms[:n+1]
-				} else {
-					histograms = append(histograms, HPoint{H: &histogram.FloatHistogram{}})
-				}
-				histograms[n].T, histograms[n].H = buf.AtFloatHistogram(histograms[n].H)
-				if value.IsStaleNaN(histograms[n].H.Sum) {
-					histograms = histograms[:n]
-					continue loop
-				}
-				ev.consumeMatrixSamples(int64(histograms[n].size()), readStep)
-				ev.currentSamples += histograms[n].size()
-				if ev.currentSamples > ev.maxSamples {
-					ev.error(ErrTooManySamples(env))
-				}
-
-				if startTimestamps != nil {
-					startTimestamps.Histograms = append(startTimestamps.Histograms, buf.AtST())
-				}
+			if histograms == nil {
+				histograms = getMatrixSelectorHPoints()
+			}
+			n := len(histograms)
+			if n < cap(histograms) {
+				histograms = histograms[:n+1]
+			} else {
+				histograms = append(histograms, HPoint{})
+			}
+			if histograms[n].H == nil {
+				histograms[n].H = &histogram.FloatHistogram{}
+			}
+			_, h := it.AtFloatHistogram(histograms[n].H)
+			if h != histograms[n].H {
+				// Some iterators return their own histogram. Copy it, the slice is pooled.
+				h.CopyTo(histograms[n].H)
+			}
+			histograms[n].T = t
+			if value.IsStaleNaN(h.Sum) {
+				histograms = histograms[:n]
+				break
+			}
+			size := histograms[n].size()
+			ev.consumeMatrixSamples(int64(size), readStep)
+			ev.currentSamples += size
+			if ev.currentSamples > ev.maxSamples {
+				ev.error(ErrTooManySamples(env))
+			}
+			if startTimestamps != nil {
+				startTimestamps.Histograms = append(startTimestamps.Histograms, it.AtST())
 			}
 		case chunkenc.ValFloat:
-			t, f := buf.At()
+			_, f := it.At()
 			if value.IsStaleNaN(f) {
-				continue loop
+				break
 			}
-			// Values in the buffer are guaranteed to be smaller than maxt.
-			if t > mintFloats {
-				ev.consumeMatrixSamples(1, readStep)
-				ev.currentSamples++
-				if ev.currentSamples > ev.maxSamples {
-					ev.error(ErrTooManySamples(env))
-				}
-				var st int64
-				if startTimestamps != nil {
-					st = buf.AtST()
-				}
-				floatsWin.append(FPoint{T: t, F: f}, st, startTimestamps)
-			}
-		}
-	}
-	// The sought sample might also be in the range.
-	it.checkContext()
-	switch soughtValueType {
-	case chunkenc.ValFloatHistogram, chunkenc.ValHistogram:
-		if it.AtT() != maxt {
-			break
-		}
-		if histograms == nil {
-			histograms = getMatrixSelectorHPoints()
-		}
-		n := len(histograms)
-		if n < cap(histograms) {
-			histograms = histograms[:n+1]
-		} else {
-			histograms = append(histograms, HPoint{H: &histogram.FloatHistogram{}})
-		}
-		if histograms[n].H == nil {
-			// Make sure to pass non-nil H to AtFloatHistogram so that it does a deep-copy.
-			// Not an issue in the loop above since that uses an intermediate buffer.
-			histograms[n].H = &histogram.FloatHistogram{}
-		}
-		histograms[n].T, histograms[n].H = it.AtFloatHistogram(histograms[n].H)
-		if value.IsStaleNaN(histograms[n].H.Sum) {
-			histograms = histograms[:n]
-			break
-		}
-		ev.consumeMatrixSamples(int64(histograms[n].size()), readStep)
-		ev.currentSamples += histograms[n].size()
-		if ev.currentSamples > ev.maxSamples {
-			ev.error(ErrTooManySamples(env))
-		}
-
-		if startTimestamps != nil {
-			startTimestamps.Histograms = append(startTimestamps.Histograms, it.AtST())
-		}
-	case chunkenc.ValFloat:
-		t, f := it.At()
-		if t == maxt && !value.IsStaleNaN(f) {
 			ev.consumeMatrixSamples(1, readStep)
 			ev.currentSamples++
 			if ev.currentSamples > ev.maxSamples {
@@ -4088,6 +3995,14 @@ loop:
 			}
 			floatsWin.append(FPoint{T: t, F: f}, st, startTimestamps)
 		}
+		// Avoid advancing past the last requested sample on an exact match.
+		if t == maxt {
+			it.consumed = true
+			break
+		}
+	}
+	if it.vt == chunkenc.ValNone && it.Err() != nil {
+		ev.error(it.Err())
 	}
 	it.checkContext()
 	ev.samplesStats.UpdatePeak(ev.currentSamples)

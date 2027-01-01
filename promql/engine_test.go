@@ -45,6 +45,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/prometheus/prometheus/util/logging"
 	"github.com/prometheus/prometheus/util/stats"
@@ -6596,6 +6597,31 @@ func TestNaNZeroThresholdFailsQuery(t *testing.T) {
 			require.ErrorIs(t, res.Err, histogram.ErrHistogramZeroThresholdNaN)
 		})
 	}
+}
+
+// TestRangeQueryKeepsSourceHistograms checks that histograms returned from an
+// iterator's own samples are not reused for the samples of a later query.
+func TestRangeQueryKeepsSourceHistograms(t *testing.T) {
+	var samples, want []chunks.Sample
+	for i := range int64(20) {
+		s := fhSample{t: i*15000 + 7000, fh: tsdbutil.GenerateTestFloatHistogram(i)}
+		samples = append(samples, s)
+		want = append(want, s.Copy())
+	}
+	mock := &storage.MockQueryable{MockQuerier: &storage.MockQuerier{
+		SelectMockFunction: func(bool, *storage.SelectHints, ...*labels.Matcher) storage.SeriesSet {
+			return &singleSeriesSet{series: storage.NewListSeries(labels.FromStrings("__name__", "h"), samples)}
+		},
+	}}
+	other := promqltest.LoadedStorage(t, "load 15s\n h {{schema:0 sum:5 count:9 buckets:[1 3 5]}}x20")
+	engine := promqltest.NewTestEngine(t, false, 0, promqltest.DefaultMaxSamplesPerQuery)
+	for _, db := range []storage.Queryable{mock, other} {
+		q, err := engine.NewRangeQuery(t.Context(), db, nil, "rate(h[1m])", timestamp.Time(60000), timestamp.Time(300000), 15*time.Second)
+		require.NoError(t, err)
+		require.NoError(t, q.Exec(t.Context()).Err)
+		q.Close()
+	}
+	require.Equal(t, want, samples)
 }
 
 // fhSample is a float histogram sample for storage.NewListSeries.
