@@ -560,7 +560,7 @@ func TestFileUpdateDuringInitialRefresh(t *testing.T) {
 	require.NoError(t, err)
 
 	// Read ch directly so refresh blocks between files, letting us modify a.yml mid-refresh.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	ch := make(chan []*targetgroup.Group)
 	stopped := make(chan struct{})
 	go func() {

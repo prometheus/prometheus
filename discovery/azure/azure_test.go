@@ -185,7 +185,7 @@ func TestVMToLabelSet(t *testing.T) {
 
 	client := createMockAzureClient(t, nil, nil, nil, network, nil)
 
-	labelSet, err := d.vmToLabelSet(context.Background(), client, actualVM)
+	labelSet, err := d.vmToLabelSet(t.Context(), client, actualVM)
 	require.NoError(t, err)
 	require.Len(t, labelSet, 12)
 }
@@ -259,7 +259,7 @@ func TestVMToLabelSetWithNilTagValue(t *testing.T) {
 
 	client := createMockAzureClient(t, nil, nil, nil, network, nil)
 
-	labelSet, err := d.vmToLabelSet(context.Background(), client, mapFromVM(testVM))
+	labelSet, err := d.vmToLabelSet(t.Context(), client, mapFromVM(testVM))
 	require.NoError(t, err)
 	// The tag with a value is kept, the one with a nil value is skipped.
 	require.Equal(t, model.LabelValue("prod"), labelSet[azureLabelMachineTag+"env"])
@@ -641,7 +641,7 @@ func TestGetVMPowerStates(t *testing.T) {
 	require.NoError(t, err)
 	client := &azureClient{vm: newVirtualMachinesClientAdapter(vmClient)}
 
-	powerStates, err := client.getVMPowerStates(context.Background())
+	powerStates, err := client.getVMPowerStates(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{
 		strings.ToLower(vm1ID): "running",
@@ -666,7 +666,7 @@ func TestVMPowerStatesLastKnown(t *testing.T) {
 	d, err := NewDiscovery(&DefaultSDConfig, discovery.DiscovererOptions{Metrics: metrics, SetName: "azure"})
 	require.NoError(t, err)
 	client := &powerStatesClient{}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Nothing is known before the first successful listing.
 	client.err = errors.New("throttled")
@@ -708,7 +708,7 @@ func TestAzureRefreshPowerStatesUnavailable(t *testing.T) {
 	require.NoError(t, err)
 
 	// Discovery still succeeds, without power states.
-	tgs, err := d.refreshAzureClient(context.Background(), client)
+	tgs, err := d.refreshAzureClient(t.Context(), client)
 	require.NoError(t, err)
 	require.Len(t, tgs, 1)
 	require.Len(t, tgs[0].Targets, 1)
@@ -782,7 +782,7 @@ func TestGetScaleSetVMsPowerState(t *testing.T) {
 				scaleSet.Properties = &armcompute.VirtualMachineScaleSetProperties{OrchestrationMode: tc.orchestration}
 			}
 
-			vms, err := client.getScaleSetVMs(context.Background(), scaleSet)
+			vms, err := client.getScaleSetVMs(t.Context(), scaleSet)
 			require.NoError(t, err)
 			require.Equal(t, tc.expectExpandUsed, expandUsed)
 			require.Len(t, vms, 1)
@@ -1021,7 +1021,7 @@ func TestAzureRefresh(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			tg, err := sd.refreshAzureClient(context.Background(), azureClient)
+			tg, err := sd.refreshAzureClient(t.Context(), azureClient)
 			require.NoError(t, err)
 
 			sortTargetsByID(tg[0].Targets)

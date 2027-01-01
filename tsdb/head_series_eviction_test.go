@@ -71,7 +71,7 @@ func newSeriesEvictionTestDB(t *testing.T, exemplarSeries ...int) *seriesEvictio
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
 	res := &seriesEvictionTestDB{db: db}
-	app := db.Appender(context.Background())
+	app := db.Appender(t.Context())
 	for i := range evictionTestSeries {
 		evicted := i < evictionTestEvictedSeries
 
@@ -172,7 +172,7 @@ func selectSamples(t *testing.T, q storage.Querier) *readingSeries {
 	t.Helper()
 
 	var selected []storage.Series
-	ss := q.Select(context.Background(), true, nil, evictionTestMatcher)
+	ss := q.Select(t.Context(), true, nil, evictionTestMatcher)
 	for ss.Next() {
 		selected = append(selected, ss.At())
 	}
@@ -198,7 +198,7 @@ func selectChunks(t *testing.T, q storage.ChunkQuerier) *readingSeries {
 	t.Helper()
 
 	var selected []storage.ChunkSeries
-	ss := q.Select(context.Background(), true, nil, evictionTestMatcher)
+	ss := q.Select(t.Context(), true, nil, evictionTestMatcher)
 	for ss.Next() {
 		selected = append(selected, ss.At())
 	}
@@ -338,7 +338,7 @@ func TestSeriesEviction_QueryOpenedAfterWaitingForReaders(t *testing.T) {
 					if tt.wrapChunkIDs {
 						// A sample in the next chunk range gives the series a second chunk. It is a stale marker, to
 						// keep the series evictable by CompactStaleHead.
-						app := db.Appender(context.Background())
+						app := db.Appender(t.Context())
 						_, err := app.Append(testDB.evictedRefs[0], evictionTestLabels(0), 1000, math.Float64frombits(value.StaleNaN))
 						require.NoError(t, err)
 						require.NoError(t, app.Commit())
@@ -354,7 +354,7 @@ func TestSeriesEviction_QueryOpenedAfterWaitingForReaders(t *testing.T) {
 
 					// The late samples are appended after the series are selected, and before they are evicted.
 					db.compactHeadViewBeforeEvictTestingCallback = func() {
-						app := db.Appender(context.Background())
+						app := db.Appender(t.Context())
 						for _, i := range tt.lateSeries {
 							_, err := app.Append(0, evictionTestLabels(i), 400, 42)
 							require.NoError(t, err)
@@ -388,7 +388,7 @@ func TestSeriesEviction_QueryOpenedAfterWaitingForReaders(t *testing.T) {
 					require.Equal(t, uint64(evictionTestSeries), numSeriesInCallback, "the series must be removed after the callback")
 					require.Equal(t, uint64(evictionTestSeries-removed), db.Head().NumSeries())
 					if tt.appendAfterEviction {
-						app := db.Appender(context.Background())
+						app := db.Appender(t.Context())
 						_, err := app.Append(testDB.evictedRefs[0], evictionTestLabels(0), 400, 42)
 						require.NoError(t, err)
 						require.NoError(t, app.Commit())
@@ -749,7 +749,7 @@ func TestSeriesEviction_ExemplarAppendRetriesAfterEviction(t *testing.T) {
 				require.NoError(t, db.CompactSelectedSeries(testDB.evictedRefs))
 				var newRef storage.SeriesRef
 				if recreated {
-					app := db.Appender(context.Background())
+					app := db.Appender(t.Context())
 					var err error
 					newRef, err = app.Append(0, lset, 400, 1)
 					require.NoError(t, err)
@@ -981,7 +981,7 @@ func TestSeriesEviction_CreationPausedBeforeInsertionIsDeclaredAfterTombstone(t 
 
 				// Allocate the append ID of this transaction before the one of the delayed creator, so that it can be
 				// committed below the isolation watermark while the creator is still open.
-				oldApp := db.Appender(context.Background())
+				oldApp := db.Appender(t.Context())
 				type appendResult struct {
 					ref storage.SeriesRef
 					err error
@@ -990,7 +990,7 @@ func TestSeriesEviction_CreationPausedBeforeInsertionIsDeclaredAfterTombstone(t 
 				creatorDone := make(chan struct{})
 				go func() {
 					defer close(creatorDone)
-					app := db.Appender(context.Background())
+					app := db.Appender(t.Context())
 					ref, err := app.Append(0, ls, 400, 42)
 					if err == nil {
 						err = app.Commit()
@@ -1068,7 +1068,7 @@ func TestSeriesEviction_CreationPausedBeforeInsertionIsDeclaredAfterTombstone(t 
 				require.NotEqual(t, oldRef, result.ref)
 				require.NoError(t, <-evicted)
 
-				app := db.Appender(context.Background())
+				app := db.Appender(t.Context())
 				_, err := app.Append(result.ref, ls, 500, 43)
 				require.NoError(t, err)
 				require.NoError(t, app.Commit())
@@ -1126,7 +1126,7 @@ func TestSeriesEviction_CreationPausedBeforeInsertionIsDeclaredAfterTombstone(t 
 // the old series' chunks on disk.
 func TestHead_WALReplay_RecreatedSeriesKeepsSamplesBelowOldMmappedChunks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		head, w := newTestHead(t, 10000, compression.None, false)
 		require.NoError(t, head.Init(0))
 		lset := labels.FromStrings("foo", "bar")
@@ -1489,7 +1489,7 @@ func TestSeriesEviction_QueryStartingAtLastTimestampIsWaitedForByNextEviction(t 
 				// evicted. A query for the timestamp of the late sample is opened after the first eviction waited for the
 				// readers, so it has the series 0 in the set being evicted, and the late sample is in the head only.
 				db.compactHeadViewBeforeEvictTestingCallback = func() {
-					app := db.Appender(context.Background())
+					app := db.Appender(t.Context())
 					_, err := app.Append(0, evictionTestLabels(0), lateSampleTs, 42)
 					require.NoError(t, err)
 					require.NoError(t, app.Commit())
@@ -1557,7 +1557,7 @@ func TestSeriesEviction_SamplesAndEvictionWhileWaitingForReaders(t *testing.T) {
 	require.False(t, head.series.pendingTombstones.active.Load(), "nothing is unlinked while waiting for the readers")
 
 	// If these appends waited for the eviction, the test would time out.
-	app := db.Appender(context.Background())
+	app := db.Appender(t.Context())
 	_, err := app.Append(0, evictionTestLabels(0), lateSampleTs, 42)
 	require.NoError(t, err)
 	_, err = app.Append(0, newSeries, lateSampleTs, 43)
@@ -1612,7 +1612,7 @@ func BenchmarkTruncateSeries(b *testing.B) {
 				b.StopTimer()
 				h, _ := newTestHead(b, 10000, compression.None, false)
 				require.NoError(b, h.Init(0))
-				app := h.Appender(context.Background())
+				app := h.Appender(b.Context())
 				refs := make([]storage.SeriesRef, 0, n)
 				for i := range n {
 					ref, err := app.Append(0, labels.FromStrings("__name__", "series", "id", fmt.Sprintf("%07d", i)), 10, 1)
@@ -1668,7 +1668,7 @@ func BenchmarkTruncateSeriesCreatorWait(b *testing.B) {
 						b.StopTimer()
 						h, _ := newTestHead(b, 10000, compression.None, false)
 						require.NoError(b, h.Init(0))
-						app := h.Appender(context.Background())
+						app := h.Appender(b.Context())
 						refs := make([]storage.SeriesRef, 0, n)
 						evicted := make([]labels.Labels, 0, n)
 						for i := range n {
@@ -1707,7 +1707,7 @@ func BenchmarkTruncateSeriesCreatorWait(b *testing.B) {
 						clock.Store(100)
 						for c := range committers {
 							lset := labels.FromStrings("__name__", "background", "id", strconv.Itoa(c))
-							app := h.Appender(context.Background())
+							app := h.Appender(b.Context())
 							_, err := app.Append(0, lset, 100, 1)
 							require.NoError(b, err)
 							require.NoError(b, app.Commit())
@@ -1721,7 +1721,7 @@ func BenchmarkTruncateSeriesCreatorWait(b *testing.B) {
 										return
 									default:
 									}
-									app := h.Appender(context.Background())
+									app := h.Appender(b.Context())
 									if _, err := app.Append(0, lset, clock.Add(1), 1); err != nil {
 										panic(err)
 									}
