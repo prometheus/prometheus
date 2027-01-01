@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 	"unique"
 	"unsafe"
 
@@ -802,7 +803,95 @@ var (
 	errZstdNotEnabled = errors.New(`received a zstd-compressed response, but the "zstd-scrape" feature flag is not enabled`)
 )
 
-const zstdMaxWindowSize = 8 << 20
+const (
+	zstdMaxWindowSize = 8 << 20
+
+	// maxBodyDrainBytes caps how many trailing bytes are drained from a scrape
+	// response body before closing it. Normal responses and small HTTP error
+	// bodies can still reuse HTTP/1.1 keep-alive connections without allowing
+	// oversized or erroring responses to trigger unbounded network reads.
+	maxBodyDrainBytes = 4 << 10
+
+	// compressedBodyOverheadBytes provides fixed framing slack when bounding
+	// compressed scrape inputs alongside body_size_limit so tiny limits still
+	// accept valid gzip/zstd framing headers while rejecting zero-output streams
+	// such as concatenated empty gzip members or oversized zstd skippable frames.
+	compressedBodyOverheadBytes = 64 << 10
+
+	maxScrapeEncodingErrorLen = 64
+)
+
+func compressedBodySizeLimit(bodyLimit int64) int64 {
+	if bodyLimit <= 0 || bodyLimit == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	slack := max(bodyLimit, int64(compressedBodyOverheadBytes))
+	if bodyLimit >= math.MaxInt64-slack-1 {
+		return math.MaxInt64
+	}
+	return bodyLimit + slack
+}
+
+// parseScrapeContentEncoding parses RFC 9110 Content-Encoding header values for
+// scrape responses. It returns "" for uncompressed responses (absent, empty, or
+// "identity"), "gzip", or "zstd", and returns an error for stacked or
+// unsupported encodings.
+func parseScrapeContentEncoding(values []string) (string, error) {
+	var first string
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			enc := strings.Trim(part, " \t")
+			if enc == "" {
+				continue
+			}
+			if first != "" {
+				return "", fmt.Errorf("unsupported Content-Encoding %q", truncateEncodingValue(first)+", "+truncateEncodingValue(enc))
+			}
+			first = enc
+		}
+	}
+	if first == "" {
+		return "", nil
+	}
+	lower, ok := asciiLowerEncoding(first)
+	if !ok {
+		return "", fmt.Errorf("unsupported Content-Encoding %q", truncateEncodingValue(first))
+	}
+	switch lower {
+	case "identity":
+		return "", nil
+	case "gzip", "zstd":
+		return lower, nil
+	default:
+		return "", fmt.Errorf("unsupported Content-Encoding %q", truncateEncodingValue(first))
+	}
+}
+
+func asciiLowerEncoding(s string) (string, bool) {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
+
+func truncateEncodingValue(s string) string {
+	if len(s) <= maxScrapeEncodingErrorLen {
+		return s
+	}
+	n := maxScrapeEncodingErrorLen
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
+
+func (s *targetScraper) recordBodySizeLimitExceeded() {
+	if s.metrics != nil {
+		s.metrics.targetScrapeExceededBodySizeLimit.Inc()
+	}
+}
 
 var zstdDecoderPool = sync.Pool{
 	New: func() any {
@@ -871,9 +960,11 @@ func (s *targetScraper) scrape(ctx context.Context) (*http.Response, error) {
 	return s.client.Do(s.req.WithContext(ctx))
 }
 
-func (s *targetScraper) readResponse(_ context.Context, resp *http.Response, w io.Writer) (string, error) {
+func (s *targetScraper) readResponse(_ context.Context, resp *http.Response, w io.Writer) (contentType string, retErr error) {
 	defer func() {
-		io.Copy(io.Discard, resp.Body)
+		if retErr == nil || resp.StatusCode != http.StatusOK {
+			_, _ = io.CopyN(io.Discard, resp.Body, maxBodyDrainBytes)
+		}
 		resp.Body.Close()
 	}()
 
@@ -881,42 +972,67 @@ func (s *targetScraper) readResponse(_ context.Context, resp *http.Response, w i
 		return "", fmt.Errorf("server returned HTTP status %s", resp.Status)
 	}
 
-	if s.bodySizeLimit <= 0 {
-		s.bodySizeLimit = math.MaxInt64
+	encoding, err := parseScrapeContentEncoding(resp.Header.Values("Content-Encoding"))
+	if err != nil {
+		return "", err
 	}
-	var reader io.Reader = resp.Body
-	switch resp.Header.Get("Content-Encoding") {
+	if encoding == "zstd" && !s.enableZstd {
+		// Nothing here can decode the body, and passing the raw frame on
+		// would hand a zstd stream to the metrics parser.
+		return "", errZstdNotEnabled
+	}
+
+	bodyLimit := s.bodySizeLimit
+	if bodyLimit <= 0 {
+		bodyLimit = math.MaxInt64
+	}
+
+	var (
+		reader         io.Reader = resp.Body
+		compressedBody *io.LimitedReader
+	)
+	if encoding != "" {
+		if compressedLimit := compressedBodySizeLimit(bodyLimit); compressedLimit < math.MaxInt64 {
+			compressedBody = &io.LimitedReader{R: resp.Body, N: compressedLimit + 1}
+			reader = compressedBody
+		}
+	}
+
+	switch encoding {
+	case "":
+		// Uncompressed (absent or "identity").
 	case "gzip":
 		if s.gzipr == nil {
-			s.buf = bufio.NewReader(resp.Body)
-			var err error
+			s.buf = bufio.NewReader(reader)
 			s.gzipr, err = gzip.NewReader(s.buf)
-			if err != nil {
-				return "", err
-			}
 		} else {
-			s.buf.Reset(resp.Body)
-			if err := s.gzipr.Reset(s.buf); err != nil {
-				return "", err
+			s.buf.Reset(reader)
+			err = s.gzipr.Reset(s.buf)
+		}
+		defer s.buf.Reset(nil)
+		if err != nil {
+			if compressedBody != nil && compressedBody.N == 0 {
+				s.recordBodySizeLimitExceeded()
+				return "", errBodySizeLimit
 			}
+			return "", err
 		}
 		defer s.gzipr.Close()
 		reader = s.gzipr
 	case "zstd":
-		if !s.enableZstd {
-			// Nothing here can decode the body, and passing the raw frame on
-			// would hand a zstd stream to the metrics parser.
-			return "", errZstdNotEnabled
-		}
 		if s.Target == nil {
 			s.logger.Debug("Using zstd-compressed scrape response")
 		} else {
 			s.logger.Debug("Using zstd-compressed scrape response", "target", s.URL().Redacted())
 		}
 		zstdr := zstdDecoderPool.Get().(*zstd.Decoder)
-		if err := zstdr.Reset(resp.Body); err != nil {
+		if err := zstdr.Reset(reader); err != nil {
 			_ = zstdr.Reset(nil)
 			zstdDecoderPool.Put(zstdr)
+			if compressedBody != nil && compressedBody.N == 0 {
+				s.recordBodySizeLimitExceeded()
+				return "", errBodySizeLimit
+			}
 			return "", err
 		}
 		defer func() {
@@ -926,12 +1042,16 @@ func (s *targetScraper) readResponse(_ context.Context, resp *http.Response, w i
 		reader = zstdr
 	}
 
-	n, err := io.Copy(w, io.LimitReader(reader, s.bodySizeLimit))
+	n, err := io.Copy(w, io.LimitReader(reader, bodyLimit))
+	if compressedBody != nil && compressedBody.N == 0 {
+		s.recordBodySizeLimitExceeded()
+		return "", errBodySizeLimit
+	}
 	if err != nil {
 		return "", err
 	}
-	if n >= s.bodySizeLimit {
-		s.metrics.targetScrapeExceededBodySizeLimit.Inc()
+	if n >= bodyLimit {
+		s.recordBodySizeLimitExceeded()
 		return "", errBodySizeLimit
 	}
 	return resp.Header.Get("Content-Type"), nil

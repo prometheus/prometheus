@@ -7538,6 +7538,383 @@ func TestTargetScraperZstdFeatureFlag(t *testing.T) {
 	}
 }
 
+type countingReadCloser struct {
+	r         io.Reader
+	bytesRead int64
+	closed    bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.bytesRead += int64(n)
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestTargetScraperReadResponse_BoundedDrainOnLimitAndError(t *testing.T) {
+	const largeBodySize = 1 << 20
+
+	t.Run("oversized uncompressed 200 stops without draining tail", func(t *testing.T) {
+		body := &countingReadCloser{r: bytes.NewReader(bytes.Repeat([]byte("a"), largeBodySize))}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       body,
+		}
+		ts := &targetScraper{
+			bodySizeLimit: 1024,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		var buf bytes.Buffer
+		_, err := ts.readResponse(context.Background(), resp, &buf)
+		require.ErrorIs(t, err, errBodySizeLimit)
+		require.Equal(t, 1024, buf.Len())
+		require.True(t, body.closed)
+		require.LessOrEqual(t, body.bytesRead, int64(2048))
+	})
+
+	t.Run("oversized 500 error response caps drain", func(t *testing.T) {
+		body := &countingReadCloser{r: bytes.NewReader(bytes.Repeat([]byte("e"), largeBodySize))}
+		resp := &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Status:     "500 Internal Server Error",
+			Header:     http.Header{},
+			Body:       body,
+		}
+		ts := &targetScraper{
+			bodySizeLimit: 1024,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		_, err := ts.readResponse(context.Background(), resp, io.Discard)
+		require.ErrorContains(t, err, "500")
+		require.True(t, body.closed)
+		require.LessOrEqual(t, body.bytesRead, int64(4096))
+	})
+
+	t.Run("small 500 error response still drains for keep-alive", func(t *testing.T) {
+		const errBody = "upstream error\n"
+		body := &countingReadCloser{r: strings.NewReader(errBody)}
+		resp := &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Status:     "500 Internal Server Error",
+			Header:     http.Header{},
+			Body:       body,
+		}
+		ts := &targetScraper{
+			bodySizeLimit: 1024,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		_, err := ts.readResponse(context.Background(), resp, io.Discard)
+		require.ErrorContains(t, err, "500")
+		require.True(t, body.closed)
+		require.Equal(t, int64(len(errBody)), body.bytesRead)
+	})
+
+	t.Run("zstd disabled does not drain body", func(t *testing.T) {
+		body := &countingReadCloser{r: bytes.NewReader(bytes.Repeat([]byte("z"), largeBodySize))}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Encoding": []string{"zstd"}},
+			Body:       body,
+		}
+		ts := &targetScraper{
+			bodySizeLimit: 1024,
+			enableZstd:    false,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		_, err := ts.readResponse(context.Background(), resp, io.Discard)
+		require.ErrorIs(t, err, errZstdNotEnabled)
+		require.True(t, body.closed)
+		require.Zero(t, body.bytesRead)
+	})
+
+	t.Run("malformed gzip with oversized tail does not drain body", func(t *testing.T) {
+		payload := append([]byte("not-gzip"), bytes.Repeat([]byte("x"), largeBodySize)...)
+		body := &countingReadCloser{r: bytes.NewReader(payload)}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Encoding": []string{"gzip"}},
+			Body:       body,
+		}
+		ts := &targetScraper{
+			bodySizeLimit: 1024,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		_, err := ts.readResponse(context.Background(), resp, io.Discard)
+		require.Error(t, err)
+		require.True(t, body.closed)
+		require.LessOrEqual(t, body.bytesRead, int64(8192))
+	})
+}
+
+func TestTargetScraperReadResponse_CompressedZeroOutputRespectsBodySizeLimit(t *testing.T) {
+	const (
+		bodySizeLimit = 1024
+		metricPayload = "metric_a 1\n"
+	)
+
+	t.Run("gzip concatenated empty members", func(t *testing.T) {
+		var emptyMember bytes.Buffer
+		gw := gzip.NewWriter(&emptyMember)
+		require.NoError(t, gw.Close())
+
+		var validMember bytes.Buffer
+		gw2 := gzip.NewWriter(&validMember)
+		_, err := gw2.Write([]byte(metricPayload))
+		require.NoError(t, err)
+		require.NoError(t, gw2.Close())
+
+		var stream bytes.Buffer
+		for range 15000 {
+			stream.Write(emptyMember.Bytes())
+		}
+		stream.Write(validMember.Bytes())
+
+		body := &countingReadCloser{r: bytes.NewReader(stream.Bytes())}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Encoding": []string{"gzip"}},
+			Body:       body,
+		}
+		ts := &targetScraper{
+			bodySizeLimit: bodySizeLimit,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		var buf bytes.Buffer
+		_, err = ts.readResponse(context.Background(), resp, &buf)
+		require.ErrorIs(t, err, errBodySizeLimit)
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(ts.metrics.targetScrapeExceededBodySizeLimit))
+		require.Less(t, body.bytesRead, int64(128<<10))
+		require.True(t, body.closed)
+	})
+
+	t.Run("gzip oversized header metadata", func(t *testing.T) {
+		// Valid RFC 1952 gzip member carrying ~195 KiB of header metadata (Extra + Name + Comment)
+		// before an 11-byte decompressed payload.
+		var stream bytes.Buffer
+		gw := gzip.NewWriter(&stream)
+		gw.Extra = bytes.Repeat([]byte("E"), 65535)
+		gw.Name = strings.Repeat("n", 65000)
+		gw.Comment = strings.Repeat("c", 65000)
+		_, err := gw.Write([]byte(metricPayload))
+		require.NoError(t, err)
+		require.NoError(t, gw.Close())
+
+		body := &countingReadCloser{r: bytes.NewReader(stream.Bytes())}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Encoding": []string{"gzip"}},
+			Body:       body,
+		}
+		ts := &targetScraper{
+			bodySizeLimit: bodySizeLimit,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		_, err = ts.readResponse(context.Background(), resp, io.Discard)
+		require.ErrorIs(t, err, errBodySizeLimit)
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(ts.metrics.targetScrapeExceededBodySizeLimit))
+		require.Less(t, body.bytesRead, int64(128<<10))
+		require.True(t, body.closed)
+	})
+
+	t.Run("zstd oversized skippable frame", func(t *testing.T) {
+		const skipSize = 256 << 10
+		encoder, err := zstd.NewWriter(nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { encoder.Close() })
+		validFrame := encoder.EncodeAll([]byte(metricPayload), nil)
+
+		var stream bytes.Buffer
+		// RFC 8878 Section 3.1.2 skippable frame magic 0x184D2A50 (LE) + 4-byte LE size.
+		var hdr [8]byte
+		binary.LittleEndian.PutUint32(hdr[0:4], 0x184D2A50)
+		binary.LittleEndian.PutUint32(hdr[4:8], skipSize)
+		stream.Write(hdr[:])
+		stream.Write(make([]byte, skipSize))
+		stream.Write(validFrame)
+
+		body := &countingReadCloser{r: bytes.NewReader(stream.Bytes())}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Encoding": []string{"zstd"}},
+			Body:       body,
+		}
+		ts := &targetScraper{
+			bodySizeLimit: bodySizeLimit,
+			enableZstd:    true,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		var buf bytes.Buffer
+		_, err = ts.readResponse(context.Background(), resp, &buf)
+		require.ErrorIs(t, err, errBodySizeLimit)
+		require.Equal(t, float64(1), prom_testutil.ToFloat64(ts.metrics.targetScrapeExceededBodySizeLimit))
+		require.Less(t, body.bytesRead, int64(128<<10))
+		require.True(t, body.closed)
+	})
+}
+
+func TestTargetScraperReadResponse_ContentEncodingParsing(t *testing.T) {
+	const responseBody = "metric_a 1\nmetric_b 2\n"
+
+	var gzipBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzipBuf)
+	_, err := gw.Write([]byte(responseBody))
+	require.NoError(t, err)
+	require.NoError(t, gw.Close())
+	gzipPayload := gzipBuf.Bytes()
+
+	encoder, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { encoder.Close() })
+	zstdPayload := encoder.EncodeAll([]byte(responseBody), nil)
+
+	t.Run("case-insensitive gzip and OWS", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Encoding": []string{"  GZIP \t"}},
+			Body:       io.NopCloser(bytes.NewReader(gzipPayload)),
+		}
+		ts := &targetScraper{
+			bodySizeLimit: math.MaxInt64,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		var buf bytes.Buffer
+		_, err := ts.readResponse(context.Background(), resp, &buf)
+		require.NoError(t, err)
+		require.Equal(t, responseBody, buf.String())
+	})
+
+	t.Run("case-insensitive zstd enabled", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Encoding": []string{"ZSTD"}},
+			Body:       io.NopCloser(bytes.NewReader(zstdPayload)),
+		}
+		ts := &targetScraper{
+			bodySizeLimit: math.MaxInt64,
+			enableZstd:    true,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		var buf bytes.Buffer
+		_, err := ts.readResponse(context.Background(), resp, &buf)
+		require.NoError(t, err)
+		require.Equal(t, responseBody, buf.String())
+	})
+
+	t.Run("case-insensitive and second-header zstd disabled cannot bypass flag", func(t *testing.T) {
+		for _, hdr := range [][]string{{"ZSTD"}, {"", "zstd"}} {
+			body := &countingReadCloser{r: bytes.NewReader(zstdPayload)}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Encoding": hdr},
+				Body:       body,
+			}
+			ts := &targetScraper{
+				bodySizeLimit: math.MaxInt64,
+				enableZstd:    false,
+				metrics:       newTestScrapeMetrics(t),
+				logger:        promslog.NewNopLogger(),
+			}
+
+			var buf bytes.Buffer
+			_, err := ts.readResponse(context.Background(), resp, &buf)
+			require.ErrorIs(t, err, errZstdNotEnabled)
+			require.Empty(t, buf.String())
+			require.Zero(t, body.bytesRead)
+			require.True(t, body.closed)
+		}
+	})
+
+	t.Run("case-insensitive identity succeeds uncompressed", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Encoding": []string{"IDENTITY"}},
+			Body:       io.NopCloser(strings.NewReader(responseBody)),
+		}
+		ts := &targetScraper{
+			bodySizeLimit: math.MaxInt64,
+			metrics:       newTestScrapeMetrics(t),
+			logger:        promslog.NewNopLogger(),
+		}
+
+		var buf bytes.Buffer
+		_, err := ts.readResponse(context.Background(), resp, &buf)
+		require.NoError(t, err)
+		require.Equal(t, responseBody, buf.String())
+	})
+
+	t.Run("stacked and unsupported Content-Encoding rejected without draining body", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			hdr  []string
+		}{
+			{name: "stacked comma gzip", hdr: []string{"gzip, gzip"}},
+			{name: "multi-header gzip+zstd", hdr: []string{"gzip", "zstd"}},
+			{name: "multi-header identity+gzip", hdr: []string{"identity", "gzip"}},
+			{name: "unsupported br", hdr: []string{"br"}},
+			{name: "unsupported deflate", hdr: []string{"deflate"}},
+			{name: "non-ascii encoding", hdr: []string{"gz\u0131p"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := &countingReadCloser{r: bytes.NewReader(bytes.Repeat([]byte("x"), 1<<20))}
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     http.Header{"Content-Encoding": tc.hdr},
+					Body:       body,
+				}
+				ts := &targetScraper{
+					bodySizeLimit: math.MaxInt64,
+					enableZstd:    true,
+					metrics:       newTestScrapeMetrics(t),
+					logger:        promslog.NewNopLogger(),
+				}
+
+				var buf bytes.Buffer
+				_, err := ts.readResponse(context.Background(), resp, &buf)
+				require.ErrorContains(t, err, "unsupported Content-Encoding")
+				require.Empty(t, buf.String())
+				require.Zero(t, body.bytesRead)
+				require.True(t, body.closed)
+			})
+		}
+	})
+}
+
 // testScraper implements the scraper interface and allows setting values
 // returned by its methods. It also allows setting a custom scrape function.
 type testScraper struct {
