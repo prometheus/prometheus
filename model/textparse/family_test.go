@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 func TestIsSeriesPartOfFamily(t *testing.T) {
@@ -85,8 +86,8 @@ test_metric3_metric4{foo="bar"} 2
 		p := NewPromParser([]byte(input), labels.NewSymbolTable(), true)
 		entries := testParse(t, p)
 		require.Len(t, entries, 4)
-		require.Equal(t, labels.FromStrings("__name__", "test_metric3", "__type__", "gauge", "foo", "bar"), entries[2].lset)
-		require.Equal(t, labels.FromStrings("__name__", "test_metric3_metric4", "foo", "bar"), entries[3].lset)
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "test_metric3", "__type__", "gauge", "foo", "bar"), entries[2].lset)
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "test_metric3_metric4", "foo", "bar"), entries[3].lset)
 	})
 
 	t.Run("openmetrics prefix collision and unit", func(t *testing.T) {
@@ -99,7 +100,7 @@ test_metric3_seconds_other{foo="bar"} 2
 		p := NewOpenMetricsParser([]byte(input), labels.NewSymbolTable(), WithOMParserTypeAndUnitLabels())
 		entries := testParse(t, p)
 		require.Len(t, entries, 4)
-		require.Equal(t, labels.FromStrings("__name__", "test_metric3_seconds", "__type__", "gauge", "__unit__", "seconds", "foo", "bar"), entries[2].lset)
-		require.Equal(t, labels.FromStrings("__name__", "test_metric3_seconds_other", "foo", "bar"), entries[3].lset)
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "test_metric3_seconds", "__type__", "gauge", "__unit__", "seconds", "foo", "bar"), entries[2].lset)
+		testutil.RequireEqual(t, labels.FromStrings("__name__", "test_metric3_seconds_other", "foo", "bar"), entries[3].lset)
 	})
 }
