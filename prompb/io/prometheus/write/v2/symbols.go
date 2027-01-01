@@ -16,6 +16,8 @@ package writev2
 import (
 	"fmt"
 
+	"github.com/prometheus/common/model"
+
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -80,18 +82,32 @@ func (t *SymbolsTable) Reset() {
 // all references must be valid indices within the symbols table. It will return an error if
 // these invariants are violated.
 func desymbolizeLabels(b *labels.ScratchBuilder, labelRefs []uint32, symbols []string) (labels.Labels, error) {
-	if len(labelRefs)%2 != 0 {
-		return labels.EmptyLabels(), fmt.Errorf("invalid labelRefs length %d", len(labelRefs))
-	}
-
 	b.Reset()
-	for i := 0; i < len(labelRefs); i += 2 {
-		nameRef, valueRef := labelRefs[i], labelRefs[i+1]
-		if int(nameRef) >= len(symbols) || int(valueRef) >= len(symbols) {
-			return labels.EmptyLabels(), fmt.Errorf("labelRefs %d (name) = %d (value) outside of symbols table (size %d)", nameRef, valueRef, len(symbols))
-		}
-		b.Add(symbols[nameRef], symbols[valueRef])
+	if err := addDesymbolizedLabels(b, labelRefs, symbols, false); err != nil {
+		return labels.EmptyLabels(), err
 	}
 	b.Sort()
 	return b.Labels(), nil
+}
+
+// addDesymbolizedLabels decodes label references with given symbols and adds them to b,
+// skipping __type__ and __unit__ labels if skipTypeAndUnit is true. It has the same requirements on
+// labelRefs as desymbolizeLabels. It does not reset or sort b.
+func addDesymbolizedLabels(b *labels.ScratchBuilder, labelRefs []uint32, symbols []string, skipTypeAndUnit bool) error {
+	if len(labelRefs)%2 != 0 {
+		return fmt.Errorf("invalid labelRefs length %d", len(labelRefs))
+	}
+
+	for i := 0; i < len(labelRefs); i += 2 {
+		nameRef, valueRef := labelRefs[i], labelRefs[i+1]
+		if int(nameRef) >= len(symbols) || int(valueRef) >= len(symbols) {
+			return fmt.Errorf("labelRefs %d (name) = %d (value) outside of symbols table (size %d)", nameRef, valueRef, len(symbols))
+		}
+		name := symbols[nameRef]
+		if skipTypeAndUnit && (name == model.MetricTypeLabel || name == model.MetricUnitLabel) {
+			continue
+		}
+		b.Add(name, symbols[valueRef])
+	}
+	return nil
 }
