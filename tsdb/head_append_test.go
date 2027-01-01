@@ -766,3 +766,66 @@ func BenchmarkHeadAppender_ConcurrentNewSeries(b *testing.B) {
 		}
 	}
 }
+
+// TestHeadAppenderCommitTimeTooOldMetric verifies that samples dropped as
+// too old during Commit (rather than at Append time) are counted in
+// prometheus_tsdb_too_old_samples_total for every sample type.
+func TestHeadAppenderCommitTimeTooOldMetric(t *testing.T) {
+	const minute = int64(60 * 1000)
+	for _, tc := range []struct {
+		name       string
+		sampleType string
+		append     func(app storage.Appender, ref storage.SeriesRef, lset labels.Labels, ts int64) (storage.SeriesRef, error)
+	}{
+		{
+			name:       "float",
+			sampleType: sampleMetricTypeFloat,
+			append: func(app storage.Appender, ref storage.SeriesRef, lset labels.Labels, ts int64) (storage.SeriesRef, error) {
+				return app.Append(ref, lset, ts, 1)
+			},
+		},
+		{
+			name:       "histogram",
+			sampleType: sampleMetricTypeHistogram,
+			append: func(app storage.Appender, ref storage.SeriesRef, lset labels.Labels, ts int64) (storage.SeriesRef, error) {
+				return app.AppendHistogram(ref, lset, ts, tsdbutil.GenerateTestHistogram(1), nil)
+			},
+		},
+		{
+			name:       "float_histogram",
+			sampleType: sampleMetricTypeHistogram,
+			append: func(app storage.Appender, ref storage.SeriesRef, lset labels.Labels, ts int64) (storage.SeriesRef, error) {
+				return app.AppendHistogram(ref, lset, ts, nil, tsdbutil.GenerateTestFloatHistogram(1))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Out-of-order window is 10 minutes (see newTestHeadDefaultOptions).
+			h, _ := newTestHead(t, 4*60*minute, compression.None, true)
+			lset := labels.FromStrings("series", "commit_time_too_old")
+
+			app := h.Appender(t.Context())
+			ref, err := tc.append(app, 0, lset, 50*minute)
+			require.NoError(t, err)
+			// Move the head max time to 100 minutes with an unrelated series.
+			_, err = app.Append(0, labels.FromStrings("series", "head_max"), 100*minute, 1)
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			// An unsorted batch: 95m is in order for the series, 80m is in
+			// order at Append time but more than the out-of-order window
+			// behind 95m once the batch is committed, so it is dropped at
+			// commit time.
+			app = h.Appender(t.Context())
+			_, err = tc.append(app, ref, lset, 95*minute)
+			require.NoError(t, err)
+			_, err = tc.append(app, ref, lset, 80*minute)
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			require.Equal(t, 1.0, prom_testutil.ToFloat64(
+				h.metrics.tooOldSamples.WithLabelValues(tc.sampleType),
+			))
+		})
+	}
+}
