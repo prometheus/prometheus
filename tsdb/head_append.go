@@ -818,7 +818,8 @@ func (s *memSeries) appendableHistogram(t int64, h *histogram.Histogram, headMax
 				// like federation and erroring out at that time would be extremely noisy.
 				// This only checks against the latest in-order sample.
 				// The OOO headchunk has its own method to detect these duplicates.
-				if !h.Equals(lastHistogramValue) {
+				if !h.Equals(lastHistogramValue) &&
+					(lastHistogramValue == nil || !h.Copy().Compact(0).Equals(lastHistogramValue.Copy().Compact(0))) {
 					return false, 0, storage.ErrDuplicateSampleForTimestamp
 				}
 				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.
@@ -865,7 +866,8 @@ func (s *memSeries) appendableFloatHistogram(t int64, fh *histogram.FloatHistogr
 				// like federation and erroring out at that time would be extremely noisy.
 				// This only checks against the latest in-order sample.
 				// The OOO headchunk has its own method to detect these duplicates.
-				if !fh.Equals(lastFloatHistogramValue) {
+				if !fh.Equals(lastFloatHistogramValue) &&
+					(lastFloatHistogramValue == nil || !fh.Copy().Compact(0).Equals(lastFloatHistogramValue.Copy().Compact(0))) {
 					return false, 0, storage.ErrDuplicateSampleForTimestamp
 				}
 				// Sample is identical (ts + value) with most current (highest ts) sample in sampleBuf.

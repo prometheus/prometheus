@@ -766,3 +766,86 @@ func BenchmarkHeadAppender_ConcurrentNewSeries(b *testing.B) {
 		}
 	}
 }
+
+func TestHeadAppenderExactDuplicateHistogramAfterBackwardInsert(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		gauge bool
+		float bool
+	}{
+		{name: "gauge integer", gauge: true},
+		{name: "gauge float", gauge: true, float: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := newTestHead(t, 1000, compression.None, false)
+			defer func() { require.NoError(t, h.Close()) }()
+			lbls := labels.FromStrings("a", "b")
+
+			hint := histogram.UnknownCounterReset
+			if tc.gauge {
+				hint = histogram.GaugeType
+			}
+			// First sample has buckets 0 and 1, second only bucket 1, so the
+			// chunk appender pads the second with an empty bucket 0.
+			firstHist := &histogram.Histogram{
+				CounterResetHint: hint,
+				Schema:           0,
+				PositiveSpans:    []histogram.Span{{Offset: 0, Length: 2}},
+				PositiveBuckets:  []int64{1, 1},
+				Count:            3,
+				Sum:              3,
+			}
+			newSecondHist := func() *histogram.Histogram {
+				return &histogram.Histogram{
+					CounterResetHint: hint,
+					Schema:           0,
+					PositiveSpans:    []histogram.Span{{Offset: 1, Length: 1}},
+					PositiveBuckets:  []int64{2},
+					Count:            2,
+					Sum:              2,
+				}
+			}
+			firstFloat := &histogram.FloatHistogram{
+				CounterResetHint: hint,
+				Schema:           0,
+				PositiveSpans:    []histogram.Span{{Offset: 0, Length: 2}},
+				PositiveBuckets:  []float64{1, 1},
+				Count:            3,
+				Sum:              3,
+			}
+			newSecondFloat := func() *histogram.FloatHistogram {
+				return &histogram.FloatHistogram{
+					CounterResetHint: hint,
+					Schema:           0,
+					PositiveSpans:    []histogram.Span{{Offset: 1, Length: 1}},
+					PositiveBuckets:  []float64{2},
+					Count:            2,
+					Sum:              2,
+				}
+			}
+
+			appendSample := func(timestamp int64, first bool) error {
+				app := h.Appender(t.Context())
+				var err error
+				switch {
+				case tc.float && first:
+					_, err = app.AppendHistogram(0, lbls, timestamp, nil, firstFloat)
+				case tc.float:
+					_, err = app.AppendHistogram(0, lbls, timestamp, nil, newSecondFloat())
+				case first:
+					_, err = app.AppendHistogram(0, lbls, timestamp, firstHist, nil)
+				default:
+					_, err = app.AppendHistogram(0, lbls, timestamp, newSecondHist(), nil)
+				}
+				if err != nil {
+					return err
+				}
+				return app.Commit()
+			}
+
+			require.NoError(t, appendSample(100, true))
+			require.NoError(t, appendSample(200, false))
+			require.NoError(t, appendSample(200, false), "resending the exact same sample at 200 must be accepted as a duplicate")
+		})
+	}
+}
