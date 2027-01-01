@@ -71,6 +71,7 @@ type Parser interface {
 	// Expr may still be non-nil and hold the partially-built AST, so that tooling
 	// (such as a language server) can inspect or print what was parsed. A partial
 	// AST is well-formed for inspection and printing but must not be evaluated.
+	// It returns a nil expression if the input exceeds the maximum size of 64 KiB.
 	ParseExpr(input string) (Expr, error)
 	ParseMetric(input string) (labels.Labels, error)
 	// ParseMetricSelector parses the input as a metric selector and returns its
@@ -86,6 +87,9 @@ type Parser interface {
 type promQLParser struct {
 	options Options
 }
+
+// maxExpressionSize limits input bytes to bound AST size and recursive parsing passes.
+const maxExpressionSize = 64 << 10
 
 // NewParser returns a new PromQL Parser configured with the given options.
 func NewParser(opts Options) Parser {
@@ -216,6 +220,12 @@ func newParser(input string, opts Options) *parser {
 
 func (p *parser) parseExpr() (expr Expr, err error) {
 	defer p.recover(&err)
+
+	if len(p.lex.input) > maxExpressionSize {
+		p.addParseErrf(posrange.PositionRange{Start: 0},
+			"expression exceeds maximum size of %d bytes", maxExpressionSize)
+		return nil, p.parseErrors
+	}
 
 	parseResult := p.parseGenerated(START_EXPRESSION)
 
