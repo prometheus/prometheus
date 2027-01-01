@@ -36,6 +36,7 @@ When enabled, for each instance scrape, Prometheus stores a sample in the follow
 - `scrape_sample_limit`. The configured `sample_limit` for a target. This allows you to measure each target
   to find out how close they are to reaching the limit with `scrape_samples_post_metric_relabeling / scrape_sample_limit`. Note that `scrape_sample_limit` can be zero if there is no limit configured, which means that the query above can return `+Inf` for targets with no limit (as we divide by zero). If you want to query only for targets that do have a sample limit use this query: `scrape_samples_post_metric_relabeling / (scrape_sample_limit > 0)`.
 - `scrape_body_size_bytes`. The uncompressed size of the most recent scrape response, if successful. Scrapes failing because `body_size_limit` is exceeded report `-1`, other scrape failures report `0`.
+- `scrapes_failed`. Reports `1` with an `area` label indicating the failure reason when a scrape fails (`up == 0`), and is marked stale when the target recovers or the failure area changes. Possible `area` values are `timeout`, `network_tls`, `network_other`, `http_4xx`, `http_5xx`, `http_other`, `parse`, `scrape_limit`, and `other`.
 
 ## Per-step stats
 

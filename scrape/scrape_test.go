@@ -304,20 +304,45 @@ func TestScrapeReportMetadata(t *testing.T) {
 }
 
 func testScrapeReportMetadata(t *testing.T, appV2 bool) {
-	appTest := teststorage.NewAppendable()
-	sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2))
-	app := sl.appender()
+	t.Run("default", func(t *testing.T) {
+		appTest := teststorage.NewAppendable()
+		sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2))
+		app := sl.appender()
 
-	now := time.Now()
-	require.NoError(t, sl.report(app, now, 2*time.Second, 1, 1, 1, 512, nil))
-	require.NoError(t, app.Commit())
-	teststorage.RequireEqual(t, []sample{
-		{L: labels.FromStrings("__name__", "up"), M: scrapeHealthMetric.Metadata},
-		{L: labels.FromStrings("__name__", "scrape_duration_seconds"), M: scrapeDurationMetric.Metadata},
-		{L: labels.FromStrings("__name__", "scrape_samples_scraped"), M: scrapeSamplesMetric.Metadata},
-		{L: labels.FromStrings("__name__", "scrape_samples_post_metric_relabeling"), M: samplesPostRelabelMetric.Metadata},
-		{L: labels.FromStrings("__name__", "scrape_series_added"), M: scrapeSeriesAddedMetric.Metadata},
-	}, appTest.ResultMetadata())
+		now := time.Now()
+		require.NoError(t, sl.report(app, now, 2*time.Second, 1, 1, 1, 512, nil))
+		require.NoError(t, app.Commit())
+		teststorage.RequireEqual(t, []sample{
+			{L: labels.FromStrings("__name__", "up"), M: scrapeHealthMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_duration_seconds"), M: scrapeDurationMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_samples_scraped"), M: scrapeSamplesMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_samples_post_metric_relabeling"), M: samplesPostRelabelMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_series_added"), M: scrapeSeriesAddedMetric.Metadata},
+		}, appTest.ResultMetadata())
+	})
+
+	t.Run("extra_scrape_metrics_failed", func(t *testing.T) {
+		appTest := teststorage.NewAppendable()
+		sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
+			sl.reportExtraMetrics = true
+		})
+		app := sl.appender()
+
+		now := time.Now()
+		require.NoError(t, sl.report(app, now, 2*time.Second, 0, 0, 0, 0, context.DeadlineExceeded))
+		require.NoError(t, app.Commit())
+		teststorage.RequireEqual(t, []sample{
+			{L: labels.FromStrings("__name__", "up"), M: scrapeHealthMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_duration_seconds"), M: scrapeDurationMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_samples_scraped"), M: scrapeSamplesMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_samples_post_metric_relabeling"), M: samplesPostRelabelMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_series_added"), M: scrapeSeriesAddedMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_timeout_seconds"), M: scrapeTimeoutMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_sample_limit"), M: scrapeSampleLimitMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrape_body_size_bytes"), M: scrapeBodySizeBytesMetric.Metadata},
+			{L: labels.FromStrings("__name__", "scrapes_failed", "area", "timeout"), M: scrapeFailedMetadata},
+		}, appTest.ResultMetadata())
+	})
 }
 
 func TestScrapeCacheSizeMetadata(t *testing.T) {
@@ -4410,13 +4435,16 @@ func TestScrapeLoopScrapeAndReportLazyAppender(t *testing.T) {
 				got := appTest.ResultSamples()
 				wantSamples := 6
 				if tc.reportExtraMetrics {
-					wantSamples = 9
+					wantSamples = 10
 				}
 				require.Len(t, got, wantSamples)
 				require.True(t, value.IsStaleNaN(got[0].V))
 				require.Equal(t, 0.0, got[1].V)
 				if tc.reportExtraMetrics {
-					require.Equal(t, tc.wantBodySizeBytes, got[len(got)-1].V)
+					require.Equal(t, tc.wantBodySizeBytes, got[len(got)-2].V)
+					require.Equal(t, "scrapes_failed", got[len(got)-1].L.Get(model.MetricNameLabel))
+					require.Equal(t, "scrape_limit", got[len(got)-1].L.Get("area"))
+					require.Equal(t, 1.0, got[len(got)-1].V)
 				}
 			})
 		}
@@ -4704,6 +4732,1099 @@ func BenchmarkScrapeCacheMetadata(b *testing.B) {
 			})
 		}
 	}
+}
+
+func TestScrapeLoopFailedScrapes(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		tests := []struct {
+			name               string
+			reportExtraMetrics bool
+			scrapeErr          error
+			expectedArea       string
+		}{
+			{
+				name:               "extra_metrics_disabled",
+				reportExtraMetrics: false,
+				scrapeErr:          context.DeadlineExceeded,
+				expectedArea:       "",
+			},
+			{
+				name:               "scrape_succeeded",
+				reportExtraMetrics: true,
+				scrapeErr:          nil,
+				expectedArea:       "",
+			},
+			{
+				name:               "timeout_deadline_exceeded",
+				reportExtraMetrics: true,
+				scrapeErr:          context.DeadlineExceeded,
+				expectedArea:       "timeout",
+			},
+			{
+				name:               "timeout_net_error",
+				reportExtraMetrics: true,
+				scrapeErr:          &net.DNSError{Err: "i/o timeout", IsTimeout: true},
+				expectedArea:       "timeout",
+			},
+			{
+				name:               "timeout_wrapped_deadline_exceeded",
+				reportExtraMetrics: true,
+				scrapeErr: &url.Error{
+					Op:  "Get",
+					URL: "http://example/metrics",
+					Err: fmt.Errorf("readLoopPeekFailLocked: %w", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}),
+				},
+				expectedArea: "timeout",
+			},
+			{
+				name:               "timeout_wrapped_net_error",
+				reportExtraMetrics: true,
+				scrapeErr: &url.Error{
+					Op:  "Get",
+					URL: "http://example/metrics",
+					Err: fmt.Errorf("transport: %w", &net.DNSError{Err: "i/o timeout", IsTimeout: true}),
+				},
+				expectedArea: "timeout",
+			},
+			{
+				name:               "scrape_limit_body_size",
+				reportExtraMetrics: true,
+				scrapeErr:          errBodySizeLimit,
+				expectedArea:       "scrape_limit",
+			},
+			{
+				name:               "scrape_limit_sample",
+				reportExtraMetrics: true,
+				scrapeErr:          errSampleLimit,
+				expectedArea:       "scrape_limit",
+			},
+			{
+				name:               "scrape_limit_bucket",
+				reportExtraMetrics: true,
+				scrapeErr:          errBucketLimit,
+				expectedArea:       "scrape_limit",
+			},
+			{
+				name:               "scrape_limit_label",
+				reportExtraMetrics: true,
+				scrapeErr:          fmt.Errorf("%w (metric: foo, number of labels: 5, limit: 3)", errLabelLimit),
+				expectedArea:       "scrape_limit",
+			},
+			{
+				name:               "scrape_limit_label_name_length",
+				reportExtraMetrics: true,
+				scrapeErr:          fmt.Errorf("%w (metric: foo, label name: bar, length: 10, limit: 5)", errLabelNameLengthLimit),
+				expectedArea:       "scrape_limit",
+			},
+			{
+				name:               "scrape_limit_label_value_length",
+				reportExtraMetrics: true,
+				scrapeErr:          fmt.Errorf("%w (metric: foo, label name: bar, value: \"baz\", length: 10, limit: 5)", errLabelValueLengthLimit),
+				expectedArea:       "scrape_limit",
+			},
+			{
+				name:               "scrape_limit_target",
+				reportExtraMetrics: true,
+				scrapeErr:          fmt.Errorf("%w (number of targets: 5, limit: 3)", errTargetLimit),
+				expectedArea:       "scrape_limit",
+			},
+			{
+				name:               "http_4xx",
+				reportExtraMetrics: true,
+				scrapeErr:          &scrapeFailureError{area: scrapeFailureAreaHTTP4xx, err: errors.New("server returned HTTP status 404 Not Found")},
+				expectedArea:       "http_4xx",
+			},
+			{
+				name:               "http_5xx",
+				reportExtraMetrics: true,
+				scrapeErr:          &scrapeFailureError{area: scrapeFailureAreaHTTP5xx, err: errors.New("server returned HTTP status 500 Internal Server Error")},
+				expectedArea:       "http_5xx",
+			},
+			{
+				name:               "http_other",
+				reportExtraMetrics: true,
+				scrapeErr:          &scrapeFailureError{area: scrapeFailureAreaHTTPOther, err: errors.New("server returned HTTP status 302 Found")},
+				expectedArea:       "http_other",
+			},
+			{
+				name:               "network_tls",
+				reportExtraMetrics: true,
+				scrapeErr:          &scrapeFailureError{area: scrapeFailureAreaNetworkTLS, err: errors.New("tls handshake failed")},
+				expectedArea:       "network_tls",
+			},
+			{
+				name:               "network_other",
+				reportExtraMetrics: true,
+				scrapeErr:          &scrapeFailureError{area: scrapeFailureAreaNetworkOther, err: errors.New("connection refused")},
+				expectedArea:       "network_other",
+			},
+			{
+				name:               "parse_sentinel_missing_metric_name",
+				reportExtraMetrics: true,
+				scrapeErr:          errNameLabelMandatory,
+				expectedArea:       "parse",
+			},
+			{
+				name:               "parse_sentinel_zstd_not_enabled",
+				reportExtraMetrics: true,
+				scrapeErr:          errZstdNotEnabled,
+				expectedArea:       "parse",
+			},
+			{
+				name:               "parse_wrapped_error",
+				reportExtraMetrics: true,
+				scrapeErr:          &scrapeFailureError{area: scrapeFailureAreaParse, err: errors.New("expected a valid start token")},
+				expectedArea:       "parse",
+			},
+			{
+				name:               "context_canceled_other",
+				reportExtraMetrics: true,
+				scrapeErr:          context.Canceled,
+				expectedArea:       "other",
+			},
+			{
+				name:               "unknown_error_other",
+				reportExtraMetrics: true,
+				scrapeErr:          errors.New("some other error"),
+				expectedArea:       "other",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				appTest := teststorage.NewAppendable()
+				sl, scraper := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
+					sl.reportExtraMetrics = tc.reportExtraMetrics
+				})
+				scraper.scrapeFunc = func(context.Context, io.Writer) error {
+					return tc.scrapeErr
+				}
+
+				sl.scrapeAndReport(time.Time{}, time.Now(), nil)
+
+				samples := appTest.ResultSamples()
+				var found []sample
+				for _, s := range samples {
+					if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+						found = append(found, s)
+					}
+				}
+				if tc.expectedArea == "" {
+					require.Empty(t, found)
+					return
+				}
+				require.Len(t, found, 1)
+				require.Equal(t, tc.expectedArea, found[0].L.Get("area"))
+				require.Equal(t, 1.0, found[0].V)
+			})
+		}
+	})
+}
+
+func TestScrapeLoopFailedScrapesRealHTTP(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		runTargetScrape := func(t *testing.T, rawURL string, client *http.Client, configure func(sl *scrapeLoop, ts *targetScraper)) string {
+			t.Helper()
+			u, err := url.Parse(rawURL)
+			require.NoError(t, err)
+
+			appTest := teststorage.NewAppendable()
+			metrics := newTestScrapeMetrics(t)
+			target := NewTarget(
+				labels.FromStrings(
+					model.SchemeLabel, u.Scheme,
+					model.AddressLabel, u.Host,
+					model.MetricsPathLabel, u.Path,
+				),
+				&config.ScrapeConfig{},
+				nil,
+				nil,
+			)
+			ts := &targetScraper{
+				Target:               target,
+				client:               client,
+				timeout:              10 * time.Second,
+				acceptHeader:         acceptHeader(config.DefaultScrapeProtocols, model.UnderscoreEscaping),
+				acceptEncodingHeader: "identity",
+				reportExtraMetrics:   true,
+				logger:               promslog.NewNopLogger(),
+				metrics:              metrics,
+			}
+			sl, _ := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
+				sl.reportExtraMetrics = true
+				sl.timeout = 10 * time.Second
+				sl.fallbackScrapeProtocol = "text/plain"
+			})
+			sl.scraper = ts
+			if configure != nil {
+				configure(sl, ts)
+			}
+
+			sl.scrapeAndReport(time.Time{}, time.Now(), nil)
+
+			var found []sample
+			for _, s := range appTest.ResultSamples() {
+				if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+					found = append(found, s)
+				}
+			}
+			require.Len(t, found, 1, "expected scrapes_failed sample")
+			require.Equal(t, 1.0, found[0].V)
+			return found[0].L.Get("area")
+		}
+
+		t.Run("tls_untrusted_cert", func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a 1\n"))
+			}))
+			defer srv.Close()
+
+			client := &http.Client{Transport: &http.Transport{}}
+			defer client.CloseIdleConnections()
+			require.Equal(t, "network_tls", runTargetScrape(t, srv.URL+"/metrics", client, nil))
+		})
+
+		t.Run("tls_scheme_mismatch_plain_http", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a 1\n"))
+			}))
+			defer srv.Close()
+
+			httpsURL := strings.Replace(srv.URL, "http://", "https://", 1)
+			client := &http.Client{Transport: &http.Transport{}}
+			defer client.CloseIdleConnections()
+			require.Equal(t, "network_tls", runTargetScrape(t, httpsURL+"/metrics", client, nil))
+		})
+
+		t.Run("tls_record_header_non_tls", func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte("NOT TLS\r\n"))
+				_ = conn.Close()
+			})
+			defer func() {
+				_ = ln.Close()
+				wg.Wait()
+			}()
+
+			client := &http.Client{Transport: &http.Transport{}}
+			defer client.CloseIdleConnections()
+			require.Equal(t, "network_tls", runTargetScrape(t, "https://"+ln.Addr().String()+"/metrics", client, nil))
+		})
+
+		t.Run("tls_remote_alert_missing_client_cert", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				minVersion uint16
+				maxVersion uint16
+			}{
+				{name: "tls12", maxVersion: tls.VersionTLS12},
+				{name: "tls13", minVersion: tls.VersionTLS13},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						_, _ = w.Write([]byte("metric_a 1\n"))
+					}))
+					srv.TLS = &tls.Config{
+						ClientAuth: tls.RequireAnyClientCert,
+						MinVersion: tc.minVersion,
+						MaxVersion: tc.maxVersion,
+					}
+					srv.StartTLS()
+					defer srv.Close()
+
+					tr := srv.Client().Transport.(*http.Transport).Clone()
+					client := &http.Client{Transport: tr}
+					defer client.CloseIdleConnections()
+					require.Equal(t, "network_tls", runTargetScrape(t, srv.URL+"/metrics", client, nil))
+				})
+			}
+		})
+
+		t.Run("tls_redirect_to_connection_refused", func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			closedAddr := ln.Addr().String()
+			require.NoError(t, ln.Close())
+
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "http://"+closedAddr+"/metrics", http.StatusFound)
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "network_other", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("network_other_connection_refused", func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			addr := ln.Addr().String()
+			require.NoError(t, ln.Close())
+
+			client := &http.Client{Transport: &http.Transport{}}
+			defer client.CloseIdleConnections()
+			require.Equal(t, "network_other", runTargetScrape(t, "http://"+addr+"/metrics", client, nil))
+		})
+
+		t.Run("network_other_body_read_drop_uncompressed", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer does not support hijacking")
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nmetric_a 1\n")
+				_ = buf.Flush()
+				_ = conn.Close()
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "network_other", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("network_other_body_read_drop_gzip", func(t *testing.T) {
+			var gz bytes.Buffer
+			zw := gzip.NewWriter(&gz)
+			_, err := zw.Write([]byte("metric_a 1\n"))
+			require.NoError(t, err)
+			require.NoError(t, zw.Flush())
+			partialGzip := gz.Bytes()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer does not support hijacking")
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(partialGzip)+50)
+				_, _ = buf.Write(partialGzip)
+				_ = buf.Flush()
+				_ = conn.Close()
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "network_other", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("network_other_body_read_drop_zstd", func(t *testing.T) {
+			enc, err := zstd.NewWriter(nil)
+			require.NoError(t, err)
+			defer enc.Close()
+			fullZstd := enc.EncodeAll([]byte("metric_a 1\nmetric_b 2\n"), nil)
+			partialZstd := fullZstd[:len(fullZstd)/2]
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer does not support hijacking")
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: %d\r\n\r\n", len(fullZstd)+50)
+				_, _ = buf.Write(partialZstd)
+				_ = buf.Flush()
+				_ = conn.Close()
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(_ *scrapeLoop, ts *targetScraper) {
+				ts.enableZstd = true
+			})
+			require.Equal(t, "network_other", area)
+		})
+
+		t.Run("http_4xx", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "http_4xx", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("http_5xx", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "http_5xx", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("http_other_204", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "http_other", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("http_other_302_no_redirect", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/other", http.StatusFound)
+			}))
+			defer srv.Close()
+
+			client := srv.Client()
+			client.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+			require.Equal(t, "http_other", runTargetScrape(t, srv.URL+"/metrics", client, nil))
+		})
+
+		t.Run("parse_invalid_exposition", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("not_a_valid_metric_line\n"))
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "parse", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("parse_unsupported_content_type", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"metric": 1}`))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.fallbackScrapeProtocol = ""
+			})
+			require.Equal(t, "parse", area)
+		})
+
+		t.Run("parse_corrupt_gzip", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				_, _ = w.Write([]byte("not valid gzip data"))
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "parse", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("parse_zstd_disabled", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "zstd")
+				_, _ = w.Write([]byte("fake zstd"))
+			}))
+			defer srv.Close()
+
+			require.Equal(t, "parse", runTargetScrape(t, srv.URL+"/metrics", srv.Client(), nil))
+		})
+
+		t.Run("parse_corrupt_zstd", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "zstd")
+				_, _ = w.Write([]byte("not valid zstd data"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(_ *scrapeLoop, ts *targetScraper) {
+				ts.enableZstd = true
+			})
+			require.Equal(t, "parse", area)
+		})
+
+		t.Run("parse_missing_metric_name", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a{a=\"1\"} 1\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.sampleMutator = func(l labels.Labels) labels.Labels {
+					return labels.NewBuilder(l).Del(model.MetricNameLabel).Labels()
+				}
+			})
+			require.Equal(t, "parse", area)
+		})
+
+		t.Run("parse_invalid_label_name", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a 1\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.validationScheme = model.LegacyValidation
+				sl.sampleMutator = func(l labels.Labels) labels.Labels {
+					return labels.NewBuilder(l).Set("bad.label", "1").Labels()
+				}
+			})
+			require.Equal(t, "parse", area)
+		})
+
+		t.Run("parse_invalid_label_name_with_metadata_mutator", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a 1\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.validationScheme = model.LegacyValidation
+				sl.sampleMutator = func(l labels.Labels) labels.Labels {
+					return labels.NewBuilder(l).Set("bad.label", "1").Labels()
+				}
+				sl.sampleMutatorWithMetadata = func(l labels.Labels, md metadata.Metadata) (labels.Labels, metadata.Metadata) {
+					return labels.NewBuilder(l).Set("bad.label", "1").Labels(), md
+				}
+			})
+			require.Equal(t, "parse", area)
+		})
+
+		t.Run("other_failing_round_tripper", func(t *testing.T) {
+			client := &http.Client{Transport: failingRoundTripper{err: errors.New("unix socket client setup failed")}}
+			require.Equal(t, "other", runTargetScrape(t, "http://127.0.0.1:1/metrics", client, nil))
+		})
+
+		t.Run("other_context_canceled", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a 1\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.parentCtx = ctx
+			})
+			require.Equal(t, "other", area)
+		})
+
+		t.Run("timeout", func(t *testing.T) {
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				<-release
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer func() {
+				close(release)
+				srv.Close()
+			}()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, ts *targetScraper) {
+				sl.timeout = 50 * time.Millisecond
+				ts.timeout = 50 * time.Millisecond
+			})
+			require.Equal(t, "timeout", area)
+		})
+
+		t.Run("scrape_limit_body_size", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a 1\nmetric_b 2\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(_ *scrapeLoop, ts *targetScraper) {
+				ts.bodySizeLimit = 5
+			})
+			require.Equal(t, "scrape_limit", area)
+		})
+
+		t.Run("scrape_limit_sample_limit", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a 1\nmetric_b 2\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.sampleLimit = 1
+			})
+			require.Equal(t, "scrape_limit", area)
+		})
+
+		t.Run("scrape_limit_label_limit", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a{a=\"1\",b=\"2\"} 1\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.labelLimits = &labelLimits{labelLimit: 1}
+			})
+			require.Equal(t, "scrape_limit", area)
+		})
+
+		t.Run("scrape_limit_label_name_length_limit", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a{very_long_label_name=\"1\"} 1\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.labelLimits = &labelLimits{labelNameLengthLimit: 5}
+			})
+			require.Equal(t, "scrape_limit", area)
+		})
+
+		t.Run("scrape_limit_label_value_length_limit", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a{a=\"very_long_label_value\"} 1\n"))
+			}))
+			defer srv.Close()
+
+			area := runTargetScrape(t, srv.URL+"/metrics", srv.Client(), func(sl *scrapeLoop, _ *targetScraper) {
+				sl.labelLimits = &labelLimits{labelValueLengthLimit: 5}
+			})
+			require.Equal(t, "scrape_limit", area)
+		})
+
+		t.Run("scrape_limit_target_limit", func(t *testing.T) {
+			sp := &scrapePool{
+				config: &config.ScrapeConfig{TargetLimit: 1},
+				activeTargets: map[uint64]*Target{
+					1: {},
+					2: {},
+				},
+				metrics: newTestScrapeMetrics(t),
+			}
+			forcedErr := sp.refreshTargetLimitErr()
+			require.Error(t, forcedErr)
+
+			area := runTargetScrape(t, "http://127.0.0.1:1/metrics", &http.Client{}, func(sl *scrapeLoop, _ *targetScraper) {
+				sl.setForcedError(forcedErr)
+			})
+			require.Equal(t, "scrape_limit", area)
+		})
+
+		t.Run("scrape_pool_sync_and_reload_wiring", func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("metric_a 1\n"))
+			}))
+			defer srv.Close()
+
+			u, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+
+			appTest := teststorage.NewAppendable()
+			sa := selectAppendable(appTest, appV2)
+			extraMetrics := true
+			cfg := &config.ScrapeConfig{
+				JobName:                    "test",
+				Scheme:                     "https",
+				MetricsPath:                "/metrics",
+				ScrapeInterval:             model.Duration(200 * time.Millisecond),
+				ScrapeTimeout:              model.Duration(200 * time.Millisecond),
+				ScrapeProtocols:            config.DefaultScrapeProtocols,
+				MetricNameValidationScheme: model.UTF8Validation,
+				MetricNameEscapingScheme:   model.AllowUTF8,
+				ExtraScrapeMetrics:         &extraMetrics,
+			}
+			sp, err := newScrapePool(cfg, sa.V1(), sa.V2(), 0, nil, nil, &Options{skipJitterOffsetting: true}, newTestScrapeMetrics(t))
+			require.NoError(t, err)
+			defer sp.stop()
+
+			hasFailedArea := func(wantArea string) bool {
+				for _, s := range appTest.ResultSamples() {
+					if s.L.Get(model.MetricNameLabel) == "scrapes_failed" && s.L.Get("area") == wantArea && s.V == 1.0 {
+						return true
+					}
+				}
+				return false
+			}
+
+			sp.Sync([]*targetgroup.Group{{
+				Targets: []model.LabelSet{{
+					model.AddressLabel: model.LabelValue(u.Host),
+				}},
+			}})
+			require.Eventually(t, func() bool {
+				return hasFailedArea("network_tls")
+			}, 5*time.Second, 20*time.Millisecond, "expected scrapes_failed{area=network_tls} after scrapePool.Sync")
+
+			reloadedCfg := *cfg
+			reloadedCfg.ScrapeInterval = model.Duration(250 * time.Millisecond)
+			require.NoError(t, sp.reload(&reloadedCfg))
+			appTest.ResultReset()
+
+			require.Eventually(t, func() bool {
+				return hasFailedArea("network_tls")
+			}, 5*time.Second, 20*time.Millisecond, "expected scrapes_failed{area=network_tls} after scrapePool.reload")
+		})
+	})
+}
+
+func TestScrapeLoopFailedScrapesStaleness(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		appTest := teststorage.NewAppendable()
+		sl, scraper := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(sl *scrapeLoop) {
+			sl.reportExtraMetrics = true
+		})
+
+		ts := time.Unix(1000, 0)
+
+		// 1. First scrape fails with timeout.
+		scraper.scrapeFunc = func(context.Context, io.Writer) error {
+			return context.DeadlineExceeded
+		}
+		sl.scrapeAndReport(time.Time{}, ts, nil)
+
+		var failedSamples []sample
+		for _, s := range appTest.ResultSamples() {
+			if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+				failedSamples = append(failedSamples, s)
+			}
+		}
+		require.Len(t, failedSamples, 1)
+		require.Equal(t, "timeout", failedSamples[0].L.Get("area"))
+		require.Equal(t, 1.0, failedSamples[0].V)
+
+		// 2. Second scrape fails with the same area (timeout): no stale marker emitted.
+		appTest.ResultReset()
+		ts = ts.Add(15 * time.Second)
+		sl.scrapeAndReport(ts.Add(-15*time.Second), ts, nil)
+
+		failedSamples = nil
+		for _, s := range appTest.ResultSamples() {
+			if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+				failedSamples = append(failedSamples, s)
+			}
+		}
+		require.Len(t, failedSamples, 1)
+		require.Equal(t, "timeout", failedSamples[0].L.Get("area"))
+		require.Equal(t, 1.0, failedSamples[0].V)
+
+		// 3. Third scrape fails with a different area (network_other):
+		// emits 1 for network_other and a stale marker for timeout.
+		appTest.ResultReset()
+		ts = ts.Add(15 * time.Second)
+		scraper.scrapeFunc = func(context.Context, io.Writer) error {
+			return &scrapeFailureError{area: scrapeFailureAreaNetworkOther, err: errors.New("connection refused")}
+		}
+		sl.scrapeAndReport(ts.Add(-15*time.Second), ts, nil)
+
+		var sawNetworkOther, sawTimeoutStale bool
+		for _, s := range appTest.ResultSamples() {
+			if s.L.Get(model.MetricNameLabel) != "scrapes_failed" {
+				continue
+			}
+			switch s.L.Get("area") {
+			case "network_other":
+				sawNetworkOther = true
+				require.Equal(t, 1.0, s.V)
+			case "timeout":
+				sawTimeoutStale = true
+				require.True(t, value.IsStaleNaN(s.V), "expected stale NaN for timeout, got %x", math.Float64bits(s.V))
+			default:
+				t.Fatalf("unexpected scrapes_failed area %q", s.L.Get("area"))
+			}
+		}
+		require.True(t, sawNetworkOther)
+		require.True(t, sawTimeoutStale)
+
+		// 4. Fourth scrape succeeds: emits stale marker for network_other.
+		appTest.ResultReset()
+		ts = ts.Add(15 * time.Second)
+		scraper.scrapeFunc = func(context.Context, io.Writer) error {
+			return nil
+		}
+		sl.scrapeAndReport(ts.Add(-15*time.Second), ts, nil)
+
+		failedSamples = nil
+		for _, s := range appTest.ResultSamples() {
+			if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+				failedSamples = append(failedSamples, s)
+			}
+		}
+		require.Len(t, failedSamples, 1)
+		require.Equal(t, "network_other", failedSamples[0].L.Get("area"))
+		require.True(t, value.IsStaleNaN(failedSamples[0].V), "expected stale NaN for network_other, got %x", math.Float64bits(failedSamples[0].V))
+
+		// 5. Fifth scrape succeeds again: emits no scrapes_failed sample.
+		appTest.ResultReset()
+		ts = ts.Add(15 * time.Second)
+		sl.scrapeAndReport(ts.Add(-15*time.Second), ts, nil)
+
+		for _, s := range appTest.ResultSamples() {
+			require.NotEqual(t, "scrapes_failed", s.L.Get(model.MetricNameLabel))
+		}
+
+		// 6. Sixth scrape fails with http_5xx, then reportStale runs (target disappears):
+		// emits stale marker for http_5xx.
+		appTest.ResultReset()
+		ts = ts.Add(15 * time.Second)
+		scraper.scrapeFunc = func(context.Context, io.Writer) error {
+			return &scrapeFailureError{area: scrapeFailureAreaHTTP5xx, err: errors.New("server returned HTTP status 503 Service Unavailable")}
+		}
+		sl.scrapeAndReport(ts.Add(-15*time.Second), ts, nil)
+
+		appTest.ResultReset()
+		ts = ts.Add(15 * time.Second)
+		app := sl.appender()
+		require.NoError(t, sl.reportStale(app, ts))
+		require.NoError(t, app.Commit())
+
+		failedSamples = nil
+		for _, s := range appTest.ResultSamples() {
+			if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+				failedSamples = append(failedSamples, s)
+			}
+		}
+		require.Len(t, failedSamples, 1)
+		require.Equal(t, "http_5xx", failedSamples[0].L.Get("area"))
+		require.True(t, value.IsStaleNaN(failedSamples[0].V), "expected stale NaN for http_5xx, got %x", math.Float64bits(failedSamples[0].V))
+
+		// 7. Reusing scrapeCache across a reload preserves staleness emission on recovery.
+		appTest.ResultReset()
+		ts = ts.Add(15 * time.Second)
+		scraper.scrapeFunc = func(context.Context, io.Writer) error {
+			return context.DeadlineExceeded
+		}
+		sl.scrapeAndReport(ts.Add(-15*time.Second), ts, nil)
+
+		reloadedLoop, reloadedScraper := newTestScrapeLoop(t, withAppendable(appTest, appV2), func(rsl *scrapeLoop) {
+			rsl.reportExtraMetrics = true
+			rsl.cache = sl.cache
+		})
+		appTest.ResultReset()
+		ts = ts.Add(15 * time.Second)
+		reloadedScraper.scrapeFunc = func(context.Context, io.Writer) error {
+			return nil
+		}
+		reloadedLoop.scrapeAndReport(ts.Add(-15*time.Second), ts, nil)
+
+		failedSamples = nil
+		for _, s := range appTest.ResultSamples() {
+			if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+				failedSamples = append(failedSamples, s)
+			}
+		}
+		require.Len(t, failedSamples, 1)
+		require.Equal(t, "timeout", failedSamples[0].L.Get("area"))
+		require.True(t, value.IsStaleNaN(failedSamples[0].V), "expected stale NaN for timeout after reload, got %x", math.Float64bits(failedSamples[0].V))
+
+		// 8. Target with an existing area label preserves target label precedence via exported_area
+		// (and exported_exported_area when exported_area is also present on the target).
+		for _, tc := range []struct {
+			name            string
+			targetLabels    labels.Labels
+			wantFailureAttr string
+		}{
+			{
+				name:            "target_area_label_collision",
+				targetLabels:    labels.FromStrings("area", "zone-a", "job", "test"),
+				wantFailureAttr: "exported_area",
+			},
+			{
+				name:            "target_area_and_exported_area_collision",
+				targetLabels:    labels.FromStrings("area", "zone-a", "exported_area", "custom", "job", "test"),
+				wantFailureAttr: "exported_exported_area",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				collisionApp := teststorage.NewAppendable()
+				target := NewTarget(tc.targetLabels, &config.ScrapeConfig{}, nil, nil)
+				csl, cscraper := newTestScrapeLoop(t, withAppendable(collisionApp, appV2), func(sl *scrapeLoop) {
+					sl.reportExtraMetrics = true
+					sl.reportSampleMutator = func(l labels.Labels) labels.Labels {
+						return mutateReportSampleLabels(l, target)
+					}
+				})
+				cscraper.scrapeFunc = func(context.Context, io.Writer) error {
+					return context.DeadlineExceeded
+				}
+				t0 := time.Unix(2000, 0)
+				csl.scrapeAndReport(time.Time{}, t0, nil)
+
+				var got []sample
+				for _, s := range collisionApp.ResultSamples() {
+					if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+						got = append(got, s)
+					}
+				}
+				require.Len(t, got, 1)
+				require.Equal(t, "zone-a", got[0].L.Get("area"))
+				require.Equal(t, "timeout", got[0].L.Get(tc.wantFailureAttr))
+				require.Equal(t, 1.0, got[0].V)
+
+				// Switching failure area marks timeout stale and records network_other without colliding.
+				collisionApp.ResultReset()
+				cscraper.scrapeFunc = func(context.Context, io.Writer) error {
+					return &scrapeFailureError{area: scrapeFailureAreaNetworkOther, err: errors.New("connection refused")}
+				}
+				t1 := t0.Add(15 * time.Second)
+				csl.scrapeAndReport(t0, t1, nil)
+
+				var sawNetworkOther, sawTimeoutStale bool
+				for _, s := range collisionApp.ResultSamples() {
+					if s.L.Get(model.MetricNameLabel) != "scrapes_failed" {
+						continue
+					}
+					require.Equal(t, "zone-a", s.L.Get("area"))
+					switch s.L.Get(tc.wantFailureAttr) {
+					case "network_other":
+						sawNetworkOther = true
+						require.Equal(t, 1.0, s.V)
+					case "timeout":
+						sawTimeoutStale = true
+						require.True(t, value.IsStaleNaN(s.V))
+					default:
+						t.Fatalf("unexpected %s=%q", tc.wantFailureAttr, s.L.Get(tc.wantFailureAttr))
+					}
+				}
+				require.True(t, sawNetworkOther)
+				require.True(t, sawTimeoutStale)
+
+				// Recovery marks the active series stale.
+				collisionApp.ResultReset()
+				cscraper.scrapeFunc = func(context.Context, io.Writer) error {
+					return nil
+				}
+				csl.scrapeAndReport(t1, t1.Add(15*time.Second), nil)
+
+				got = nil
+				for _, s := range collisionApp.ResultSamples() {
+					if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+						got = append(got, s)
+					}
+				}
+				require.Len(t, got, 1)
+				require.Equal(t, "zone-a", got[0].L.Get("area"))
+				require.Equal(t, "network_other", got[0].L.Get(tc.wantFailureAttr))
+				require.True(t, value.IsStaleNaN(got[0].V))
+			})
+		}
+
+		// 9. Failed commit restores lastScrapeFailedArea so staleness is retried on recovery
+		// and uncommitted initial failures do not emit spurious stale markers.
+		t.Run("commit_failure_restores_state", func(t *testing.T) {
+			commitApp := teststorage.NewAppendable()
+			failCommit := false
+			wrappedApp := &failCommitAppendable{
+				compatAppendable: commitApp,
+				failCommit:       &failCommit,
+			}
+			csl, cscraper := newTestScrapeLoop(t, withAppendable(wrappedApp, appV2), func(sl *scrapeLoop) {
+				sl.reportExtraMetrics = true
+			})
+
+			t0 := time.Unix(3000, 0)
+
+			// Scrape 1 fails with timeout and commits.
+			cscraper.scrapeFunc = func(context.Context, io.Writer) error {
+				return context.DeadlineExceeded
+			}
+			csl.scrapeAndReport(time.Time{}, t0, nil)
+
+			// Scrape 2 recovers, but Commit fails: lastScrapeFailedArea must remain timeout.
+			commitApp.ResultReset()
+			failCommit = true
+			cscraper.scrapeFunc = func(context.Context, io.Writer) error {
+				return nil
+			}
+			t1 := t0.Add(15 * time.Second)
+			csl.scrapeAndReport(t0, t1, nil)
+			require.Empty(t, commitApp.ResultSamples())
+
+			// Scrape 3 recovers and commits: stale marker for timeout is retried.
+			commitApp.ResultReset()
+			failCommit = false
+			t2 := t1.Add(15 * time.Second)
+			csl.scrapeAndReport(t1, t2, nil)
+
+			var got []sample
+			for _, s := range commitApp.ResultSamples() {
+				if s.L.Get(model.MetricNameLabel) == "scrapes_failed" {
+					got = append(got, s)
+				}
+			}
+			require.Len(t, got, 1)
+			require.Equal(t, "timeout", got[0].L.Get("area"))
+			require.True(t, value.IsStaleNaN(got[0].V))
+
+			// Scrape 4 fails with network_other, but Commit fails: no active area recorded.
+			commitApp.ResultReset()
+			failCommit = true
+			cscraper.scrapeFunc = func(context.Context, io.Writer) error {
+				return &scrapeFailureError{area: scrapeFailureAreaNetworkOther, err: errors.New("connection refused")}
+			}
+			t3 := t2.Add(15 * time.Second)
+			csl.scrapeAndReport(t2, t3, nil)
+			require.Empty(t, commitApp.ResultSamples())
+
+			// Scrape 5 succeeds and commits: no spurious stale marker is emitted.
+			commitApp.ResultReset()
+			failCommit = false
+			cscraper.scrapeFunc = func(context.Context, io.Writer) error {
+				return nil
+			}
+			t4 := t3.Add(15 * time.Second)
+			csl.scrapeAndReport(t3, t4, nil)
+
+			for _, s := range commitApp.ResultSamples() {
+				require.NotEqual(t, "scrapes_failed", s.L.Get(model.MetricNameLabel))
+			}
+		})
+	})
+}
+
+type failCommitAppendable struct {
+	compatAppendable
+	failCommit *bool
+}
+
+func (a *failCommitAppendable) Appender(ctx context.Context) storage.Appender {
+	return &failCommitAppender{
+		Appender:   a.compatAppendable.Appender(ctx),
+		failCommit: a.failCommit,
+	}
+}
+
+func (a *failCommitAppendable) AppenderV2(ctx context.Context) storage.AppenderV2 {
+	return &failCommitAppenderV2{
+		AppenderV2: a.compatAppendable.AppenderV2(ctx),
+		failCommit: a.failCommit,
+	}
+}
+
+type failCommitAppender struct {
+	storage.Appender
+	failCommit *bool
+}
+
+func (a *failCommitAppender) Commit() error {
+	if *a.failCommit {
+		_ = a.Rollback()
+		return errors.New("commit failed")
+	}
+	return a.Appender.Commit()
+}
+
+type failCommitAppenderV2 struct {
+	storage.AppenderV2
+	failCommit *bool
+}
+
+func (a *failCommitAppenderV2) Commit() error {
+	if *a.failCommit {
+		_ = a.Rollback()
+		return errors.New("commit failed")
+	}
+	return a.AppenderV2.Commit()
 }
 
 func TestSetOptionsHandlingStaleness(t *testing.T) {
