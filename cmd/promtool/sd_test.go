@@ -79,3 +79,32 @@ func TestSDCheckResult(t *testing.T) {
 
 	testutil.RequireEqual(t, expectedSDCheckResult, getSDCheckResult(targetGroups, scrapeConfig))
 }
+
+func TestSDGroupAccumulatorLatest(t *testing.T) {
+	t.Parallel()
+	old := &targetgroup.Group{Source: "shared", Targets: []model.LabelSet{{"__address__": "old:9090"}}}
+	replacement := &targetgroup.Group{Source: "shared", Targets: []model.LabelSet{{"__address__": "new:9090"}}}
+	other := &targetgroup.Group{Source: "shared", Targets: []model.LabelSet{{"__address__": "other:9090"}}}
+	empty := &targetgroup.Group{Source: "shared"}
+	a := sdGroupAccumulator{latest: true, groups: make(map[sdGroupKey][]*targetgroup.Group)}
+	require.Empty(t, a.groups)
+	a.add(sdGroupUpdate{discoverer: 0, groups: []*targetgroup.Group{old}})
+	a.add(sdGroupUpdate{discoverer: 1, groups: []*targetgroup.Group{other}})
+	a.add(sdGroupUpdate{discoverer: 0, groups: []*targetgroup.Group{replacement}})
+	require.Equal(t, []*targetgroup.Group{replacement}, a.groups[sdGroupKey{discoverer: 0, source: "shared"}])
+	require.Equal(t, []*targetgroup.Group{other}, a.groups[sdGroupKey{discoverer: 1, source: "shared"}])
+	a.add(sdGroupUpdate{discoverer: 0, groups: []*targetgroup.Group{empty}})
+	require.NotContains(t, a.groups, sdGroupKey{discoverer: 0, source: "shared"})
+	require.Len(t, a.groups, 1)
+}
+
+func TestSDGroupAccumulatorLegacyUnion(t *testing.T) {
+	t.Parallel()
+	a := sdGroupAccumulator{groups: make(map[sdGroupKey][]*targetgroup.Group)}
+	old := &targetgroup.Group{Source: "shared", Targets: []model.LabelSet{{"__address__": "old:9090"}}}
+	other := &targetgroup.Group{Source: "shared", Targets: []model.LabelSet{{"__address__": "other:9090"}}}
+	empty := &targetgroup.Group{Source: "shared"}
+	a.add(sdGroupUpdate{discoverer: 0, groups: []*targetgroup.Group{old}})
+	a.add(sdGroupUpdate{discoverer: 1, groups: []*targetgroup.Group{other, empty}})
+	require.Equal(t, []*targetgroup.Group{old, other, empty}, a.groups[sdGroupKey{source: "shared"}])
+}
