@@ -1446,6 +1446,7 @@ func (*OpenAPIBuilder) blockMetaCompactionSchema() *base.SchemaProxy {
 		Type:  []string{"array"},
 		Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
 	}))
+	props.Set("inOrderMaxTime", integerSchema())
 
 	return base.CreateSchemaProxy(&base.Schema{
 		Type:                 []string{"object"},

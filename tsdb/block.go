@@ -217,6 +217,26 @@ type BlockMetaCompaction struct {
 	Failed  bool        `json:"failed,omitempty"`
 	// Additional information about the compaction, for example, block created from out-of-order chunks.
 	Hints []string `json:"hints,omitempty"`
+	// Max time of the in-order data in the block. It is only set when in-order
+	// and out-of-order blocks were merged and an out-of-order block ends last.
+	// In-order samples between InOrderMaxTime and the max time of the block can
+	// still be only in the head and the WAL.
+	InOrderMaxTime *int64 `json:"inOrderMaxTime,omitempty"`
+}
+
+// inOrderMaxTime returns the time up to which all in-order data is persisted if the
+// block is loaded. It returns false for blocks that hold no in-order data or only a
+// part of the series, which say nothing about the in-order data.
+func (bm *BlockMeta) inOrderMaxTime() (maxt int64, ok bool) {
+	c := &bm.Compaction
+	switch {
+	case c.FromOutOfOrder() || c.FromStaleSeries() || c.FromSelectedSeries():
+		return 0, false
+	case c.InOrderMaxTime != nil:
+		return *c.InOrderMaxTime, true
+	default:
+		return bm.MaxTime, true
+	}
 }
 
 func (bm *BlockMetaCompaction) SetOutOfOrder() {

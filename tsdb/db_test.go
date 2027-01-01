@@ -16,6 +16,7 @@ package tsdb
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -31,6 +32,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -4957,6 +4959,92 @@ func TestOutOfOrderBlockMergePreservesHint(t *testing.T) {
 	require.Equal(t, map[string][]chunks.Sample{
 		`{name="wal_only"}`: {sample{t: 700, f: 42.0}},
 	}, got)
+}
+
+// TestOutOfOrderBlockMergeKeepsWALOnlySamples verifies that merging blocks does not
+// make a restart drop in-order samples that are only in the WAL. That happened when an
+// out-of-order block ending after the last in-order block was merged with an in-order
+// block: the merged block has no from-out-of-order hint, so its max time became the
+// WAL-replay cutoff.
+func TestOutOfOrderBlockMergeKeepsWALOnlySamples(t *testing.T) {
+	const blockRange = 1000
+
+	for _, tc := range []struct {
+		name string
+		// Timestamps to append, one commit each. The DB is compacted after every step.
+		steps [][]int64
+	}{
+		{
+			// Out-of-order blocks [2000,3000) and [3000,4000) are written while the
+			// in-order samples from 2000 are still only in the head. The former
+			// completes the range [0,3000) of the in-order blocks.
+			name: "blocks in the same range",
+			steps: [][]int64{
+				{0, 500, 1000, 1500, 2000, 2200, 2400, 3050, 2300, 3020},
+			},
+		},
+		{
+			// The first step leaves an out-of-order block [3000,6000), the second
+			// one writes an in-order block up to 5000 that overlaps with it.
+			name: "overlapping blocks",
+			steps: [][]int64{
+				{2500, 4700, 5100, 5400, 5700, 6150, 3500, 4500, 5500, 6100},
+				{6300},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := DefaultOptions()
+			opts.MinBlockDuration = blockRange
+			opts.MaxBlockDuration = 3 * blockRange
+			opts.RetentionDuration = 0
+			opts.OutOfOrderTimeWindow = 3 * blockRange
+			dir := t.TempDir()
+			db := newTestDB(t, withDir(dir), withOpts(opts))
+			db.DisableCompactions()
+
+			lbls := labels.FromStrings("foo", "bar")
+			var expected []chunks.Sample
+			appendAndCompact := func(timestamps ...int64) {
+				for _, ts := range timestamps {
+					app := db.AppenderV2(t.Context())
+					_, err := app.Append(0, lbls, 0, ts, float64(ts), nil, nil, storage.AOptions{})
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+					expected = append(expected, sample{t: ts, f: float64(ts)})
+				}
+				slices.SortFunc(expected, func(a, b chunks.Sample) int { return cmp.Compare(a.T(), b.T()) })
+				require.NoError(t, db.Compact(t.Context()))
+			}
+			requireSamples := func() {
+				t.Helper()
+				querier, err := db.Querier(math.MinInt64, math.MaxInt64)
+				require.NoError(t, err)
+				got := query(t, querier, labels.MustNewMatcher(labels.MatchEqual, "foo", "bar"))
+				require.Equal(t, map[string][]chunks.Sample{lbls.String(): expected}, got)
+			}
+
+			for _, timestamps := range tc.steps {
+				appendAndCompact(timestamps...)
+			}
+			requireSamples()
+
+			require.NoError(t, db.Close())
+			db = newTestDB(t, withDir(dir), withOpts(opts))
+			db.DisableCompactions()
+			requireSamples()
+
+			// The blocks written from the head later on overlap with the merged block,
+			// they have to be merged with it as well.
+			appendAndCompact(7000, 8000, 9000)
+			requireSamples()
+			require.Empty(t, OverlappingBlocks(db.BlockMetas()))
+			require.Equal(t, int64(3*blockRange), db.BlockMetas()[0].MaxTime)
+			for _, meta := range db.BlockMetas() {
+				require.False(t, meta.Compaction.FromOutOfOrder())
+			}
+		})
+	}
 }
 
 // TestCompactSelectedSeries_ChunkBoundarySampleNotLost verifies that
