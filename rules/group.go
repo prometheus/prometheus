@@ -457,6 +457,8 @@ func nameAndLabels(rule Rule) string {
 }
 
 // CopyState copies the alerting rule and staleness related state from the given group.
+// If that group has not restored the 'for' state of its alerts yet, g takes over the
+// pending restoration.
 //
 // Rules are matched based on their name and labels. If there are duplicates, the
 // first is matched with the first, second with the second etc.
@@ -492,6 +494,17 @@ func (g *Group) CopyState(from *Group) {
 		}
 
 		maps.Copy(ar.active, far.active)
+	}
+
+	// The old group was replaced before it could restore the 'for' state of its
+	// alerts, so the new group has to do it instead.
+	if from.shouldRestore {
+		g.shouldRestore = true
+		for _, rule := range g.rules {
+			if ar, ok := rule.(*AlertingRule); ok {
+				ar.SetRestored(false)
+			}
+		}
 	}
 
 	// Handle deleted and unmatched duplicate rules.

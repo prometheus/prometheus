@@ -2589,6 +2589,74 @@ func TestNewRuleGroupRestoration(t *testing.T) {
 	}
 }
 
+// TestForStateRestoreAfterEarlyReload checks that alerts keep their 'for' state if their
+// group is changed by a reload after a restart, but before the state was restored.
+func TestForStateRestoreAfterEarlyReload(t *testing.T) {
+	t.Parallel()
+
+	const (
+		alertRule    = "groups:\n- name: test\n  rules:\n  - alert: HighLoad\n    expr: vector(1)\n    for: 1h\n"
+		addedRule    = "  - record: added\n    expr: vector(1)\n"
+		evalInterval = time.Second
+	)
+
+	for _, tc := range []struct {
+		name          string
+		reloadedRules string
+	}{
+		{name: "group unchanged", reloadedRules: alertRule},
+		{name: "group changed", reloadedRules: alertRule + addedRule},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := teststorage.New(t)
+
+			// The alert was active for two hours, and the server went down a minute ago.
+			now := time.Now()
+			activeAt := now.Add(-2 * time.Hour).Truncate(time.Second)
+			app := store.AppenderV2(context.Background())
+			forState := labels.FromStrings(model.MetricNameLabel, alertForStateMetricName, model.AlertNameLabel, "HighLoad")
+			_, err := app.Append(0, forState, 0, timestamp.FromTime(now.Add(-time.Minute)), float64(activeAt.Unix()), nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+
+			ruleFile := filepath.Join(t.TempDir(), "rules.yaml")
+			update := func(m *Manager, rules string) {
+				require.NoError(t, os.WriteFile(ruleFile, []byte(rules), 0o644))
+				require.NoError(t, m.Update(evalInterval, []string{ruleFile}, labels.EmptyLabels(), "", nil))
+			}
+
+			m := NewManager(&ManagerOptions{
+				Context:         context.Background(),
+				Logger:          promslog.NewNopLogger(),
+				AppendableV2:    store,
+				Queryable:       store,
+				QueryFunc:       EngineQueryFunc(testEngine(t), store),
+				NotifyFunc:      func(context.Context, string, ...*Alert) {},
+				OutageTolerance: time.Hour,
+				ForGracePeriod:  10 * time.Minute,
+			})
+			go m.Run()
+			t.Cleanup(m.Stop)
+
+			update(m, alertRule)
+			update(m, tc.reloadedRules)
+
+			require.Eventually(t, func() bool {
+				return m.AlertingRules()[0].Restored()
+			}, 30*time.Second, 50*time.Millisecond)
+			// The state is only updated by the evaluation following the restoration.
+			require.Eventually(t, func() bool {
+				return m.AlertingRules()[0].State() == StateFiring
+			}, 10*evalInterval, 50*time.Millisecond, "alert that was firing before the restart is no longer firing")
+
+			alerts := m.AlertingRules()[0].ActiveAlerts()
+			require.Len(t, alerts, 1)
+			require.Equal(t, activeAt.UTC(), alerts[0].ActiveAt)
+		})
+	}
+}
+
 func TestNewRuleGroupRestorationWithRestoreNewGroupOption(t *testing.T) {
 	t.Parallel()
 	store := teststorage.New(t)
