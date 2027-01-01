@@ -73,6 +73,15 @@ func (d *Discovery) UpdateSetName(setName string) {
 
 // Run implements the Discoverer interface.
 func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
+	// Reject invalid intervals before refresh functions can use them as timeouts.
+	if d.interval <= 0 {
+		d.logger.Error("Refresh interval must be positive; not scheduling further refreshes. "+
+			"A non-positive refresh interval used to crash the process, and the guard turns that into a discoverer that does not refresh: "+
+			"Run returns before the initial refresh, so no targets are delivered until a config reload, and the only signal is this error log",
+			"interval", d.interval)
+		return
+	}
+
 	// Get an initial set right away.
 	tgs, err := d.refresh(ctx)
 	if err != nil {
