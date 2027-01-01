@@ -2880,73 +2880,12 @@ loop:
 	return total, added, seriesAdded, err
 }
 
-// TODO(https://github.com/prometheus/prometheus/issues/17900): Move this to text and OM parser.
 func isSeriesPartOfFamily(mName string, mfName []byte, typ model.MetricType) bool {
-	return isSeriesPartOfFamilyStr(mName, yoloString(mfName), typ)
+	return textparse.IsSeriesPartOfFamily(mName, mfName, typ)
 }
 
 func isSeriesPartOfFamilyStr(mName, mfNameStr string, typ model.MetricType) bool {
-	if !strings.HasPrefix(mName, mfNameStr) { // Fast path.
-		return false
-	}
-
-	var (
-		gotMFName string
-		ok        bool
-	)
-	switch typ {
-	case model.MetricTypeCounter:
-		// Prometheus allows _total, cut it from mf name to support this case.
-		mfNameStr, _ = strings.CutSuffix(mfNameStr, "_total")
-
-		gotMFName, ok = strings.CutSuffix(mName, "_total")
-		if !ok {
-			gotMFName = mName
-		}
-	case model.MetricTypeHistogram:
-		gotMFName, ok = strings.CutSuffix(mName, "_bucket")
-		if !ok {
-			gotMFName, ok = strings.CutSuffix(mName, "_sum")
-			if !ok {
-				gotMFName, ok = strings.CutSuffix(mName, "_count")
-				if !ok {
-					gotMFName = mName
-				}
-			}
-		}
-	case model.MetricTypeGaugeHistogram:
-		gotMFName, ok = strings.CutSuffix(mName, "_bucket")
-		if !ok {
-			gotMFName, ok = strings.CutSuffix(mName, "_gsum")
-			if !ok {
-				gotMFName, ok = strings.CutSuffix(mName, "_gcount")
-				if !ok {
-					gotMFName = mName
-				}
-			}
-		}
-	case model.MetricTypeSummary:
-		gotMFName, ok = strings.CutSuffix(mName, "_sum")
-		if !ok {
-			gotMFName, ok = strings.CutSuffix(mName, "_count")
-			if !ok {
-				gotMFName = mName
-			}
-		}
-	case model.MetricTypeInfo:
-		// Technically prometheus text does not support info type, but we might
-		// accidentally allow info type in prom parse, so support metric family names
-		// with the _info explicitly too.
-		mfNameStr, _ = strings.CutSuffix(mfNameStr, "_info")
-
-		gotMFName, ok = strings.CutSuffix(mName, "_info")
-		if !ok {
-			gotMFName = mName
-		}
-	default:
-		gotMFName = mName
-	}
-	return mfNameStr == gotMFName
+	return textparse.IsSeriesPartOfFamilyStr(mName, mfNameStr, typ)
 }
 
 // Adds samples to the appender, checking the error, and then returns the # of samples added,

@@ -177,25 +177,17 @@ nansum{quantile="0.99"} NaN`
 					m:    "nounit",
 					unit: "",
 				}, {
-					m: `go_gc_duration_seconds{quantile="1.0",a="b"}`,
-					v: 8.3835e-05,
-					lset: typeAndUnitLabels(
-						typeAndUnitEnabled,
-						labels.FromStrings("__name__", "go_gc_duration_seconds", "__type__", string(model.MetricTypeSummary), "quantile", "1.0", "a", "b"),
-						labels.FromStrings("__name__", "go_gc_duration_seconds", "quantile", "1.0", "a", "b"),
-					),
+					m:    `go_gc_duration_seconds{quantile="1.0",a="b"}`,
+					v:    8.3835e-05,
+					lset: labels.FromStrings("__name__", "go_gc_duration_seconds", "quantile", "1.0", "a", "b"),
 				}, {
-					m: `go_gc_duration_seconds_count`,
-					v: 99,
-					lset: typeAndUnitLabels(
-						typeAndUnitEnabled,
-						labels.FromStrings("__name__", "go_gc_duration_seconds_count", "__type__", string(model.MetricTypeSummary)),
-						labels.FromStrings("__name__", "go_gc_duration_seconds_count"),
-					),
+					m:    `go_gc_duration_seconds_count`,
+					v:    99,
+					lset: labels.FromStrings("__name__", "go_gc_duration_seconds_count"),
 				}, {
 					m:    `some:aggregate:rate5m{a_b="c"}`,
 					v:    1,
-					lset: todoDetectFamilySwitch(typeAndUnitEnabled, labels.FromStrings("__name__", "some:aggregate:rate5m", "a_b", "c"), model.MetricTypeSummary),
+					lset: labels.FromStrings("__name__", "some:aggregate:rate5m", "a_b", "c"),
 				}, {
 					m:    "go_goroutines",
 					help: "Number of goroutines that currently exist.",
@@ -273,13 +265,9 @@ nansum{quantile="0.99"} NaN`
 						{Labels: labels.FromStrings("id", "gaugehistogram-bucket-test", "xx", "yy"), Value: 4, HasTs: true, Ts: 123123},
 					},
 				}, {
-					m: `ggh_count`,
-					v: 1,
-					lset: typeAndUnitLabels(
-						typeAndUnitEnabled,
-						labels.FromStrings("__name__", "ggh_count", "__type__", string(model.MetricTypeGaugeHistogram)),
-						labels.FromStrings("__name__", "ggh_count"),
-					),
+					m:    `ggh_count`,
+					v:    1,
+					lset: labels.FromStrings("__name__", "ggh_count"),
 					es: []exemplar.Exemplar{
 						{Labels: labels.FromStrings("id", "gaugehistogram-count-test", "xx", "yy"), Value: 4, HasTs: true, Ts: 123123},
 					},
@@ -685,7 +673,7 @@ nansum{quantile="0.99"} NaN`
 				}, {
 					m:    "null_byte_metric{a=\"abc\x00\"}",
 					v:    1,
-					lset: todoDetectFamilySwitch(typeAndUnitEnabled, labels.FromStrings("__name__", "null_byte_metric", "a", "abc\x00"), model.MetricTypeSummary),
+					lset: labels.FromStrings("__name__", "null_byte_metric", "a", "abc\x00"),
 				}, {
 					m:   "esc_ex",
 					typ: model.MetricTypeCounter,
