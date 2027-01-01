@@ -112,15 +112,19 @@ func (d *fetchDiscovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group
 	defer d.client.Close()
 
 	ticker := time.NewTicker(d.refreshInterval)
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			ticker.Stop()
 			return
 		default:
 			d.poll(ctx, ch)
-			<-ticker.C
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 }

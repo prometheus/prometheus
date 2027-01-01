@@ -303,3 +303,65 @@ func TestPollingDisappearingTargets(t *testing.T) {
 	metrics.Unregister()
 	refreshMetrics.Unregister()
 }
+
+func TestFetchDiscoveryRunCancelWhileWaitingForRefreshTicker(t *testing.T) {
+	t.Parallel()
+
+	rc := &testResourceClient{
+		server:          "http://198.161.2.0",
+		protocolVersion: ProtocolV3,
+		fetch: func(context.Context) (*v3.DiscoveryResponse, error) {
+			return &v3.DiscoveryResponse{}, nil
+		},
+	}
+
+	cfg := &SDConfig{}
+	reg := prometheus.NewRegistry()
+	refreshMetrics := discovery.NewRefreshMetrics(reg)
+	metrics := cfg.NewDiscovererMetrics(reg, refreshMetrics)
+	require.NoError(t, metrics.Register())
+	t.Cleanup(func() {
+		metrics.Unregister()
+		refreshMetrics.Unregister()
+	})
+
+	xdsMetrics, ok := metrics.(*xdsMetrics)
+	require.True(t, ok)
+
+	pd := &fetchDiscovery{
+		source:          "test",
+		client:          rc,
+		logger:          nopLogger,
+		refreshInterval: time.Hour,
+		parseResources: constantResourceParser([]model.LabelSet{
+			{
+				model.AddressLabel: "10.1.4.32:9090",
+			},
+		}, nil),
+		metrics: xdsMetrics,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch := make(chan []*targetgroup.Group, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pd.Run(ctx, ch)
+	}()
+
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "timed out waiting for initial xDS poll result")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "Run did not return promptly after context cancellation while waiting on refresh ticker")
+	}
+}
