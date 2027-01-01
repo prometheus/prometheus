@@ -411,7 +411,13 @@ func floatToTime(v float64) (*time.Time, error) {
 	if timestamp > math.MaxInt64 || timestamp < math.MinInt64 {
 		return nil, fmt.Errorf("%v cannot be represented as a nanoseconds timestamp since it overflows int64", v)
 	}
-	t := model.TimeFromUnixNano(int64(timestamp)).Time().UTC()
+	timeMilliseconds := model.TimeFromUnixNano(int64(timestamp))
+	// Recover millisecond-aligned inputs such as now without changing other fractional inputs.
+	roundedMillis := math.Round(v * 1000)
+	if roundedMillis/1000 == v {
+		timeMilliseconds = model.Time(roundedMillis)
+	}
+	t := timeMilliseconds.Time().UTC()
 	return &t, nil
 }
 

@@ -30,6 +30,10 @@ import (
 )
 
 func TestTemplateExpansion(t *testing.T) {
+	millisecondTimestamp := model.Time(1001)
+	negativeMillisecondTimestamp := model.Time(-1001)
+	recentMillisecondTimestamp := model.Time(1700000000001)
+	zeroTimestamp := model.Time(0)
 	testTemplateExpansion(t, []scenario{
 		{
 			// No template.
@@ -489,6 +493,91 @@ func TestTemplateExpansion(t *testing.T) {
 			output: "Sat Nov 24 11:14:12 2012",
 		},
 		{
+			// Millisecond evaluation times survive conversion from now.
+			text:      `{{ (now | toTime).UnixMilli }}`,
+			timestamp: &millisecondTimestamp,
+			output:    "1001",
+		},
+		{
+			// HTML templates use the same millisecond conversion.
+			text:      `{{ (now | toTime).UnixMilli }}`,
+			timestamp: &millisecondTimestamp,
+			output:    "1001",
+			html:      true,
+		},
+		{
+			// Millisecond evaluation times before the epoch are preserved.
+			text:      `{{ (now | toTime).UnixMilli }}`,
+			timestamp: &negativeMillisecondTimestamp,
+			output:    "-1001",
+		},
+		{
+			text:      `{{ (now | toTime).UnixMilli }}`,
+			timestamp: &negativeMillisecondTimestamp,
+			output:    "-1001",
+			html:      true,
+		},
+		{
+			// Recent evaluation times retain their millisecond component.
+			text:      `{{ (now | toTime).UnixMilli }}`,
+			timestamp: &recentMillisecondTimestamp,
+			output:    "1700000000001",
+		},
+		{
+			text:      `{{ (now | toTime).UnixMilli }}`,
+			timestamp: &recentMillisecondTimestamp,
+			output:    "1700000000001",
+			html:      true,
+		},
+		{
+			// A normal sample value can also contain a millisecond timestamp.
+			text:   `{{ (1435065584.123 | toTime).UnixMilli }}`,
+			output: "1435065584123",
+		},
+		{
+			text:   `{{ ("1435065584.123" | toTime).UnixMilli }}`,
+			output: "1435065584123",
+		},
+		{
+			text:   `{{ (-1.001 | toTime).UnixMilli }}`,
+			output: "-1001",
+		},
+		{
+			text:   `{{ (-1435065584.123 | toTime).UnixMilli }}`,
+			output: "-1435065584123",
+		},
+		{
+			text:   `{{ ("-1435065584.123" | toTime).UnixMilli }}`,
+			output: "-1435065584123",
+		},
+		{
+			// Zero remains an explicitly supported evaluation timestamp.
+			text:      `{{ (now | toTime).UnixMilli }}`,
+			timestamp: &zeroTimestamp,
+			output:    "0",
+		},
+		{
+			// Inputs between milliseconds retain their existing truncation.
+			text:   `{{ (1.0009 | toTime).UnixMilli }}`,
+			output: "1000",
+		},
+		{
+			text:   `{{ (-1.0009 | toTime).UnixMilli }}`,
+			output: "-1000",
+		},
+		{
+			text:   `{{ (1.0019 | toTime).UnixMilli }}`,
+			output: "1001",
+		},
+		{
+			text:   `{{ (-1.0019 | toTime).UnixMilli }}`,
+			output: "-1001",
+		},
+		{
+			text:   `{{ (1435065584.128 | toTime).UnixMilli }}`,
+			output: "1435065584128",
+		},
+		{
 			// returns Unix milliseconds timestamp for 30 minutes ago.
 			text:   `{{ ("-30m" | parseDuration | toDuration | (now | toTime).Add).UnixMilli }}`,
 			output: "1353753852000",
@@ -606,6 +695,7 @@ type scenario struct {
 	text        string
 	output      string
 	input       any
+	timestamp   *model.Time
 	options     []string
 	queryResult promql.Vector
 	shouldFail  bool
@@ -620,28 +710,34 @@ func testTemplateExpansion(t *testing.T, scenarios []scenario) {
 	}
 
 	for _, s := range scenarios {
-		queryFunc := func(context.Context, string, time.Time) (promql.Vector, error) {
-			return s.queryResult, nil
-		}
-		var result string
-		var err error
-		expander := NewTemplateExpander(context.Background(), s.text, "test", s.input, model.Time(1353755652000), queryFunc, extURL, s.options)
-		if s.html {
-			result, err = expander.ExpandHTML(nil)
-		} else {
-			result, err = expander.Expand()
-		}
-		if s.shouldFail {
-			require.Error(t, err, "%v", s.text)
-			require.EqualError(t, err, s.errorMsg)
-			continue
-		}
+		t.Run(s.text, func(t *testing.T) {
+			queryFunc := func(context.Context, string, time.Time) (promql.Vector, error) {
+				return s.queryResult, nil
+			}
+			timestamp := model.Time(1353755652000)
+			if s.timestamp != nil {
+				timestamp = *s.timestamp
+			}
+			var result string
+			var err error
+			expander := NewTemplateExpander(context.Background(), s.text, "test", s.input, timestamp, queryFunc, extURL, s.options)
+			if s.html {
+				result, err = expander.ExpandHTML(nil)
+			} else {
+				result, err = expander.Expand()
+			}
+			if s.shouldFail {
+				require.Error(t, err, "%v", s.text)
+				require.EqualError(t, err, s.errorMsg)
+				return
+			}
 
-		require.NoError(t, err)
+			require.NoError(t, err)
 
-		if err == nil {
-			require.Equal(t, s.output, result)
-		}
+			if err == nil {
+				require.Equal(t, s.output, result)
+			}
+		})
 	}
 }
 
