@@ -99,7 +99,14 @@ func TestOOOSamplesAfterChunkFileSequenceReset(t *testing.T) {
 			chunkFiles := func() []os.DirEntry {
 				entries, err := os.ReadDir(filepath.Join(dir, "chunks_head"))
 				require.NoError(t, err)
-				return entries
+				files := make([]os.DirEntry, 0, len(entries))
+				for _, entry := range entries {
+					if entry.Name() == "min_ooo_mmap_ref" {
+						continue
+					}
+					files = append(files, entry)
+				}
+				return files
 			}
 
 			// First run: m-map an OOO chunk by compacting the OOO head, which also
@@ -112,19 +119,18 @@ func TestOOOSamplesAfterChunkFileSequenceReset(t *testing.T) {
 			// Close is safe to repeat when the registered cleanup runs.
 			require.NoError(t, db.Close())
 
-			// Second run: a restart forgets what was compacted, but keeps the chunk
-			// files, and has no active chunk file until the next chunk is written.
+			// Second run: min_ooo_mmap_ref prevents reloading the already-compacted OOO
+			// chunk from 000001, so trigger head truncation via CompactHead on the
+			// in-order head sample to delete every remaining chunk file.
 			db = openDB()
 
-			// The reloaded OOO chunk is compacted again, and head truncation then
-			// finds nothing it needs to keep, so it deletes every chunk file.
-			require.NoError(t, db.CompactOOOHead(t.Context()))
+			h := db.Head()
+			require.NoError(t, db.CompactHead(tsdb.NewRangeHead(h, h.MinTime(), h.MaxTime())))
 			require.Empty(t, chunkFiles(), "expected all chunk files to be deleted")
 
-			// Appending enough OOO samples to fill a chunk m-maps it into a new
-			// chunk file. Compacting the in-order head or the OOO head afterwards
-			// is what must not touch these samples, since they haven't been
-			// compacted.
+			// Advance headMaxt with a new in-order sample so wantMinutes remain
+			// out-of-order, then fill an OOO chunk to m-map into the next file.
+			appendMinutes(db, 151)
 			appendMinutes(db, wantMinutes...)
 			require.NotEmpty(t, chunkFiles(), "expected the OOO chunk to be m-mapped")
 			require.Equal(t, wantMinutes, queryMinutes(db), "after appending")

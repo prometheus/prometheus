@@ -3982,8 +3982,7 @@ func testOOOCompactionAppenderV2(t *testing.T, scenario sampleTypeScenario, addE
 
 	// There should be a single m-map file.
 	mmapDir := mmappedChunksDir(db.head.opts.ChunkDirRoot)
-	files, err = os.ReadDir(mmapDir)
-	require.NoError(t, err)
+	files = readChunkSegmentFiles(t, mmapDir)
 	require.Len(t, files, 1)
 
 	// Compact the in-order head and expect another block.
@@ -3997,8 +3996,7 @@ func testOOOCompactionAppenderV2(t *testing.T, scenario sampleTypeScenario, addE
 
 	// The compaction also clears out the old m-map files. Including
 	// the file that has ooo chunks.
-	files, err = os.ReadDir(mmapDir)
-	require.NoError(t, err)
+	files = readChunkSegmentFiles(t, mmapDir)
 	require.Len(t, files, 1)
 	require.Equal(t, "000001", files[0].Name())
 
@@ -6131,8 +6129,7 @@ func TestOOOHistogramCompactionWithCounterResets_AppendV2(t *testing.T) {
 
 		// There should be a single m-map file.
 		mmapDir := mmappedChunksDir(db.head.opts.ChunkDirRoot)
-		files, err = os.ReadDir(mmapDir)
-		require.NoError(t, err)
+		files = readChunkSegmentFiles(t, mmapDir)
 		require.Len(t, files, 1)
 
 		// Compact the in-order head and expect another block.
@@ -6147,8 +6144,7 @@ func TestOOOHistogramCompactionWithCounterResets_AppendV2(t *testing.T) {
 
 		// The compaction also clears out the old m-map files. Including
 		// the file that has ooo chunks.
-		files, err = os.ReadDir(mmapDir)
-		require.NoError(t, err)
+		files = readChunkSegmentFiles(t, mmapDir)
 		require.Len(t, files, 1)
 		require.Equal(t, "000001", files[0].Name())
 
@@ -6315,8 +6311,7 @@ func testOOOCompactionFailureAppendV2(t *testing.T, scenario sampleTypeScenario)
 
 	verifyMmapFiles := func(exp ...string) {
 		mmapDir := mmappedChunksDir(db.head.opts.ChunkDirRoot)
-		files, err := os.ReadDir(mmapDir)
-		require.NoError(t, err)
+		files := readChunkSegmentFiles(t, mmapDir)
 		require.Len(t, files, len(exp))
 		for i, f := range files {
 			require.Equal(t, exp[i], f.Name())
@@ -7823,4 +7818,18 @@ func TestDBAppenderV2_STStorage_OutOfOrder(t *testing.T) {
 			}
 		})
 	}
+}
+
+func readChunkSegmentFiles(t *testing.T, mmapDir string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(mmapDir)
+	require.NoError(t, err)
+	files := make([]os.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Name() == minOOOMmapRefFilename {
+			continue
+		}
+		files = append(files, entry)
+	}
+	return files
 }

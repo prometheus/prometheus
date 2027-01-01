@@ -41,3 +41,13 @@ is used while replaying the chunks.
 ## OOO encoding
 
 Head chunks use the highest bit of the `encoding` field to indicate whether it is out-of-order (1) or not (0). This bit is not set for chunks in the on-disk blocks.
+
+## `min_ooo_mmap_ref`
+
+On every out-of-order head compaction with a non-zero `minOOOMmapRef`, the highest compacted `ChunkDiskMapperRef` is persisted to `chunks_head/min_ooo_mmap_ref` (17 bytes, big-endian) so restarts skip reloading already-compacted OOO chunks. When `chunks_head/` has fewer or no chunk segments on disk at startup, `Head.Init` clamps the cutoff to the last remaining reference or deletes the file:
+
+```
+┌──────────────────────────────┬───────────────┬───────────────────────────────┬──────────────────────┐
+│  magic(0x4f4f4f4d) <4 byte>  │ version(1)<1> │ min_ooo_mmap_ref <8 byte,u64> │ CRC32C(0:13) <4 byte>│
+└──────────────────────────────┴───────────────┴───────────────────────────────┴──────────────────────┘
+```
