@@ -1833,7 +1833,7 @@ type EvalNodeHelper struct {
 	// funcHistogramQuantiles for histograms.
 	quantileStrs                  map[float64]string
 	signatureToLabelsWithQuantile map[string]map[float64]labels.Labels
-	// Scratch space for funcQuantileOverTime, reused across series and steps.
+	// Scratch space for funcQuantileOverTime and funcMadOverTime, reused across series and steps.
 	quantileValues []float64
 
 	lb           *labels.Builder
@@ -4656,6 +4656,7 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 				incompatibleHistograms: false,
 				groupCount:             1,
 				dropName:               inputMatrix[si].DropName,
+				quantileValues:         group.quantileValues[:0],
 			}
 			switch op {
 			case parser.AVG, parser.SUM:
@@ -4691,7 +4692,7 @@ func (ev *evaluator) aggregation(e *parser.AggregateExpr, q float64, inputMatrix
 					group.seen = false
 					annos.Add(annotations.NewHistogramIgnoredInAggregationInfo("quantile", e.Expr.PositionRange()))
 				}
-				group.quantileValues = []float64{f}
+				group.quantileValues = append(group.quantileValues, f)
 			case parser.GROUP:
 				group.floatValue = 1
 			case parser.MIN, parser.MAX:
