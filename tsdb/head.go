@@ -140,6 +140,10 @@ type Head struct {
 	// seriesCreationMtx serialises series ID assignment with the postings insert.
 	seriesCreationMtx sync.Mutex
 
+	// Sorted series refs per shard hash bucket, used by ShardedPostings.
+	// Nil when sharding is disabled.
+	shardBuckets *shardBucketPostings
+
 	tombstones *tombstones.MemTombstones
 
 	iso *isolation
@@ -336,6 +340,16 @@ type HeadOptions struct {
 	// EnableSharding enables ShardedPostings() support in the Head.
 	EnableSharding bool
 
+	// ShardedPostingsBuckets is the number of shard hash buckets the head
+	// indexes series into for ShardedPostings. Positive values must be powers of
+	// two; shard counts that are powers of two use the bucket index, with counts
+	// larger than the bucket count served from a single bucket plus a hash
+	// sub-filter. Other shard counts fall back to per-series filtering. 0 means
+	// DefaultShardedPostingsBuckets, and negative values disable the bucket index
+	// while keeping sharding enabled through the generic fallback.
+	// Only used when EnableSharding is true.
+	ShardedPostingsBuckets int
+
 	// EnableSTAsZeroSample represents 'created-timestamp-zero-ingestion' feature flag.
 	// If true, ST, if non-empty and earlier than sample timestamp, will be stored
 	// as a zero sample before the actual sample.
@@ -368,16 +382,17 @@ const (
 
 func DefaultHeadOptions() *HeadOptions {
 	ho := &HeadOptions{
-		ChunkRange:           DefaultBlockDuration,
-		ChunkDirRoot:         "",
-		ChunkPool:            chunkenc.NewPool(),
-		ChunkWriteBufferSize: chunks.DefaultWriteBufferSize,
-		ChunkWriteQueueSize:  chunks.DefaultWriteQueueSize,
-		SamplesPerChunk:      DefaultSamplesPerChunk,
-		StripeSize:           DefaultStripeSize,
-		SeriesCallback:       &noopSeriesLifecycleCallback{},
-		IsolationDisabled:    defaultIsolationDisabled,
-		WALReplayConcurrency: defaultWALReplayConcurrency,
+		ChunkRange:             DefaultBlockDuration,
+		ChunkDirRoot:           "",
+		ChunkPool:              chunkenc.NewPool(),
+		ChunkWriteBufferSize:   chunks.DefaultWriteBufferSize,
+		ChunkWriteQueueSize:    chunks.DefaultWriteQueueSize,
+		SamplesPerChunk:        DefaultSamplesPerChunk,
+		StripeSize:             DefaultStripeSize,
+		SeriesCallback:         &noopSeriesLifecycleCallback{},
+		ShardedPostingsBuckets: DefaultShardedPostingsBuckets,
+		IsolationDisabled:      defaultIsolationDisabled,
+		WALReplayConcurrency:   defaultWALReplayConcurrency,
 	}
 	ho.OutOfOrderCapMax.Store(DefaultOutOfOrderCapMax)
 	ho.FloatChunkEncoding.Store(uint32(chunkenc.EncXOR))
@@ -387,6 +402,13 @@ func DefaultHeadOptions() *HeadOptions {
 // UseXOR2FloatEncoding reports whether new float chunks should use XOR2 encoding.
 func (o *HeadOptions) UseXOR2FloatEncoding() bool {
 	return chunkenc.Encoding(o.FloatChunkEncoding.Load()) == chunkenc.EncXOR2
+}
+
+func validateShardedPostingsBuckets(buckets int) error {
+	if buckets > 0 && buckets&(buckets-1) != 0 {
+		return fmt.Errorf("invalid sharded postings bucket count %d, must be a power of two", buckets)
+	}
+	return nil
 }
 
 // SeriesLifecycleCallback specifies a list of callbacks that will be called during a lifecycle of a series.
@@ -427,6 +449,14 @@ func NewHead(r prometheus.Registerer, l *slog.Logger, wal, wbl *wlog.WL, opts *H
 	}
 	if opts.SeriesCallback == nil {
 		opts.SeriesCallback = &noopSeriesLifecycleCallback{}
+	}
+	if opts.EnableSharding {
+		if opts.ShardedPostingsBuckets == 0 {
+			opts.ShardedPostingsBuckets = DefaultShardedPostingsBuckets
+		}
+		if err := validateShardedPostingsBuckets(opts.ShardedPostingsBuckets); err != nil {
+			return nil, err
+		}
 	}
 
 	if stats == nil {
@@ -514,6 +544,14 @@ func (h *Head) resetInMemoryState() error {
 	h.exemplarMetrics = em
 	h.exemplars = es
 	h.postings = index.NewUnorderedMemPostings()
+	h.shardBuckets = nil
+	if h.opts.EnableSharding && h.opts.ShardedPostingsBuckets >= 0 {
+		buckets := h.opts.ShardedPostingsBuckets
+		if buckets == 0 {
+			buckets = DefaultShardedPostingsBuckets
+		}
+		h.shardBuckets = newShardBucketPostings(buckets)
+	}
 	h.tombstones = tombstones.NewMemTombstones()
 	h.walExpiries = map[chunks.HeadSeriesRef]int64{}
 	h.wblPinnedSeriesRefs = map[chunks.HeadSeriesRef]struct{}{}
@@ -539,42 +577,44 @@ func (h *Head) resetWLReplayResources() {
 }
 
 type headMetrics struct {
-	activeAppenders           prometheus.Gauge
-	appendersCreated          prometheus.Counter
-	series                    prometheus.GaugeFunc
-	staleSeries               prometheus.GaugeFunc
-	nativeHistogramSeries     prometheus.GaugeFunc
-	nativeHistogramBuckets    prometheus.GaugeFunc
-	seriesCreated             prometheus.Counter
-	seriesRemoved             prometheus.Counter
-	seriesNotFound            prometheus.Counter
-	chunkReadsOfRemovedSeries prometheus.Counter
-	pendingCommitUnderflow    prometheus.Counter
-	chunks                    prometheus.Gauge
-	chunksCreated             prometheus.Counter
-	chunksRemoved             prometheus.Counter
-	gcDuration                prometheus.Summary
-	samplesAppended           *prometheus.CounterVec
-	duplicateSamples          *prometheus.CounterVec
-	outOfOrderSamplesAppended *prometheus.CounterVec
-	outOfBoundSamples         *prometheus.CounterVec
-	outOfOrderSamples         *prometheus.CounterVec
-	tooOldSamples             *prometheus.CounterVec
-	walTruncateDuration       prometheus.Summary
-	walCorruptionsTotal       prometheus.Counter
-	dataTotalReplayDuration   prometheus.Gauge
-	headTruncateFail          prometheus.Counter
-	headTruncateTotal         prometheus.Counter
-	checkpointDeleteFail      prometheus.Counter
-	checkpointDeleteTotal     prometheus.Counter
-	checkpointCreationFail    prometheus.Counter
-	checkpointCreationTotal   prometheus.Counter
-	mmapChunkCorruptionTotal  prometheus.Counter
-	snapshotReplayErrorTotal  prometheus.Counter // Will be either 0 or 1.
-	oooHistogram              prometheus.Histogram
-	mmapChunksTotal           prometheus.Counter
-	walReplayUnknownRefsTotal *prometheus.CounterVec
-	wblReplayUnknownRefsTotal *prometheus.CounterVec
+	activeAppenders            prometheus.Gauge
+	appendersCreated           prometheus.Counter
+	series                     prometheus.GaugeFunc
+	staleSeries                prometheus.GaugeFunc
+	nativeHistogramSeries      prometheus.GaugeFunc
+	nativeHistogramBuckets     prometheus.GaugeFunc
+	seriesCreated              prometheus.Counter
+	seriesRemoved              prometheus.Counter
+	seriesNotFound             prometheus.Counter
+	chunkReadsOfRemovedSeries  prometheus.Counter
+	pendingCommitUnderflow     prometheus.Counter
+	shardedPostingsSubfiltered prometheus.Counter
+	shardedPostingsFallback    prometheus.Counter
+	chunks                     prometheus.Gauge
+	chunksCreated              prometheus.Counter
+	chunksRemoved              prometheus.Counter
+	gcDuration                 prometheus.Summary
+	samplesAppended            *prometheus.CounterVec
+	duplicateSamples           *prometheus.CounterVec
+	outOfOrderSamplesAppended  *prometheus.CounterVec
+	outOfBoundSamples          *prometheus.CounterVec
+	outOfOrderSamples          *prometheus.CounterVec
+	tooOldSamples              *prometheus.CounterVec
+	walTruncateDuration        prometheus.Summary
+	walCorruptionsTotal        prometheus.Counter
+	dataTotalReplayDuration    prometheus.Gauge
+	headTruncateFail           prometheus.Counter
+	headTruncateTotal          prometheus.Counter
+	checkpointDeleteFail       prometheus.Counter
+	checkpointDeleteTotal      prometheus.Counter
+	checkpointCreationFail     prometheus.Counter
+	checkpointCreationTotal    prometheus.Counter
+	mmapChunkCorruptionTotal   prometheus.Counter
+	snapshotReplayErrorTotal   prometheus.Counter // Will be either 0 or 1.
+	oooHistogram               prometheus.Histogram
+	mmapChunksTotal            prometheus.Counter
+	walReplayUnknownRefsTotal  *prometheus.CounterVec
+	wblReplayUnknownRefsTotal  *prometheus.CounterVec
 }
 
 const (
@@ -635,6 +675,14 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 		pendingCommitUnderflow: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_head_series_pending_commit_underflow_total",
 			Help: "Total number of attempts to release a pending-sample reservation when none was held.",
+		}),
+		shardedPostingsSubfiltered: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "prometheus_tsdb_head_sharded_postings_subfiltered_total",
+			Help: "Total number of ShardedPostings calls for a power-of-two shard count larger than the shard bucket count, served by sub-filtering the single candidate bucket.",
+		}),
+		shardedPostingsFallback: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "prometheus_tsdb_head_sharded_postings_fallback_total",
+			Help: "Total number of ShardedPostings calls served by per-series filtering because the shard count is not a power of two or the shard bucket index is disabled.",
 		}),
 		chunks: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_head_chunks",
@@ -766,6 +814,8 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 			m.seriesNotFound,
 			m.chunkReadsOfRemovedSeries,
 			m.pendingCommitUnderflow,
+			m.shardedPostingsSubfiltered,
+			m.shardedPostingsFallback,
 			m.gcDuration,
 			m.walTruncateDuration,
 			m.walCorruptionsTotal,
@@ -2213,7 +2263,7 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 
 	// Drop old chunks and remember series IDs and hashes if they can be
 	// deleted entirely.
-	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef)
+	deleted, deletedShardHashes, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef, h.shardBuckets != nil)
 	seriesRemoved := len(deleted)
 
 	h.metrics.seriesRemoved.Add(float64(seriesRemoved))
@@ -2224,8 +2274,8 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 	h.numNativeHistogramSeries.Sub(uint64(histogramSeriesDeleted))
 	h.numNativeHistogramBuckets.Sub(uint64(histogramBucketsDeleted))
 
-	// Remove deleted series IDs from the postings lists.
-	h.postings.Delete(deleted, affected)
+	// Remove deleted series IDs from the postings indexes.
+	h.deletePostingsForSeries(deleted, deletedShardHashes, affected)
 
 	// Remove tombstones referring to the deleted series.
 	h.tombstones.DeleteTombstones(deleted)
@@ -2244,6 +2294,21 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 	}
 
 	return actualInOrderMint, minOOOTime, minMmapFile
+}
+
+// deletePostingsForSeries removes deleted series from both head postings indexes.
+func (h *Head) deletePostingsForSeries(deleted map[storage.SeriesRef]struct{}, deletedShardHashes map[storage.SeriesRef]uint64, affected map[labels.Label]struct{}) {
+	h.postings.Delete(deleted, affected)
+	h.shardBuckets.remove(deletedShardHashes)
+}
+
+// addPostingsForSeries adds a series to both head postings indexes.
+func (h *Head) addPostingsForSeries(id chunks.HeadSeriesRef, shardHash uint64, lset labels.Labels) {
+	// The series must be in its shard bucket before it becomes visible in the
+	// postings index: ShardedPostings relies on every postings-visible ref being
+	// present in its bucket. add is a no-op when the bucket index is disabled.
+	h.shardBuckets.add(id, shardHash)
+	h.postings.Add(storage.SeriesRef(id), lset)
 }
 
 // Tombstones returns a new reader over the head's tombstones.
@@ -2465,7 +2530,7 @@ func (h *Head) getOrCreateWithOptionalID(id chunks.HeadSeriesRef, hash uint64, l
 		h.metrics.seriesCreated.Inc()
 		h.numSeries.Inc()
 
-		h.postings.Add(storage.SeriesRef(id), lset)
+		h.addPostingsForSeries(id, shardHash, lset)
 		if assignID {
 			h.seriesCreationMtx.Unlock()
 		}
@@ -2700,12 +2765,13 @@ func newStripeSeries(stripeSize int, seriesCallback SeriesLifecycleCallback) *st
 // gc garbage collects old chunks that are strictly before mint and removes
 // series entirely that have no chunks left.
 // note: returning map[chunks.HeadSeriesRef]struct{} would be more accurate,
-// but the returned map goes into postings.Delete() which expects a map[storage.SeriesRef]struct
+// but the returned map goes into Head.deletePostingsForSeries() which expects a map[storage.SeriesRef]struct
 // and there's no easy way to cast maps.
 // minMmapFile is the min mmap file number seen in the series (in-order and out-of-order) after gc'ing the series.
-func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int) {
+func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef, collectShardHashes bool) (_ map[storage.SeriesRef]struct{}, _ map[storage.SeriesRef]uint64, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int) {
 	var (
-		deleted                       = map[storage.SeriesRef]struct{}{}
+		deleted                 = map[storage.SeriesRef]struct{}{}
+		deletedShardHashes      map[storage.SeriesRef]uint64
 		affected                      = map[labels.Label]struct{}{}
 		rmChunks                      = 0
 		staleSeriesDeleted            = 0
@@ -2714,6 +2780,9 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		actualMint              int64 = math.MaxInt64
 		minOOOTime              int64 = math.MaxInt64
 	)
+	if collectShardHashes {
+		deletedShardHashes = map[storage.SeriesRef]uint64{}
+	}
 	minMmapFile = math.MaxInt32
 
 	// For one series, truncate old chunks and check if any chunks left. If not, mark as deleted and collect the ID.
@@ -2786,7 +2855,11 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 			histogramBucketsDeleted += buckets
 		}
 
-		deleted[storage.SeriesRef(series.ref)] = struct{}{}
+		ref := storage.SeriesRef(series.ref)
+		deleted[ref] = struct{}{}
+		if deletedShardHashes != nil {
+			deletedShardHashes[ref] = series.shardHash
+		}
 		series.setGCed()
 		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 		s.hashes[hashShard].del(hash, series.ref)
@@ -2800,7 +2873,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		actualMint = mint
 	}
 
-	return deleted, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile
+	return deleted, deletedShardHashes, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile
 }
 
 // gcSeries removes eligible series from the head index and updates head metrics,
@@ -2819,7 +2892,7 @@ func (h *Head) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict 
 		h.series.pendingTombstones.reserve(len(seriesRefs))
 		defer h.series.pendingTombstones.releaseAll()
 	}
-	deleted, affected, lastExemplarTs, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted := h.series.gcSeries(seriesRefs, maxt, shouldEvict)
+	deleted, deletedShardHashes, affected, lastExemplarTs, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted := h.series.gcSeries(seriesRefs, maxt, shouldEvict, h.shardBuckets != nil)
 
 	// Record the deleted series refs in the WAL so that we can ignore them during replay. This is done as soon as
 	// the series are unlinked, before deleting them from the postings, which takes long: the creation of series
@@ -2851,8 +2924,8 @@ func (h *Head) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict 
 		h.testBeforeDeletingPostings()
 	}
 
-	// Remove deleted series IDs from the postings lists.
-	h.postings.Delete(deleted, affected)
+	// Remove deleted series IDs from the postings indexes.
+	h.deletePostingsForSeries(deleted, deletedShardHashes, affected)
 
 	// Remove tombstones referring to the deleted series.
 	h.tombstones.DeleteTombstones(deleted)
@@ -2876,6 +2949,7 @@ func (h *Head) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict 
 func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 	var (
 		deleted                 = map[storage.SeriesRef]struct{}{}
+		deletedShardHashes      map[storage.SeriesRef]uint64
 		deletedForCallback      = map[chunks.HeadSeriesRef]labels.Labels{}
 		affected                = map[labels.Label]struct{}{}
 		staleSeriesDeleted      = 0
@@ -2883,6 +2957,9 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 		histogramBucketsDeleted = 0
 		chunksRemoved           = 0
 	)
+	if h.shardBuckets != nil {
+		deletedShardHashes = map[storage.SeriesRef]uint64{}
+	}
 
 	for _, ref := range refs {
 		// Delete the reference from the series map.
@@ -2939,7 +3016,11 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 		// after this deletion (it would otherwise subtract len(mmappedChunks) again).
 		series.mmappedChunks = nil
 
-		deleted[storage.SeriesRef(series.ref)] = struct{}{}
+		deletedRef := storage.SeriesRef(series.ref)
+		deleted[deletedRef] = struct{}{}
+		if deletedShardHashes != nil {
+			deletedShardHashes[deletedRef] = series.shardHash
+		}
 		deletedForCallback[series.ref] = series.lset
 		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 	}
@@ -2952,8 +3033,8 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 	h.numNativeHistogramSeries.Sub(uint64(histogramSeriesDeleted))
 	h.numNativeHistogramBuckets.Sub(uint64(histogramBucketsDeleted))
 
-	// Remove deleted series IDs from the postings lists.
-	h.postings.Delete(deleted, affected)
+	// Remove deleted series IDs from the postings indexes.
+	h.deletePostingsForSeries(deleted, deletedShardHashes, affected)
 
 	// Remove tombstones referring to the deleted series.
 	h.tombstones.DeleteTombstones(deleted)
@@ -2964,13 +3045,14 @@ func (h *Head) deleteSeriesByID(refs []chunks.HeadSeriesRef) {
 }
 
 // gcSeries walks all series and removes those whose ref is in seriesRefs, whose maxTime is
-// <= maxt, and for which shouldEvict returns true. Returns the set of deleted refs, the set
-// of label-name/value pairs whose postings are affected, the last exemplar timestamp of the
-// deleted series whose exemplars are after maxt, the count of removed chunks, and the number
-// of deleted series that carried a stale-NaN last value.
-func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict func(*memSeries) bool) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _ map[chunks.HeadSeriesRef]int64, _, _, _, _ int) {
+// <= maxt, and for which shouldEvict returns true. Returns the set of deleted refs, their
+// shard hashes, the set of label-name/value pairs whose postings are affected, the last
+// exemplar timestamp of the deleted series whose exemplars are after maxt, the count of
+// removed chunks, and the number of deleted series that carried a stale-NaN last value.
+func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shouldEvict func(*memSeries) bool, collectShardHashes bool) (_ map[storage.SeriesRef]struct{}, _ map[storage.SeriesRef]uint64, _ map[labels.Label]struct{}, _ map[chunks.HeadSeriesRef]int64, _, _, _, _ int) {
 	var (
 		deleted                 = map[storage.SeriesRef]struct{}{}
+		deletedShardHashes      map[storage.SeriesRef]uint64
 		affected                = map[labels.Label]struct{}{}
 		lastExemplarTs          map[chunks.HeadSeriesRef]int64
 		rmChunks                = 0
@@ -2978,6 +3060,9 @@ func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shou
 		histogramSeriesDeleted  = 0
 		histogramBucketsDeleted = 0
 	)
+	if collectShardHashes {
+		deletedShardHashes = map[storage.SeriesRef]uint64{}
+	}
 
 	refsSet := map[storage.SeriesRef]struct{}{}
 	for _, ref := range seriesRefs {
@@ -3019,7 +3104,11 @@ func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shou
 			defer s.locks[stripe].Unlock()
 		}
 
-		deleted[storage.SeriesRef(series.ref)] = struct{}{}
+		ref := storage.SeriesRef(series.ref)
+		deleted[ref] = struct{}{}
+		if deletedShardHashes != nil {
+			deletedShardHashes[ref] = series.shardHash
+		}
 		// Exemplar timestamps are not bounded by sample timestamps.
 		if series.hasExemplar && series.lastExemplarTs > maxt {
 			if lastExemplarTs == nil {
@@ -3047,7 +3136,7 @@ func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shou
 
 	s.iterForDeletion(check)
 
-	return deleted, affected, lastExemplarTs, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted
+	return deleted, deletedShardHashes, affected, lastExemplarTs, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted
 }
 
 // The iterForDeletion function iterates through all series, invoking the checkDeletedFunc for each.

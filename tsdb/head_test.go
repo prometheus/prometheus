@@ -23,6 +23,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -3108,93 +3109,458 @@ func TestHeadLabelNamesWithMatchers(t *testing.T) {
 	}
 }
 
+type callCountingPostings struct {
+	index.Postings
+	calls int
+}
+
+func (p *callCountingPostings) Next() bool {
+	p.calls++
+	return p.Postings.Next()
+}
+
+func (p *callCountingPostings) Seek(v storage.SeriesRef) bool {
+	p.calls++
+	return p.Postings.Seek(v)
+}
+
 func TestHeadShardedPostings(t *testing.T) {
-	headOpts := newTestHeadDefaultOptions(1000, false)
-	headOpts.EnableSharding = true
-	head, _ := newTestHeadWithOptions(t, compression.None, headOpts)
-
-	ctx := context.Background()
-
-	// Append some series.
-	app := head.AppenderV2(ctx)
-	for i := range 100 {
-		_, err := app.Append(0, labels.FromStrings("unique", fmt.Sprintf("value%d", i), "const", "1"), 0, 100, 0, nil, nil, storage.AOptions{})
-		require.NoError(t, err)
-	}
-	require.NoError(t, app.Commit())
-
-	ir := head.indexRange(0, 200)
-
-	// List all postings for a given label value. This is what we expect to get
-	// in output from all shards.
-	p, err := ir.Postings(ctx, "const", "1")
-	require.NoError(t, err)
-
-	var expected []storage.SeriesRef
-	for p.Next() {
-		expected = append(expected, p.At())
-	}
-	require.NoError(t, p.Err())
-	require.NotEmpty(t, expected)
-
-	// Query the same postings for each shard.
-	const shardCount = uint64(4)
-	actualShards := make(map[uint64][]storage.SeriesRef)
-	actualPostings := make([]storage.SeriesRef, 0, len(expected))
-
-	for shardIndex := range shardCount {
-		p, err = ir.Postings(ctx, "const", "1")
-		require.NoError(t, err)
-
-		p = ir.ShardedPostings(ctx, p, shardIndex, shardCount)
-		for p.Next() {
-			ref := p.At()
-
-			actualShards[shardIndex] = append(actualShards[shardIndex], ref)
-			actualPostings = append(actualPostings, ref)
+	newShardingHead := func(t *testing.T, configure func(*HeadOptions)) *Head {
+		t.Helper()
+		headOpts := newTestHeadDefaultOptions(1000, false)
+		headOpts.EnableSharding = true
+		if configure != nil {
+			configure(headOpts)
 		}
+		head, _ := newTestHeadWithOptions(t, compression.None, headOpts)
+		return head
+	}
+	appendConstSeries := func(t *testing.T, head *Head, numSeries int, ts int64) {
+		t.Helper()
+		app := head.AppenderV2(t.Context())
+		for i := range numSeries {
+			_, err := app.Append(0, labels.FromStrings("unique", fmt.Sprintf("value%d", i), "const", "1"), 0, ts, 0, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+	constPostings := func(t *testing.T, ir *headIndexReader) index.Postings {
+		t.Helper()
+		p, err := ir.Postings(t.Context(), "const", "1")
+		require.NoError(t, err)
+		return p
+	}
+	collectRefs := func(t *testing.T, p index.Postings) []storage.SeriesRef {
+		t.Helper()
+		refs, err := index.ExpandPostings(p)
+		require.NoError(t, err)
+		require.NotEmpty(t, refs)
+		return refs
+	}
+	collectShardedRefs := func(t *testing.T, ir *headIndexReader, postings func() index.Postings, shardCount uint64) []storage.SeriesRef {
+		t.Helper()
+		seen := map[storage.SeriesRef]struct{}{}
+		var refs []storage.SeriesRef
+		for shardIndex := range shardCount {
+			p := ir.ShardedPostings(t.Context(), postings(), shardIndex, shardCount)
+			for p.Next() {
+				ref := p.At()
+				var lbls labels.ScratchBuilder
+				require.NoError(t, ir.Series(ref, &lbls, nil))
+				require.Equal(t, shardIndex, labels.StableHash(lbls.Labels())%shardCount, "shardCount %d", shardCount)
+				_, dup := seen[ref]
+				require.False(t, dup, "ref %d returned by multiple shards", ref)
+				seen[ref] = struct{}{}
+				refs = append(refs, ref)
+			}
+			require.NoError(t, p.Err())
+		}
+		return refs
+	}
+
+	t.Run("power of two shard counts", func(t *testing.T) {
+		t.Parallel()
+		head := newShardingHead(t, nil)
+		appendConstSeries(t, head, 200, 100)
+
+		ir := head.indexRange(0, 200)
+		expected := collectRefs(t, constPostings(t, ir))
+		postings := func() index.Postings { return constPostings(t, ir) }
+
+		// 16 is exact multi-bucket routing, 128 is exact single-bucket routing, and
+		// 256 exceeds the 128 buckets, so it sub-filters the single candidate bucket.
+		for _, shardCount := range []uint64{16, 128, 256} {
+			subfilteredBefore := prom_testutil.ToFloat64(head.metrics.shardedPostingsSubfiltered)
+			actualPostings := collectShardedRefs(t, ir, postings, shardCount)
+			require.ElementsMatch(t, expected, actualPostings, "shardCount %d: shards must partition the postings", shardCount)
+			subfilteredAfter := prom_testutil.ToFloat64(head.metrics.shardedPostingsSubfiltered)
+			if shardCount > uint64(DefaultShardedPostingsBuckets) {
+				require.Equal(t, subfilteredBefore+float64(shardCount), subfilteredAfter)
+			} else {
+				require.Equal(t, subfilteredBefore, subfilteredAfter)
+			}
+		}
+	})
+
+	t.Run("over-bucket filter seeks and skips stale candidates", func(t *testing.T) {
+		t.Parallel()
+		head := newShardingHead(t, nil)
+		const (
+			numSeries  = 2000
+			shardCount = uint64(DefaultShardedPostingsBuckets * 2)
+		)
+
+		allRefs := make([]storage.SeriesRef, 0, numSeries)
+		refsByShard := map[uint64][]storage.SeriesRef{}
+		for i := range numSeries {
+			lset := labels.FromStrings("const", "1", "unique", strconv.Itoa(i))
+			s, _, err := head.getOrCreate(lset.Hash(), lset, false)
+			require.NoError(t, err)
+			ref := storage.SeriesRef(s.ref)
+			allRefs = append(allRefs, ref)
+			refsByShard[s.shardHash%shardCount] = append(refsByShard[s.shardHash%shardCount], ref)
+		}
+
+		var shardIndex uint64
+		var expected []storage.SeriesRef
+		for candidateShard, refs := range refsByShard {
+			if len(refs) < 3 {
+				continue
+			}
+			shardIndex = candidateShard
+			expected = slices.Clone(refs)
+			break
+		}
+		require.NotEmpty(t, expected)
+
+		// Leave the ref in the shard bucket but remove it from the series map:
+		// this models a bucket snapshot racing with deletion, and verifies the
+		// lazy over-bucket filter skips stale candidates.
+		deletedRef := chunks.HeadSeriesRef(expected[0])
+		stripe := head.series.refStripe(deletedRef)
+		head.series.locks[stripe].Lock()
+		delete(head.series.series[stripe], deletedRef)
+		head.series.locks[stripe].Unlock()
+		expected = expected[1:]
+
+		ir := head.indexRange(math.MinInt64, math.MaxInt64)
+		p := ir.ShardedPostings(t.Context(), index.NewListPostings(allRefs), shardIndex, shardCount)
+		got, err := index.ExpandPostings(p)
+		require.NoError(t, err)
+		require.Equal(t, expected, got)
+
+		p = ir.ShardedPostings(t.Context(), index.NewListPostings(allRefs), shardIndex, shardCount)
+		require.True(t, p.Seek(expected[1]))
+		require.Equal(t, expected[1], p.At())
+		require.True(t, p.Seek(expected[1]-1))
+		require.Equal(t, expected[1], p.At())
+		require.False(t, p.Seek(expected[len(expected)-1]+1))
 		require.NoError(t, p.Err())
-	}
+	})
 
-	// We expect the postings merged out of shards is the exact same of the non sharded ones.
-	require.ElementsMatch(t, expected, actualPostings)
+	t.Run("fallback for non-power-of-two shard count", func(t *testing.T) {
+		t.Parallel()
+		head := newShardingHead(t, nil)
+		appendConstSeries(t, head, 30, 100)
 
-	// We expect the series in each shard are the expected ones.
-	for shardIndex, ids := range actualShards {
-		for _, id := range ids {
-			var lbls labels.ScratchBuilder
+		ir := head.indexRange(0, 200)
+		expected := collectRefs(t, constPostings(t, ir))
+		postings := func() index.Postings { return constPostings(t, ir) }
 
-			require.NoError(t, ir.Series(id, &lbls, nil))
-			require.Equal(t, shardIndex, labels.StableHash(lbls.Labels())%shardCount)
-		}
-	}
+		const shardCount = uint64(3)
+		fallbackBefore := prom_testutil.ToFloat64(head.metrics.shardedPostingsFallback)
+		subfilteredBefore := prom_testutil.ToFloat64(head.metrics.shardedPostingsSubfiltered)
+		actualPostings := collectShardedRefs(t, ir, postings, shardCount)
+		require.ElementsMatch(t, expected, actualPostings)
+		require.Equal(t, fallbackBefore+float64(shardCount), prom_testutil.ToFloat64(head.metrics.shardedPostingsFallback))
+		require.Equal(t, subfilteredBefore, prom_testutil.ToFloat64(head.metrics.shardedPostingsSubfiltered))
+	})
 
-	errExpected := errors.New("postings error")
-	for _, tc := range []struct {
-		name string
-		refs []storage.SeriesRef
-	}{
-		{name: "empty"},
-		{name: "non-empty", refs: expected},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := index.Merge(ctx, index.NewListPostings(tc.refs), index.ErrPostings(errExpected))
-			p = ir.ShardedPostings(ctx, p, 0, shardCount)
-			require.False(t, p.Next())
-			require.ErrorIs(t, p.Err(), errExpected)
+	t.Run("fallback when bucket index disabled", func(t *testing.T) {
+		t.Parallel()
+		head := newShardingHead(t, func(opts *HeadOptions) {
+			opts.ShardedPostingsBuckets = -1
 		})
-	}
+		require.Nil(t, head.shardBuckets)
+		appendConstSeries(t, head, 60, 100)
 
-	t.Run("context canceled", func(t *testing.T) {
-		cancelCtx := &testutil.MockContextErrAfter{FailAfter: 1}
-		p := ir.ShardedPostings(cancelCtx, index.NewListPostings(expected), 0, shardCount)
-		require.False(t, p.Next())
-		require.ErrorIs(t, p.Err(), context.Canceled)
+		ir := head.indexRange(math.MinInt64, math.MaxInt64)
+		expected := collectRefs(t, constPostings(t, ir))
+		postings := func() index.Postings { return constPostings(t, ir) }
 
-		cancelCtx = &testutil.MockContextErrAfter{FailAfter: 1}
-		p = ir.SortedPostings(cancelCtx, index.NewListPostings(expected))
-		require.False(t, p.Next())
-		require.ErrorIs(t, p.Err(), context.Canceled)
+		const shardCount = uint64(4)
+		fallbackBefore := prom_testutil.ToFloat64(head.metrics.shardedPostingsFallback)
+		actualPostings := collectShardedRefs(t, ir, postings, shardCount)
+		require.ElementsMatch(t, expected, actualPostings)
+		require.Equal(t, fallbackBefore+float64(shardCount), prom_testutil.ToFloat64(head.metrics.shardedPostingsFallback))
+	})
+
+	t.Run("reset clears bucket index when disabled", func(t *testing.T) {
+		t.Parallel()
+		head := newShardingHead(t, nil)
+		require.NotNil(t, head.shardBuckets)
+
+		head.opts.ShardedPostingsBuckets = -1
+		require.NoError(t, head.resetInMemoryState())
+		require.Nil(t, head.shardBuckets)
+	})
+
+	t.Run("shards partition the postings", func(t *testing.T) {
+		t.Parallel()
+		head := newShardingHead(t, nil)
+		appendConstSeries(t, head, 100, 100)
+
+		ir := head.indexRange(0, 200)
+		expected := collectRefs(t, constPostings(t, ir))
+		postings := func() index.Postings { return constPostings(t, ir) }
+		const shardCount = uint64(4)
+
+		// We expect the postings merged out of shards is the exact same of the non sharded ones.
+		require.ElementsMatch(t, expected, collectShardedRefs(t, ir, postings, shardCount))
+	})
+
+	t.Run("series churn", func(t *testing.T) {
+		t.Parallel()
+		headOpts := newTestHeadDefaultOptions(1000, false)
+		headOpts.EnableSharding = true
+		head, _ := newTestHeadWithOptions(t, compression.None, headOpts)
+
+		ctx := t.Context()
+
+		// Odd-numbered series get a sample at t=100 so they are garbage collected
+		// by the truncation below; even-numbered series get a sample at t=5000 so
+		// they survive it. The t=100 samples must be appended first: once the head
+		// max time is 5000, t=100 is below the appendable window.
+		const numSeries = 100
+		allRefs := make([]storage.SeriesRef, 0, numSeries)
+		live := map[storage.SeriesRef]labels.Labels{}
+		for _, group := range []struct {
+			ts    int64
+			first int
+		}{{ts: 100, first: 1}, {ts: 5000, first: 0}} {
+			app := head.AppenderV2(ctx)
+			for i := group.first; i < numSeries; i += 2 {
+				lset := labels.FromStrings("unique", fmt.Sprintf("value%d", i), "const", "1")
+				ref, err := app.Append(0, lset, 0, group.ts, 0, nil, nil, storage.AOptions{})
+				require.NoError(t, err)
+				allRefs = append(allRefs, ref)
+				if i%2 == 0 {
+					live[ref] = lset
+				}
+			}
+			require.NoError(t, app.Commit())
+		}
+		require.NoError(t, head.Truncate(2000))
+
+		// The bucket lists have been pruned to exactly the live refs.
+		require.Equal(t, len(live), head.shardBuckets.numSeries())
+
+		// Sharded postings over a list that still contains the deleted refs must
+		// return exactly the live series, each in its expected shard, with no
+		// duplicates across shards. This covers both the arbitrary-count fallback
+		// and the power-of-two bucket path.
+		ir := head.indexRange(math.MinInt64, math.MaxInt64)
+		for _, shardCount := range []uint64{3, 4} {
+			seen := map[storage.SeriesRef]struct{}{}
+			for shardIndex := range shardCount {
+				p := ir.ShardedPostings(t.Context(), index.NewListPostings(allRefs), shardIndex, shardCount)
+				for p.Next() {
+					ref := p.At()
+					lset, ok := live[ref]
+					require.True(t, ok, "deleted ref %d returned by ShardedPostings", ref)
+					require.Equal(t, shardIndex, labels.StableHash(lset)%shardCount)
+					_, dup := seen[ref]
+					require.False(t, dup, "ref %d returned by multiple shards", ref)
+					seen[ref] = struct{}{}
+				}
+				require.NoError(t, p.Err())
+			}
+			require.Len(t, seen, len(live))
+		}
+	})
+
+	// Exercises ShardedPostings readers racing with series creation. Its main
+	// value is under -race: the shard hash index fast path must be safe
+	// against concurrent set/grow.
+	t.Run("concurrent with series creation", func(t *testing.T) {
+		t.Parallel()
+		headOpts := newTestHeadDefaultOptions(1000, false)
+		headOpts.EnableSharding = true
+		head, _ := newTestHeadWithOptions(t, compression.None, headOpts)
+		// Initialize the head as production does: this marks the postings
+		// index ordered, so postings lists stay sorted under the concurrent
+		// creations below — the property the ShardedPostings intersection
+		// relies on.
+		require.NoError(t, head.Init(math.MinInt64))
+
+		const (
+			numSeed    = 1000
+			creators   = 2
+			numCreates = 5000
+			shardCount = uint64(4)
+		)
+
+		lsetFor := func(i int) labels.Labels {
+			return labels.FromStrings("const", "1", "unique", strconv.Itoa(i))
+		}
+
+		// Seed some series so readers have postings to scan from the start.
+		seed := make([]storage.SeriesRef, 0, numSeed)
+		for i := range numSeed {
+			s, _, err := head.getOrCreate(lsetFor(i).Hash(), lsetFor(i), false)
+			require.NoError(t, err)
+			seed = append(seed, storage.SeriesRef(s.ref))
+		}
+
+		var creatorsWG, readersWG sync.WaitGroup
+		stop := make(chan struct{})
+
+		for c := range creators {
+			creatorsWG.Go(func() {
+				for i := range numCreates {
+					lset := lsetFor(numSeed + c*numCreates + i)
+					if _, _, err := head.getOrCreate(lset.Hash(), lset, false); err != nil {
+						panic(err)
+					}
+				}
+			})
+		}
+
+		for r := range 2 {
+			readersWG.Go(func() {
+				ir := head.indexRange(math.MinInt64, math.MaxInt64)
+				shard := uint64(r)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					p := ir.ShardedPostings(t.Context(), index.NewListPostings(seed), shard%shardCount, shardCount)
+					for p.Next() {
+					}
+					if err := p.Err(); err != nil {
+						panic(err)
+					}
+					shard++
+				}
+			})
+		}
+
+		creatorsWG.Wait()
+		close(stop)
+		readersWG.Wait()
+
+		// All series (seed + created) are present and correctly sharded.
+		ir := head.indexRange(math.MinInt64, math.MaxInt64)
+		total := numSeed + creators*numCreates
+		seen := 0
+		for shardIndex := range shardCount {
+			p, err := ir.Postings(t.Context(), "const", "1")
+			require.NoError(t, err)
+			p = ir.ShardedPostings(t.Context(), p, shardIndex, shardCount)
+			for p.Next() {
+				var lbls labels.ScratchBuilder
+				require.NoError(t, ir.Series(p.At(), &lbls, nil))
+				require.Equal(t, shardIndex, labels.StableHash(lbls.Labels())%shardCount)
+				seen++
+			}
+			require.NoError(t, p.Err())
+		}
+		require.Equal(t, total, seen)
+	})
+
+	t.Run("out-of-range shard index selects nothing", func(t *testing.T) {
+		t.Parallel()
+		head := newShardingHead(t, nil)
+		appendConstSeries(t, head, 10, 100)
+
+		ir := head.indexRange(0, 200)
+		postings := func() index.Postings { return constPostings(t, ir) }
+
+		for _, tc := range []struct{ shardIndex, shardCount uint64 }{
+			{5, 4}, {4, 4}, {1, 1}, {0, 0},
+		} {
+			sp := ir.ShardedPostings(t.Context(), postings(), tc.shardIndex, tc.shardCount)
+			require.False(t, sp.Next(), "shard %d of %d must be empty", tc.shardIndex, tc.shardCount)
+			require.NoError(t, sp.Err())
+		}
+
+		// Shard 0 of 1 is everything.
+		got, err := index.ExpandPostings(ir.ShardedPostings(t.Context(), postings(), 0, 1))
+		require.NoError(t, err)
+		require.Len(t, got, 10)
+	})
+
+	t.Run("postings error and cancellation", func(t *testing.T) {
+		t.Parallel()
+		head := newShardingHead(t, nil)
+		appendConstSeries(t, head, 100, 100)
+		ir := head.indexRange(0, 200)
+		ctx := t.Context()
+		p, err := ir.Postings(ctx, "const", "1")
+		require.NoError(t, err)
+		expected, err := index.ExpandPostings(p)
+		require.NoError(t, err)
+		require.NotEmpty(t, expected)
+
+		errExpected := errors.New("postings error")
+		for _, tc := range []struct {
+			name string
+			refs []storage.SeriesRef
+		}{
+			{name: "empty"},
+			{name: "non-empty", refs: expected},
+		} {
+			t.Run("postings error/"+tc.name, func(t *testing.T) {
+				p := index.Merge(ctx, index.NewListPostings(tc.refs), index.ErrPostings(errExpected))
+				p = ir.ShardedPostings(ctx, p, 0, 4)
+				// The result is lazy, so the input error is surfaced once
+				// iteration reaches the end of the input.
+				for p.Next() {
+				}
+				require.ErrorIs(t, p.Err(), errExpected)
+			})
+		}
+
+		t.Run("context canceled", func(t *testing.T) {
+			cancelCtx := &testutil.MockContextErrAfter{FailAfter: 1}
+			p := ir.ShardedPostings(cancelCtx, index.NewListPostings(expected), 0, 4)
+			require.False(t, p.Next())
+			require.ErrorIs(t, p.Err(), context.Canceled)
+
+			cancelCtx = &testutil.MockContextErrAfter{FailAfter: 1}
+			p = ir.ShardedPostings(cancelCtx, index.NewListPostings(expected), 0, 4)
+			require.False(t, p.Seek(expected[0]))
+			require.ErrorIs(t, p.Err(), context.Canceled)
+
+			cancelCtx = &testutil.MockContextErrAfter{FailAfter: 1}
+			p = ir.SortedPostings(cancelCtx, index.NewListPostings(expected))
+			require.False(t, p.Next())
+			require.ErrorIs(t, p.Err(), context.Canceled)
+		})
+
+		t.Run("canceled during disjoint intersection scan", func(t *testing.T) {
+			head := newShardingHead(t, nil)
+			appendConstSeries(t, head, 2000, 100)
+			ir := head.indexRange(0, 200)
+			input, err := index.ExpandPostings(ir.ShardedPostings(t.Context(), constPostings(t, ir), 1, 4))
+			require.NoError(t, err)
+			require.NotEmpty(t, input)
+
+			full := &callCountingPostings{Postings: index.NewListPostings(input)}
+			p := ir.ShardedPostings(t.Context(), full, 0, 4)
+			require.False(t, p.Next())
+			require.NoError(t, p.Err())
+			require.Positive(t, full.calls)
+
+			canceled := &callCountingPostings{Postings: index.NewListPostings(input)}
+			cancelCtx := &testutil.MockContextErrAfter{FailAfter: 2}
+			p = ir.ShardedPostings(cancelCtx, canceled, 0, 4)
+			require.False(t, p.Next())
+			require.ErrorIs(t, p.Err(), context.Canceled)
+			require.Less(t, canceled.calls, full.calls)
+		})
 	})
 }
 
@@ -3906,7 +4272,7 @@ func TestStripeSeries_gc(t *testing.T) {
 			{mint: 151, minFile: 2, remaining: 1},
 			{mint: 251, minFile: math.MaxInt32, remaining: 0},
 		} {
-			_, _, _, _, _, _, _, _, minFile := s.gc(tc.mint, 0)
+			_, _, _, _, _, _, _, _, _, minFile := s.gc(tc.mint, 0, false)
 			require.Equal(t, tc.minFile, minFile, "mint=%d", tc.mint)
 			require.Len(t, series.mmappedChunks, tc.remaining)
 		}
@@ -3916,7 +4282,7 @@ func TestStripeSeries_gc(t *testing.T) {
 		s, ms1, ms2 := stripeSeriesWithCollidingSeries(t)
 		hash := ms1.lset.Hash()
 
-		s.gc(0, 0)
+		s.gc(0, 0, false)
 
 		// Verify that we can get neither ms1 nor ms2 after garbage collection.
 		require.Nil(t, s.getByHash(hash, ms1.lset))
@@ -3940,7 +4306,7 @@ func TestStripeSeries_gc(t *testing.T) {
 			_, created, _ := s.setUnlessAlreadySet(lset.Hash(), lset, series)
 			require.True(t, created)
 
-			s.gc(mint, 0)
+			s.gc(mint, 0, false)
 
 			require.Nil(t, s.getByHash(lset.Hash(), lset),
 				"a series with no chunks and no exemplar must be collected at mint=%d, regardless of how it was constructed", mint)
@@ -3958,10 +4324,10 @@ func TestStripeSeries_gc(t *testing.T) {
 			series.updateExemplarTimestamp(ts)
 			// An older exemplar must not shorten the lifetime of the series.
 			series.updateExemplarTimestamp(ts - 1)
-			s.gc(ts, 0)
+			s.gc(ts, 0, false)
 			require.Same(t, series, s.getByID(series.ref), "exemplar timestamp=%d", ts)
 
-			s.gc(ts+1, 0)
+			s.gc(ts+1, 0, false)
 			require.Nil(t, s.getByID(series.ref), "exemplar timestamp=%d", ts)
 		}
 	})
@@ -3981,14 +4347,14 @@ func TestStripeSeries_gc(t *testing.T) {
 		require.True(t, created)
 		require.Same(t, series, got)
 
-		deleted, _, _, _, _, _, _, _, _ := s.gc(0, 0)
+		deleted, _, _, _, _, _, _, _, _, _ := s.gc(0, 0, false)
 		require.Empty(t, deleted)
 		require.Same(t, series, s.getByID(series.ref))
 
 		series.Lock()
 		require.True(t, series.unmarkPendingCommit())
 		series.Unlock()
-		deleted, _, _, _, _, _, _, _, _ = s.gc(0, 0)
+		deleted, _, _, _, _, _, _, _, _, _ = s.gc(0, 0, false)
 		require.Contains(t, deleted, storage.SeriesRef(series.ref))
 		require.Nil(t, s.getByID(series.ref))
 	})
