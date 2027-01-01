@@ -403,12 +403,18 @@ func relabel(cfg *Config, lb *labels.Builder, withMetadata bool) (keep bool) {
 		if indexes == nil {
 			break
 		}
-		target := string(cfg.Regex.ExpandString([]byte{}, cfg.TargetLabel, val, indexes))
+		target := cfg.TargetLabel
+		if varInRegexTemplate(target) {
+			target = string(cfg.Regex.ExpandString(nil, target, val, indexes))
+		}
 		if !cfg.NameValidationScheme.IsValidLabelName(target) {
 			break
 		}
-		res := cfg.Regex.ExpandString([]byte{}, cfg.Replacement, val, indexes)
-		setLabel(lb, target, string(res), withMetadata)
+		res := cfg.Replacement
+		if varInRegexTemplate(res) {
+			res = string(cfg.Regex.ExpandString(nil, res, val, indexes))
+		}
+		setLabel(lb, target, res, withMetadata)
 	case Lowercase:
 		setLabel(lb, cfg.TargetLabel, strings.ToLower(val), withMetadata)
 	case Uppercase:

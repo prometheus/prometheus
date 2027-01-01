@@ -35,6 +35,26 @@ func TestRelabel(t *testing.T) {
 		drop    bool
 	}{
 		{
+			input: labels.FromStrings("service", "api"),
+			relabel: []*Config{
+				{
+					SourceLabels: model.LabelNames{"service"},
+					Regex:        MustNewRegexp("(.*)"),
+					TargetLabel:  "cost_$1",
+					Replacement:  "fixed",
+					Action:       Replace,
+				},
+				{
+					SourceLabels: model.LabelNames{"cost_api"},
+					Regex:        MustNewRegexp("fixed"),
+					TargetLabel:  "price",
+					Replacement:  "$$5",
+					Action:       Replace,
+				},
+			},
+			output: labels.FromStrings("cost_api", "fixed", "price", "$5", "service", "api"),
+		},
+		{
 			input: labels.FromMap(map[string]string{
 				"a": "foo",
 				"b": "bar",
@@ -1700,6 +1720,9 @@ func BenchmarkRelabel(b *testing.B) {
 	for i := range tests {
 		err := yaml.UnmarshalStrict([]byte(tests[i].config), &tests[i].cfgs)
 		require.NoError(b, err)
+		for _, cfg := range tests[i].cfgs {
+			require.NoError(b, cfg.Validate(model.UTF8Validation))
+		}
 	}
 	for _, tt := range tests {
 		lb := labels.NewBuilder(labels.EmptyLabels())
