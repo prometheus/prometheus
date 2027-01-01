@@ -1321,6 +1321,10 @@ func importRules(url *url.URL, roundTripper http.RoundTripper, start, end, outpu
 		return errors.New("start time is not before end time")
 	}
 
+	if evalInterval <= 0 {
+		return errors.New("eval-interval must be greater than 0")
+	}
+
 	cfg := ruleImporterConfig{
 		outputDir:            outputDir,
 		start:                stime,
