@@ -420,7 +420,9 @@ func (w *WL) Repair(origErr error) error {
 	}
 	w.logger.Warn("Deleting all segments newer than corrupted segment", "segment", cerr.Segment)
 
-	for _, s := range segs {
+	// Delete the newest segment first, so that stopping halfway does not leave a
+	// gap, which would make the WAL fail to open.
+	for _, s := range slices.Backward(segs) {
 		if w.segment.i == s.index {
 			// The active segment needs to be removed,
 			// close it first (Windows!). Can be closed safely
