@@ -703,7 +703,8 @@ func TestTargetUpdatesOrder(t *testing.T) {
 					t.Fatalf("%d: no update arrived within the timeout limit", x)
 				case tgs := <-provUpdates:
 					discoveryManager.updateGroup(poolKey{setName: strconv.Itoa(i), provider: tc.title}, tgs)
-					for _, got := range discoveryManager.allGroups() {
+					groups, _ := discoveryManager.allGroups()
+					for _, got := range groups {
 						assertEqualGroups(t, got, tc.expectedTargets[x])
 					}
 				}
@@ -1928,30 +1929,68 @@ func TestConfigReloadAndShutdownRace(t *testing.T) {
 	wgBg.Wait()
 }
 
-func TestGaugeLastUpdateTimestamp(t *testing.T) {
+func TestSenderDelayedUpdates(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		reg := prometheus.NewRegistry()
+		m := NewManager(t.Context(), promslog.NewNopLogger(), reg, NewTestMetrics(t, reg))
+		require.NotNil(t, m)
+		go m.Run()
+		require.NoError(t, m.ApplyConfig(map[string]Configs{
+			"prometheus": {staticConfig("foo:9090")},
+		}))
 
-	reg := prometheus.NewRegistry()
-	sdMetrics := NewTestMetrics(t, reg)
+		// Leave SyncCh unread. Even with maximum jitter, resetting to the
+		// initial 100ms interval on each retry would cause over 30 attempts.
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		delayed := client_testutil.ToFloat64(m.metrics.DelayedUpdates)
+		require.Positive(t, delayed)
+		require.Less(t, delayed, 20.0)
+		require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.DiscoveredTargets.WithLabelValues("prometheus")))
+		require.Zero(t, client_testutil.ToFloat64(m.metrics.SentUpdates))
+		const metric = "prometheus_sd_last_update_timestamp_seconds"
+		requireSeriesCount(t, reg, metric, 0)
 
-	discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
-	require.NotNil(t, discoveryManager)
-	discoveryManager.updatert = 100 * time.Millisecond
-	go discoveryManager.Run()
+		groups := <-m.SyncCh()
+		synctest.Wait()
+		require.Len(t, groups["prometheus"], 1)
+		require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.SentUpdates))
+		requireSeriesCount(t, reg, metric, 1)
+		first := float64(time.Now().UnixNano()) / 1e9
+		lastUpdated := m.metrics.LastUpdated.WithLabelValues("prometheus")
+		require.Equal(t, first, client_testutil.ToFloat64(lastUpdated))
 
-	c := map[string]Configs{
-		"prometheus": {
-			staticConfig("foo:9090"),
-		},
-	}
-	discoveryManager.ApplyConfig(c)
+		// After an idle period, block delivery again with a new config.
+		time.Sleep(3 * m.updatert)
+		require.NoError(t, m.ApplyConfig(map[string]Configs{
+			"prometheus": {staticConfig("foo:9090")},
+			"job_b":      {staticConfig("bar:9090")},
+		}))
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		retries := client_testutil.ToFloat64(m.metrics.DelayedUpdates) - delayed
+		require.Positive(t, retries)
+		require.Less(t, retries, 20.0)
+		require.Equal(t, 1.0, client_testutil.ToFloat64(m.metrics.SentUpdates))
+		requireSeriesCount(t, reg, metric, 1)
+		require.Equal(t, first, client_testutil.ToFloat64(lastUpdated))
 
-	before := time.Now()
-	<-discoveryManager.SyncCh()
-	after := time.Now()
+		groups = <-m.SyncCh()
+		synctest.Wait()
+		require.Len(t, groups["job_b"], 1)
+		require.Equal(t, 2.0, client_testutil.ToFloat64(m.metrics.SentUpdates))
+		requireSeriesCount(t, reg, metric, 2)
+		second := float64(time.Now().UnixNano()) / 1e9
+		require.Equal(t, second, client_testutil.ToFloat64(lastUpdated))
+		require.Equal(t, second, client_testutil.ToFloat64(m.metrics.LastUpdated.WithLabelValues("job_b")))
 
-	ts := client_testutil.ToFloat64(discoveryManager.metrics.LastUpdated.WithLabelValues("prometheus"))
-	require.GreaterOrEqual(t, ts, float64(before.UnixNano())/1e9, "last update timestamp should be >= time before sync")
-	require.LessOrEqual(t, ts, float64(after.UnixNano())/1e9, "last update timestamp should be <= time after sync")
+		// Once idle again, the next update should use the initial interval
+		// of 100ms with at most 50% jitter.
+		time.Sleep(3 * m.updatert)
+		start := time.Now()
+		m.triggerSend <- struct{}{}
+		<-m.SyncCh()
+		require.LessOrEqual(t, time.Since(start), 150*time.Millisecond)
+	})
 }
