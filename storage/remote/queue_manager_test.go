@@ -915,6 +915,49 @@ func TestDisableReshardOnRetry(t *testing.T) {
 	}, time.Minute, retryAfter, "shouldReshard should have been re-enabled")
 }
 
+func TestSendWriteRequestWithBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		retryAfter  time.Duration
+		firstWait   time.Duration
+		nextWait    time.Duration
+		reshardWait time.Duration
+	}{
+		{"past date", -time.Second, time.Second, 2 * time.Second, 2 * time.Second},
+		{"server delay above max backoff", 10 * time.Second, 10 * time.Second, 5 * time.Second, 20 * time.Second},
+		{"far-future date", math.MaxInt64 / 4 * 3, math.MaxInt64 / 4 * 3, 5 * time.Second, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := &QueueManager{
+					cfg:    config.QueueConfig{MinBackoff: model.Duration(time.Second), MaxBackoff: model.Duration(5 * time.Second)},
+					logger: promslog.NewNopLogger(),
+				}
+				start := time.Now()
+				var attempts []time.Time
+				var reshardDeadline int64
+				err := m.sendWriteRequestWithBackoff(t.Context(), func(attempt int) error {
+					attempts = append(attempts, time.Now())
+					switch attempt {
+					case 0:
+						return RecoverableError{error: errors.New("server unavailable"), retryAfter: model.Duration(tc.retryAfter)}
+					case 1:
+						reshardDeadline = m.reshardDisableEndTimestamp.Load()
+						return RecoverableError{error: errors.New("server still unavailable")}
+					default:
+						return nil
+					}
+				})
+				require.NoError(t, err)
+				require.Len(t, attempts, 3)
+				require.Equal(t, tc.firstWait, attempts[1].Sub(attempts[0]))
+				require.Equal(t, tc.nextWait, attempts[2].Sub(attempts[1]))
+				require.Equal(t, start.Add(tc.reshardWait).Unix(), reshardDeadline)
+			})
+		})
+	}
+}
+
 func createProtoTimeseriesWithOld(numSamples, baseTs int64) []prompb.TimeSeries {
 	samples := make([]prompb.TimeSeries, numSamples)
 	// use a fixed rand source so tests are consistent
