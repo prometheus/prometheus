@@ -47,6 +47,12 @@ type TempHistogram struct {
 	sum      float64
 	err      error
 	hasCount bool
+	// unsorted is set once a bucket arrives out of order. Buckets are
+	// then appended as-is and sorted in Convert, instead of inserting
+	// each one into place: insertion shifts the tail of the slice, so
+	// a scrape target sending buckets in descending le order makes
+	// collection quadratic in the number of buckets.
+	unsorted bool
 }
 
 // NewTempHistogram creates a new TempHistogram to
@@ -67,6 +73,7 @@ func (h *TempHistogram) Reset() {
 	h.sum = 0
 	h.err = nil
 	h.hasCount = false
+	h.unsorted = false
 }
 
 func (h *TempHistogram) SetBucketCount(boundary, count float64) error {
@@ -80,6 +87,10 @@ func (h *TempHistogram) SetBucketCount(boundary, count float64) error {
 	if count < 0 {
 		h.err = fmt.Errorf("%w: le=%g, count=%g", errNegativeBucketCount, boundary, count)
 		return h.err
+	}
+	if h.unsorted {
+		h.buckets = append(h.buckets, tempHistogramBucket{le: boundary, count: count})
+		return nil
 	}
 	// Assume that the elements are added in order.
 	switch {
@@ -95,26 +106,11 @@ func (h *TempHistogram) SetBucketCount(boundary, count float64) error {
 	case h.buckets[len(h.buckets)-1].le == boundary:
 		// Ignore this, as it is a duplicate sample.
 	default:
-		// Find the correct position to insert.
-		i := sort.Search(len(h.buckets), func(i int) bool {
-			return h.buckets[i].le >= boundary
-		})
-		if h.buckets[i].le == boundary {
-			// Ignore this, as it is a duplicate sample.
-			return nil
-		}
-		if i > 0 && count < h.buckets[i-1].count {
-			h.err = fmt.Errorf("%w: %g < %g", errCountNotCumulative, count, h.buckets[i-1].count)
-			return h.err
-		}
-		if count > h.buckets[i].count {
-			h.err = fmt.Errorf("%w: %g > %g", errCountNotCumulative, count, h.buckets[i].count)
-			return h.err
-		}
-		// Insert at the correct position unless duplicate.
-		h.buckets = append(h.buckets, tempHistogramBucket{})
-		copy(h.buckets[i+1:], h.buckets[i:])
-		h.buckets[i] = tempHistogramBucket{le: boundary, count: count}
+		// Out of order: append and sort in Convert. Duplicate and
+		// cumulative-count validation for out-of-order buckets happens
+		// there, on the sorted buckets.
+		h.unsorted = true
+		h.buckets = append(h.buckets, tempHistogramBucket{le: boundary, count: count})
 	}
 	return nil
 }
@@ -143,6 +139,26 @@ func (h *TempHistogram) SetSum(sum float64) error {
 func (h TempHistogram) Convert() (*histogram.Histogram, *histogram.FloatHistogram, error) {
 	if h.err != nil {
 		return nil, nil, h.err
+	}
+
+	if h.unsorted {
+		// Stable sort keeps the first sample for a duplicated le,
+		// matching the duplicate handling for in-order buckets.
+		sort.SliceStable(h.buckets, func(i, j int) bool {
+			return h.buckets[i].le < h.buckets[j].le
+		})
+		deduped := h.buckets[:0]
+		for _, b := range h.buckets {
+			if len(deduped) > 0 && deduped[len(deduped)-1].le == b.le {
+				continue
+			}
+			if len(deduped) > 0 && b.count < deduped[len(deduped)-1].count {
+				h.err = fmt.Errorf("%w: %g < %g", errCountNotCumulative, b.count, deduped[len(deduped)-1].count)
+				return nil, nil, h.err
+			}
+			deduped = append(deduped, b)
+		}
+		h.buckets = deduped
 	}
 
 	if !h.hasCount {

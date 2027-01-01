@@ -206,3 +206,42 @@ func TestNHCBConvert(t *testing.T) {
 		})
 	}
 }
+
+func TestNHCBConvertOutOfOrder(t *testing.T) {
+	// Descending le order converts the same as ascending order.
+	h := NewTempHistogram()
+	require.NoError(t, h.SetBucketCount(math.Inf(1), 1000))
+	require.NoError(t, h.SetBucketCount(1.0, 950))
+	require.NoError(t, h.SetBucketCount(0.5, 50))
+	require.NoError(t, h.SetCount(1000))
+	require.NoError(t, h.SetSum(1000.25))
+	got, _, err := h.Convert()
+	require.NoError(t, err)
+	require.Equal(t, &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           1000,
+		Sum:             1000.25,
+		PositiveSpans:   []histogram.Span{{Length: 3}},
+		PositiveBuckets: []int64{50, 850, -850},
+		CustomValues:    []float64{0.5, 1.0},
+	}, got)
+
+	// A duplicated le out of order keeps the first sample.
+	h = NewTempHistogram()
+	require.NoError(t, h.SetBucketCount(1.0, 950))
+	require.NoError(t, h.SetBucketCount(0.5, 50))
+	require.NoError(t, h.SetBucketCount(1.0, 999))
+	require.NoError(t, h.SetCount(950))
+	got, _, err = h.Convert()
+	require.NoError(t, err)
+	require.Equal(t, uint64(950), got.Count)
+	require.Equal(t, []float64{0.5, 1.0}, got.CustomValues)
+
+	// Non-cumulative counts out of order are rejected by Convert.
+	h = NewTempHistogram()
+	require.NoError(t, h.SetBucketCount(1.0, 5))
+	require.NoError(t, h.SetBucketCount(0.5, 10))
+	require.NoError(t, h.SetCount(5))
+	_, _, err = h.Convert()
+	require.ErrorIs(t, err, errCountNotCumulative)
+}
