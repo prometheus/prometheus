@@ -20,11 +20,12 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 )
 
-// Take a Go PromQL AST and translate it to an object that's nicely JSON-serializable
-// for the tree view in the UI.
+// TranslateAST takes a Go PromQL AST and translates it to an object that is nicely
+// JSON-serializable for the tree view in the UI. It is exported so that other
+// Prometheus-compatible APIs can serve the same format as /api/v1/parse_query.
 // TODO: Could it make sense to do this via the normal JSON marshalling methods? Maybe
 // too UI-specific though.
-func translateAST(node parser.Expr) any {
+func TranslateAST(node parser.Expr) any {
 	if node == nil {
 		return nil
 	}
@@ -34,8 +35,8 @@ func translateAST(node parser.Expr) any {
 		return map[string]any{
 			"type":     "aggregation",
 			"op":       n.Op.String(),
-			"expr":     translateAST(n.Expr),
-			"param":    translateAST(n.Param),
+			"expr":     TranslateAST(n.Expr),
+			"param":    TranslateAST(n.Param),
 			"grouping": sanitizeList(n.Grouping),
 			"without":  n.Without,
 		}
@@ -57,15 +58,15 @@ func translateAST(node parser.Expr) any {
 		return map[string]any{
 			"type":     "binaryExpr",
 			"op":       n.Op.String(),
-			"lhs":      translateAST(n.LHS),
-			"rhs":      translateAST(n.RHS),
+			"lhs":      TranslateAST(n.LHS),
+			"rhs":      TranslateAST(n.RHS),
 			"matching": matching,
 			"bool":     n.ReturnBool,
 		}
 	case *parser.Call:
 		args := []any{}
 		for _, arg := range n.Args {
-			args = append(args, translateAST(arg))
+			args = append(args, TranslateAST(arg))
 		}
 
 		return map[string]any{
@@ -96,7 +97,7 @@ func translateAST(node parser.Expr) any {
 	case *parser.SubqueryExpr:
 		return map[string]any{
 			"type":       "subquery",
-			"expr":       translateAST(n.Expr),
+			"expr":       TranslateAST(n.Expr),
 			"range":      n.Range.Milliseconds(),
 			"rangeExpr":  translateDurationExpr(n.RangeExpr),
 			"offset":     n.OriginalOffset.Milliseconds(),
@@ -116,7 +117,7 @@ func translateAST(node parser.Expr) any {
 	case *parser.ParenExpr:
 		return map[string]any{
 			"type": "parenExpr",
-			"expr": translateAST(n.Expr),
+			"expr": TranslateAST(n.Expr),
 		}
 	case *parser.StringLiteral:
 		return map[string]any{
@@ -127,7 +128,7 @@ func translateAST(node parser.Expr) any {
 		return map[string]any{
 			"type": "unaryExpr",
 			"op":   n.Op.String(),
-			"expr": translateAST(n.Expr),
+			"expr": TranslateAST(n.Expr),
 		}
 	case *parser.VectorSelector:
 		return map[string]any{
@@ -174,7 +175,7 @@ func translateDurationExpr(node parser.Expr) any {
 			"duration": n.Duration,
 		}
 	default:
-		return translateAST(n)
+		return TranslateAST(n)
 	}
 }
 
