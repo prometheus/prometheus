@@ -708,11 +708,15 @@ func (db *DBReadOnly) loadDataAsQueryable(maxt int64) (storage.SampleAndChunkQue
 	}
 
 	// Also add the WAL if the current blocks don't cover the requests time range.
-	if maxBlockTime <= maxt {
+	// A directory that only contains blocks, such as a snapshot, has no WAL
+	// directory, so there is nothing to add for it.
+	walDir := filepath.Join(db.dir, "wal")
+	_, walErr := os.Stat(walDir)
+	if maxBlockTime <= maxt && !os.IsNotExist(walErr) {
 		if err := head.Close(); err != nil {
 			return nil, err
 		}
-		w, err := wlog.Open(db.logger, filepath.Join(db.dir, "wal"))
+		w, err := wlog.Open(db.logger, walDir)
 		if err != nil {
 			return nil, err
 		}
