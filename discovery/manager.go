@@ -104,6 +104,7 @@ func NewManager(ctx context.Context, logger *slog.Logger, registerer prometheus.
 		syncCh:      make(chan map[string][]*targetgroup.Group),
 		targets:     make(map[poolKey]map[string]*targetgroup.Group),
 		ctx:         ctx,
+		sharedState: NewSharedState(),
 		updatert:    5 * time.Second,
 		triggerSend: make(chan struct{}, 1), // At least one element to ensure we can do a delayed read.
 		registerer:  registerer,
@@ -168,14 +169,26 @@ func FeatureRegistry(fr features.Collector) func(*Manager) {
 	}
 }
 
+// WithDiscovererContext sets an optional context passed in DiscovererOptions.Context
+// when constructing discoverers.
+func WithDiscovererContext(ctx context.Context) func(*Manager) {
+	return func(m *Manager) {
+		m.mtx.Lock()
+		defer m.mtx.Unlock()
+		m.discovererCtx = ctx
+	}
+}
+
 // Manager maintains a set of discovery providers and sends each update to a map channel.
 // Targets are grouped by the target set name.
 type Manager struct {
-	logger   *slog.Logger
-	name     string
-	httpOpts []config.HTTPClientOption
-	mtx      sync.RWMutex
-	ctx      context.Context
+	logger        *slog.Logger
+	name          string
+	httpOpts      []config.HTTPClientOption
+	discovererCtx context.Context
+	sharedState   *SharedState
+	mtx           sync.RWMutex
+	ctx           context.Context
 
 	// Some Discoverers(e.g. k8s) send only the updates for a given target group,
 	// so we use map[tg.Source]*targetgroup.Group to know which group to update.
@@ -582,6 +595,7 @@ func (m *Manager) registerProviders(cfgs Configs, setName string) int {
 			HTTPClientOptions: m.httpOpts,
 			Metrics:           m.sdMetrics.MechanismMetrics[typ],
 			SetName:           setName,
+			Context:           ContextWithSharedState(m.discovererCtx, m.sharedState),
 		})
 		if err != nil {
 			m.logger.Error("Cannot create service discovery", "err", err, "type", typ, "config", setName)

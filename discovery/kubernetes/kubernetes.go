@@ -125,7 +125,11 @@ func (*SDConfig) Name() string { return "kubernetes" }
 
 // NewDiscoverer returns a Discoverer for the Config.
 func (c *SDConfig) NewDiscoverer(opts discovery.DiscovererOptions) (discovery.Discoverer, error) {
-	return New(opts.Logger, opts.Metrics, c)
+	var dopts []DiscoveryOption
+	if pool := informerPoolFromContext(opts.Context); pool != nil {
+		dopts = append(dopts, WithInformerPool(pool))
+	}
+	return newDiscovery(opts.Logger, opts.Metrics, c, opts.HTTPClientOptions, dopts...)
 }
 
 // SetDirectory joins any relative file paths with dir.
@@ -255,6 +259,8 @@ func (c *NamespaceDiscovery) UnmarshalYAML(unmarshal func(any) error) error {
 type Discovery struct {
 	sync.RWMutex
 	client             k8sClient
+	clientKey          string
+	pool               *InformerPool
 	role               Role
 	logger             *slog.Logger
 	namespaceDiscovery *NamespaceDiscovery
@@ -281,7 +287,11 @@ func (d *Discovery) getNamespaces() []string {
 }
 
 // New creates a new Kubernetes discovery for the given role.
-func New(l *slog.Logger, metrics discovery.DiscovererMetrics, conf *SDConfig) (*Discovery, error) {
+func New(l *slog.Logger, metrics discovery.DiscovererMetrics, conf *SDConfig, opts ...DiscoveryOption) (*Discovery, error) {
+	return newDiscovery(l, metrics, conf, nil, opts...)
+}
+
+func newDiscovery(l *slog.Logger, metrics discovery.DiscovererMetrics, conf *SDConfig, httpOpts []config.HTTPClientOption, opts ...DiscoveryOption) (*Discovery, error) {
 	m, ok := metrics.(*kubernetesMetrics)
 	if !ok {
 		return nil, errors.New("invalid discovery metrics type")
@@ -322,7 +332,7 @@ func New(l *slog.Logger, metrics discovery.DiscovererMetrics, conf *SDConfig) (*
 
 		l.Info("Using pod service account via in-cluster config")
 	default:
-		rt, err := config.NewRoundTripperFromConfig(conf.HTTPClientConfig, "kubernetes_sd")
+		rt, err := config.NewRoundTripperFromConfig(conf.HTTPClientConfig, "kubernetes_sd", httpOpts...)
 		if err != nil {
 			return nil, err
 		}
@@ -342,6 +352,7 @@ func New(l *slog.Logger, metrics discovery.DiscovererMetrics, conf *SDConfig) (*
 
 	d := &Discovery{
 		client:             newClientAdapter(c),
+		clientKey:          buildClientKey(conf, kcfg, httpOpts),
 		logger:             l,
 		role:               conf.Role,
 		namespaceDiscovery: &conf.NamespaceDiscovery,
@@ -350,6 +361,11 @@ func New(l *slog.Logger, metrics discovery.DiscovererMetrics, conf *SDConfig) (*
 		ownNamespace:       ownNamespace,
 		attachMetadata:     conf.AttachMetadata,
 		metrics:            m,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(d)
+		}
 	}
 
 	return d, nil
@@ -390,11 +406,16 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 	d.Lock()
 
 	namespaces := d.getNamespaces()
+	var infWG sync.WaitGroup
+	runInformer := func(inf cache.SharedInformer) {
+		infWG.Go(func() {
+			inf.Run(ctx.Done())
+		})
+	}
 
 	switch d.role {
 	case RoleEndpointSlice:
 		for _, namespace := range namespaces {
-			var informer cache.SharedIndexInformer
 			e := d.client.DiscoveryV1().EndpointSlices(namespace)
 			elw := &cache.ListWatch{
 				ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
@@ -408,7 +429,7 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 					return e.Watch(ctx, options)
 				},
 			}
-			informer = d.newIndexedEndpointSlicesInformer(elw, &disv1.EndpointSlice{})
+			informer := d.newIndexedEndpointSlicesInformer(elw, namespace, &disv1.EndpointSlice{})
 
 			s := d.client.CoreV1().Services(namespace)
 			slw := &cache.ListWatch{
@@ -439,27 +460,27 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 			var nodeInf cache.SharedInformer
 			if d.attachMetadata.Node {
 				nodeInf = d.newNodeInformer(context.Background())
-				go nodeInf.Run(ctx.Done())
+				runInformer(nodeInf)
 			}
 			var namespaceInf cache.SharedInformer
 			if d.attachMetadata.Namespace {
 				namespaceInf = d.newNamespaceInformer(context.Background())
-				go namespaceInf.Run(ctx.Done())
+				runInformer(namespaceInf)
 			}
 			var replicaSetInf, jobInformer cache.SharedInformer
 			if d.attachMetadata.Deployment {
 				replicaSetInf = d.newReplicaSetInformer(ctx, namespace)
-				go replicaSetInf.Run(ctx.Done())
+				runInformer(replicaSetInf)
 			}
 			if d.attachMetadata.Job || d.attachMetadata.CronJob {
 				jobInformer = d.newJobInformer(ctx, namespace)
-				go jobInformer.Run(ctx.Done())
+				runInformer(jobInformer)
 			}
 			eps := NewEndpointSlice(
 				d.logger.With("role", "endpointslice"),
 				informer,
-				d.mustNewSharedInformer(slw, &apiv1.Service{}, resyncDisabled),
-				d.mustNewSharedInformer(plw, &apiv1.Pod{}, resyncDisabled),
+				d.newServicesInformer(slw, namespace, nil),
+				d.newPodsInformer(plw, namespace, nil),
 				nodeInf,
 				namespaceInf,
 				replicaSetInf,
@@ -470,9 +491,9 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 				d.metrics.eventCount,
 			)
 			d.discoverers = append(d.discoverers, eps)
-			go eps.endpointSliceInf.Run(ctx.Done())
-			go eps.serviceInf.Run(ctx.Done())
-			go eps.podInf.Run(ctx.Done())
+			runInformer(eps.endpointSliceInf)
+			runInformer(eps.serviceInf)
+			runInformer(eps.podInf)
 		}
 	case RoleEndpoint:
 		for _, namespace := range namespaces {
@@ -518,29 +539,29 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 			var nodeInf cache.SharedInformer
 			if d.attachMetadata.Node {
 				nodeInf = d.newNodeInformer(ctx)
-				go nodeInf.Run(ctx.Done())
+				runInformer(nodeInf)
 			}
 			var namespaceInf cache.SharedInformer
 			if d.attachMetadata.Namespace {
 				namespaceInf = d.newNamespaceInformer(ctx)
-				go namespaceInf.Run(ctx.Done())
+				runInformer(namespaceInf)
 			}
 
 			var replicaSetInf, jobInformer cache.SharedInformer
 			if d.attachMetadata.Deployment {
 				replicaSetInf = d.newReplicaSetInformer(ctx, namespace)
-				go replicaSetInf.Run(ctx.Done())
+				runInformer(replicaSetInf)
 			}
 			if d.attachMetadata.Job || d.attachMetadata.CronJob {
 				jobInformer = d.newJobInformer(ctx, namespace)
-				go jobInformer.Run(ctx.Done())
+				runInformer(jobInformer)
 			}
 
 			eps := NewEndpoints(
 				d.logger.With("role", "endpoint"),
-				d.newIndexedEndpointsInformer(elw),
-				d.mustNewSharedInformer(slw, &apiv1.Service{}, resyncDisabled),
-				d.mustNewSharedInformer(plw, &apiv1.Pod{}, resyncDisabled),
+				d.newIndexedEndpointsInformer(elw, namespace),
+				d.newServicesInformer(slw, namespace, nil),
+				d.newPodsInformer(plw, namespace, nil),
 				nodeInf,
 				namespaceInf,
 				replicaSetInf,
@@ -551,20 +572,20 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 				d.metrics.eventCount,
 			)
 			d.discoverers = append(d.discoverers, eps)
-			go eps.endpointsInf.Run(ctx.Done())
-			go eps.serviceInf.Run(ctx.Done())
-			go eps.podInf.Run(ctx.Done())
+			runInformer(eps.endpointsInf)
+			runInformer(eps.serviceInf)
+			runInformer(eps.podInf)
 		}
 	case RolePod:
 		var nodeInformer cache.SharedInformer
 		if d.attachMetadata.Node {
 			nodeInformer = d.newNodeInformer(ctx)
-			go nodeInformer.Run(ctx.Done())
+			runInformer(nodeInformer)
 		}
 		var namespaceInformer cache.SharedInformer
 		if d.attachMetadata.Namespace {
 			namespaceInformer = d.newNamespaceInformer(ctx)
-			go namespaceInformer.Run(ctx.Done())
+			runInformer(namespaceInformer)
 		}
 		var replicaSetInformer, jobInformer cache.SharedInformer
 
@@ -584,15 +605,15 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 			}
 			if d.attachMetadata.Deployment {
 				replicaSetInformer = d.newReplicaSetInformer(ctx, namespace)
-				go replicaSetInformer.Run(ctx.Done())
+				runInformer(replicaSetInformer)
 			}
 			if d.attachMetadata.Job || d.attachMetadata.CronJob {
 				jobInformer = d.newJobInformer(ctx, namespace)
-				go jobInformer.Run(ctx.Done())
+				runInformer(jobInformer)
 			}
 			pod := NewPod(
 				d.logger.With("role", "pod"),
-				d.newIndexedPodsInformer(plw),
+				d.newIndexedPodsInformer(plw, namespace),
 				nodeInformer,
 				namespaceInformer,
 				replicaSetInformer,
@@ -603,13 +624,13 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 				d.metrics.eventCount,
 			)
 			d.discoverers = append(d.discoverers, pod)
-			go pod.podInf.Run(ctx.Done())
+			runInformer(pod.podInf)
 		}
 	case RoleService:
 		var namespaceInformer cache.SharedInformer
 		if d.attachMetadata.Namespace {
 			namespaceInformer = d.newNamespaceInformer(ctx)
-			go namespaceInformer.Run(ctx.Done())
+			runInformer(namespaceInformer)
 		}
 
 		for _, namespace := range namespaces {
@@ -628,18 +649,18 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 			}
 			svc := NewService(
 				d.logger.With("role", "service"),
-				d.newIndexedServicesInformer(slw),
+				d.newIndexedServicesInformer(slw, namespace),
 				namespaceInformer,
 				d.metrics.eventCount,
 			)
 			d.discoverers = append(d.discoverers, svc)
-			go svc.informer.Run(ctx.Done())
+			runInformer(svc.informer)
 		}
 	case RoleIngress:
 		var namespaceInformer cache.SharedInformer
 		if d.attachMetadata.Namespace {
 			namespaceInformer = d.newNamespaceInformer(ctx)
-			go namespaceInformer.Run(ctx.Done())
+			runInformer(namespaceInformer)
 		}
 
 		for _, namespace := range namespaces {
@@ -658,18 +679,18 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 			}
 			ingress := NewIngress(
 				d.logger.With("role", "ingress"),
-				d.newIndexedIngressesInformer(ilw),
+				d.newIndexedIngressesInformer(ilw, namespace),
 				namespaceInformer,
 				d.metrics.eventCount,
 			)
 			d.discoverers = append(d.discoverers, ingress)
-			go ingress.informer.Run(ctx.Done())
+			runInformer(ingress.informer)
 		}
 	case RoleNode:
 		nodeInformer := d.newNodeInformer(ctx)
 		node := NewNode(d.logger.With("role", "node"), nodeInformer, d.metrics.eventCount)
 		d.discoverers = append(d.discoverers, node)
-		go node.informer.Run(ctx.Done())
+		runInformer(node.informer)
 	default:
 		d.logger.Error("unknown Kubernetes discovery kind", "role", d.role)
 	}
@@ -687,6 +708,7 @@ func (d *Discovery) Run(ctx context.Context, ch chan<- []*targetgroup.Group) {
 
 	wg.Wait()
 	<-ctx.Done()
+	infWG.Wait()
 }
 
 func lv(s string) model.LabelValue {
@@ -729,7 +751,16 @@ func (d *Discovery) newReplicaSetInformer(_ context.Context, namespace string) c
 			return rs.Watch(ctx, options)
 		},
 	}
-	return d.mustNewSharedInformer(rslw, &appsv1.ReplicaSet{}, resyncDisabled)
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey: d.clientKey,
+			resource:  "replicasets",
+			namespace: namespace,
+		},
+		rslw,
+		&appsv1.ReplicaSet{},
+		nil,
+	)
 }
 
 func (d *Discovery) newJobInformer(_ context.Context, namespace string) cache.SharedInformer {
@@ -742,7 +773,16 @@ func (d *Discovery) newJobInformer(_ context.Context, namespace string) cache.Sh
 			return j.Watch(ctx, options)
 		},
 	}
-	return d.mustNewSharedInformer(jlw, &batchv1.Job{}, resyncDisabled)
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey: d.clientKey,
+			resource:  "jobs",
+			namespace: namespace,
+		},
+		jlw,
+		&batchv1.Job{},
+		nil,
+	)
 }
 
 func (d *Discovery) newNodeInformer(_ context.Context) cache.SharedInformer {
@@ -758,7 +798,17 @@ func (d *Discovery) newNodeInformer(_ context.Context) cache.SharedInformer {
 			return d.client.CoreV1().Nodes().Watch(ctx, options)
 		},
 	}
-	return d.mustNewSharedInformer(nlw, &apiv1.Node{}, resyncDisabled)
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey:     d.clientKey,
+			resource:      "nodes",
+			labelSelector: canonicalLabelSelector(d.selectors.node.label),
+			fieldSelector: canonicalFieldSelector(d.selectors.node.field),
+		},
+		nlw,
+		&apiv1.Node{},
+		nil,
+	)
 }
 
 func (d *Discovery) newNamespaceInformer(_ context.Context) cache.SharedInformer {
@@ -771,10 +821,33 @@ func (d *Discovery) newNamespaceInformer(_ context.Context) cache.SharedInformer
 			return d.client.CoreV1().Namespaces().Watch(ctx, options)
 		},
 	}
-	return d.mustNewSharedInformer(nlw, &apiv1.Namespace{}, resyncDisabled)
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey: d.clientKey,
+			resource:  "namespaces",
+		},
+		nlw,
+		&apiv1.Namespace{},
+		nil,
+	)
 }
 
-func (d *Discovery) newIndexedPodsInformer(plw *cache.ListWatch) cache.SharedIndexInformer {
+func (d *Discovery) newPodsInformer(plw *cache.ListWatch, namespace string, indexers cache.Indexers) cache.SharedIndexInformer {
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey:     d.clientKey,
+			resource:      "pods",
+			namespace:     namespace,
+			labelSelector: canonicalLabelSelector(d.selectors.pod.label),
+			fieldSelector: canonicalFieldSelector(d.selectors.pod.field),
+		},
+		plw,
+		&apiv1.Pod{},
+		indexers,
+	)
+}
+
+func (d *Discovery) newIndexedPodsInformer(plw *cache.ListWatch, namespace string) cache.SharedIndexInformer {
 	indexers := make(map[string]cache.IndexFunc)
 	if d.attachMetadata.Node {
 		indexers[nodeIndex] = func(obj any) ([]string, error) {
@@ -818,10 +891,10 @@ func (d *Discovery) newIndexedPodsInformer(plw *cache.ListWatch) cache.SharedInd
 		}
 	}
 
-	return d.mustNewSharedIndexInformer(plw, &apiv1.Pod{}, resyncDisabled, indexers)
+	return d.newPodsInformer(plw, namespace, indexers)
 }
 
-func (d *Discovery) newIndexedEndpointsInformer(plw *cache.ListWatch) cache.SharedIndexInformer {
+func (d *Discovery) newIndexedEndpointsInformer(plw *cache.ListWatch, namespace string) cache.SharedIndexInformer {
 	indexers := make(map[string]cache.IndexFunc)
 	indexers[podIndex] = func(obj any) ([]string, error) {
 		e, ok := obj.(*apiv1.Endpoints)
@@ -868,10 +941,21 @@ func (d *Discovery) newIndexedEndpointsInformer(plw *cache.ListWatch) cache.Shar
 		indexers[cache.NamespaceIndex] = cache.MetaNamespaceIndexFunc
 	}
 
-	return d.mustNewSharedIndexInformer(plw, &apiv1.Endpoints{}, resyncDisabled, indexers)
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey:     d.clientKey,
+			resource:      "endpoints",
+			namespace:     namespace,
+			labelSelector: canonicalLabelSelector(d.selectors.endpoints.label),
+			fieldSelector: canonicalFieldSelector(d.selectors.endpoints.field),
+		},
+		plw,
+		&apiv1.Endpoints{},
+		indexers,
+	)
 }
 
-func (d *Discovery) newIndexedEndpointSlicesInformer(plw *cache.ListWatch, object runtime.Object) cache.SharedIndexInformer {
+func (d *Discovery) newIndexedEndpointSlicesInformer(plw *cache.ListWatch, namespace string, object runtime.Object) cache.SharedIndexInformer {
 	indexers := make(map[string]cache.IndexFunc)
 	indexers[serviceIndex] = func(obj any) ([]string, error) {
 		e, ok := obj.(*disv1.EndpointSlice)
@@ -916,27 +1000,64 @@ func (d *Discovery) newIndexedEndpointSlicesInformer(plw *cache.ListWatch, objec
 		indexers[cache.NamespaceIndex] = cache.MetaNamespaceIndexFunc
 	}
 
-	return d.mustNewSharedIndexInformer(plw, object, resyncDisabled, indexers)
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey:     d.clientKey,
+			resource:      "endpointslices",
+			namespace:     namespace,
+			labelSelector: canonicalLabelSelector(d.selectors.endpointslice.label),
+			fieldSelector: canonicalFieldSelector(d.selectors.endpointslice.field),
+		},
+		plw,
+		object,
+		indexers,
+	)
 }
 
-func (d *Discovery) newIndexedServicesInformer(slw *cache.ListWatch) cache.SharedIndexInformer {
+func (d *Discovery) newServicesInformer(slw *cache.ListWatch, namespace string, indexers cache.Indexers) cache.SharedIndexInformer {
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey:     d.clientKey,
+			resource:      "services",
+			namespace:     namespace,
+			labelSelector: canonicalLabelSelector(d.selectors.service.label),
+			fieldSelector: canonicalFieldSelector(d.selectors.service.field),
+		},
+		slw,
+		&apiv1.Service{},
+		indexers,
+	)
+}
+
+func (d *Discovery) newIndexedServicesInformer(slw *cache.ListWatch, namespace string) cache.SharedIndexInformer {
 	indexers := make(map[string]cache.IndexFunc)
 
 	if d.attachMetadata.Namespace {
 		indexers[cache.NamespaceIndex] = cache.MetaNamespaceIndexFunc
 	}
 
-	return d.mustNewSharedIndexInformer(slw, &apiv1.Service{}, resyncDisabled, indexers)
+	return d.newServicesInformer(slw, namespace, indexers)
 }
 
-func (d *Discovery) newIndexedIngressesInformer(ilw *cache.ListWatch) cache.SharedIndexInformer {
+func (d *Discovery) newIndexedIngressesInformer(ilw *cache.ListWatch, namespace string) cache.SharedIndexInformer {
 	indexers := make(map[string]cache.IndexFunc)
 
 	if d.attachMetadata.Namespace {
 		indexers[cache.NamespaceIndex] = cache.MetaNamespaceIndexFunc
 	}
 
-	return d.mustNewSharedIndexInformer(ilw, &networkv1.Ingress{}, resyncDisabled, indexers)
+	return d.acquireSharedIndexInformer(
+		informerKey{
+			clientKey:     d.clientKey,
+			resource:      "ingresses",
+			namespace:     namespace,
+			labelSelector: canonicalLabelSelector(d.selectors.ingress.label),
+			fieldSelector: canonicalFieldSelector(d.selectors.ingress.field),
+		},
+		ilw,
+		&networkv1.Ingress{},
+		indexers,
+	)
 }
 
 func (d *Discovery) informerWatchErrorHandler(ctx context.Context, r *cache.Reflector, err error) {
@@ -944,14 +1065,27 @@ func (d *Discovery) informerWatchErrorHandler(ctx context.Context, r *cache.Refl
 	cache.DefaultWatchErrorHandler(ctx, r, err)
 }
 
-func (d *Discovery) mustNewSharedInformer(lw cache.ListerWatcher, exampleObject runtime.Object, defaultEventHandlerResyncPeriod time.Duration) cache.SharedInformer {
-	informer := cache.NewSharedInformer(lw, exampleObject, defaultEventHandlerResyncPeriod)
-	// Invoking SetWatchErrorHandler should fail only if the informer has been started beforehand.
-	// Such a scenario would suggest an incorrect use of the API, thus the panic.
-	if err := informer.SetWatchErrorHandlerWithContext(d.informerWatchErrorHandler); err != nil {
+func (d *Discovery) acquireSharedIndexInformer(
+	key informerKey,
+	lw cache.ListerWatcher,
+	exampleObject runtime.Object,
+	indexers cache.Indexers,
+) cache.SharedIndexInformer {
+	if d.pool == nil {
+		if indexers == nil {
+			indexers = make(cache.Indexers)
+		}
+		return d.mustNewSharedIndexInformer(lw, exampleObject, resyncDisabled, indexers)
+	}
+	var failuresCount prometheus.Counter
+	if d.metrics != nil {
+		failuresCount = d.metrics.failuresCount
+	}
+	inf, err := d.pool.acquire(key, lw, exampleObject, indexers, failuresCount)
+	if err != nil {
 		panic(err)
 	}
-	return informer
+	return inf
 }
 
 func (d *Discovery) mustNewSharedIndexInformer(lw cache.ListerWatcher, exampleObject runtime.Object, defaultEventHandlerResyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
