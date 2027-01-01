@@ -285,6 +285,12 @@ func main() {
 	dumpOpenMetricsMaxTime := tsdbDumpOpenMetricsCmd.Flag("max-time", "Maximum timestamp to dump, in milliseconds since the Unix epoch.").Default(strconv.FormatInt(math.MaxInt64, 10)).Int64()
 	dumpOpenMetricsMatch := tsdbDumpOpenMetricsCmd.Flag("match", "Series selector. Can be specified multiple times.").Default("{__name__=~'(?s:.*)'}").Strings()
 
+	tsdbApplyRetentionCmd := tsdbCmd.Command("apply-retention", "[Experimental] Drop series from the blocks of a TSDB according to per-series retention times. Blocks are rewritten in place, so Prometheus must not be running on the database. Please refer to the storage docs for more details.")
+	applyRetentionConfigFile := tsdbApplyRetentionCmd.Arg("config file", "File with the retention overrides to apply.").Required().ExistingFile()
+	applyRetentionPath := tsdbApplyRetentionCmd.Arg("db path", "Database path (default is "+defaultDBPath+").").Default(defaultDBPath).String()
+	applyRetentionMinTime := tsdbApplyRetentionCmd.Flag("min-time", "Only rewrite blocks starting at or after this timestamp, in milliseconds since the Unix epoch.").Default(strconv.FormatInt(math.MinInt64, 10)).Int64()
+	applyRetentionMaxTime := tsdbApplyRetentionCmd.Flag("max-time", "Only rewrite blocks ending at or before this timestamp, in milliseconds since the Unix epoch.").Default(strconv.FormatInt(math.MaxInt64, 10)).Int64()
+
 	importCmd := tsdbCmd.Command("create-blocks-from", "[Experimental] Import samples from input and produce TSDB blocks. Please refer to the storage docs for more details.")
 	importHumanReadable := importCmd.Flag("human-readable", "Print human readable values.").Short('r').Bool()
 	importQuiet := importCmd.Flag("quiet", "Do not print created blocks.").Short('q').Bool()
@@ -470,6 +476,9 @@ func main() {
 
 	case tsdbDumpOpenMetricsCmd.FullCommand():
 		os.Exit(checkErr(dumpTSDBData(ctx, *dumpOpenMetricsPath, *dumpOpenMetricsSandboxDirRoot, *dumpOpenMetricsMinTime, *dumpOpenMetricsMaxTime, *dumpOpenMetricsMatch, formatSeriesSetOpenMetrics, promtoolParser)))
+
+	case tsdbApplyRetentionCmd.FullCommand():
+		os.Exit(checkErr(applyRetention(ctx, *applyRetentionPath, *applyRetentionConfigFile, *applyRetentionMinTime, *applyRetentionMaxTime, promtoolParser)))
 	// TODO(aSquare14): Work on adding support for custom block size.
 	case openMetricsImportCmd.FullCommand():
 		os.Exit(backfillOpenMetrics(*importFilePath, *importDBPath, *importHumanReadable, *importQuiet, blockDuration, *openMetricsLabels))

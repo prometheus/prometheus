@@ -138,6 +138,41 @@ will be used.
 Expired block cleanup happens in the background. It may take up to two hours
 to remove expired blocks. Blocks must be fully expired before they are removed.
 
+### Per-series retention
+
+Prometheus applies the same retention to all series. To keep some series for a
+shorter time, `promtool` can drop them from the persisted blocks of a data
+directory. This is an experimental feature and may change in the future.
+
+The retention times are set in a YAML file:
+
+```yaml
+overrides:
+  # Series selector and how long to keep the matching series. As in PromQL, a
+  # selector needs at least one matcher that does not match the empty string.
+  # If several selectors match a series, the shortest time applies.
+  - selector: '{__name__=~"debug_.*"}'
+    time: 2d
+  - selector: '{job="batch"}'
+    time: 1w
+```
+
+Stop Prometheus, as the blocks are rewritten in place, and then run:
+
+```
+promtool tsdb apply-retention <config file> [<db path>]
+```
+
+Dropping series cannot be undone, so consider taking a backup first. Note that:
+
+- Series are dropped from a block only once the whole block has expired. As for
+  time-based retention, the age of a block is measured from the end of the newest block.
+- Data that is not yet in a persisted block, such as the WAL, is not affected.
+- Blocks are rewritten one at a time, which temporarily requires free disk space
+  for a copy of the block.
+- `--min-time` and `--max-time` restrict the command to the blocks that are
+  entirely within that time range.
+
 ### Right-Sizing Retention Size
 
 If you are utilizing `storage.tsdb.retention.size` to set a size limit, you
