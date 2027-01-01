@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 func TestNHCBParserOnOMParser(t *testing.T) {
@@ -1638,4 +1639,53 @@ onlyempty_bucket{empty="",le="+Inf"} 1
 			requireEntries(t, exp, got)
 		})
 	}
+}
+
+// TestNHCBParserKeepClassicExemplars verifies that with keepClassic the
+// exemplars of the classic series stay on the classic series and are also
+// copied to the converted NHCB, including on the series whose read triggered
+// the emission of the previous NHCB.
+func TestNHCBParserKeepClassicExemplars(t *testing.T) {
+	input := `# TYPE h histogram
+h_bucket{le="1.0"} 1 # {id="a"} 0.5
+h_bucket{le="+Inf"} 2 # {id="b"} 4
+h_count 2
+h_sum 4.5
+h_bucket{x="y",le="+Inf"} 1 # {id="c"} 3 123.0
+h_count{x="y"} 1
+h_sum{x="y"} 3
+# EOF
+`
+	exA := exemplar.Exemplar{Labels: labels.FromStrings("id", "a"), Value: 0.5}
+	exB := exemplar.Exemplar{Labels: labels.FromStrings("id", "b"), Value: 4}
+	exC := exemplar.Exemplar{Labels: labels.FromStrings("id", "c"), Value: 3, HasTs: true, Ts: 123000}
+
+	p, err := New([]byte(input), "application/openmetrics-text", labels.NewSymbolTable(), ParserOptions{
+		ConvertClassicHistogramsToNHCB:          true,
+		KeepClassicOnClassicAndNativeHistograms: true,
+	})
+	require.NoError(t, err)
+	got := testParse(t, p)
+
+	want := map[string][]exemplar.Exemplar{
+		`h_bucket{le="1.0"}`:        {exA},
+		`h_bucket{le="+Inf"}`:       {exB},
+		`h_count`:                   nil,
+		`h_sum`:                     nil,
+		`h`:                         {exA, exB},
+		`h_bucket{x="y",le="+Inf"}`: {exC},
+		`h_count{x="y"}`:            nil,
+		`h_sum{x="y"}`:              nil,
+		`h{x="y"}`:                  {exC},
+	}
+	seen := 0
+	for _, e := range got {
+		exp, ok := want[e.m]
+		if !ok || e.lset.IsEmpty() {
+			continue
+		}
+		seen++
+		testutil.RequireEqual(t, exp, e.es, "exemplars of %s", e.m)
+	}
+	require.Equal(t, len(want), seen)
 }
