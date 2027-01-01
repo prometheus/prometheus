@@ -63,6 +63,7 @@ bump-versions:
 test-scripts:
 	@echo ">> testing release scripts"
 	./scripts/bump_changelog_version_test.sh
+	./scripts/docker_manifest_test.sh
 
 .PHONY: ui-bump-version
 ui-bump-version:
