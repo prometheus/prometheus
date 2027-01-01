@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"math"
 	"runtime"
+	"slices"
 	"time"
 	"unique"
 
@@ -2516,15 +2517,26 @@ func (s *memSeries) mmapCurrentOOOHeadChunk(o chunkOpts, logger *slog.Logger) []
 }
 
 // mmapChunks will m-map all but first chunk on s.headChunks list and update headChunkCount.
-func (s *memSeries) mmapChunks(chunkDiskMapper *chunks.ChunkDiskMapper) (count int) {
+// Scratch is reused across calls; nil uses call-local storage.
+func (s *memSeries) mmapChunks(chunkDiskMapper *chunks.ChunkDiskMapper, scratch *headChunksScratch) (count int) {
+	if scratch == nil {
+		scratch = new(headChunksScratch)
+	}
 	if s.headChunks == nil || s.headChunks.prev == nil {
 		// There is none or only one head chunk, so nothing to m-map here.
 		return count
 	}
 
-	// Collect head chunks in oldest-first order, then write all except the newest.
-	hc := collectHeadChunks(s.headChunks, make([]*memChunk, 0, s.headChunkCount.Load()))
-	for _, chk := range hc[:len(hc)-1] {
+	// Collect the completed head chunks (all but the newest) in oldest-first
+	// order, then write them out. The chunk count is only a capacity hint; the
+	// actual list length determines how many chunks are collected.
+	hint := min(max(int(s.headChunkCount.Load())-1, 0), headChunksBufMaxCap)
+	buf := scratch.prepare(hint)[:0]
+	for chk := s.headChunks.prev; chk != nil; chk = chk.prev {
+		buf = append(buf, chk)
+	}
+	slices.Reverse(buf)
+	for _, chk := range buf {
 		chunkRef := chunkDiskMapper.WriteChunk(s.ref, chk.minTime, chk.maxTime, chk.chunk, false, handleChunkWriteError)
 		s.mmappedChunks = append(s.mmappedChunks, &mmappedChunk{
 			ref:        chunkRef,
@@ -2540,6 +2552,7 @@ func (s *memSeries) mmapChunks(chunkDiskMapper *chunks.ChunkDiskMapper) (count i
 	s.headChunks.prev = nil
 	s.setHeadChunks(s.headChunks, 1)
 
+	scratch.reuse(buf)
 	return count
 }
 
