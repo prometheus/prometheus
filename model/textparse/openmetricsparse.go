@@ -75,13 +75,14 @@ func (l *openMetricsLexer) Error(es string) {
 // OpenMetrics text exposition format.
 // Specification can be found at https://prometheus.io/docs/specs/om/open_metrics_spec/
 type OpenMetricsParser struct {
-	l         *openMetricsLexer
-	builder   labels.ScratchBuilder
-	series    []byte
-	mfNameLen int // length of metric family name to get from series.
-	text      []byte
-	mtype     model.MetricType
-	unit      string
+	l          *openMetricsLexer
+	builder    labels.ScratchBuilder
+	series     []byte
+	mfNameLen  int // length of metric family name to get from series.
+	text       []byte
+	mtype      model.MetricType
+	typeFamily []byte
+	unit       string
 
 	val   float64
 	ts    int64
@@ -244,7 +245,7 @@ func (p *OpenMetricsParser) Labels(l *labels.Labels) {
 		}
 		c := p.offsets[i+2] - p.start
 		d := p.offsets[i+3] - p.start
-		value := normalizeFloatsInLabelValues(p.mtype, label, unreplace(s[c:d]))
+		value := normalizeFloatsInLabelValues(p.mtype, p.typeFamily, metricName, label, unreplace(s[c:d]))
 		p.builder.Add(label, value)
 	}
 
@@ -319,6 +320,7 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 	savedLexer := *p.l
 	resetStart := p.start
 	resetMType := p.mtype
+	resetTypeFamily := p.typeFamily
 
 	p.skipSTSeries = false
 	p.ignoreExemplar = true
@@ -326,6 +328,7 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		*p.l = savedLexer
 		p.start = resetStart
 		p.mtype = resetMType
+		p.typeFamily = resetTypeFamily
 		p.ignoreExemplar = false
 	}()
 
@@ -514,6 +517,7 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 				default:
 					return EntryInvalid, fmt.Errorf("invalid metric type %q", s)
 				}
+				p.typeFamily = p.l.b[p.offsets[0]:p.offsets[1]]
 			case tHelp:
 				if !utf8.Valid(p.text) {
 					return EntryInvalid, fmt.Errorf("help text %q is not a valid utf8 string", p.text)
@@ -776,13 +780,36 @@ func (p *OpenMetricsParser) getFloatValue(t token, after string) (float64, error
 }
 
 // normalizeFloatsInLabelValues ensures that values of the "le" labels of classic histograms and "quantile" labels
-// of summaries follow OpenMetrics formatting rules.
-func normalizeFloatsInLabelValues(t model.MetricType, l, v string) string {
-	if (t == model.MetricTypeSummary && l == model.QuantileLabel) || (t == model.MetricTypeHistogram && l == model.BucketLabel) {
-		f, err := strconv.ParseFloat(v, 64)
-		if err == nil {
-			return labels.FormatOpenMetricsFloat(f)
+// of summaries follow OpenMetrics formatting rules, scoped strictly to series belonging to the declared family.
+func normalizeFloatsInLabelValues(t model.MetricType, family []byte, metricName, l, v string) string {
+	switch {
+	case t == model.MetricTypeSummary && l == model.QuantileLabel:
+		if !matchesTypeFamily(metricName, family, "") {
+			return v
 		}
+	case t == model.MetricTypeHistogram && l == model.BucketLabel:
+		if !matchesTypeFamily(metricName, family, "_bucket") {
+			return v
+		}
+	default:
+		return v
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err == nil {
+		return labels.FormatOpenMetricsFloat(f)
 	}
 	return v
+}
+
+func matchesTypeFamily(metricName string, family []byte, suffix string) bool {
+	if len(family) == 0 {
+		return false
+	}
+	fam := yoloString(family)
+	if bytes.IndexByte(family, '\\') >= 0 {
+		fam = unreplace(fam)
+	}
+	return len(metricName) == len(fam)+len(suffix) &&
+		strings.HasPrefix(metricName, fam) &&
+		strings.HasSuffix(metricName, suffix)
 }
