@@ -322,6 +322,8 @@ type Options struct {
 	AppendMetadata                   bool
 	AppName                          string
 
+	EnableExperimentalFunctions bool
+
 	AcceptRemoteWriteProtoMsgs remoteapi.MessageTypes
 
 	Gatherer        prometheus.Gatherer
@@ -413,6 +415,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		h.options.EnableAdminAPI,
 		h.options.EnableSearch,
 		h.options.MaxSearchLimit,
+		h.options.EnableExperimentalFunctions,
 		logger,
 		FactoryRr,
 		h.options.RemoteReadSampleLimit,
@@ -458,6 +461,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
 		r.Set(features.API, "query_cost", o.EnableQueryCost)
 		r.Set(features.API, "search", o.EnableSearch)
 		r.Set(features.API, "metadata_default_time_range", o.MetadataDefaultTimeRange > 0)
+		r.Set(features.API, "info_label_search", o.EnableSearch && o.EnableExperimentalFunctions && !o.IsAgent)
 		for _, alg := range api_v1.SearchAlgorithms() {
 			r.Enable(features.API, "search_algorithm_"+alg)
 		}

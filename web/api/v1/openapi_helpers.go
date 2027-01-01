@@ -448,3 +448,10 @@ func matrixExample(m promql.Matrix) *yaml.Node {
 	resp.Data.Result = m
 	return marshalToYAMLNode(resp)
 }
+
+func stringArraySchema() *base.SchemaProxy {
+	return base.CreateSchemaProxy(&base.Schema{
+		Type:  []string{"array"},
+		Items: &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
+	})
+}
