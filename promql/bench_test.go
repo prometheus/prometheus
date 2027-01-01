@@ -468,6 +468,9 @@ func BenchmarkNativeHistograms(b *testing.B) {
 	if err := generateNativeHistogramSeries(app, 3000); err != nil {
 		b.Fatal(err)
 	}
+	if err := generateNativeHistogramGaugeSeries(app, 3000); err != nil {
+		b.Fatal(err)
+	}
 	if err := app.Commit(); err != nil {
 		b.Fatal(err)
 	}
@@ -512,6 +515,28 @@ func BenchmarkNativeHistograms(b *testing.B) {
 			name:  "sum timestamp",
 			query: "sum(timestamp(native_histogram_series))",
 		},
+		{
+			name:  "gauge sum",
+			query: "sum(native_histogram_gauge_series)",
+		},
+		{
+			name:  "gauge histogram_count of sum",
+			query: "histogram_count(sum(native_histogram_gauge_series))",
+		},
+		{
+			name:  "gauge histogram_sum of delta",
+			query: "histogram_sum(sum(delta(native_histogram_gauge_series[2m])))",
+		},
+		{
+			name:  "gauge histogram_count of avg_over_time",
+			query: "histogram_count(sum(avg_over_time(native_histogram_gauge_series[20m])))",
+		},
+		{
+			// Applying rate to gauge histograms is not meaningful, but it is
+			// the case where bucket-only resets of gauge histograms matter.
+			name:  "gauge histogram_count of rate",
+			query: "histogram_count(sum(rate(native_histogram_gauge_series[2m])))",
+		},
 	}
 
 	opts := promql.EngineOpts{
@@ -549,6 +574,9 @@ func BenchmarkNativeHistogramsCustomBuckets(b *testing.B) {
 	if err := generateNativeHistogramCustomBucketsSeries(app, 3000); err != nil {
 		b.Fatal(err)
 	}
+	if err := generateNativeHistogramCustomBucketsMismatchedSeries(app, 3000); err != nil {
+		b.Fatal(err)
+	}
 	if err := app.Commit(); err != nil {
 		b.Fatal(err)
 	}
@@ -580,6 +608,18 @@ func BenchmarkNativeHistogramsCustomBuckets(b *testing.B) {
 		{
 			name:  "histogram_count with long rate interval",
 			query: "histogram_count(sum(rate(native_histogram_custom_bucket_series[20m])))",
+		},
+		{
+			name:  "mismatched bounds sum",
+			query: "sum(native_histogram_custom_bucket_mismatched_series)",
+		},
+		{
+			name:  "mismatched bounds histogram_count of sum",
+			query: "histogram_count(sum(native_histogram_custom_bucket_mismatched_series))",
+		},
+		{
+			name:  "mismatched bounds histogram_count with short rate interval",
+			query: "histogram_count(sum(rate(native_histogram_custom_bucket_mismatched_series[2m])))",
 		},
 	}
 
@@ -930,11 +970,63 @@ func generateNativeHistogramSeries(app storage.AppenderV2, numSeries int) error 
 	return nil
 }
 
+func generateNativeHistogramGaugeSeries(app storage.AppenderV2, numSeries int) error {
+	commonLabels := []string{labels.MetricName, "native_histogram_gauge_series", "foo", "bar"}
+	series := make([][]*histogram.Histogram, numSeries)
+	for i := range series {
+		series[i] = tsdbutil.GenerateTestGaugeHistograms(2000)
+	}
+
+	for sid, histograms := range series {
+		seriesLabels := labels.FromStrings(append(commonLabels, "h", strconv.Itoa(sid))...)
+		for i := range histograms {
+			ts := time.Unix(int64(i*15), 0).UnixMilli()
+			if _, err := app.Append(0, seriesLabels, 0, ts, 0, histograms[i], nil, storage.AOptions{}); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
 func generateNativeHistogramCustomBucketsSeries(app storage.AppenderV2, numSeries int) error {
 	commonLabels := []string{labels.MetricName, "native_histogram_custom_bucket_series", "foo", "bar"}
 	series := make([][]*histogram.Histogram, numSeries)
 	for i := range series {
 		series[i] = tsdbutil.GenerateTestCustomBucketsHistograms(2000)
+	}
+
+	for sid, histograms := range series {
+		seriesLabels := labels.FromStrings(append(commonLabels, "h", strconv.Itoa(sid))...)
+		for i := range histograms {
+			ts := time.Unix(int64(i*15), 0).UnixMilli()
+			if _, err := app.Append(0, seriesLabels, 0, ts, 0, histograms[i], nil, storage.AOptions{}); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// generateNativeHistogramCustomBucketsMismatchedSeries generates the same
+// series as generateNativeHistogramCustomBucketsSeries, except that every other
+// series uses different bucket bounds, so that aggregating the series has to
+// reconcile the bounds.
+func generateNativeHistogramCustomBucketsMismatchedSeries(app storage.AppenderV2, numSeries int) error {
+	commonLabels := []string{labels.MetricName, "native_histogram_custom_bucket_mismatched_series", "foo", "bar"}
+	// The bounds of tsdbutil.GenerateTestCustomBucketsHistogram, with one
+	// bound moved.
+	otherBounds := []float64{0, 1, 2.5, 3, 4}
+	series := make([][]*histogram.Histogram, numSeries)
+	for i := range series {
+		series[i] = tsdbutil.GenerateTestCustomBucketsHistograms(2000)
+		if i%2 == 1 {
+			for _, h := range series[i] {
+				h.CustomValues = otherBounds
+			}
+		}
 	}
 
 	for sid, histograms := range series {
