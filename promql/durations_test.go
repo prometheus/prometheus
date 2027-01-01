@@ -14,6 +14,7 @@
 package promql
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -381,4 +382,15 @@ func TestDurationExprMillisecondExactness(t *testing.T) {
 		require.True(t, ok, "expected vector selector for %q", tc.query)
 		require.Equal(t, tc.want, vs.OriginalOffset, "query %q", tc.query)
 	}
+}
+
+func TestDurationExprErrorPosition(t *testing.T) {
+	engine := NewEngine(EngineOpts{Parser: parser.NewParser(parser.Options{})})
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+
+	_, err := engine.NewInstantQuery(context.Background(), nil, nil, "rate(up[step()])", time.Unix(0, 0))
+	require.EqualError(t, err, "1:9: parse error: duration must be at least 1ms")
+
+	_, err = engine.NewRangeQuery(context.Background(), nil, nil, "sum(\n  rate(up[1m-1m]))", time.Unix(0, 0), time.Unix(60, 0), time.Second)
+	require.EqualError(t, err, "2:11: parse error: duration must be at least 1ms")
 }

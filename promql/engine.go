@@ -820,6 +820,7 @@ func (ng *Engine) NewInstantQuery(ctx context.Context, q storage.Queryable, opts
 		return nil, err
 	}
 	*pExpr, err = PreprocessExpr(expr, ts, ts, 0)
+	setErrorQuery(err, qs)
 	if ng.enableQueryCost {
 		if contextError := contextDone(ctx, env); contextError != nil {
 			err = contextError
@@ -870,6 +871,7 @@ func (ng *Engine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts Q
 		return nil, fmt.Errorf("invalid expression type %q for range query, must be Scalar or instant Vector", parser.DocumentedType(expr.Type()))
 	}
 	*pExpr, err = PreprocessExpr(expr, start, end, interval)
+	setErrorQuery(err, qs)
 	if ng.enableQueryCost {
 		if contextError := contextDone(ctx, env); contextError != nil {
 			err = contextError
@@ -5548,6 +5550,13 @@ func foldQueryContextFunctions(expr parser.Expr, start, end time.Time, step time
 		panic(fmt.Sprintf("foldQueryContextFunctions: unhandled node type %T", expr))
 	}
 	return expr
+}
+
+// setErrorQuery sets the query string on a positioned error from PreprocessExpr.
+func setErrorQuery(err error, qs string) {
+	if perr, ok := errors.AsType[*parser.ParseErr](err); ok {
+		perr.Query = qs
+	}
 }
 
 // PreprocessExpr wraps all possible step invariant parts of the given expression with

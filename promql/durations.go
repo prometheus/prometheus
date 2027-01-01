@@ -14,6 +14,7 @@
 package promql
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -80,6 +81,12 @@ func (v *durationVisitor) Visit(node parser.Node, _ []parser.Node) (parser.Visit
 	return v, nil
 }
 
+// durationError returns an error located at expr. The caller that has the query
+// string sets it on the error, so that the position prints as line:column.
+func durationError(expr parser.Expr, msg string) error {
+	return &parser.ParseErr{PositionRange: expr.PositionRange(), Err: errors.New(msg)}
+}
+
 // calculateDuration returns the float value of a duration expression as
 // time.Duration or an error if the duration is invalid.
 func (v *durationVisitor) calculateDuration(expr parser.Expr, allowZeroOrNegative bool) (time.Duration, error) {
@@ -92,10 +99,10 @@ func (v *durationVisitor) calculateDuration(expr parser.Expr, allowZeroOrNegativ
 	// below and produce an implementation-defined int64 in the time.Duration
 	// conversion at the end of this function.
 	if math.IsNaN(duration) || math.IsInf(duration, 0) {
-		return 0, fmt.Errorf("%d:%d: duration is NaN or infinite", expr.PositionRange().Start, expr.PositionRange().End)
+		return 0, durationError(expr, "duration is NaN or infinite")
 	}
 	if duration <= 0 && !allowZeroOrNegative {
-		return 0, fmt.Errorf("%d:%d: duration must be at least 1ms", expr.PositionRange().Start, expr.PositionRange().End)
+		return 0, durationError(expr, "duration must be at least 1ms")
 	}
 	// Duration expressions are carried as float64 seconds, and a value such
 	// as 1.001 (from 1s1ms) is stored as 1.0009999999999998898..., so round
@@ -107,14 +114,14 @@ func (v *durationVisitor) calculateDuration(expr parser.Expr, allowZeroOrNegativ
 	// rejects every out-of-range duration.
 	milliseconds := math.Round(duration * 1000)
 	if milliseconds > float64(math.MaxInt64/int64(time.Millisecond)) || milliseconds < -float64(math.MaxInt64/int64(time.Millisecond)) {
-		return 0, fmt.Errorf("%d:%d: duration is out of range", expr.PositionRange().Start, expr.PositionRange().End)
+		return 0, durationError(expr, "duration is out of range")
 	}
 	result := time.Duration(milliseconds) * time.Millisecond
 	// A positive expression can round down to zero milliseconds. For ranges and
 	// explicit subquery steps that is equivalent to the rejected literal 0s, so
 	// reject it after the conversion as well. Offsets may legitimately be zero.
 	if result <= 0 && !allowZeroOrNegative {
-		return 0, fmt.Errorf("%d:%d: duration must be at least 1ms", expr.PositionRange().Start, expr.PositionRange().End)
+		return 0, durationError(expr, "duration must be at least 1ms")
 	}
 	return result, nil
 }
@@ -175,12 +182,12 @@ func (v *durationVisitor) evaluateDurationExpr(expr parser.Expr) (float64, error
 			return lhs * rhs, nil
 		case parser.DIV:
 			if rhs == 0 {
-				return 0, fmt.Errorf("%d:%d: division by zero", expr.PositionRange().Start, expr.PositionRange().End)
+				return 0, durationError(expr, "division by zero")
 			}
 			return lhs / rhs, nil
 		case parser.MOD:
 			if rhs == 0 {
-				return 0, fmt.Errorf("%d:%d: modulo by zero", expr.PositionRange().Start, expr.PositionRange().End)
+				return 0, durationError(expr, "modulo by zero")
 			}
 			return math.Mod(lhs, rhs), nil
 		case parser.POW:
