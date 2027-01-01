@@ -1300,6 +1300,10 @@ func (*jsonPrinter) printLabelValues(v model.LabelValues) {
 // importRules backfills recording rules from the files provided. The output are blocks of data
 // at the outputDir location.
 func importRules(url *url.URL, roundTripper http.RoundTripper, start, end, outputDir string, evalInterval, blockDuration time.Duration, nameValidationScheme model.ValidationScheme, files ...string) error {
+	if evalInterval <= 0 {
+		return fmt.Errorf("eval interval must be greater than 0, got %s", evalInterval)
+	}
+
 	ctx := context.Background()
 	var stime, etime time.Time
 	var err error
