@@ -221,6 +221,85 @@ func TestSampledReadEndpoint(t *testing.T) {
 	})
 }
 
+func TestRemoteReadShards(t *testing.T) {
+	store := promqltest.LoadedStorage(t, `
+		load 1m
+			shard_test{job="a"} 1
+			shard_test{job="b"} 2
+			shard_test{job="c",cluster="local"} 3
+			shard_test{job="d",cluster="local"} 4
+	`)
+	defer store.Close()
+	api := NewReadHandler(nil, nil, store, func() config.Config {
+		return config.Config{GlobalConfig: config.GlobalConfig{ExternalLabels: labels.FromStrings("cluster", "global")}}
+	}, 100, 1, 1<<20)
+	matcher := labels.MustNewMatcher(labels.MatchEqual, "__name__", "shard_test")
+	for _, mode := range []prompb.ReadRequest_ResponseType{prompb.ReadRequest_SAMPLES, prompb.ReadRequest_STREAMED_XOR_CHUNKS} {
+		t.Run(mode.String(), func(t *testing.T) {
+			query := func(hints *prompb.ReadHints) *prompb.Query {
+				q, err := ToQuery(0, 1, []*labels.Matcher{matcher}, nil)
+				require.NoError(t, err)
+				q.Hints = hints
+				return q
+			}
+			request := func(queries ...*prompb.Query) *httptest.ResponseRecorder {
+				data, err := proto.Marshal(&prompb.ReadRequest{Queries: queries, AcceptedResponseTypes: []prompb.ReadRequest_ResponseType{mode}})
+				require.NoError(t, err)
+				rec := httptest.NewRecorder()
+				api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/read", bytes.NewReader(snappy.Encode(nil, data))))
+				return rec
+			}
+			read := func(hints *prompb.ReadHints) []labels.Labels {
+				rec := request(query(hints))
+				require.Equal(t, http.StatusOK, rec.Code)
+				var result []labels.Labels
+				builder := labels.NewScratchBuilder(0)
+				if mode == prompb.ReadRequest_SAMPLES {
+					raw, err := snappy.Decode(nil, rec.Body.Bytes())
+					require.NoError(t, err)
+					var resp prompb.ReadResponse
+					require.NoError(t, proto.Unmarshal(raw, &resp))
+					for _, series := range resp.Results[0].Timeseries {
+						require.Len(t, series.Samples, 1)
+						result = append(result, series.ToLabels(&builder, nil).Copy())
+					}
+					return result
+				}
+				stream := NewChunkedReader(rec.Body, config.DefaultChunkedReadLimit, nil)
+				for {
+					var frame prompb.ChunkedReadResponse
+					err := stream.NextProto(&frame)
+					if errors.Is(err, io.EOF) {
+						return result
+					}
+					require.NoError(t, err)
+					for _, series := range frame.ChunkedSeries {
+						require.NotEmpty(t, series.Chunks)
+						result = append(result, series.ToLabels(&builder, nil).Copy())
+					}
+				}
+			}
+			all := read(nil)
+			require.Len(t, all, 4)
+			require.ElementsMatch(t, all, read(&prompb.ReadHints{ShardCount: 1}))
+			var union []labels.Labels
+			for index := range uint64(3) {
+				shard := read(&prompb.ReadHints{ShardCount: 3, ShardIndex: index})
+				for _, ls := range shard {
+					require.Equal(t, index, labels.StableHash(ls)%3)
+				}
+				union = append(union, shard...)
+			}
+			require.ElementsMatch(t, all, union)
+			for _, invalid := range []*prompb.ReadHints{{ShardIndex: 1}, {ShardCount: 2, ShardIndex: 2}} {
+				rec := request(query(nil), query(invalid))
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Contains(t, rec.Body.String(), "invalid remote read shard index")
+			}
+		})
+	}
+}
+
 func BenchmarkSampledReadEndpointWithoutExternalLabels(b *testing.B) {
 	for _, seriesCount := range []int{1, 10, 100} {
 		for _, labelCount := range []int{3, 12, 24} {

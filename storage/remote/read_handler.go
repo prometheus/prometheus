@@ -103,6 +103,16 @@ func (h *readHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Validate the whole request before the first streamed frame is written.
+	for _, q := range req.Queries {
+		hints := q.GetHints()
+		count, index := hints.GetShardCount(), hints.GetShardIndex()
+		if (count == 0 && index != 0) || (count != 0 && index >= count) {
+			http.Error(w, "invalid remote read shard index for shard count", http.StatusBadRequest)
+			return
+		}
+	}
+
 	externalLabels := h.config().GlobalConfig.ExternalLabels.Map()
 
 	sortedExternalLabels := make([]prompb.Label, 0, len(externalLabels))
@@ -174,8 +184,12 @@ func (h *readHandler) remoteReadSamples(
 				}
 			}
 
+			ss := querier.Select(ctx, false, hints, filteredMatchers...)
+			if query.Hints.GetShardCount() > 1 {
+				ss = newShardedReadSet(ss, query.Hints, sortedExternalLabels)
+			}
 			var ws annotations.Annotations
-			resp.Results[i], ws, err = ToQueryResult(querier.Select(ctx, false, hints, filteredMatchers...), h.remoteReadSampleLimit)
+			resp.Results[i], ws, err = ToQueryResult(ss, h.remoteReadSampleLimit)
 			if err != nil {
 				return err
 			}
@@ -246,11 +260,15 @@ func (h *readHandler) remoteReadStreamedXORChunks(ctx context.Context, w http.Re
 				}
 			}
 
+			// The streaming API has to provide the series sorted.
+			ss := querier.Select(ctx, true, hints, filteredMatchers...)
+			if query.Hints.GetShardCount() > 1 {
+				ss = newShardedReadSet(ss, query.Hints, sortedExternalLabels)
+			}
 			ws, err := StreamChunkedReadResponses(
 				cw,
 				int64(i),
-				// The streaming API has to provide the series sorted.
-				querier.Select(ctx, true, hints, filteredMatchers...),
+				ss,
 				sortedExternalLabels,
 				h.remoteReadMaxBytesInFrame,
 				h.marshalPool,
@@ -317,4 +335,38 @@ func filterExtLabelsFromMatchers(pbMatchers []*prompb.LabelMatcher, externalLabe
 	}
 
 	return filteredMatchers, nil
+}
+
+type readSeriesSet[T storage.Labels] interface {
+	Next() bool
+	At() T
+	Err() error
+	Warnings() annotations.Annotations
+}
+
+type shardedReadSet[T storage.Labels] struct {
+	readSeriesSet[T]
+	hints          *prompb.ReadHints
+	externalLabels []prompb.Label
+	builder        labels.ScratchBuilder
+}
+
+func newShardedReadSet[T storage.Labels](ss readSeriesSet[T], hints *prompb.ReadHints, externalLabels []prompb.Label) *shardedReadSet[T] {
+	return &shardedReadSet[T]{readSeriesSet: ss, hints: hints, externalLabels: externalLabels, builder: labels.NewScratchBuilder(0)}
+}
+
+func (s *shardedReadSet[T]) Next() bool {
+	for s.readSeriesSet.Next() {
+		lbls := s.At().Labels()
+		if len(s.externalLabels) > 0 {
+			// Hash exactly the labels that the remote client receives, with
+			// local labels taking precedence on collisions.
+			merged := prompb.TimeSeries{Labels: MergeLabels(prompb.FromLabels(lbls, nil), s.externalLabels)}
+			lbls = merged.ToLabels(&s.builder, nil)
+		}
+		if labels.StableHash(lbls)%s.hints.ShardCount == s.hints.ShardIndex {
+			return true
+		}
+	}
+	return false
 }
