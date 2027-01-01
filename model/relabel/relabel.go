@@ -126,6 +126,11 @@ func (c *Config) Validate(nameValidationScheme model.ValidationScheme) error {
 	if c.Action == "" {
 		return errors.New("relabel action cannot be empty")
 	}
+	switch c.Action {
+	case Replace, Keep, Drop, KeepEqual, DropEqual, HashMod, LabelMap, LabelDrop, LabelKeep, Lowercase, Uppercase:
+	default:
+		return fmt.Errorf("unknown relabel action %q", c.Action)
+	}
 	if c.Modulus == 0 && c.Action == HashMod {
 		return errors.New("relabel configuration for hashmod requires non-zero modulus")
 	}

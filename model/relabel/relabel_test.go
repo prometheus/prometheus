@@ -1375,6 +1375,13 @@ func TestRelabelValidate(t *testing.T) {
 		},
 		{
 			config: Config{
+				Action:               "bogus",
+				NameValidationScheme: model.UTF8Validation,
+			},
+			expected: `unknown relabel action "bogus"`,
+		},
+		{
+			config: Config{
 				Action:               Lowercase,
 				NameValidationScheme: model.UTF8Validation,
 			},
