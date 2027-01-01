@@ -142,6 +142,12 @@ func (c *Config) Validate(nameValidationScheme model.ValidationScheme) error {
 		return fmt.Errorf("unknown relabel config name validation method specified, must be either '', 'legacy' or 'utf8', got %s", c.NameValidationScheme)
 	}
 
+	for _, sourceLabel := range c.SourceLabels {
+		if !c.NameValidationScheme.IsValidLabelName(string(sourceLabel)) {
+			return fmt.Errorf("%q is invalid 'source_labels' value for %s action", sourceLabel, c.Action)
+		}
+	}
+
 	if c.Action == Replace && !varInRegexTemplate(c.TargetLabel) && !c.NameValidationScheme.IsValidLabelName(c.TargetLabel) {
 		return fmt.Errorf("%q is invalid 'target_label' for %s action", c.TargetLabel, c.Action)
 	}
