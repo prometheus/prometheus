@@ -406,7 +406,9 @@ func TestUTF8PromParse(t *testing.T) {
 { "go.gc_duration_seconds", quantile= "1.0", a= "b", } 8.3835e-05
 { "go.gc_duration_seconds", quantile = "1.0", a = "b" } 8.3835e-05
 {"go.gc_duration_seconds_count"} 99
-{"Heizölrückstoßabdämpfung 10€ metric with \"interesting\" {character\nchoices}","strange©™\n'quoted' \"name\""="6"} 10.0`
+{"Heizölrückstoßabdämpfung 10€ metric with \"interesting\" {character\nchoices}","strange©™\n'quoted' \"name\""="6"} 10.0
+# HELP "escaped\"name" Help for a quoted name holding an escape.
+# TYPE "escaped\"name" counter`
 
 	exp := []parsedEntry{
 		{
@@ -460,6 +462,12 @@ func TestUTF8PromParse(t *testing.T) {
 			v: 10.0,
 			lset: labels.FromStrings("__name__", `Heizölrückstoßabdämpfung 10€ metric with "interesting" {character
 choices}`, "strange©™\n'quoted' \"name\"", "6"),
+		}, {
+			m:    `escaped"name`,
+			help: "Help for a quoted name holding an escape.",
+		}, {
+			m:   `escaped"name`,
+			typ: model.MetricTypeCounter,
 		},
 	}
 
