@@ -17,7 +17,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -112,10 +115,9 @@ outerLoop:
 			break outerLoop
 		}
 	}
-	results := []sdCheckResult{}
-	for _, tgs := range sdCheckResults {
-		results = append(results, getSDCheckResult(tgs, scrapeConfig)...)
-	}
+	// Go randomises map iteration order. Sort the sources so the JSON output is
+	// stable across runs, which lets callers diff it reliably.
+	results := sdCheckResultsInSourceOrder(sdCheckResults, scrapeConfig)
 
 	res, err := json.MarshalIndent(results, "", "  ")
 	if err != nil {
@@ -125,6 +127,35 @@ outerLoop:
 
 	fmt.Printf("%s", res)
 	return successExitCode
+}
+
+// sdCheckResultsInSourceOrder builds the check results in a deterministic
+// order: it sorts the discovery sources and also the results within each
+// source, since one source key can hold groups from multiple discoverers
+// whose arrival order is not guaranteed.
+func sdCheckResultsInSourceOrder(groups map[string][]*targetgroup.Group, scrapeConfig *config.ScrapeConfig) []sdCheckResult {
+	results := []sdCheckResult{}
+	for _, source := range slices.Sorted(maps.Keys(groups)) {
+		sourceResults := getSDCheckResult(groups[source], scrapeConfig)
+		slices.SortFunc(sourceResults, func(a, b sdCheckResult) int {
+			if c := strings.Compare(a.Labels.String(), b.Labels.String()); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.DiscoveredLabels.String(), b.DiscoveredLabels.String()); c != 0 {
+				return c
+			}
+			aErr, bErr := "", ""
+			if a.Error != nil {
+				aErr = a.Error.Error()
+			}
+			if b.Error != nil {
+				bErr = b.Error.Error()
+			}
+			return strings.Compare(aErr, bErr)
+		})
+		results = append(results, sourceResults...)
+	}
+	return results
 }
 
 func getSDCheckResult(targetGroups []*targetgroup.Group, scrapeConfig *config.ScrapeConfig) []sdCheckResult {
