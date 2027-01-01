@@ -39,11 +39,16 @@ type WriteResponseStats struct {
 	// response header from the Receiver to confirm those numbers, meaning it must
 	// be a at least 2.0 Receiver. See ParseWriteResponseStats for details.
 	Confirmed bool
+
+	// AsyncAccepted means the Receiver answered 202 Accepted without the
+	// Written headers: it queued the batch for asynchronous processing, so the
+	// counts are unknown rather than zero.
+	AsyncAccepted bool
 }
 
 // NoDataWritten returns true if statistics indicate no data was written.
 func (s WriteResponseStats) NoDataWritten() bool {
-	return (s.Samples + s.Histograms + s.Exemplars) == 0
+	return !s.AsyncAccepted && (s.Samples+s.Histograms+s.Exemplars) == 0
 }
 
 // AllSamples returns both float and histogram sample numbers.
@@ -54,6 +59,7 @@ func (s WriteResponseStats) AllSamples() int {
 // Add returns the sum of this WriteResponseStats plus the given WriteResponseStats.
 func (s WriteResponseStats) Add(rs WriteResponseStats) WriteResponseStats {
 	s.Confirmed = rs.Confirmed
+	s.AsyncAccepted = s.AsyncAccepted || rs.AsyncAccepted
 	s.Samples += rs.Samples
 	s.Histograms += rs.Histograms
 	s.Exemplars += rs.Exemplars
