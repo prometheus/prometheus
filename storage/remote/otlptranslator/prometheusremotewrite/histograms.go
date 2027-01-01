@@ -330,7 +330,17 @@ func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, tem
 		return nil, annots, fmt.Errorf("cannot convert explicit histogram to native histogram with custom buckets: %w", errHistogramMissingSum)
 	}
 
+	bounds := p.ExplicitBounds().AsRaw()
 	buckets := p.BucketCounts().AsRaw()
+	// With an explicit +Inf bound, the trailing OTLP bucket is empty.
+	// NHCB already has an implicit +Inf bound, so keep the count at
+	// the explicit bound and remove only the empty bucket after it.
+	if n := len(bounds); n > 0 && math.IsInf(bounds[n-1], 1) && len(buckets) == n+1 && buckets[n] == 0 {
+		bounds = bounds[:n-1]
+		buckets = buckets[:n]
+		annots.Add(newCategorizedWarningf(WarningCategoryHistogramPlusInfBound,
+			"histogram data point has an explicit +Inf bound, using the implicit +Inf bucket"))
+	}
 	offset := getBucketOffset(buckets)
 	bucketCounts := buckets[offset:]
 	positiveSpans, positiveDeltas := convertBucketsLayout(bucketCounts, int32(offset), 0, false)
@@ -360,13 +370,7 @@ func explicitHistogramToCustomBucketsHistogram(p pmetric.HistogramDataPoint, tem
 		Schema:           histogram.CustomBucketsSchema,
 		PositiveSpans:    positiveSpans,
 		PositiveBuckets:  positiveDeltas,
-		// Note: OTel explicit histograms have an implicit +Inf bucket, which has a lower bound
-		// of the last element in the explicit_bounds array.
-		// This is similar to the custom_values array in native histograms with custom buckets.
-		// Because of this shared property, the OTel explicit histogram's explicit_bounds array
-		// can be mapped directly to the custom_values array.
-		// See: https://github.com/open-telemetry/opentelemetry-proto/blob/d7770822d70c7bd47a6891fc9faacc66fc4af3d3/opentelemetry/proto/metrics/v1/metrics.proto#L469
-		CustomValues: p.ExplicitBounds().AsRaw(),
+		CustomValues:     bounds,
 	}
 
 	if p.Flags().NoRecordedValue() {

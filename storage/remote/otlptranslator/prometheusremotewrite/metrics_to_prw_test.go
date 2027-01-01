@@ -377,6 +377,41 @@ func TestFromMetrics(t *testing.T) {
 		}, ws)
 	})
 
+	t.Run("NHCB with an explicit +Inf bound", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("latency")
+		h := m.SetEmptyHistogram()
+		h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		pt := h.DataPoints().AppendEmpty()
+		pt.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(100, 0)))
+		pt.SetCount(10)
+		pt.SetSum(14)
+		pt.ExplicitBounds().FromRaw([]float64{1, 2, math.Inf(1)})
+		pt.BucketCounts().FromRaw([]uint64{5, 2, 3, 0})
+
+		appTest := teststorage.NewAppendable()
+		app := appTest.AppenderV2(t.Context())
+		annots, err := NewPrometheusConverter(app).FromMetrics(t.Context(), md, Settings{ConvertHistogramsToNHCB: true})
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+
+		samples := appTest.ResultSamples()
+		require.Len(t, samples, 1)
+		got := samples[0].H
+		require.NotNil(t, got)
+		require.NoError(t, got.Validate())
+		require.Equal(t, &histogram.Histogram{
+			Schema:          histogram.CustomBucketsSchema,
+			Count:           10,
+			Sum:             14,
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: 3}},
+			PositiveBuckets: []int64{5, -3, 1},
+			CustomValues:    []float64{1, 2},
+		}, got)
+		require.Equal(t, map[WarningCategory]int{WarningCategoryHistogramPlusInfBound: 1}, CountWarningsByCategory(annots))
+	})
+
 	t.Run("explicit histogram to NHCB warnings for zero count and non-zero sum", func(t *testing.T) {
 		request := pmetricotlp.NewExportRequest()
 		rm := request.Metrics().ResourceMetrics().AppendEmpty()
