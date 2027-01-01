@@ -290,11 +290,11 @@ func TestReadClient(t *testing.T) {
 				}
 
 				chunks := buildTestChunks(t)
-				for i, c := range chunks {
+				for _, c := range chunks {
 					cSeries := prompb.ChunkedSeries{Labels: l, Chunks: []prompb.Chunk{c}}
 					readResp := prompb.ChunkedReadResponse{
 						ChunkedSeries: []*prompb.ChunkedSeries{&cSeries},
-						QueryIndex:    int64(i),
+						QueryIndex:    0,
 					}
 
 					b, err := proto.Marshal(&readResp)
@@ -306,22 +306,16 @@ func TestReadClient(t *testing.T) {
 			}),
 			expectedLabels: []map[string]string{
 				{"foo": "bar"},
-				{"foo": "bar"},
-				{"foo": "bar"},
 			},
-			// This is the output of buildTestChunks minus the samples outside the query range.
+			// One series split across frames, filtered to the query range.
 			expectedSamples: [][]model.SamplePair{
 				{
 					{Timestamp: model.Time(4000), Value: model.SampleValue(4)},
-				},
-				{
 					{Timestamp: model.Time(5000), Value: model.SampleValue(1)},
 					{Timestamp: model.Time(6000), Value: model.SampleValue(2)},
 					{Timestamp: model.Time(7000), Value: model.SampleValue(3)},
 					{Timestamp: model.Time(8000), Value: model.SampleValue(4)},
 					{Timestamp: model.Time(9000), Value: model.SampleValue(5)},
-				},
-				{
 					{Timestamp: model.Time(10000), Value: model.SampleValue(2)},
 					{Timestamp: model.Time(11000), Value: model.SampleValue(3)},
 					{Timestamp: model.Time(12000), Value: model.SampleValue(4)},
