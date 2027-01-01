@@ -89,6 +89,17 @@ func (i ItemType) IsComparisonOperator() bool {
 	}
 }
 
+// IsArithmeticOperator returns true if the Item corresponds to an arithmetic operator.
+// Returns false otherwise.
+func (i ItemType) IsArithmeticOperator() bool {
+	switch i {
+	case ADD, SUB, MUL, DIV, MOD, POW, ATAN2:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsSetOperator returns whether the Item corresponds to a set operator.
 func (i ItemType) IsSetOperator() bool {
 	switch i {

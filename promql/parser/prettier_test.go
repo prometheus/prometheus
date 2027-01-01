@@ -131,6 +131,10 @@ func TestBinaryExprPretty(t *testing.T) {
 			out: `a + b`,
 		},
 		{
+			in:  `a[5m]>0`,
+			out: `a[5m] > 0`,
+		},
+		{
 			in: `a == bool 1`,
 			out: `  a
 == bool

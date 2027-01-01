@@ -818,10 +818,19 @@ func (p *parser) checkAST(node Node) (typ ValueType) {
 		if !n.Op.IsOperator() {
 			p.addParseErrf(n.PositionRange(), "binary expression does not support operator %q", n.Op)
 		}
-		if lt != ValueTypeScalar && lt != ValueTypeVector {
+		// A range vector may be combined with a scalar using a comparison or
+		// arithmetic operator, e.g. `foo[5m] != 0`. Any other combination
+		// involving a range vector is not supported.
+		matrixOperandAllowed := func(t, other ValueType) bool {
+			if t != ValueTypeMatrix || other != ValueTypeScalar {
+				return false
+			}
+			return n.Op.IsComparisonOperator() || n.Op.IsArithmeticOperator()
+		}
+		if lt != ValueTypeScalar && lt != ValueTypeVector && !matrixOperandAllowed(lt, rt) {
 			p.addParseErrf(n.LHS.PositionRange(), "binary expression must contain only scalar and instant vector types")
 		}
-		if rt != ValueTypeScalar && rt != ValueTypeVector {
+		if rt != ValueTypeScalar && rt != ValueTypeVector && !matrixOperandAllowed(rt, lt) {
 			p.addParseErrf(n.RHS.PositionRange(), "binary expression must contain only scalar and instant vector types")
 		}
 
