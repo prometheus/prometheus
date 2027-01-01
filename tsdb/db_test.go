@@ -991,6 +991,27 @@ func TestDBReadOnlyClosing(t *testing.T) {
 	require.Equal(t, err, ErrClosed)
 }
 
+// TestDBReadOnly_NoWALDir ensures that a directory that only contains blocks,
+// such as a snapshot, can be queried past the end of its last block.
+func TestDBReadOnly_NoWALDir(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	createBlock(t, dir, genSeries(1, 1, 0, 10))
+	require.NoDirExists(t, filepath.Join(dir, "wal"))
+
+	db, err := OpenDBReadOnly(dir, "", promslog.New(&promslog.Config{}))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	// The requested range reaches past the block, so the DB looks for a WAL.
+	q, err := db.Querier(math.MinInt64, math.MaxInt64)
+	require.NoError(t, err)
+	seriesSet := query(t, q, labels.MustNewMatcher(labels.MatchEqual, defaultLabelName, "0"))
+	require.Len(t, seriesSet, 1)
+}
+
 func assureChunkFromSamples(t *testing.T, samples []chunks.Sample) chunks.Meta {
 	chks, err := chunks.ChunkFromSamples(samples)
 	require.NoError(t, err)
