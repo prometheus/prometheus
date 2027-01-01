@@ -5724,11 +5724,28 @@ func testWBLAndMmapReplayAppendV2(t *testing.T, scenario sampleTypeScenario) {
 		require.NoError(t, fileutil.CopyDirs(originalMmapDir, mmapDir))
 	}
 
+	// Only valid where the replay does not m-map OOO head chunks itself, because histogram counter
+	// resets can split one head chunk into several m-map chunks while the metrics count only one.
+	requireChunkMetrics := func(t *testing.T) {
+		t.Helper()
+		series := db.head.series.getByHash(s1.Hash(), s1)
+		series.Lock()
+		held := int(series.headChunkCount.Load()) + len(series.mmappedChunks) + len(series.ooo.oooMmappedChunks)
+		if series.ooo.oooHeadChunk != nil {
+			held++
+		}
+		series.Unlock()
+		gauge := prom_testutil.ToFloat64(db.head.metrics.chunks)
+		require.Equal(t, float64(held), gauge)
+		require.Equal(t, gauge, prom_testutil.ToFloat64(db.head.metrics.chunksCreated)-prom_testutil.ToFloat64(db.head.metrics.chunksRemoved))
+	}
+
 	t.Run("Restart DB with both WBL and M-map files for ooo data", func(t *testing.T) {
 		db = newTestDB(t, withDir(db.Dir()), withOpts(opts))
 		require.Equal(t, oooMint, db.head.MinOOOTime())
 		require.Equal(t, oooMaxt, db.head.MaxOOOTime())
 		testQuery(expSamples)
+		requireChunkMetrics(t)
 	})
 
 	t.Run("Restart DB with only WBL for ooo data", func(t *testing.T) {
@@ -5751,6 +5768,7 @@ func testWBLAndMmapReplayAppendV2(t *testing.T, scenario sampleTypeScenario) {
 		testQuery(map[string][]chunks.Sample{
 			s1.String(): append(s1MmapSamples, inOrderSample),
 		})
+		requireChunkMetrics(t)
 	})
 
 	t.Run("Restart DB with WBL+Mmap while increasing the OOOCapMax", func(t *testing.T) {
@@ -5763,6 +5781,7 @@ func testWBLAndMmapReplayAppendV2(t *testing.T, scenario sampleTypeScenario) {
 		require.Equal(t, oooMint, db.head.MinOOOTime())
 		require.Equal(t, oooMaxt, db.head.MaxOOOTime())
 		testQuery(expSamples)
+		requireChunkMetrics(t)
 	})
 
 	t.Run("Restart DB with WBL+Mmap while decreasing the OOOCapMax", func(t *testing.T) {
