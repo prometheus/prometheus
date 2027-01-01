@@ -40,6 +40,7 @@ type HeadAndOOOIndexReader struct {
 	*headIndexReader            // A reference to the headIndexReader so we can reuse as many interface implementation as possible.
 	inoMint                     int64
 	lastGarbageCollectedMmapRef chunks.ChunkDiskMapperRef
+	tmpChksBuf                  []chunks.Meta // Reusable buffer for getOOOSeriesChunks.
 }
 
 var _ chunkenc.Iterable = &mergedOOOChunks{}
@@ -59,7 +60,7 @@ func NewHeadAndOOOIndexReader(head *Head, inoMint, mint, maxt int64, lastGarbage
 		mint: mint,
 		maxt: maxt,
 	}
-	return &HeadAndOOOIndexReader{hr, inoMint, lastGarbageCollectedMmapRef}
+	return &HeadAndOOOIndexReader{headIndexReader: hr, inoMint: inoMint, lastGarbageCollectedMmapRef: lastGarbageCollectedMmapRef}
 }
 
 func (oh *HeadAndOOOIndexReader) Series(ref storage.SeriesRef, builder *labels.ScratchBuilder, chks *[]chunks.Meta) error {
@@ -80,12 +81,15 @@ func (oh *HeadAndOOOIndexReader) Series(ref storage.SeriesRef, builder *labels.S
 	*chks = (*chks)[:0]
 
 	if s.ooo != nil {
-		oh.headChunksBuf = getOOOSeriesChunks(s, oh.head.opts.UseXOR2FloatEncoding(), oh.head.opts.EnableHistogramSTEncoding.Load(), oh.mint, oh.maxt, oh.lastGarbageCollectedMmapRef, 0, true, oh.inoMint, chks, oh.headChunksBuf)
+		oh.tmpChksBuf, oh.headChunksBuf = getOOOSeriesChunks(s, oh.head.opts.UseXOR2FloatEncoding(), oh.head.opts.EnableHistogramSTEncoding.Load(), oh.mint, oh.maxt, oh.lastGarbageCollectedMmapRef, 0, true, oh.inoMint, chks, oh.tmpChksBuf, oh.headChunksBuf)
 	} else {
 		*chks, oh.headChunksBuf = appendSeriesChunks(s, oh.inoMint, oh.maxt, *chks, oh.headChunksBuf)
 	}
 	if cap(oh.headChunksBuf) > headChunksBufMaxCap {
 		oh.headChunksBuf = nil
+	}
+	if cap(oh.tmpChksBuf) > headChunksBufMaxCap {
+		oh.tmpChksBuf = nil
 	}
 	return nil
 }
@@ -95,9 +99,10 @@ func (oh *HeadAndOOOIndexReader) Series(ref storage.SeriesRef, builder *labels.S
 // any chunk at or before this ref will not be considered. 0 disables this check.
 // maxMmapRef tells up to what max m-map chunk that we can consider. If it is non-0, then
 // the oooHeadChunk will not be considered.
-// headChunksBuf is a reusable buffer for collectHeadChunks; the (possibly grown) buffer is returned.
-func getOOOSeriesChunks(s *memSeries, useXOR2, useHistogramST bool, mint, maxt int64, lastGarbageCollectedMmapRef, maxMmapRef chunks.ChunkDiskMapperRef, includeInOrder bool, inoMint int64, chks *[]chunks.Meta, headChunksBuf []*memChunk) []*memChunk {
-	tmpChks := make([]chunks.Meta, 0, len(s.ooo.oooMmappedChunks))
+// tmpChks and headChunksBuf are reusable buffers for the intermediate chunk list and
+// collectHeadChunks respectively; the (possibly grown) buffers are returned.
+func getOOOSeriesChunks(s *memSeries, useXOR2, useHistogramST bool, mint, maxt int64, lastGarbageCollectedMmapRef, maxMmapRef chunks.ChunkDiskMapperRef, includeInOrder bool, inoMint int64, chks *[]chunks.Meta, tmpChks []chunks.Meta, headChunksBuf []*memChunk) ([]chunks.Meta, []*memChunk) {
+	tmpChks = tmpChks[:0]
 
 	addChunk := func(minT, maxT int64, ref chunks.ChunkRef, chunk chunkenc.Chunk) {
 		tmpChks = append(tmpChks, chunks.Meta{
@@ -114,12 +119,11 @@ func getOOOSeriesChunks(s *memSeries, useXOR2, useHistogramST bool, mint, maxt i
 		if c.OverlapsClosedInterval(mint, maxt) && maxMmapRef == 0 {
 			ref := chunks.ChunkRef(chunks.NewHeadChunkRef(s.ref, s.oooHeadChunkID(len(s.ooo.oooMmappedChunks))))
 			if len(c.chunk.samples) > 0 { // Empty samples happens in tests, at least.
-				chks, err := s.ooo.oooHeadChunk.chunk.ToEncodedChunks(c.minTime, c.maxTime, useXOR2, useHistogramST)
-				if err != nil {
-					handleChunkWriteError(err)
-					return headChunksBuf
-				}
-				for _, chk := range chks {
+				for chk, err := range s.ooo.oooHeadChunk.chunk.ToEncodedChunks(c.minTime, c.maxTime, useXOR2, useHistogramST) {
+					if err != nil {
+						handleChunkWriteError(err)
+						return tmpChks, headChunksBuf
+					}
 					addChunk(chk.minTime, chk.maxTime, ref, chk.chunk)
 				}
 			} else {
@@ -141,7 +145,7 @@ func getOOOSeriesChunks(s *memSeries, useXOR2, useHistogramST bool, mint, maxt i
 
 	// There is nothing to do if we did not collect any chunk.
 	if len(tmpChks) == 0 {
-		return headChunksBuf
+		return tmpChks, headChunksBuf
 	}
 
 	// Next we want to sort all the collected chunks by min time so we can find
@@ -172,7 +176,7 @@ func getOOOSeriesChunks(s *memSeries, useXOR2, useHistogramST bool, mint, maxt i
 	}
 	*chks = append(*chks, toBeMerged)
 
-	return headChunksBuf
+	return tmpChks, headChunksBuf
 }
 
 // Fake Chunk object to pass a set of Metas inside Meta.Chunk.
@@ -552,7 +556,7 @@ func (ir *OOOCompactionHeadIndexReader) Series(ref storage.SeriesRef, builder *l
 		return nil
 	}
 
-	getOOOSeriesChunks(s, ir.ch.head.opts.UseXOR2FloatEncoding(), ir.ch.head.opts.EnableHistogramSTEncoding.Load(), ir.ch.mint, ir.ch.maxt, 0, ir.ch.lastMmapRef, false, 0, chks, nil)
+	_, _ = getOOOSeriesChunks(s, ir.ch.head.opts.UseXOR2FloatEncoding(), ir.ch.head.opts.EnableHistogramSTEncoding.Load(), ir.ch.mint, ir.ch.maxt, 0, ir.ch.lastMmapRef, false, 0, chks, nil, nil)
 	return nil
 }
 

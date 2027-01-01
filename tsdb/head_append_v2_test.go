@@ -3021,7 +3021,7 @@ func testWBLReplayAppenderV2(t *testing.T, scenario sampleTypeScenario, enableST
 	require.False(t, ok)
 	require.NotNil(t, ms)
 
-	chks, err := ms.ooo.oooHeadChunk.chunk.ToEncodedChunks(math.MinInt64, math.MaxInt64, h.opts.UseXOR2FloatEncoding(), h.opts.EnableHistogramSTEncoding.Load())
+	chks, err := collectEncodedChunks(ms.ooo.oooHeadChunk.chunk, math.MinInt64, math.MaxInt64, h.opts.UseXOR2FloatEncoding(), h.opts.EnableHistogramSTEncoding.Load())
 	require.NoError(t, err)
 	require.Len(t, chks, 1)
 
