@@ -18,14 +18,29 @@ import (
 )
 
 func (r *ChunkedReadResponse) PooledMarshal(p *sync.Pool) ([]byte, error) {
-	size := r.Size()
-	data, ok := p.Get().(*[]byte)
-	if ok && cap(*data) >= size {
-		n, err := r.MarshalToSizedBuffer((*data)[:size])
-		if err != nil {
-			return nil, err
+	return pooledMarshal(r, p)
+}
+
+func (r *ChunkedReadResponseV2) PooledMarshal(p *sync.Pool) ([]byte, error) {
+	return pooledMarshal(r, p)
+}
+
+type sizedMarshaller interface {
+	Size() int
+	MarshalToSizedBuffer([]byte) (int, error)
+	Marshal() ([]byte, error)
+}
+
+func pooledMarshal(r sizedMarshaller, p *sync.Pool) ([]byte, error) {
+	if p != nil {
+		size := r.Size()
+		if data, ok := p.Get().(*[]byte); ok && cap(*data) >= size {
+			n, err := r.MarshalToSizedBuffer((*data)[:size])
+			if err != nil {
+				return nil, err
+			}
+			return (*data)[:n], nil
 		}
-		return (*data)[:n], nil
 	}
 	return r.Marshal()
 }

@@ -728,6 +728,14 @@ func TestFromQueryResultWithDuplicates(t *testing.T) {
 
 func TestNegotiateResponseType(t *testing.T) {
 	r, err := NegotiateResponseType([]prompb.ReadRequest_ResponseType{
+		prompb.ReadRequest_STREAMED_CHUNKS_V2,
+		prompb.ReadRequest_STREAMED_XOR_CHUNKS,
+		prompb.ReadRequest_SAMPLES,
+	})
+	require.NoError(t, err)
+	require.Equal(t, prompb.ReadRequest_STREAMED_CHUNKS_V2, r)
+
+	r, err = NegotiateResponseType([]prompb.ReadRequest_ResponseType{
 		prompb.ReadRequest_STREAMED_XOR_CHUNKS,
 		prompb.ReadRequest_SAMPLES,
 	})
@@ -747,7 +755,7 @@ func TestNegotiateResponseType(t *testing.T) {
 
 	_, err = NegotiateResponseType([]prompb.ReadRequest_ResponseType{20})
 	require.Error(t, err, "expected error due to not supported requested response types")
-	require.EqualError(t, err, "server does not support any of the requested response types: [20]; supported: map[SAMPLES:{} STREAMED_XOR_CHUNKS:{}]")
+	require.EqualError(t, err, "server does not support any of the requested response types: [20]; supported: map[SAMPLES:{} STREAMED_XOR_CHUNKS:{} STREAMED_CHUNKS_V2:{}]")
 }
 
 func TestMergeLabels(t *testing.T) {

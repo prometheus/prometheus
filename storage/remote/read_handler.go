@@ -44,6 +44,7 @@ type readHandler struct {
 	queries                   prometheus.Gauge
 	gateWaitDuration          prometheus.Histogram
 	marshalPool               *sync.Pool
+	v2EncoderPool             *sync.Pool
 }
 
 // NewReadHandler creates a http.Handler that accepts remote read requests and
@@ -58,6 +59,7 @@ func NewReadHandler(logger *slog.Logger, r prometheus.Registerer, queryable stor
 		remoteReadGate:            gate.New(remoteReadConcurrencyLimit),
 		remoteReadMaxBytesInFrame: remoteReadMaxBytesInFrame,
 		marshalPool:               &sync.Pool{},
+		v2EncoderPool:             &sync.Pool{},
 
 		queries: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -123,6 +125,8 @@ func (h *readHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch responseType {
+	case prompb.ReadRequest_STREAMED_CHUNKS_V2:
+		h.remoteReadStreamedChunksV2(ctx, w, req, externalLabels, sortedExternalLabels)
 	case prompb.ReadRequest_STREAMED_XOR_CHUNKS:
 		h.remoteReadStreamedXORChunks(ctx, w, req, externalLabels, sortedExternalLabels)
 	default:
@@ -205,7 +209,58 @@ func (h *readHandler) remoteReadSamples(
 }
 
 func (h *readHandler) remoteReadStreamedXORChunks(ctx context.Context, w http.ResponseWriter, req *prompb.ReadRequest, externalLabels map[string]string, sortedExternalLabels []prompb.Label) {
-	w.Header().Set("Content-Type", "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponse")
+	h.remoteReadStreamed(ctx, w, req, externalLabels, "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponse", func(cw io.Writer, queryIndex int64, ss storage.ChunkSeriesSet) (annotations.Annotations, error) {
+		return StreamChunkedReadResponses(
+			cw,
+			queryIndex,
+			ss,
+			sortedExternalLabels,
+			h.remoteReadMaxBytesInFrame,
+			h.marshalPool,
+		)
+	})
+}
+
+func (h *readHandler) remoteReadStreamedChunksV2(ctx context.Context, w http.ResponseWriter, req *prompb.ReadRequest, externalLabels map[string]string, sortedExternalLabels []prompb.Label) {
+	var symEnc *streamSymbolEncoder
+	if h.v2EncoderPool != nil {
+		if pooled, ok := h.v2EncoderPool.Get().(*streamSymbolEncoder); ok {
+			symEnc = pooled
+			symEnc.reset(defaultStreamSymbolTableSize)
+		}
+	}
+	if symEnc == nil {
+		symEnc = newStreamSymbolEncoder(defaultStreamSymbolTableSize)
+	}
+	defer func() {
+		if h.v2EncoderPool != nil {
+			symEnc.reset(defaultStreamSymbolTableSize)
+			h.v2EncoderPool.Put(symEnc)
+		}
+	}()
+
+	h.remoteReadStreamed(ctx, w, req, externalLabels, chunkedReadV2ContentType, func(cw io.Writer, queryIndex int64, ss storage.ChunkSeriesSet) (annotations.Annotations, error) {
+		return StreamChunkedReadResponsesV2(
+			cw,
+			queryIndex,
+			ss,
+			sortedExternalLabels,
+			h.remoteReadMaxBytesInFrame,
+			h.marshalPool,
+			symEnc,
+		)
+	})
+}
+
+func (h *readHandler) remoteReadStreamed(
+	ctx context.Context,
+	w http.ResponseWriter,
+	req *prompb.ReadRequest,
+	externalLabels map[string]string,
+	contentType string,
+	streamFn func(cw io.Writer, queryIndex int64, ss storage.ChunkSeriesSet) (annotations.Annotations, error),
+) {
+	w.Header().Set("Content-Type", contentType)
 
 	f, ok := w.(http.Flusher)
 	if !ok {
@@ -246,15 +301,8 @@ func (h *readHandler) remoteReadStreamedXORChunks(ctx context.Context, w http.Re
 				}
 			}
 
-			ws, err := StreamChunkedReadResponses(
-				cw,
-				int64(i),
-				// The streaming API has to provide the series sorted.
-				querier.Select(ctx, true, hints, filteredMatchers...),
-				sortedExternalLabels,
-				h.remoteReadMaxBytesInFrame,
-				h.marshalPool,
-			)
+			// The streaming API has to provide the series sorted.
+			ws, err := streamFn(cw, int64(i), querier.Select(ctx, true, hints, filteredMatchers...))
 			if err != nil {
 				return err
 			}

@@ -43,16 +43,27 @@ const (
 	// Content-Type: "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponse"
 	// Content-Encoding: ""
 	ReadRequest_STREAMED_XOR_CHUNKS ReadRequest_ResponseType = 1
+	// Server will stream delimited ChunkedReadResponseV2 messages containing
+	// batched series with chunks and a bounded streaming symbol table for labels.
+	// Each message is following varint size and fixed size bigendian
+	// uint32 for CRC32 Castagnoli checksum.
+	//
+	// Response headers:
+	// Content-Type: "application/x-streamed-protobuf; proto=prometheus.ChunkedReadResponseV2"
+	// Content-Encoding: ""
+	ReadRequest_STREAMED_CHUNKS_V2 ReadRequest_ResponseType = 2
 )
 
 var ReadRequest_ResponseType_name = map[int32]string{
 	0: "SAMPLES",
 	1: "STREAMED_XOR_CHUNKS",
+	2: "STREAMED_CHUNKS_V2",
 }
 
 var ReadRequest_ResponseType_value = map[string]int32{
 	"SAMPLES":             0,
 	"STREAMED_XOR_CHUNKS": 1,
+	"STREAMED_CHUNKS_V2":  2,
 }
 
 func (x ReadRequest_ResponseType) String() string {
@@ -407,6 +418,145 @@ func (m *ChunkedReadResponse) GetQueryIndex() int64 {
 	return 0
 }
 
+// ChunkedSeriesV2 represents a single encoded time series in STREAMED_CHUNKS_V2.
+type ChunkedSeriesV2 struct {
+	// Symbol references into the stream's symbol table: alternating
+	// [name_id, value_id, ...] pairs ordered by label name. Must have even length.
+	LabelRefs []uint32 `protobuf:"varint,1,rep,packed,name=label_refs,json=labelRefs,proto3" json:"label_refs,omitempty"`
+	// Chunks will be in start time order and may overlap.
+	Chunks               []Chunk  `protobuf:"bytes,2,rep,name=chunks,proto3" json:"chunks"`
+	XXX_NoUnkeyedLiteral struct{} `json:"-"`
+	XXX_unrecognized     []byte   `json:"-"`
+	XXX_sizecache        int32    `json:"-"`
+}
+
+func (m *ChunkedSeriesV2) Reset()         { *m = ChunkedSeriesV2{} }
+func (m *ChunkedSeriesV2) String() string { return proto.CompactTextString(m) }
+func (*ChunkedSeriesV2) ProtoMessage()    {}
+func (*ChunkedSeriesV2) Descriptor() ([]byte, []int) {
+	return fileDescriptor_eefc82927d57d89b, []int{6}
+}
+func (m *ChunkedSeriesV2) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *ChunkedSeriesV2) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_ChunkedSeriesV2.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *ChunkedSeriesV2) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_ChunkedSeriesV2.Merge(m, src)
+}
+func (m *ChunkedSeriesV2) XXX_Size() int {
+	return m.Size()
+}
+func (m *ChunkedSeriesV2) XXX_DiscardUnknown() {
+	xxx_messageInfo_ChunkedSeriesV2.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_ChunkedSeriesV2 proto.InternalMessageInfo
+
+func (m *ChunkedSeriesV2) GetLabelRefs() []uint32 {
+	if m != nil {
+		return m.LabelRefs
+	}
+	return nil
+}
+
+func (m *ChunkedSeriesV2) GetChunks() []Chunk {
+	if m != nil {
+		return m.Chunks
+	}
+	return nil
+}
+
+// ChunkedReadResponseV2 is a response when response_type equals STREAMED_CHUNKS_V2.
+// Multiple series may be batched in each frame up to the configured frame byte limit
+// while maintaining sorted series order per query_index. Each frame may also update
+// the stream's bounded symbol table before resolving label_refs in chunked_series.
+type ChunkedReadResponseV2 struct {
+	ChunkedSeries []ChunkedSeriesV2 `protobuf:"bytes,1,rep,name=chunked_series,json=chunkedSeries,proto3" json:"chunked_series"`
+	// query_index represents an index of the query from ReadRequest.queries these chunks relate to.
+	QueryIndex int64 `protobuf:"varint,2,opt,name=query_index,json=queryIndex,proto3" json:"query_index,omitempty"`
+	// Symbol table entries to apply before decoding label_refs in chunked_series.
+	// When symbol_ids is empty, entries append sequentially to the table; otherwise
+	// len(symbol_ids) must equal len(symbols) and each symbol_ids[i] writes to
+	// slot symbol_ids[i] (appending at table length or updating an existing slot).
+	Symbols              []string `protobuf:"bytes,3,rep,name=symbols,proto3" json:"symbols,omitempty"`
+	SymbolIds            []uint32 `protobuf:"varint,4,rep,packed,name=symbol_ids,json=symbolIds,proto3" json:"symbol_ids,omitempty"`
+	XXX_NoUnkeyedLiteral struct{} `json:"-"`
+	XXX_unrecognized     []byte   `json:"-"`
+	XXX_sizecache        int32    `json:"-"`
+}
+
+func (m *ChunkedReadResponseV2) Reset()         { *m = ChunkedReadResponseV2{} }
+func (m *ChunkedReadResponseV2) String() string { return proto.CompactTextString(m) }
+func (*ChunkedReadResponseV2) ProtoMessage()    {}
+func (*ChunkedReadResponseV2) Descriptor() ([]byte, []int) {
+	return fileDescriptor_eefc82927d57d89b, []int{7}
+}
+func (m *ChunkedReadResponseV2) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *ChunkedReadResponseV2) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_ChunkedReadResponseV2.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *ChunkedReadResponseV2) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_ChunkedReadResponseV2.Merge(m, src)
+}
+func (m *ChunkedReadResponseV2) XXX_Size() int {
+	return m.Size()
+}
+func (m *ChunkedReadResponseV2) XXX_DiscardUnknown() {
+	xxx_messageInfo_ChunkedReadResponseV2.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_ChunkedReadResponseV2 proto.InternalMessageInfo
+
+func (m *ChunkedReadResponseV2) GetChunkedSeries() []ChunkedSeriesV2 {
+	if m != nil {
+		return m.ChunkedSeries
+	}
+	return nil
+}
+
+func (m *ChunkedReadResponseV2) GetQueryIndex() int64 {
+	if m != nil {
+		return m.QueryIndex
+	}
+	return 0
+}
+
+func (m *ChunkedReadResponseV2) GetSymbols() []string {
+	if m != nil {
+		return m.Symbols
+	}
+	return nil
+}
+
+func (m *ChunkedReadResponseV2) GetSymbolIds() []uint32 {
+	if m != nil {
+		return m.SymbolIds
+	}
+	return nil
+}
+
 func init() {
 	proto.RegisterEnum("prometheus.ReadRequest_ResponseType", ReadRequest_ResponseType_name, ReadRequest_ResponseType_value)
 	proto.RegisterType((*WriteRequest)(nil), "prometheus.WriteRequest")
@@ -415,43 +565,52 @@ func init() {
 	proto.RegisterType((*Query)(nil), "prometheus.Query")
 	proto.RegisterType((*QueryResult)(nil), "prometheus.QueryResult")
 	proto.RegisterType((*ChunkedReadResponse)(nil), "prometheus.ChunkedReadResponse")
+	proto.RegisterType((*ChunkedSeriesV2)(nil), "prometheus.ChunkedSeriesV2")
+	proto.RegisterType((*ChunkedReadResponseV2)(nil), "prometheus.ChunkedReadResponseV2")
 }
 
 func init() { proto.RegisterFile("remote.proto", fileDescriptor_eefc82927d57d89b) }
 
 var fileDescriptor_eefc82927d57d89b = []byte{
-	// 493 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x8c, 0x53, 0xcd, 0x6e, 0xd3, 0x40,
-	0x10, 0xee, 0x26, 0x69, 0x13, 0x8d, 0x43, 0x14, 0xb6, 0x2d, 0x09, 0x39, 0xa4, 0x91, 0xc5, 0xc1,
-	0x52, 0x51, 0x10, 0xa1, 0xe2, 0xd4, 0x03, 0x69, 0x89, 0x54, 0xa0, 0xe6, 0x67, 0x1d, 0x04, 0x42,
-	0x48, 0x96, 0x63, 0x8f, 0x1a, 0x8b, 0xfa, 0xa7, 0xbb, 0x6b, 0xa9, 0x79, 0x0b, 0x9e, 0x89, 0x53,
-	0x4f, 0x88, 0x27, 0x40, 0x28, 0x4f, 0x82, 0xbc, 0xb6, 0xcb, 0x06, 0x2e, 0xdc, 0xd6, 0xdf, 0xdf,
-	0xce, 0x8c, 0x67, 0xa1, 0xcd, 0x31, 0x4a, 0x24, 0x8e, 0x53, 0x9e, 0xc8, 0x84, 0x42, 0xca, 0x93,
-	0x08, 0xe5, 0x12, 0x33, 0x31, 0x30, 0xe4, 0x2a, 0x45, 0x51, 0x10, 0x83, 0xbd, 0x8b, 0xe4, 0x22,
-	0x51, 0xc7, 0x47, 0xf9, 0xa9, 0x40, 0xcd, 0xaf, 0x04, 0xda, 0x1f, 0x78, 0x28, 0x91, 0xe1, 0x55,
-	0x86, 0x42, 0xd2, 0x63, 0x00, 0x19, 0x46, 0x28, 0x90, 0x87, 0x28, 0xfa, 0x64, 0x54, 0xb7, 0x8c,
-	0xc9, 0xbd, 0xf1, 0x9f, 0xd0, 0xf1, 0x3c, 0x8c, 0xd0, 0x51, 0xec, 0x49, 0xe3, 0xe6, 0xe7, 0xc1,
-	0x16, 0xd3, 0xf4, 0xf4, 0x18, 0x5a, 0x11, 0x4a, 0x2f, 0xf0, 0xa4, 0xd7, 0xaf, 0x2b, 0xef, 0x40,
-	0xf7, 0xda, 0x28, 0x79, 0xe8, 0xdb, 0xa5, 0xa2, 0xf4, 0xdf, 0x3a, 0x5e, 0x36, 0x5a, 0xb5, 0x6e,
-	0xdd, 0xfc, 0x4e, 0xc0, 0x60, 0xe8, 0x05, 0x55, 0x45, 0x87, 0xd0, 0xbc, 0xca, 0xf4, 0x72, 0xee,
-	0xea, 0x91, 0xef, 0x32, 0xe4, 0x2b, 0x56, 0x29, 0xe8, 0x67, 0xe8, 0x79, 0xbe, 0x8f, 0xa9, 0xc4,
-	0xc0, 0xe5, 0x28, 0xd2, 0x24, 0x16, 0xe8, 0xaa, 0x31, 0xf4, 0x6b, 0xa3, 0xba, 0xd5, 0x99, 0x3c,
-	0xd0, 0xcd, 0xda, 0x35, 0x63, 0x56, 0xaa, 0xe7, 0xab, 0x14, 0xd9, 0x7e, 0x15, 0xa2, 0xa3, 0xc2,
-	0x3c, 0x82, 0xb6, 0x0e, 0x50, 0x03, 0x9a, 0xce, 0xd4, 0x7e, 0x7b, 0x3e, 0x73, 0xba, 0x5b, 0xb4,
-	0x07, 0xbb, 0xce, 0x9c, 0xcd, 0xa6, 0xf6, 0xec, 0xb9, 0xfb, 0xf1, 0x0d, 0x73, 0x4f, 0xcf, 0xde,
-	0xbf, 0x7e, 0xe5, 0x74, 0x89, 0x39, 0x85, 0x76, 0x71, 0x51, 0xe1, 0xa4, 0x8f, 0xa1, 0xc9, 0x51,
-	0x64, 0x97, 0xb2, 0x6a, 0xa8, 0xf7, 0x6f, 0x43, 0x8a, 0x67, 0x95, 0xce, 0xfc, 0x46, 0x60, 0x5b,
-	0x11, 0xf4, 0x21, 0x50, 0x21, 0x3d, 0x2e, 0x5d, 0x35, 0x75, 0xe9, 0x45, 0xa9, 0x1b, 0xe5, 0x39,
-	0xc4, 0xaa, 0xb3, 0xae, 0x62, 0xe6, 0x15, 0x61, 0x0b, 0x6a, 0x41, 0x17, 0xe3, 0x60, 0x53, 0x5b,
-	0x53, 0xda, 0x0e, 0xc6, 0x81, 0xae, 0x3c, 0x82, 0x56, 0xe4, 0x49, 0x7f, 0x89, 0x5c, 0x94, 0x7f,
-	0xae, 0xaf, 0x57, 0x75, 0xee, 0x2d, 0xf0, 0xd2, 0x2e, 0x04, 0xec, 0x56, 0x49, 0x0f, 0x61, 0x7b,
-	0x19, 0xc6, 0x52, 0xf4, 0x1b, 0x23, 0x62, 0x19, 0x93, 0xfd, 0xbf, 0x87, 0x7b, 0x96, 0x93, 0xac,
-	0xd0, 0x98, 0x33, 0x30, 0xb4, 0xe6, 0xe8, 0xd3, 0xff, 0xdf, 0x34, 0x7d, 0xc7, 0xcc, 0x6b, 0xd8,
-	0x3d, 0x5d, 0x66, 0xf1, 0x17, 0x0c, 0x36, 0xa6, 0xfa, 0x0c, 0x3a, 0x7e, 0x01, 0xbb, 0x1b, 0x91,
-	0xf7, 0xf5, 0xc8, 0xd2, 0x58, 0xa6, 0xde, 0xf1, 0xf5, 0x4f, 0x7a, 0x00, 0x46, 0xbe, 0x46, 0x2b,
-	0x37, 0x8c, 0x03, 0xbc, 0x2e, 0xe7, 0x04, 0x0a, 0x7a, 0x91, 0x23, 0x27, 0x7b, 0x37, 0xeb, 0x21,
-	0xf9, 0xb1, 0x1e, 0x92, 0x5f, 0xeb, 0x21, 0xf9, 0xb4, 0x93, 0xe7, 0xa6, 0x8b, 0xc5, 0x8e, 0x7a,
-	0x49, 0x4f, 0x7e, 0x0f, 0x00, 0x13, 0x18, 0x12, 0x0a, 0x88, 0x03, 0x00, 0x00,
+	// 600 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x94, 0x54, 0x5d, 0x4f, 0x13, 0x41,
+	0x14, 0x65, 0x5b, 0xa0, 0x70, 0xb7, 0x60, 0x1d, 0xbe, 0x2a, 0x46, 0x20, 0x1b, 0x1f, 0x9a, 0x60,
+	0x4a, 0x5c, 0x8d, 0x4f, 0x3c, 0x08, 0xd8, 0x04, 0x94, 0xf5, 0x63, 0x5a, 0xab, 0x31, 0x26, 0x9b,
+	0xed, 0xee, 0x85, 0x6e, 0xec, 0x7e, 0x30, 0x33, 0x9b, 0xd0, 0x7f, 0xe1, 0xff, 0xf1, 0xcd, 0x27,
+	0x1e, 0xfd, 0x05, 0xc6, 0xf0, 0xe0, 0xef, 0x30, 0x3b, 0xb3, 0x8b, 0x53, 0x94, 0x44, 0xdf, 0x66,
+	0xcf, 0x39, 0xf7, 0xcc, 0x3d, 0x77, 0x6e, 0x0b, 0x75, 0x86, 0x51, 0x22, 0xb0, 0x9d, 0xb2, 0x44,
+	0x24, 0x04, 0x52, 0x96, 0x44, 0x28, 0x86, 0x98, 0xf1, 0x75, 0x53, 0x8c, 0x53, 0xe4, 0x8a, 0x58,
+	0x5f, 0x3e, 0x4d, 0x4e, 0x13, 0x79, 0xdc, 0xc9, 0x4f, 0x0a, 0xb5, 0x3e, 0x1b, 0x50, 0x7f, 0xc7,
+	0x42, 0x81, 0x14, 0xcf, 0x32, 0xe4, 0x82, 0xec, 0x02, 0x88, 0x30, 0x42, 0x8e, 0x2c, 0x44, 0xde,
+	0x34, 0xb6, 0xaa, 0x2d, 0xd3, 0x5e, 0x6d, 0xff, 0x36, 0x6d, 0xf7, 0xc2, 0x08, 0xbb, 0x92, 0xdd,
+	0x9f, 0xbe, 0xf8, 0xbe, 0x39, 0x45, 0x35, 0x3d, 0xd9, 0x85, 0xb9, 0x08, 0x85, 0x17, 0x78, 0xc2,
+	0x6b, 0x56, 0x65, 0xed, 0xba, 0x5e, 0xeb, 0xa0, 0x60, 0xa1, 0xef, 0x14, 0x8a, 0xa2, 0xfe, 0xaa,
+	0xe2, 0xf9, 0xf4, 0x5c, 0xa5, 0x51, 0xb5, 0x7e, 0x1a, 0x60, 0x52, 0xf4, 0x82, 0xb2, 0xa3, 0x6d,
+	0xa8, 0x9d, 0x65, 0x7a, 0x3b, 0xb7, 0x75, 0xcb, 0x37, 0x19, 0xb2, 0x31, 0x2d, 0x15, 0xe4, 0x23,
+	0xac, 0x79, 0xbe, 0x8f, 0xa9, 0xc0, 0xc0, 0x65, 0xc8, 0xd3, 0x24, 0xe6, 0xe8, 0xca, 0x31, 0x34,
+	0x2b, 0x5b, 0xd5, 0xd6, 0xa2, 0x7d, 0x5f, 0x2f, 0xd6, 0xae, 0x69, 0xd3, 0x42, 0xdd, 0x1b, 0xa7,
+	0x48, 0x57, 0x4a, 0x13, 0x1d, 0xe5, 0xd6, 0x31, 0xd4, 0x75, 0x80, 0x98, 0x50, 0xeb, 0xee, 0x39,
+	0xaf, 0x8f, 0x3b, 0xdd, 0xc6, 0x14, 0x59, 0x83, 0xa5, 0x6e, 0x8f, 0x76, 0xf6, 0x9c, 0xce, 0x33,
+	0xf7, 0xfd, 0x2b, 0xea, 0x1e, 0x1c, 0xbe, 0x7d, 0xf9, 0xa2, 0xdb, 0x30, 0xc8, 0x2a, 0x90, 0x2b,
+	0x42, 0x81, 0x6e, 0xdf, 0x6e, 0x54, 0xac, 0x3d, 0xa8, 0xab, 0x06, 0x94, 0x23, 0x79, 0x08, 0x35,
+	0x86, 0x3c, 0x1b, 0x89, 0x32, 0xe8, 0xda, 0x9f, 0x41, 0x25, 0x4f, 0x4b, 0x9d, 0xf5, 0xd5, 0x80,
+	0x19, 0x49, 0x90, 0x07, 0x40, 0xb8, 0xf0, 0x98, 0x70, 0xe5, 0x6b, 0x08, 0x2f, 0x4a, 0xdd, 0x28,
+	0xf7, 0x31, 0x5a, 0x55, 0xda, 0x90, 0x4c, 0xaf, 0x24, 0x1c, 0x4e, 0x5a, 0xd0, 0xc0, 0x38, 0x98,
+	0xd4, 0x56, 0xa4, 0x76, 0x11, 0xe3, 0x40, 0x57, 0x3e, 0x86, 0xb9, 0xc8, 0x13, 0xfe, 0x10, 0x19,
+	0x2f, 0x5e, 0xb4, 0xa9, 0x77, 0x75, 0xec, 0x0d, 0x70, 0xe4, 0x28, 0x01, 0xbd, 0x52, 0x92, 0x6d,
+	0x98, 0x19, 0x86, 0xb1, 0xe0, 0xcd, 0xe9, 0x2d, 0xa3, 0x65, 0xda, 0x2b, 0xd7, 0x87, 0x7e, 0x98,
+	0x93, 0x54, 0x69, 0xac, 0x0e, 0x98, 0x5a, 0x38, 0xf2, 0xe4, 0xdf, 0x37, 0x50, 0xdf, 0x3d, 0xeb,
+	0x1c, 0x96, 0x0e, 0x86, 0x59, 0xfc, 0x09, 0x83, 0x89, 0xa9, 0x3e, 0x85, 0x45, 0x5f, 0xc1, 0xee,
+	0x84, 0xe5, 0x1d, 0xdd, 0xb2, 0x28, 0x2c, 0x5c, 0x17, 0x7c, 0xfd, 0x93, 0x6c, 0x82, 0x99, 0xaf,
+	0xd7, 0xd8, 0x0d, 0xe3, 0x00, 0xcf, 0x8b, 0x39, 0x81, 0x84, 0x8e, 0x72, 0xc4, 0xf2, 0xe0, 0xd6,
+	0x84, 0x41, 0xdf, 0x26, 0xf7, 0x00, 0x46, 0xf9, 0x68, 0x5c, 0x86, 0x27, 0xea, 0xc6, 0x05, 0x3a,
+	0x2f, 0x11, 0x8a, 0x27, 0x9c, 0xec, 0xc0, 0xac, 0xbc, 0x43, 0x6d, 0xe5, 0xb5, 0x95, 0x96, 0x5e,
+	0xc5, 0x8f, 0xa3, 0x90, 0x59, 0x5f, 0x0c, 0x58, 0xf9, 0x4b, 0xba, 0xbe, 0x4d, 0x0e, 0x6f, 0xc8,
+	0x77, 0xf7, 0xc6, 0x7c, 0x7d, 0xbb, 0x30, 0xff, 0xcf, 0x9c, 0xa4, 0x09, 0x35, 0x3e, 0x8e, 0x06,
+	0xc9, 0x48, 0xad, 0xc2, 0x3c, 0x2d, 0x3f, 0xf3, 0xb8, 0xea, 0xe8, 0x86, 0x41, 0xfe, 0xe8, 0x32,
+	0xae, 0x42, 0x8e, 0x02, 0xbe, 0xbf, 0x7c, 0x71, 0xb9, 0x61, 0x7c, 0xbb, 0xdc, 0x30, 0x7e, 0x5c,
+	0x6e, 0x18, 0x1f, 0x66, 0xf3, 0xc6, 0xd2, 0xc1, 0x60, 0x56, 0xfe, 0x05, 0x3d, 0xfa, 0x35, 0x00,
+	0xa9, 0xd4, 0xf0, 0xd9, 0xc1, 0x04, 0x00, 0x00,
 }
 
 func (m *WriteRequest) Marshal() (dAtA []byte, err error) {
@@ -759,6 +918,138 @@ func (m *ChunkedReadResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	return len(dAtA) - i, nil
 }
 
+func (m *ChunkedSeriesV2) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ChunkedSeriesV2) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ChunkedSeriesV2) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.XXX_unrecognized != nil {
+		i -= len(m.XXX_unrecognized)
+		copy(dAtA[i:], m.XXX_unrecognized)
+	}
+	if len(m.Chunks) > 0 {
+		for iNdEx := len(m.Chunks) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.Chunks[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintRemote(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0x12
+		}
+	}
+	if len(m.LabelRefs) > 0 {
+		dAtA5 := make([]byte, len(m.LabelRefs)*10)
+		var j4 int
+		for _, num := range m.LabelRefs {
+			for num >= 1<<7 {
+				dAtA5[j4] = uint8(uint64(num)&0x7f | 0x80)
+				num >>= 7
+				j4++
+			}
+			dAtA5[j4] = uint8(num)
+			j4++
+		}
+		i -= j4
+		copy(dAtA[i:], dAtA5[:j4])
+		i = encodeVarintRemote(dAtA, i, uint64(j4))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *ChunkedReadResponseV2) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ChunkedReadResponseV2) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ChunkedReadResponseV2) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.XXX_unrecognized != nil {
+		i -= len(m.XXX_unrecognized)
+		copy(dAtA[i:], m.XXX_unrecognized)
+	}
+	if len(m.SymbolIds) > 0 {
+		dAtA7 := make([]byte, len(m.SymbolIds)*10)
+		var j6 int
+		for _, num := range m.SymbolIds {
+			for num >= 1<<7 {
+				dAtA7[j6] = uint8(uint64(num)&0x7f | 0x80)
+				num >>= 7
+				j6++
+			}
+			dAtA7[j6] = uint8(num)
+			j6++
+		}
+		i -= j6
+		copy(dAtA[i:], dAtA7[:j6])
+		i = encodeVarintRemote(dAtA, i, uint64(j6))
+		i--
+		dAtA[i] = 0x22
+	}
+	if len(m.Symbols) > 0 {
+		for iNdEx := len(m.Symbols) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.Symbols[iNdEx])
+			copy(dAtA[i:], m.Symbols[iNdEx])
+			i = encodeVarintRemote(dAtA, i, uint64(len(m.Symbols[iNdEx])))
+			i--
+			dAtA[i] = 0x1a
+		}
+	}
+	if m.QueryIndex != 0 {
+		i = encodeVarintRemote(dAtA, i, uint64(m.QueryIndex))
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.ChunkedSeries) > 0 {
+		for iNdEx := len(m.ChunkedSeries) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.ChunkedSeries[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintRemote(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0xa
+		}
+	}
+	return len(dAtA) - i, nil
+}
+
 func encodeVarintRemote(dAtA []byte, offset int, v uint64) int {
 	offset -= sovRemote(v)
 	base := offset
@@ -897,6 +1188,65 @@ func (m *ChunkedReadResponse) Size() (n int) {
 	}
 	if m.QueryIndex != 0 {
 		n += 1 + sovRemote(uint64(m.QueryIndex))
+	}
+	if m.XXX_unrecognized != nil {
+		n += len(m.XXX_unrecognized)
+	}
+	return n
+}
+
+func (m *ChunkedSeriesV2) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if len(m.LabelRefs) > 0 {
+		l = 0
+		for _, e := range m.LabelRefs {
+			l += sovRemote(uint64(e))
+		}
+		n += 1 + sovRemote(uint64(l)) + l
+	}
+	if len(m.Chunks) > 0 {
+		for _, e := range m.Chunks {
+			l = e.Size()
+			n += 1 + l + sovRemote(uint64(l))
+		}
+	}
+	if m.XXX_unrecognized != nil {
+		n += len(m.XXX_unrecognized)
+	}
+	return n
+}
+
+func (m *ChunkedReadResponseV2) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if len(m.ChunkedSeries) > 0 {
+		for _, e := range m.ChunkedSeries {
+			l = e.Size()
+			n += 1 + l + sovRemote(uint64(l))
+		}
+	}
+	if m.QueryIndex != 0 {
+		n += 1 + sovRemote(uint64(m.QueryIndex))
+	}
+	if len(m.Symbols) > 0 {
+		for _, s := range m.Symbols {
+			l = len(s)
+			n += 1 + l + sovRemote(uint64(l))
+		}
+	}
+	if len(m.SymbolIds) > 0 {
+		l = 0
+		for _, e := range m.SymbolIds {
+			l += sovRemote(uint64(e))
+		}
+		n += 1 + sovRemote(uint64(l)) + l
 	}
 	if m.XXX_unrecognized != nil {
 		n += len(m.XXX_unrecognized)
@@ -1593,6 +1943,379 @@ func (m *ChunkedReadResponse) Unmarshal(dAtA []byte) error {
 				if b < 0x80 {
 					break
 				}
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipRemote(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthRemote
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.XXX_unrecognized = append(m.XXX_unrecognized, dAtA[iNdEx:iNdEx+skippy]...)
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *ChunkedSeriesV2) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowRemote
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ChunkedSeriesV2: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ChunkedSeriesV2: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType == 0 {
+				var v uint32
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowRemote
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					v |= uint32(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				m.LabelRefs = append(m.LabelRefs, v)
+			} else if wireType == 2 {
+				var packedLen int
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowRemote
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					packedLen |= int(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				if packedLen < 0 {
+					return ErrInvalidLengthRemote
+				}
+				postIndex := iNdEx + packedLen
+				if postIndex < 0 {
+					return ErrInvalidLengthRemote
+				}
+				if postIndex > l {
+					return io.ErrUnexpectedEOF
+				}
+				var elementCount int
+				var count int
+				for _, integer := range dAtA[iNdEx:postIndex] {
+					if integer < 128 {
+						count++
+					}
+				}
+				elementCount = count
+				if elementCount != 0 && len(m.LabelRefs) == 0 {
+					m.LabelRefs = make([]uint32, 0, elementCount)
+				}
+				for iNdEx < postIndex {
+					var v uint32
+					for shift := uint(0); ; shift += 7 {
+						if shift >= 64 {
+							return ErrIntOverflowRemote
+						}
+						if iNdEx >= l {
+							return io.ErrUnexpectedEOF
+						}
+						b := dAtA[iNdEx]
+						iNdEx++
+						v |= uint32(b&0x7F) << shift
+						if b < 0x80 {
+							break
+						}
+					}
+					m.LabelRefs = append(m.LabelRefs, v)
+				}
+			} else {
+				return fmt.Errorf("proto: wrong wireType = %d for field LabelRefs", wireType)
+			}
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Chunks", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowRemote
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthRemote
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthRemote
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Chunks = append(m.Chunks, Chunk{})
+			if err := m.Chunks[len(m.Chunks)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipRemote(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthRemote
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.XXX_unrecognized = append(m.XXX_unrecognized, dAtA[iNdEx:iNdEx+skippy]...)
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *ChunkedReadResponseV2) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowRemote
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ChunkedReadResponseV2: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ChunkedReadResponseV2: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ChunkedSeries", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowRemote
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthRemote
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthRemote
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ChunkedSeries = append(m.ChunkedSeries, ChunkedSeriesV2{})
+			if err := m.ChunkedSeries[len(m.ChunkedSeries)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field QueryIndex", wireType)
+			}
+			m.QueryIndex = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowRemote
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.QueryIndex |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Symbols", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowRemote
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthRemote
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthRemote
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Symbols = append(m.Symbols, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 4:
+			if wireType == 0 {
+				var v uint32
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowRemote
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					v |= uint32(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				m.SymbolIds = append(m.SymbolIds, v)
+			} else if wireType == 2 {
+				var packedLen int
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowRemote
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					packedLen |= int(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				if packedLen < 0 {
+					return ErrInvalidLengthRemote
+				}
+				postIndex := iNdEx + packedLen
+				if postIndex < 0 {
+					return ErrInvalidLengthRemote
+				}
+				if postIndex > l {
+					return io.ErrUnexpectedEOF
+				}
+				var elementCount int
+				var count int
+				for _, integer := range dAtA[iNdEx:postIndex] {
+					if integer < 128 {
+						count++
+					}
+				}
+				elementCount = count
+				if elementCount != 0 && len(m.SymbolIds) == 0 {
+					m.SymbolIds = make([]uint32, 0, elementCount)
+				}
+				for iNdEx < postIndex {
+					var v uint32
+					for shift := uint(0); ; shift += 7 {
+						if shift >= 64 {
+							return ErrIntOverflowRemote
+						}
+						if iNdEx >= l {
+							return io.ErrUnexpectedEOF
+						}
+						b := dAtA[iNdEx]
+						iNdEx++
+						v |= uint32(b&0x7F) << shift
+						if b < 0x80 {
+							break
+						}
+					}
+					m.SymbolIds = append(m.SymbolIds, v)
+				}
+			} else {
+				return fmt.Errorf("proto: wrong wireType = %d for field SymbolIds", wireType)
 			}
 		default:
 			iNdEx = preIndex
