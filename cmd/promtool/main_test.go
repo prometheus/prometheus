@@ -150,6 +150,28 @@ func TestCheckServerStatus(t *testing.T) {
 	}
 }
 
+func TestParseServerURL(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		raw    string
+		scheme string
+		host   string
+	}{
+		{raw: "localhost:9090", scheme: "http", host: "localhost:9090"},
+		{raw: "127.0.0.1:9090", scheme: "http", host: "127.0.0.1:9090"},
+		{raw: "[::1]:9090", scheme: "http", host: "[::1]:9090"},
+		{raw: "localhost", scheme: "http", host: "localhost"},
+		{raw: "https://prom.example.com:9090", scheme: "https", host: "prom.example.com:9090"},
+	} {
+		var target *url.URL
+		v := &serverURLValue{target: &target}
+		require.NoError(t, v.Set(tc.raw))
+		require.Equal(t, tc.scheme, target.Scheme)
+		require.Equal(t, tc.host, target.Host)
+	}
+}
+
 func mockServer(code int, body string) (*httptest.Server, func() *http.Request) {
 	var req *http.Request
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
