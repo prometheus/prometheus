@@ -42,6 +42,33 @@
       "allowedVersions": "<5"
     },
     {
+      "description": "Keep the legacy React app on Bootstrap 4, which @forevolve/bootstrap-dark and tempusdominus-bootstrap-4 require",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "web/ui/react-app/package.json"
+      ],
+      "matchPackageNames": [
+        "bootstrap"
+      ],
+      "allowedVersions": "<5"
+    },
+    {
+      "description": "Keep the legacy React app on jQuery 3, which tempusdominus-bootstrap-4, Flot, jquery.flot.tooltip, and Bootstrap 4 require",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "web/ui/react-app/package.json"
+      ],
+      "matchPackageNames": [
+        "jquery",
+        "@types/jquery"
+      ],
+      "allowedVersions": "<4"
+    },
+    {
       "description": "Wait for npm releases to satisfy pnpm's cooldown",
       "matchDatasources": [
         "npm"
