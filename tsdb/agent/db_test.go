@@ -83,9 +83,9 @@ func TestAppenderBufferResetAfterWALWriteError(t *testing.T) {
 		{
 			name: "logSeries",
 			prepare: func(a *appenderBase) {
-				a.pendingSeries = append(a.pendingSeries, record.RefSeries{
-					Ref:    1,
-					Labels: labels.FromStrings("__name__", "test_metric"),
+				a.pendingSeries = append(a.pendingSeries, &memSeries{
+					ref:  1,
+					lset: labels.FromStrings("__name__", "test_metric"),
 				})
 			},
 			log: func(a *appenderBase) error {
@@ -173,6 +173,226 @@ func TestAppenderClearedAfterWALWriteError(t *testing.T) {
 				require.Empty(t, base.pendingSeries)
 				require.Empty(t, base.pendingSamples)
 				require.Empty(t, base.sampleSeries)
+			})
+		}
+	}
+}
+
+// TestSeriesRecordPrecedesDependentRecords verifies that every record in the WAL that
+// references a series comes after a record of that series, also if the appender that
+// created the series failed to write it, or has not finished yet. Remote write drops
+// data of series for which it has not seen a series record.
+func TestSeriesRecordPrecedesDependentRecords(t *testing.T) {
+	const ts = 1000
+	lset := labels.FromStrings("__name__", "test_metric")
+	meta := metadata.Metadata{Type: model.MetricTypeCounter, Help: "help"}
+	ex := exemplar.Exemplar{Labels: labels.FromStrings("trace_id", "abc"), Value: 1, Ts: ts}
+
+	type testAppender struct {
+		storage.AppenderTransaction
+		sample   func(ref storage.SeriesRef, ts int64) (storage.SeriesRef, error)
+		metadata func(ref storage.SeriesRef) error
+		exemplar func(ref storage.SeriesRef) error
+	}
+	versions := []struct {
+		name string
+		open func(t *testing.T, db *DB) testAppender
+	}{
+		{
+			name: "appender",
+			open: func(t *testing.T, db *DB) testAppender {
+				app := db.Appender(t.Context())
+				return testAppender{
+					AppenderTransaction: app,
+					sample: func(ref storage.SeriesRef, ts int64) (storage.SeriesRef, error) {
+						return app.Append(ref, lset, ts, 1)
+					},
+					metadata: func(ref storage.SeriesRef) error {
+						_, err := app.UpdateMetadata(ref, lset, meta)
+						return err
+					},
+					exemplar: func(ref storage.SeriesRef) error {
+						_, err := app.AppendExemplar(ref, lset, ex)
+						return err
+					},
+				}
+			},
+		},
+		{
+			name: "appenderV2",
+			open: func(t *testing.T, db *DB) testAppender {
+				app := db.AppenderV2(t.Context())
+				return testAppender{
+					AppenderTransaction: app,
+					sample: func(ref storage.SeriesRef, ts int64) (storage.SeriesRef, error) {
+						return app.Append(ref, lset, 0, ts, 1, nil, nil, storage.AOptions{})
+					},
+					metadata: func(ref storage.SeriesRef) error {
+						_, err := app.Append(ref, lset, 0, ts, 1, nil, nil, storage.AOptions{Metadata: meta})
+						return err
+					},
+					exemplar: func(ref storage.SeriesRef) error {
+						_, err := app.(storage.ExemplarAppenderV2).AppendExemplars(ref, lset, []exemplar.Exemplar{ex})
+						return err
+					},
+				}
+			},
+		},
+	}
+
+	// failWALWrites makes writes to the WAL fail until the returned function is called.
+	failWALWrites := func(t *testing.T, db *DB) (restore func()) {
+		wal := db.wal
+		closed, err := wlog.New(promslog.NewNopLogger(), nil, t.TempDir(), db.opts.WALCompression)
+		require.NoError(t, err)
+		require.NoError(t, closed.Close())
+		db.wal = closed
+		return func() { db.wal = wal }
+	}
+
+	scenarios := []struct {
+		name string
+		run  func(t *testing.T, db *DB, open func(*testing.T, *DB) testAppender)
+	}{
+		{
+			name: "commit of the creator failed",
+			run: func(t *testing.T, db *DB, open func(*testing.T, *DB) testAppender) {
+				restore := failWALWrites(t, db)
+				creator := open(t, db)
+				ref, err := creator.sample(0, ts)
+				require.NoError(t, err)
+				require.Error(t, creator.Commit())
+				restore()
+
+				// The reference stays valid, so callers such as the scrape cache keep using it.
+				for i := range int64(2) {
+					app := open(t, db)
+					_, err = app.sample(ref, ts+i)
+					require.NoError(t, err)
+					require.NoError(t, app.Commit())
+				}
+			},
+		},
+		{
+			name: "rollback of the creator failed",
+			run: func(t *testing.T, db *DB, open func(*testing.T, *DB) testAppender) {
+				restore := failWALWrites(t, db)
+				creator := open(t, db)
+				_, err := creator.sample(0, ts)
+				require.NoError(t, err)
+				require.Error(t, creator.Rollback())
+				restore()
+
+				app := open(t, db)
+				_, err = app.sample(0, ts)
+				require.NoError(t, err)
+				require.NoError(t, app.Commit())
+			},
+		},
+		{
+			name: "samples committed before the creator",
+			run: func(t *testing.T, db *DB, open func(*testing.T, *DB) testAppender) {
+				creator := open(t, db)
+				_, err := creator.sample(0, ts+1)
+				require.NoError(t, err)
+
+				app := open(t, db)
+				for i := range int64(2) {
+					_, err = app.sample(0, ts+i)
+					require.NoError(t, err)
+				}
+				require.NoError(t, app.Commit())
+				require.NoError(t, creator.Commit())
+			},
+		},
+		{
+			name: "metadata committed before the creator",
+			run: func(t *testing.T, db *DB, open func(*testing.T, *DB) testAppender) {
+				creator := open(t, db)
+				ref, err := creator.sample(0, ts)
+				require.NoError(t, err)
+
+				app := open(t, db)
+				require.NoError(t, app.metadata(ref))
+				require.NoError(t, app.Commit())
+				require.NoError(t, creator.Commit())
+			},
+		},
+		{
+			name: "exemplar committed before the creator",
+			run: func(t *testing.T, db *DB, open func(*testing.T, *DB) testAppender) {
+				creator := open(t, db)
+				ref, err := creator.sample(0, ts)
+				require.NoError(t, err)
+
+				app := open(t, db)
+				require.NoError(t, app.exemplar(ref))
+				require.NoError(t, app.Commit())
+				require.NoError(t, creator.Commit())
+			},
+		},
+	}
+
+	for _, v := range versions {
+		for _, s := range scenarios {
+			t.Run(v.name+"/"+s.name, func(t *testing.T) {
+				opts := DefaultOptions()
+				opts.OutOfOrderTimeWindow = math.MaxInt64
+				opts.EnableMetadataWALRecords = true
+				db := createTestAgentDB(t, nil, opts)
+				s.run(t, db, v.open)
+				require.NoError(t, db.Close())
+
+				sr, err := wlog.NewSegmentsReader(db.wal.Dir())
+				require.NoError(t, err)
+				defer func() { require.NoError(t, sr.Close()) }()
+
+				var (
+					r         = wlog.NewReader(sr)
+					dec       = record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+					seen      = map[chunks.HeadSeriesRef]struct{}{}
+					dependent int
+				)
+				for r.Next() {
+					rec := r.Record()
+					var refs []chunks.HeadSeriesRef
+					switch typ := dec.Type(rec); typ {
+					case record.Series:
+						series, err := dec.Series(rec, nil)
+						require.NoError(t, err)
+						for _, rs := range series {
+							require.True(t, labels.Equal(lset, rs.Labels))
+							require.NotContains(t, seen, rs.Ref, "series must be logged only once")
+							seen[rs.Ref] = struct{}{}
+						}
+					case record.Samples, record.SamplesV2:
+						samples, err := dec.Samples(rec, nil)
+						require.NoError(t, err)
+						for _, rs := range samples {
+							refs = append(refs, rs.Ref)
+						}
+					case record.Metadata:
+						md, err := dec.Metadata(rec, nil)
+						require.NoError(t, err)
+						for _, rm := range md {
+							refs = append(refs, rm.Ref)
+						}
+					case record.Exemplars:
+						exemplars, err := dec.Exemplars(rec, nil)
+						require.NoError(t, err)
+						for _, re := range exemplars {
+							refs = append(refs, re.Ref)
+						}
+					default:
+						t.Fatalf("unexpected record type %v", typ)
+					}
+					for _, ref := range refs {
+						require.Contains(t, seen, ref, "data logged before its series")
+					}
+					dependent += len(refs)
+				}
+				require.NoError(t, r.Err())
+				require.NotZero(t, dependent)
 			})
 		}
 	}
