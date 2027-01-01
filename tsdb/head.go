@@ -509,8 +509,14 @@ func (h *Head) resetInMemoryState() error {
 	h.iso = newIsolation(h.opts.IsolationDisabled)
 	h.oooIso = newOOOIsolation()
 	h.numSeries.Store(0)
+	h.numStaleSeries.Store(0)
 	h.numNativeHistogramSeries.Store(0)
 	h.numNativeHistogramBuckets.Store(0)
+	h.lastSeriesID.Store(0)
+	h.minOOOMmapRef.Store(0)
+	if h.metrics != nil {
+		h.metrics.chunks.Set(0)
+	}
 	h.exemplarMetrics = em
 	h.exemplars = es
 	h.postings = index.NewUnorderedMemPostings()
@@ -1019,9 +1025,17 @@ func (h *Head) Init(minValidTime int64) error {
 	syms := labels.NewSymbolTable() // One table for the whole WAL.
 	multiRef := map[chunks.HeadSeriesRef]chunks.HeadSeriesRef{}
 	if err == nil && startFrom >= snapIdx {
+		// A finished checkpoint always holds at least one segment. An empty one
+		// means the data it covered is gone. Replay can still go on from the
+		// next WAL segment, so report the loss instead of failing or resetting
+		// the whole head.
+		if first, _, serr := wlog.Segments(dir); serr == nil && first < 0 {
+			h.logger.Warn("WAL checkpoint has no segments, the data it covered is lost", "dir", dir)
+			h.metrics.walCorruptionsTotal.Inc()
+		}
 		sr, err := wlog.NewSegmentsReader(dir)
 		if err != nil {
-			return fmt.Errorf("open checkpoint: %w", err)
+			return &errLoadCheckpoint{err: fmt.Errorf("open checkpoint: %w", err)}
 		}
 		defer func() {
 			if err := sr.Close(); err != nil {
@@ -1029,10 +1043,13 @@ func (h *Head) Init(minValidTime int64) error {
 			}
 		}()
 
-		// A corrupted checkpoint is a hard error for now and requires user
-		// intervention. There's likely little data that can be recovered anyway.
+		// Wrap checkpoint load errors so callers can distinguish checkpoint
+		// corruption from main WAL corruption.
 		if err := h.loadWAL(wlog.NewReader(sr), syms, multiRef, mmappedChunks, oooMmappedChunks, lastMmapRef); err != nil {
-			return fmt.Errorf("backfill checkpoint: %w", err)
+			if cerr, ok := errors.AsType[*wlog.CorruptionErr](err); ok && cerr.Dir == "" {
+				cerr.Dir = dir
+			}
+			return &errLoadCheckpoint{err: err}
 		}
 		h.updateWALReplayStatusRead(startFrom)
 		startFrom++
@@ -1126,6 +1143,45 @@ func (h *Head) Init(minValidTime int64) error {
 		go h.runSeriesStateTicker()
 	}
 
+	return nil
+}
+
+// reset clears all on-disk and in-memory head state (WAL, WBL, mmapped head
+// chunks, chunk snapshots, series state file, and in-memory structures).
+// It must only be called during initialization before writes begin.
+//
+// The WAL, which holds the corrupted checkpoint that triggers the reset, is
+// cleared last. If any earlier step fails, the corrupted checkpoint stays on
+// disk, so the next Open hits the same corruption and runs the whole reset
+// again instead of loading stale snapshots, head chunks or WBL data against a
+// fresh WAL.
+func (h *Head) reset() error {
+	if h.opts.ChunkDirRoot != "" {
+		if err := DeleteChunkSnapshots(h.opts.ChunkDirRoot, math.MaxInt, math.MaxInt); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("delete chunk snapshots: %w", err)
+		}
+	}
+	if h.chunkDiskMapper != nil {
+		if err := h.chunkDiskMapper.Reset(); err != nil {
+			return fmt.Errorf("reset head chunks: %w", err)
+		}
+	}
+	if h.wbl != nil {
+		if err := h.wbl.Reset(); err != nil {
+			return fmt.Errorf("reset WBL: %w", err)
+		}
+	}
+	if h.wal != nil {
+		if err := os.Remove(filepath.Join(h.wal.Dir(), seriesStateFilename)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove series state file: %w", err)
+		}
+		if err := h.wal.Reset(); err != nil {
+			return fmt.Errorf("reset WAL: %w", err)
+		}
+	}
+	if err := h.resetInMemoryState(); err != nil {
+		return fmt.Errorf("reset in-memory state: %w", err)
+	}
 	return nil
 }
 
