@@ -50,6 +50,7 @@ type scrapeMetrics struct {
 	targetIntervalLength                   *prometheus.SummaryVec
 	targetIntervalLengthHistogram          *prometheus.HistogramVec
 	targetScrapeSampleLimit                prometheus.Counter
+	targetScrapeScrapedSampleLimit         prometheus.Counter
 	targetScrapeSampleDuplicate            prometheus.Counter
 	targetScrapeSampleOutOfOrder           prometheus.Counter
 	targetScrapeSampleOutOfBounds          prometheus.Counter
@@ -217,6 +218,12 @@ func newScrapeMetrics(reg prometheus.Registerer) (*scrapeMetrics, error) {
 			Help: "Total number of scrapes that hit the sample limit and were rejected.",
 		},
 	)
+	sm.targetScrapeScrapedSampleLimit = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "prometheus_target_scrapes_exceeded_scraped_sample_limit_total",
+			Help: "Total number of scrapes that hit the scraped sample limit, which counts samples before metric relabeling, and were rejected.",
+		},
+	)
 	sm.targetScrapeSampleDuplicate = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Name: "prometheus_target_scrapes_sample_duplicate_timestamp_total",
@@ -288,6 +295,7 @@ func newScrapeMetrics(reg prometheus.Registerer) (*scrapeMetrics, error) {
 		sm.targetIntervalLength,
 		sm.targetIntervalLengthHistogram,
 		sm.targetScrapeSampleLimit,
+		sm.targetScrapeScrapedSampleLimit,
 		sm.targetScrapeSampleDuplicate,
 		sm.targetScrapeSampleOutOfOrder,
 		sm.targetScrapeSampleOutOfBounds,
@@ -329,6 +337,7 @@ func (sm *scrapeMetrics) Unregister() {
 	sm.reg.Unregister(sm.targetIntervalLength)
 	sm.reg.Unregister(sm.targetIntervalLengthHistogram)
 	sm.reg.Unregister(sm.targetScrapeSampleLimit)
+	sm.reg.Unregister(sm.targetScrapeScrapedSampleLimit)
 	sm.reg.Unregister(sm.targetScrapeSampleDuplicate)
 	sm.reg.Unregister(sm.targetScrapeSampleOutOfOrder)
 	sm.reg.Unregister(sm.targetScrapeSampleOutOfBounds)
