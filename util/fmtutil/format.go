@@ -202,13 +202,24 @@ func makeLabelsMap(m *dto.Metric, metricName string, extraLabels map[string]stri
 	// add extra labels
 	maps.Copy(labels, extraLabels)
 
-	// add metric labels
+	// Defer renaming job until all existing exported_job labels are known.
+	var job *dto.LabelPair
 	for _, label := range m.Label {
-		labelname := label.GetName()
-		if labelname == model.JobLabel {
-			labelname = fmt.Sprintf("%s%s", model.ExportedLabelPrefix, labelname)
+		if label.GetName() == model.JobLabel {
+			job = label
+			continue
 		}
-		labels[labelname] = label.GetValue()
+		labels[label.GetName()] = label.GetValue()
+	}
+	if job != nil {
+		name := model.JobLabel
+		for {
+			name = model.ExportedLabelPrefix + name
+			if _, exists := labels[name]; !exists {
+				labels[name] = job.GetValue()
+				break
+			}
+		}
 	}
 
 	return labels

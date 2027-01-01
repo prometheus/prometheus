@@ -309,3 +309,41 @@ func TestMetricFamiliesToWriteRequestMetadataTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestMetricTextToWriteRequestExportedJob(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		input string
+		want  []prompb.Label
+	}{
+		{
+			input: `job="api"`,
+			want:  []prompb.Label{{Name: "exported_job", Value: "api"}},
+		},
+		{
+			input: `job="api",exported_job="source"`,
+			want:  []prompb.Label{{Name: "exported_exported_job", Value: "api"}, {Name: "exported_job", Value: "source"}},
+		},
+		{
+			input: `exported_job="source",job="api",exported_exported_job="older"`,
+			want: []prompb.Label{
+				{Name: "exported_exported_exported_job", Value: "api"},
+				{Name: "exported_exported_job", Value: "older"},
+				{Name: "exported_job", Value: "source"},
+			},
+		},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			input := bytes.NewBufferString("up{" + tc.input + "} 1 100\n")
+			wr, err := MetricTextToWriteRequest(input, map[string]string{"job": "promtool"})
+			require.NoError(t, err)
+			require.Len(t, wr.Timeseries, 1)
+			want := append([]prompb.Label{{Name: "__name__", Value: "up"}}, tc.want...)
+			want = append(want, prompb.Label{Name: "job", Value: "promtool"})
+			require.Equal(t, want, wr.Timeseries[0].Labels)
+		})
+	}
+}
