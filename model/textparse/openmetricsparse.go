@@ -78,6 +78,7 @@ type OpenMetricsParser struct {
 	l         *openMetricsLexer
 	builder   labels.ScratchBuilder
 	series    []byte
+	mfName    []byte
 	mfNameLen int // length of metric family name to get from series.
 	text      []byte
 	mtype     model.MetricType
@@ -224,10 +225,16 @@ func (p *OpenMetricsParser) Labels(l *labels.Labels) {
 	p.builder.Reset()
 	metricName := unreplace(s[p.offsets[0]-p.start : p.offsets[1]-p.start])
 
+	mtype := p.mtype
+	unit := p.unit
+	if p.enableTypeAndUnitLabels && !IsSeriesPartOfFamily(metricName, p.mfName, mtype) {
+		mtype = model.MetricTypeUnknown
+		unit = ""
+	}
 	m := schema.Metadata{
 		Name: metricName,
-		Type: p.mtype,
-		Unit: p.unit,
+		Type: mtype,
+		Unit: unit,
 	}
 	if p.enableTypeAndUnitLabels {
 		m.AddToLabels(&p.builder)
@@ -244,7 +251,7 @@ func (p *OpenMetricsParser) Labels(l *labels.Labels) {
 		}
 		c := p.offsets[i+2] - p.start
 		d := p.offsets[i+3] - p.start
-		value := normalizeFloatsInLabelValues(p.mtype, label, unreplace(s[c:d]))
+		value := normalizeFloatsInLabelValues(mtype, label, unreplace(s[c:d]))
 		p.builder.Add(label, value)
 	}
 
@@ -319,6 +326,8 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 	savedLexer := *p.l
 	resetStart := p.start
 	resetMType := p.mtype
+	resetMFName := p.mfName
+	resetUnit := p.unit
 
 	p.skipSTSeries = false
 	p.ignoreExemplar = true
@@ -326,6 +335,8 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 		*p.l = savedLexer
 		p.start = resetStart
 		p.mtype = resetMType
+		p.mfName = resetMFName
+		p.unit = resetUnit
 		p.ignoreExemplar = false
 	}()
 
@@ -494,6 +505,11 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 			}
 			switch t {
 			case tType:
+				mfName := p.l.b[p.offsets[0]:p.offsets[1]]
+				if !bytes.Equal(p.mfName, mfName) {
+					p.unit = ""
+				}
+				p.mfName = mfName
 				switch s := yoloString(p.text); s {
 				case "counter":
 					p.mtype = model.MetricTypeCounter
@@ -525,6 +541,11 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 			case tType:
 				return EntryType, nil
 			case tUnit:
+				mfName := p.l.b[p.offsets[0]:p.offsets[1]]
+				if !bytes.Equal(p.mfName, mfName) {
+					p.mtype = model.MetricTypeUnknown
+				}
+				p.mfName = mfName
 				p.unit = string(p.text)
 				m := yoloString(p.l.b[p.offsets[0]:p.offsets[1]])
 				if p.unit != "" {

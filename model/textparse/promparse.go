@@ -199,6 +199,7 @@ type PromParser struct {
 	l       *promlexer
 	builder labels.ScratchBuilder
 	series  []byte
+	mfName  []byte
 	text    []byte
 	mtype   model.MetricType
 	val     float64
@@ -290,12 +291,13 @@ func (p *PromParser) Labels(l *labels.Labels) {
 	p.builder.Reset()
 	metricName := unreplace(s[p.offsets[0]-p.start : p.offsets[1]-p.start])
 
+	mtype := p.mtype
+	if p.enableTypeAndUnitLabels && !IsSeriesPartOfFamily(metricName, p.mfName, mtype) {
+		mtype = model.MetricTypeUnknown
+	}
 	m := schema.Metadata{
 		Name: metricName,
-		// NOTE(bwplotka): There is a known case where the type is wrong on a broken exposition
-		// (see the TestPromParse windspeed metric). Fixing it would require extra
-		// allocs and benchmarks. Since it was always broken, don't fix for now.
-		Type: p.mtype,
+		Type: mtype,
 	}
 
 	if p.enableTypeAndUnitLabels {
@@ -313,7 +315,7 @@ func (p *PromParser) Labels(l *labels.Labels) {
 		}
 		c := p.offsets[i+2] - p.start
 		d := p.offsets[i+3] - p.start
-		value := normalizeFloatsInLabelValues(p.mtype, label, unreplace(s[c:d]))
+		value := normalizeFloatsInLabelValues(mtype, label, unreplace(s[c:d]))
 		p.builder.Add(label, value)
 	}
 
@@ -388,6 +390,7 @@ func (p *PromParser) Next() (Entry, error) {
 			}
 			switch t {
 			case tType:
+				p.mfName = p.l.b[p.offsets[0]:p.offsets[1]]
 				switch s := yoloString(p.text); s {
 				case "counter":
 					p.mtype = model.MetricTypeCounter
