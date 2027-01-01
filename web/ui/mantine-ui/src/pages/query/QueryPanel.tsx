@@ -39,7 +39,7 @@ import ResolutionInput from "./ResolutionInput";
 import TableTab from "./TableTab";
 import TreeView from "./TreeView";
 import ErrorBoundary from "../../components/ErrorBoundary";
-import ASTNode from "../../promql/ast";
+import type { TreeNodeSelection } from "./TreeNode";
 import serializeNode from "../../promql/serialize";
 import ExplainView from "./ExplainViews/ExplainView";
 import { actionIconStyle } from "../../styles";
@@ -61,15 +61,17 @@ const QueryPanel: FC<PanelProps> = ({ idx, metricNames }) => {
   const panel = useAppSelector((state) => state.queryPage.panels[idx]);
   const dispatch = useAppDispatch();
 
-  const [selectedNode, setSelectedNode] = useState<{
-    id: string;
-    node: ASTNode;
-  } | null>(null);
+  const [selectedNode, setSelectedNode] = useState<TreeNodeSelection | null>(
+    null,
+  );
 
+  // Serializing the root can change whitespace and trigger a second query.
   const expr = useMemo(
     () =>
-      selectedNode !== null ? serializeNode(selectedNode.node) : panel.expr,
-    [selectedNode, panel.expr]
+      selectedNode !== null && !selectedNode.isRoot
+        ? serializeNode(selectedNode.node)
+        : panel.expr,
+    [selectedNode, panel.expr],
   );
 
   const onSelectRange = useCallback(

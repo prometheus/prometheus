@@ -2,21 +2,13 @@ import { FC } from "react";
 import { useSuspenseAPIQuery } from "../../api/api";
 import { useAppSelector } from "../../state/hooks";
 import ASTNode from "../../promql/ast";
-import TreeNode from "./TreeNode";
+import TreeNode, { TreeNodeSelection } from "./TreeNode";
 import { Card, CloseButton } from "@mantine/core";
 
 const TreeView: FC<{
   panelIdx: number;
-  selectedNode: {
-    id: string;
-    node: ASTNode;
-  } | null;
-  setSelectedNode: (
-    node: {
-      id: string;
-      node: ASTNode;
-    } | null
-  ) => void;
+  selectedNode: TreeNodeSelection | null;
+  setSelectedNode: (node: TreeNodeSelection | null) => void;
   closeTreeView: () => void;
 }> = ({ panelIdx, selectedNode, setSelectedNode, closeTreeView }) => {
   const { expr } = useAppSelector((state) => state.queryPage.panels[panelIdx]);

@@ -1,6 +1,7 @@
 // Copyright The Prometheus Authors
 
 import { PropsWithChildren } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { MantineProvider } from "@mantine/core";
 import {
   onlineManager,
@@ -17,13 +18,13 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Graph, { GraphProps } from "./Graph";
+import QueryPanel from "./QueryPanel";
 import TableTab from "./TableTab";
 import { UPlotChartProps } from "./UPlotChart";
-import { GraphDisplayMode } from "../../state/queryPageSlice";
+import { functionSignatures } from "../../promql/functionSignatures";
+import { GraphDisplayMode, newDefaultPanel } from "../../state/queryPageSlice";
 
-const { visualizer } = vi.hoisted(() => ({
-  visualizer: { endTime: null as number | null, range: 10000 },
-}));
+let panel: ReturnType<typeof newDefaultPanel>;
 vi.mock("../../state/settingsSlice", () => ({
   useSettings: () => ({
     pathPrefix: "/prometheus",
@@ -32,9 +33,10 @@ vi.mock("../../state/settingsSlice", () => ({
   }),
 }));
 vi.mock("../../state/hooks", () => ({
-  useAppSelector: () => ({ visualizer }),
+  useAppSelector: () => panel,
   useAppDispatch: () => vi.fn(),
 }));
+vi.mock("./ExpressionInput", () => ({ default: () => null }));
 vi.mock("./TimeInput", () => ({ default: () => null }));
 vi.mock("./QueryStatsDisplay", () => ({
   default: ({ responseTime }: { responseTime: number }) => (
@@ -115,7 +117,7 @@ function chartRange() {
 beforeEach(() => {
   client = new QueryClient();
   now = 100000;
-  visualizer.endTime = null;
+  panel = newDefaultPanel();
   vi.spyOn(Date, "now").mockImplementation(() => now);
   vi.stubGlobal(
     "matchMedia",
@@ -227,10 +229,48 @@ describe("table query executions", () => {
       await screen.findByRole("button", { name: "Limited results" }),
     ).toBeInTheDocument();
     expect(screen.getByTestId("duration")).toHaveTextContent("50");
-    visualizer.endTime = 400000;
+    panel.visualizer.endTime = 400000;
     rerender(<TableTab panelIdx={0} retriggerIdx={1} expr="up" />);
     expect(
       new URL(pending[2].url, "http://localhost").searchParams.get("time"),
     ).toBe("400");
   });
 });
+
+it.each(["table", "graph"] as const)(
+  "does not repeat the %s query when the tree selects its root",
+  async (tab) => {
+    panel.expr = "time( )";
+    panel.showTree = true;
+    panel.visualizer.activeTab = tab;
+    render(
+      <MemoryRouter>
+        <QueryPanel idx={0} metricNames={[]} />
+      </MemoryRouter>,
+      { wrapper },
+    );
+
+    const parse = pending.find(({ url }) => url.includes("/parse_query?"))!;
+    await act(async () => {
+      parse.resolve({
+        ok: true,
+        json: async () => ({
+          status: "success",
+          data: { type: "call", func: functionSignatures.time, args: [] },
+        }),
+      });
+    });
+    await screen.findByRole("button", { name: "Close tree view" });
+
+    const queries = pending
+      .map(({ url }) => new URL(url, "http://localhost"))
+      .filter((url) =>
+        tab === "table"
+          ? url.searchParams.has("time")
+          : url.pathname.endsWith("/query_range"),
+      );
+    expect(queries.map((url) => url.searchParams.get("query"))).toEqual([
+      panel.expr,
+    ]);
+  },
+);
