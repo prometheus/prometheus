@@ -49,8 +49,10 @@ func (j *JUnitXML) Suite(name string) *TestSuite {
 }
 
 func (ts *TestSuite) Fail(f string) {
-	ts.FailureCount++
 	curt := ts.lastCase()
+	if len(curt.Failures) == 0 {
+		ts.FailureCount++
+	}
 	curt.Failures = append(curt.Failures, f)
 }
 
