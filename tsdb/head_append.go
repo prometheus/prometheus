@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"math"
 	"runtime"
+	"slices"
 	"time"
 	"unique"
 
@@ -432,7 +433,9 @@ type headAppenderBase struct {
 	series                 []*memSeries   // Series created by this appender, with a creation reservation to release.
 	batches                []*appendBatch // Holds all the other data to append. (In regular cases, there should be only one of these.)
 
-	typesInBatch map[chunks.HeadSeriesRef]sampleType // Which (one) sample type each series holds in the most recent batch.
+	typesInBatch    map[chunks.HeadSeriesRef]sampleType // Which (one) sample type each series holds in the most recent batch.
+	pendingMetadata *pendingMetadataIndex               // Index of the latest pending metadata record per series, when large.
+	metadataSeq     int                                 // Number of pending metadata records appended by this appender.
 
 	appendID, cleanupAppendIDsBelow uint64
 	closed                          bool
@@ -442,6 +445,103 @@ type headAppenderBase struct {
 
 	// commitStats is populated at the end of Commit, readable via CommitStats.
 	commitStats storage.CommitStats
+}
+
+// pendingMetadataIndexThreshold is the number of pending metadata records or
+// append batches after which the appender switches from scanning batches to an index.
+const (
+	pendingMetadataIndexThreshold = 8
+	pendingMetadataChunkShift     = 8
+	pendingMetadataChunkSize      = 1 << pendingMetadataChunkShift
+	pendingMetadataChunkMask      = pendingMetadataChunkSize - 1
+	pendingMetadataInitialBuckets = 128
+)
+
+type pendingMetadataEntry struct {
+	ref  chunks.HeadSeriesRef
+	seq  int32 // One plus the metadata sequence number.
+	next int32 // One plus the index of the next entry in the bucket chain; zero terminates.
+}
+
+// pendingMetadataIndex is a chained hash index split into fixed-size chunks so
+// growth does not copy or reallocate existing entries.
+type pendingMetadataIndex struct {
+	buckets []int32 // One plus the index of the first entry in each bucket; zero means empty.
+	chunks  [][]pendingMetadataEntry
+	added   int
+}
+
+func newPendingMetadataIndex() *pendingMetadataIndex {
+	return &pendingMetadataIndex{
+		buckets: make([]int32, pendingMetadataInitialBuckets),
+		chunks:  make([][]pendingMetadataEntry, 0, 4),
+	}
+}
+
+func hashSeriesRef(ref chunks.HeadSeriesRef) uint64 {
+	x := uint64(ref) * 0x9e3779b97f4a7c15
+	return x ^ (x >> 32)
+}
+
+func (m *pendingMetadataIndex) entry(idx int32) *pendingMetadataEntry {
+	i := int(idx - 1)
+	return &m.chunks[i>>pendingMetadataChunkShift][i&pendingMetadataChunkMask]
+}
+
+func (m *pendingMetadataIndex) lookup(ref chunks.HeadSeriesRef) (int, bool) {
+	bucket := int(hashSeriesRef(ref) & uint64(len(m.buckets)-1))
+	for idx := m.buckets[bucket]; idx != 0; {
+		e := m.entry(idx)
+		if e.ref == ref {
+			return int(e.seq) - 1, true
+		}
+		idx = e.next
+	}
+	return 0, false
+}
+
+func (m *pendingMetadataIndex) set(ref chunks.HeadSeriesRef, seq int) {
+	if seq < 0 || seq >= math.MaxInt32 {
+		panic("pending metadata sequence limit exceeded")
+	}
+	encoded := int32(seq + 1)
+	bucket := int(hashSeriesRef(ref) & uint64(len(m.buckets)-1))
+	for idx := m.buckets[bucket]; idx != 0; {
+		e := m.entry(idx)
+		if e.ref == ref {
+			e.seq = encoded
+			return
+		}
+		idx = e.next
+	}
+	if m.added >= math.MaxInt32 {
+		panic("pending metadata index entry limit exceeded")
+	}
+	chunkIdx := m.added >> pendingMetadataChunkShift
+	if chunkIdx == len(m.chunks) {
+		m.chunks = append(m.chunks, make([]pendingMetadataEntry, pendingMetadataChunkSize))
+	}
+	e := &m.chunks[chunkIdx][m.added&pendingMetadataChunkMask]
+	e.ref = ref
+	e.seq = encoded
+	e.next = m.buckets[bucket]
+	m.buckets[bucket] = int32(m.added + 1)
+	m.added++
+	if m.added > len(m.buckets) {
+		m.growBuckets()
+	}
+}
+
+func (m *pendingMetadataIndex) growBuckets() {
+	buckets := make([]int32, len(m.buckets)*2)
+	mask := uint64(len(buckets) - 1)
+	for i := range m.added {
+		e := &m.chunks[i>>pendingMetadataChunkShift][i&pendingMetadataChunkMask]
+		bucket := int(hashSeriesRef(e.ref) & mask)
+		e.next = buckets[bucket]
+		buckets[bucket] = int32(i + 1)
+	}
+	m.buckets = buckets
 }
 
 type headAppender struct {
@@ -1201,7 +1301,12 @@ func (a *headAppender) UpdateMetadata(ref storage.SeriesRef, lset labels.Labels,
 		return 0, fmt.Errorf("unknown series when trying to add metadata with HeadSeriesRef: %d and labels: %s", ref, lset)
 	}
 	hasNewMetadata := metadata.IsZeroHandle(s.meta) || s.meta.Value() != meta
-	if !hasNewMetadata {
+	if !hasNewMetadata && a.pendingMetadata == nil && a.metadataSeq == 0 {
+		s.Unlock()
+		return ref, nil
+	}
+	m := metadataRecord(s.ref, meta)
+	if !a.shouldAppendMetadata(s, m, hasNewMetadata) {
 		s.Unlock()
 		return ref, nil
 	}
@@ -1210,15 +1315,87 @@ func (a *headAppender) UpdateMetadata(ref storage.SeriesRef, lset labels.Labels,
 	a.trackSeriesRecord(s)
 	s.Unlock()
 
-	b := a.getCurrentBatch(stNone, s.ref)
-	b.metadata = append(b.metadata, record.RefMetadata{
-		Ref:  s.ref,
+	a.appendMetadata(s, m)
+	return ref, nil
+}
+
+func metadataRecord(ref chunks.HeadSeriesRef, meta metadata.Metadata) record.RefMetadata {
+	return record.RefMetadata{
+		Ref:  ref,
 		Type: record.GetMetricType(meta.Type),
 		Unit: meta.Unit,
 		Help: meta.Help,
-	})
+	}
+}
+
+// shouldAppendMetadata reports whether a metadata update should be queued.
+// It must be called with the series lock held.
+func (a *headAppenderBase) shouldAppendMetadata(s *memSeries, m record.RefMetadata, differsFromCommitted bool) bool {
+	if a.metadataSeq == 0 {
+		return differsFromCommitted
+	}
+	if a.pendingMetadata == nil && len(a.batches) >= pendingMetadataIndexThreshold {
+		a.promotePendingMetadataIndex()
+	}
+	if idx := a.pendingMetadata; idx != nil {
+		seq, ok := idx.lookup(s.ref)
+		if !ok {
+			return differsFromCommitted
+		}
+		// Pending updates take precedence, including a return to the committed value.
+		// Keep metadata in later batches: another appender's WAL records can interleave.
+		last := len(a.batches) - 1
+		b := a.batches[last]
+		start := a.metadataSeq - len(b.metadata)
+		if seq >= start && b.metadata[seq-start] == m {
+			return false
+		}
+		return true
+	}
+	// Small transactions avoid allocating an index by scanning the pending records.
+	for bi, b := range slices.Backward(a.batches) {
+		for _, pending := range slices.Backward(b.metadata) {
+			if pending.Ref != s.ref {
+				continue
+			}
+			if bi == len(a.batches)-1 && pending == m {
+				return false
+			}
+			return true
+		}
+	}
+	return differsFromCommitted
+}
+
+// promotePendingMetadataIndex builds the pending metadata index from the
+// batches appended so far. It does nothing if the index already exists.
+func (a *headAppenderBase) promotePendingMetadataIndex() {
+	if a.pendingMetadata != nil {
+		return
+	}
+	idx := newPendingMetadataIndex()
+	next := 0
+	for _, b := range a.batches {
+		for i := range b.metadata {
+			idx.set(b.metadata[i].Ref, next)
+			next++
+		}
+	}
+	a.pendingMetadata = idx
+}
+
+func (a *headAppenderBase) appendMetadata(s *memSeries, m record.RefMetadata) {
+	b := a.getCurrentBatch(stNone, s.ref)
+	seq := a.metadataSeq
+	a.metadataSeq++
+	if a.pendingMetadata != nil {
+		a.pendingMetadata.set(s.ref, seq)
+	}
+	b.metadata = append(b.metadata, m)
 	b.metadataSeries = append(b.metadataSeries, s)
-	return ref, nil
+	if a.pendingMetadata == nil && a.metadataSeq >= pendingMetadataIndexThreshold {
+		a.promotePendingMetadataIndex()
+	}
 }
 
 var _ storage.GetRef = &headAppender{}
@@ -2017,6 +2194,8 @@ func (a *headAppenderBase) Commit() (err error) {
 		h.putSeriesRecordCandidateBuffer(a.seriesRecordCandidates)
 		h.putSeriesBuffer(a.series)
 		h.putTypeMap(a.typesInBatch)
+		a.pendingMetadata = nil
+		a.metadataSeq = 0
 		a.closed = true
 	}()
 
@@ -2566,6 +2745,8 @@ func (a *headAppenderBase) Rollback() error {
 		h.putSeriesRecordCandidateBuffer(a.seriesRecordCandidates)
 		h.putSeriesBuffer(a.series)
 		h.putTypeMap(a.typesInBatch)
+		a.pendingMetadata = nil
+		a.metadataSeq = 0
 	}()
 
 	var series *memSeries
