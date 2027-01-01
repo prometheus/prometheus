@@ -106,9 +106,42 @@ be detected by PromQL and are flagged with a warn-level annotations.) Adding
 two counter histograms results in a counter histogram. All other combination of
 operands and all subtractions result in a gauge histogram.
 
-**In any arithmetic binary operation involving vectors**, the metric name (as well as `__type__` and `__unit__`, when the `type-and-unit-labels` feature flag is enabled) is
-dropped. This occurs even if `__name__`, `__type__`, or `__unit__` are explicitly mentioned in `on`
-(see https://github.com/prometheus/prometheus/issues/16631 for further discussion).
+**In any arithmetic binary operation involving vectors**, the metric name (as
+well as `__type__` and `__unit__`, when the `type-and-unit-labels` feature flag
+is enabled) is dropped. This also happens if the operands were produced by an
+aggregation that explicitly preserves the metric name, such as `sum by
+(__name__)`, and if `__name__`, `__type__`, or `__unit__` are explicitly
+mentioned in `on` (see https://github.com/prometheus/prometheus/issues/16631
+for further discussion). Comparisons using the `bool` modifier also drop the
+metric name.
+
+For example, the following query can fail with `vector cannot contain metrics
+with the same labelset`. Each aggregation returns one series per metric name,
+but the division then removes those names, leaving identical label sets:
+
+```promql
+sum by (__name__) ({__name__=~"foo|bar"})
+/
+count by (__name__) ({__name__=~"foo|bar"})
+```
+
+A common workaround is to copy the metric name into a regular label before
+aggregating, and then group by that label:
+
+```promql
+sum by (metric_name) (
+  label_replace({__name__=~"foo|bar"}, "metric_name", "$1", "__name__", "(.*)")
+)
+/
+count by (metric_name) (
+  label_replace({__name__=~"foo|bar"}, "metric_name", "$1", "__name__", "(.*)")
+)
+```
+
+The experimental [`promql-delayed-name-removal` feature
+flag](../feature_flags.md#delay-__name__-label-removal-for-promql-engine)
+provides alternative name-removal behavior that can help with label-set
+collisions.
 
 **For any arithmetic binary operation that may result in a negative
 histogram**, take into account the [respective note above](#unary-operator).
