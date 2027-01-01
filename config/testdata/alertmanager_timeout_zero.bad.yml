@@ -1,0 +1,5 @@
+alerting:
+  alertmanagers:
+    - timeout: 0s
+      static_configs:
+        - targets: ["localhost:9093"]
