@@ -16,6 +16,7 @@ package strutil
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -306,4 +307,20 @@ func TestSubsequenceScoreProperties(t *testing.T) {
 	consecutiveScore := NewSubsequenceMatcher("abc").Score("xabcx")
 	scatteredScore := NewSubsequenceMatcher("abc").Score("xaxbxcx")
 	require.Greater(t, consecutiveScore, scatteredScore)
+}
+
+func TestSubsequenceLongPatterns(t *testing.T) {
+	// Squaring 1<<16 overflows a 32-bit int to zero.
+	for _, ch := range []string{"a", "λ"} {
+		t.Run(ch, func(t *testing.T) {
+			half := strings.Repeat(ch, 1<<15)
+			pattern := half + half
+			matcher := NewSubsequenceMatcher(pattern)
+			prefix := matcher.Score(pattern + "!")
+			split := matcher.Score(half + "!" + half)
+			require.Greater(t, split, 0.0)
+			require.Greater(t, prefix, split)
+			require.Less(t, prefix, 1.0)
+		})
+	}
 }

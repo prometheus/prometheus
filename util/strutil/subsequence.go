@@ -129,7 +129,7 @@ func matchSubsequenceString(pattern, text string) float64 {
 			score -= float64(from) * invTextLen
 		}
 		size := to - from + 1
-		score += float64(size * size)
+		score += float64(size) * float64(size)
 		prevTo := to
 
 		for patternIdx < patternLen {
@@ -153,7 +153,7 @@ func matchSubsequenceString(pattern, text string) float64 {
 				score -= float64(gap) * invTextLen
 			}
 			size = to - from + 1
-			score += float64(size * size)
+			score += float64(size) * float64(size)
 			prevTo = to
 		}
 
@@ -228,7 +228,7 @@ func matchSubsequenceRunes(patternSlice, textSlice []rune) float64 {
 					score -= float64(gapSize) * invTextLen
 				}
 				size := to - from + 1
-				score += float64(size * size)
+				score += float64(size) * float64(size)
 				prevTo = to
 			} else {
 				i++
@@ -274,6 +274,6 @@ func matchSubsequenceRunes(patternSlice, textSlice []rune) float64 {
 }
 
 func normalizeSubsequenceScore(rawScore float64, patternLen int) float64 {
-	score := rawScore / float64(patternLen*patternLen)
+	score := rawScore / (float64(patternLen) * float64(patternLen))
 	return score * subsequenceNonExactScoreScale
 }
