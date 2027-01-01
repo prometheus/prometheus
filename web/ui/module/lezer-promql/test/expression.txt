@@ -1008,6 +1008,22 @@ mad_over_time(foo[5m])
 
 PromQL(FunctionCall(FunctionIdentifier(MadOverTime),FunctionCallBody(MatrixSelector(VectorSelector(Identifier),DurationExpr(NumberDurationLiteralInDurationContext)))))
 
+# Function max_of
+
+max_of(1, scalar(foo))
+
+==>
+
+PromQL(FunctionCall(FunctionIdentifier(MaxOf),FunctionCallBody(NumberDurationLiteral,FunctionCall(FunctionIdentifier(Scalar),FunctionCallBody(VectorSelector(Identifier))))))
+
+# Function min_of
+
+min_of(1, 2) + 1
+
+==>
+
+PromQL(BinaryExpr(FunctionCall(FunctionIdentifier(MinOf),FunctionCallBody(NumberDurationLiteral,NumberDurationLiteral)),Add,NumberDurationLiteral))
+
 # Function start_timestamp
 
 start_timestamp(foo)

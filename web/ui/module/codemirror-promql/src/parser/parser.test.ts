@@ -255,6 +255,28 @@ describe('promql operations', () => {
       expectedDiag: [] as Diagnostic[],
     },
     {
+      expr: 'max_of(1, scalar(foo)) + 1',
+      expectedValueType: ValueType.scalar,
+      expectedDiag: [],
+    },
+    {
+      expr: 'clamp_max(foo, min_of(1, 2))',
+      expectedValueType: ValueType.vector,
+      expectedDiag: [],
+    },
+    {
+      expr: 'min_of(1, foo)',
+      expectedValueType: ValueType.scalar,
+      expectedDiag: [
+        {
+          from: 10,
+          to: 13,
+          message: 'expected type scalar in call to function "min_of", got vector',
+          severity: 'error',
+        },
+      ],
+    },
+    {
       expr: 'mad_over_time(rate(metric_name[5m])[1h:] offset 1m)',
       expectedValueType: ValueType.vector,
       expectedDiag: [] as Diagnostic[],
