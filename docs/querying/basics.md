@@ -441,7 +441,7 @@ Anchored range selectors work with: `resets`, `changes`, `rate`, `increase`, and
 Example query:
 `increase(http_requests_total[5m] anchored)`
 
-**Note**: When using the anchored modifier with the increase function on float samples, the results returned are integers.
+**Note**: When using the anchored modifier with the increase function on float samples, the results returned are integers if the sample values are integers.
 
 #### `smoothed`
 
