@@ -1798,6 +1798,10 @@ var expectedConf = &Config{
 					Port:             80,
 					RefreshInterval:  model.Duration(60 * time.Second),
 					HTTPClientConfig: config.DefaultHTTPClientConfig,
+					Filters: []outscale.Filter{
+						{Name: "Tags", Values: []string{"env=prod"}},
+						{Name: "VmStateNames", Values: []string{"running"}},
+					},
 				},
 			},
 		},
