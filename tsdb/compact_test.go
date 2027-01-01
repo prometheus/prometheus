@@ -625,6 +625,63 @@ func samplesForRange(minTime, maxTime int64, maxSamplesPerChunk int) (ret [][]sa
 	return ret
 }
 
+func TestWithDenseSymbolOffsets(t *testing.T) {
+	ctx := context.Background()
+	dir := createBlock(t, t.TempDir(), genSeries(33, 10, 0, 100))
+	block, err := OpenBlock(nil, dir, nil, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, block.Close()) }()
+	for _, wrapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrapped=%t", wrapped), func(t *testing.T) {
+			owner, err := block.Index()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, owner.Close()) }()
+			ir := owner.(blockIndexReader).ir.(*index.Reader)
+			reader := IndexReader(ir)
+			if wrapped {
+				reader = owner
+			}
+			view, err := withDenseSymbolOffsets(reader)
+			require.NoError(t, err)
+			dense := view
+			if br, ok := view.(borrowedBlockIndexReader); ok {
+				dense = br.ir
+			}
+			require.Greater(t, dense.(*index.Reader).SymbolTableSize(), ir.SymbolTableSize())
+			name, value := index.AllPostingsKey()
+			p, err := view.Postings(ctx, name, value)
+			require.NoError(t, err)
+			var want, got labels.ScratchBuilder
+			seen := 0
+			for p.Next() {
+				require.NoError(t, ir.Series(p.At(), &want, nil))
+				require.NoError(t, view.Series(p.At(), &got, nil))
+				require.True(t, labels.Equal(want.Labels(), got.Labels()))
+				seen++
+			}
+			require.NoError(t, p.Err())
+			require.Equal(t, 33, seen)
+			// Both error paths must retain the block wrapper's diagnostic context.
+			err = view.Series(storage.SeriesRef(ir.Size()), &got, nil)
+			require.Error(t, err)
+			if wrapped {
+				require.Contains(t, err.Error(), block.Meta().ULID.String())
+			}
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			_, err = view.Postings(cancelled, name, value)
+			require.ErrorIs(t, err, context.Canceled)
+			if wrapped {
+				require.Contains(t, err.Error(), block.Meta().ULID.String())
+			}
+			require.NoError(t, view.Close())
+			require.NoError(t, view.Close())
+			_, err = owner.Postings(ctx, name, value)
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestCompaction_populateBlock(t *testing.T) {
 	for _, tc := range []struct {
 		title              string
