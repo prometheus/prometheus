@@ -16,6 +16,8 @@ package hetzner
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/prometheus/common/config"
@@ -103,4 +105,78 @@ func TestRobotSDRefreshHandleError(t *testing.T) {
 	require.EqualError(t, err, "non 2xx status '401' response during hetzner service discovery with role robot")
 
 	require.Empty(t, targetGroups)
+}
+
+func TestRobotSDRefreshContextCanceled(t *testing.T) {
+	t.Parallel()
+	suite := &robotSDTestSuite{}
+	suite.SetupTest(t)
+	cfg := DefaultSDConfig
+	cfg.HTTPClientConfig.BasicAuth = &config.BasicAuth{Username: robotTestUsername, Password: robotTestPassword}
+	cfg.robotEndpoint = suite.Mock.Endpoint()
+
+	d, err := newRobotDiscovery(&cfg, promslog.NewNopLogger())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	targetGroups, err := d.refresh(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, targetGroups)
+}
+
+func TestRobotSDRefreshIgnoresInvalidSubnetIP(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `[
+			{
+				"server": {
+					"server_ip": "123.123.123.123",
+					"server_number": 1,
+					"server_name": "server1",
+					"product": "DS 3000",
+					"dc": "NBG1-DC1",
+					"status": "ready",
+					"cancelled": false,
+					"subnet": [
+						{"ip": "", "mask": "64"},
+						{"ip": "not-an-ip", "mask": "64"},
+						{"ip": "192.0.2.0", "mask": "24"},
+						{"ip": "2a01:4f8:111:4221::", "mask": "64"}
+					]
+				}
+			},
+			{
+				"server": {
+					"server_ip": "123.123.123.124",
+					"server_number": 2,
+					"server_name": "server2",
+					"product": "X5",
+					"dc": "FSN1-DC10",
+					"status": "ready",
+					"cancelled": false,
+					"subnet": [
+						{"ip": "not-an-ip", "mask": "64"}
+					]
+				}
+			}
+		]`)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := DefaultSDConfig
+	cfg.robotEndpoint = srv.URL + "/"
+
+	d, err := newRobotDiscovery(&cfg, promslog.NewNopLogger())
+	require.NoError(t, err)
+
+	targetGroups, err := d.refresh(context.Background())
+	require.NoError(t, err)
+	require.Len(t, targetGroups, 1)
+	require.Len(t, targetGroups[0].Targets, 2)
+	require.Equal(t, model.LabelValue("2a01:4f8:111:4221::/64"), targetGroups[0].Targets[0][hetznerLabelPublicIPv6Network])
+	_, hasIPv6 := targetGroups[0].Targets[1][hetznerLabelPublicIPv6Network]
+	require.False(t, hasIPv6)
 }
