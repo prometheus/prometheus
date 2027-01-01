@@ -2304,6 +2304,7 @@ func (api *API) rules(r *http.Request) apiFuncResult {
 
 	foundToken := false
 
+groups:
 	for _, grp := range ruleGroups {
 		if maxGroups > 0 && nextToken != "" && !foundToken {
 			if nextToken != getRuleGroupNextToken(grp.File(), grp.Name()) {
@@ -2334,6 +2335,9 @@ func (api *API) rules(r *http.Request) apiFuncResult {
 			LastEvaluation: grp.GetLastEvaluation(),
 		}
 
+		// Once the page is full, the first rule matching all filters determines
+		// the next token. Don't copy its alerts or render its expression.
+		pageFull := maxGroups > 0 && len(rgs) == int(maxGroups)
 		for _, rr := range grp.Rules(matcherSets...) {
 			var enrichedRule Rule
 
@@ -2351,6 +2355,10 @@ func (api *API) rules(r *http.Request) apiFuncResult {
 			case *rules.AlertingRule:
 				if !returnAlerts {
 					break
+				}
+				if pageFull {
+					res.GroupNextToken = getRuleGroupNextToken(grp.File(), grp.Name())
+					break groups
 				}
 				var activeAlerts []*Alert
 				if !excludeAlerts {
@@ -2377,6 +2385,10 @@ func (api *API) rules(r *http.Request) apiFuncResult {
 				if !returnRecording {
 					break
 				}
+				if pageFull {
+					res.GroupNextToken = getRuleGroupNextToken(grp.File(), grp.Name())
+					break groups
+				}
 				enrichedRule = RecordingRule{
 					Name:           rule.Name(),
 					Query:          rule.Query().String(),
@@ -2399,12 +2411,6 @@ func (api *API) rules(r *http.Request) apiFuncResult {
 
 		// If the rule group response has no rules, skip it - this means we filtered all the rules of this group.
 		if len(apiRuleGroup.Rules) > 0 {
-			if maxGroups > 0 && len(rgs) == int(maxGroups) {
-				// We've reached the capacity of our page plus one. That means that for sure there will be at least one
-				// rule group in a subsequent request. Therefore a next token is required.
-				res.GroupNextToken = getRuleGroupNextToken(grp.File(), grp.Name())
-				break
-			}
 			rgs = append(rgs, apiRuleGroup)
 		}
 	}
