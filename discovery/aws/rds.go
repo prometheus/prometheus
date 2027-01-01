@@ -558,222 +558,7 @@ func (d *RDSDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error
 				}
 			}
 
-			// Cluster labels are the same for every instance of the cluster, so
-			// build them once and copy them into each target below.
-			commonLabels := model.LabelSet{}
-
-			// Cluster labels
-			if cluster.DBClusterArn != nil {
-				commonLabels[rdsLabelClusterDBClusterArn] = model.LabelValue(*cluster.DBClusterArn)
-			}
-			if cluster.DBClusterIdentifier != nil {
-				commonLabels[rdsLabelClusterDBClusterIdentifier] = model.LabelValue(*cluster.DBClusterIdentifier)
-			}
-			if cluster.ActivityStreamKinesisStreamName != nil {
-				commonLabels[rdsLabelClusterActivityStreamKinesisStreamName] = model.LabelValue(*cluster.ActivityStreamKinesisStreamName)
-			}
-			if cluster.ActivityStreamKmsKeyId != nil {
-				commonLabels[rdsLabelClusterActivityStreamKMSKeyID] = model.LabelValue(*cluster.ActivityStreamKmsKeyId)
-			}
-			if cluster.ActivityStreamMode != "" {
-				commonLabels[rdsLabelClusterActivityStreamMode] = model.LabelValue(cluster.ActivityStreamMode)
-			}
-			if cluster.ActivityStreamStatus != "" {
-				commonLabels[rdsLabelClusterActivityStreamStatus] = model.LabelValue(cluster.ActivityStreamStatus)
-			}
-			if cluster.AllocatedStorage != nil {
-				commonLabels[rdsLabelClusterAllocatedStorage] = model.LabelValue(strconv.Itoa(int(*cluster.AllocatedStorage)))
-			}
-			if cluster.AutoMinorVersionUpgrade != nil {
-				commonLabels[rdsLabelClusterAutoMinorVersionUpgrade] = model.LabelValue(strconv.FormatBool(*cluster.AutoMinorVersionUpgrade))
-			}
-			if cluster.AutomaticRestartTime != nil {
-				commonLabels[rdsLabelClusterAutomaticRestartTime] = model.LabelValue(cluster.AutomaticRestartTime.Format(time.RFC3339))
-			}
-			if cluster.AwsBackupRecoveryPointArn != nil {
-				commonLabels[rdsLabelClusterAwsBackupRecoveryPointArn] = model.LabelValue(*cluster.AwsBackupRecoveryPointArn)
-			}
-			if cluster.BacktrackConsumedChangeRecords != nil {
-				commonLabels[rdsLabelClusterBacktrackConsumedChangeRecords] = model.LabelValue(strconv.FormatInt(*cluster.BacktrackConsumedChangeRecords, 10))
-			}
-			if cluster.BacktrackWindow != nil {
-				commonLabels[rdsLabelClusterBacktrackWindow] = model.LabelValue(strconv.FormatInt(*cluster.BacktrackWindow, 10))
-			}
-			if cluster.BackupRetentionPeriod != nil {
-				commonLabels[rdsLabelClusterBackupRetentionPeriod] = model.LabelValue(strconv.Itoa(int(*cluster.BackupRetentionPeriod)))
-			}
-			if cluster.Capacity != nil {
-				commonLabels[rdsLabelClusterCapacity] = model.LabelValue(strconv.Itoa(int(*cluster.Capacity)))
-			}
-			if cluster.CharacterSetName != nil {
-				commonLabels[rdsLabelClusterCharacterSetName] = model.LabelValue(*cluster.CharacterSetName)
-			}
-			if cluster.CloneGroupId != nil {
-				commonLabels[rdsLabelClusterCloneGroupID] = model.LabelValue(*cluster.CloneGroupId)
-			}
-			if cluster.ClusterCreateTime != nil {
-				commonLabels[rdsLabelClusterClusterCreateTime] = model.LabelValue(cluster.ClusterCreateTime.Format(time.RFC3339))
-			}
-			if cluster.ClusterScalabilityType != "" {
-				commonLabels[rdsLabelClusterClusterScalabilityType] = model.LabelValue(cluster.ClusterScalabilityType)
-			}
-			if cluster.CopyTagsToSnapshot != nil {
-				commonLabels[rdsLabelClusterCopyTagsToSnapshot] = model.LabelValue(strconv.FormatBool(*cluster.CopyTagsToSnapshot))
-			}
-			if cluster.CrossAccountClone != nil {
-				commonLabels[rdsLabelClusterCrossAccountClone] = model.LabelValue(strconv.FormatBool(*cluster.CrossAccountClone))
-			}
-			if cluster.DBClusterInstanceClass != nil {
-				commonLabels[rdsLabelClusterDBClusterInstanceClass] = model.LabelValue(*cluster.DBClusterInstanceClass)
-			}
-			if cluster.DBClusterParameterGroup != nil {
-				commonLabels[rdsLabelClusterDBClusterParameterGroup] = model.LabelValue(*cluster.DBClusterParameterGroup)
-			}
-			if cluster.DBSubnetGroup != nil {
-				commonLabels[rdsLabelClusterDBSubnetGroup] = model.LabelValue(*cluster.DBSubnetGroup)
-			}
-			if cluster.DBSystemId != nil {
-				commonLabels[rdsLabelClusterDBSystemID] = model.LabelValue(*cluster.DBSystemId)
-			}
-			if cluster.DatabaseInsightsMode != "" {
-				commonLabels[rdsLabelClusterDatabaseInsightsMode] = model.LabelValue(cluster.DatabaseInsightsMode)
-			}
-			if cluster.DatabaseName != nil {
-				commonLabels[rdsLabelClusterDatabaseName] = model.LabelValue(*cluster.DatabaseName)
-			}
-			if cluster.DbClusterResourceId != nil {
-				commonLabels[rdsLabelClusterDBClusterResourceID] = model.LabelValue(*cluster.DbClusterResourceId)
-			}
-			if cluster.DeletionProtection != nil {
-				commonLabels[rdsLabelClusterDeletionProtection] = model.LabelValue(strconv.FormatBool(*cluster.DeletionProtection))
-			}
-			if cluster.EarliestBacktrackTime != nil {
-				commonLabels[rdsLabelClusterEarliestBacktrackTime] = model.LabelValue(cluster.EarliestBacktrackTime.Format(time.RFC3339))
-			}
-			if cluster.EarliestRestorableTime != nil {
-				commonLabels[rdsLabelClusterEarliestRestorableTime] = model.LabelValue(cluster.EarliestRestorableTime.Format(time.RFC3339))
-			}
-			if cluster.Endpoint != nil {
-				commonLabels[rdsLabelClusterEndpoint] = model.LabelValue(*cluster.Endpoint)
-			}
-			if cluster.Engine != nil {
-				commonLabels[rdsLabelClusterEngine] = model.LabelValue(*cluster.Engine)
-			}
-			if cluster.EngineLifecycleSupport != nil {
-				commonLabels[rdsLabelClusterEngineLifecycleSupport] = model.LabelValue(*cluster.EngineLifecycleSupport)
-			}
-			if cluster.EngineMode != nil {
-				commonLabels[rdsLabelClusterEngineMode] = model.LabelValue(*cluster.EngineMode)
-			}
-			if cluster.EngineVersion != nil {
-				commonLabels[rdsLabelClusterEngineVersion] = model.LabelValue(*cluster.EngineVersion)
-			}
-			if cluster.GlobalClusterIdentifier != nil {
-				commonLabels[rdsLabelClusterGlobalClusterIdentifier] = model.LabelValue(*cluster.GlobalClusterIdentifier)
-			}
-			if cluster.GlobalWriteForwardingRequested != nil {
-				commonLabels[rdsLabelClusterGlobalWriteForwardingRequested] = model.LabelValue(strconv.FormatBool(*cluster.GlobalWriteForwardingRequested))
-			}
-			if cluster.GlobalWriteForwardingStatus != "" {
-				commonLabels[rdsLabelClusterGlobalWriteForwardingStatus] = model.LabelValue(cluster.GlobalWriteForwardingStatus)
-			}
-			if cluster.HostedZoneId != nil {
-				commonLabels[rdsLabelClusterHostedZoneID] = model.LabelValue(*cluster.HostedZoneId)
-			}
-			if cluster.HttpEndpointEnabled != nil {
-				commonLabels[rdsLabelClusterHTTPEndpointEnabled] = model.LabelValue(strconv.FormatBool(*cluster.HttpEndpointEnabled))
-			}
-			if cluster.IAMDatabaseAuthenticationEnabled != nil {
-				commonLabels[rdsLabelClusterIAMDatabaseAuthenticationEnabled] = model.LabelValue(strconv.FormatBool(*cluster.IAMDatabaseAuthenticationEnabled))
-			}
-			if cluster.IOOptimizedNextAllowedModificationTime != nil {
-				commonLabels[rdsLabelClusterIOOptimizedNextAllowedModificationTime] = model.LabelValue(cluster.IOOptimizedNextAllowedModificationTime.Format(time.RFC3339))
-			}
-			if cluster.Iops != nil {
-				commonLabels[rdsLabelClusterIops] = model.LabelValue(strconv.Itoa(int(*cluster.Iops)))
-			}
-			if cluster.KmsKeyId != nil {
-				commonLabels[rdsLabelClusterKMSKeyID] = model.LabelValue(*cluster.KmsKeyId)
-			}
-			if cluster.LatestRestorableTime != nil {
-				commonLabels[rdsLabelClusterLatestRestorableTime] = model.LabelValue(cluster.LatestRestorableTime.Format(time.RFC3339))
-			}
-			if cluster.LocalWriteForwardingStatus != "" {
-				commonLabels[rdsLabelClusterLocalWriteForwardingStatus] = model.LabelValue(cluster.LocalWriteForwardingStatus)
-			}
-			if cluster.MasterUsername != nil {
-				commonLabels[rdsLabelClusterMasterUsername] = model.LabelValue(*cluster.MasterUsername)
-			}
-			if cluster.MonitoringInterval != nil {
-				commonLabels[rdsLabelClusterMonitoringInterval] = model.LabelValue(strconv.Itoa(int(*cluster.MonitoringInterval)))
-			}
-			if cluster.MonitoringRoleArn != nil {
-				commonLabels[rdsLabelClusterMonitoringRoleArn] = model.LabelValue(*cluster.MonitoringRoleArn)
-			}
-			if cluster.MultiAZ != nil {
-				commonLabels[rdsLabelClusterMultiAZ] = model.LabelValue(strconv.FormatBool(*cluster.MultiAZ))
-			}
-			if cluster.NetworkType != nil {
-				commonLabels[rdsLabelClusterNetworkType] = model.LabelValue(*cluster.NetworkType)
-			}
-			if cluster.PercentProgress != nil {
-				commonLabels[rdsLabelClusterPercentProgress] = model.LabelValue(*cluster.PercentProgress)
-			}
-			if cluster.PerformanceInsightsEnabled != nil {
-				commonLabels[rdsLabelClusterPerformanceInsightsEnabled] = model.LabelValue(strconv.FormatBool(*cluster.PerformanceInsightsEnabled))
-			}
-			if cluster.PerformanceInsightsKMSKeyId != nil {
-				commonLabels[rdsLabelClusterPerformanceInsightsKMSKeyID] = model.LabelValue(*cluster.PerformanceInsightsKMSKeyId)
-			}
-			if cluster.PerformanceInsightsRetentionPeriod != nil {
-				commonLabels[rdsLabelClusterPerformanceInsightsRetentionPeriod] = model.LabelValue(strconv.Itoa(int(*cluster.PerformanceInsightsRetentionPeriod)))
-			}
-			if cluster.Port != nil {
-				commonLabels[rdsLabelClusterPort] = model.LabelValue(strconv.Itoa(int(*cluster.Port)))
-			}
-			if cluster.PreferredBackupWindow != nil {
-				commonLabels[rdsLabelClusterPreferredBackupWindow] = model.LabelValue(*cluster.PreferredBackupWindow)
-			}
-			if cluster.PreferredMaintenanceWindow != nil {
-				commonLabels[rdsLabelClusterPreferredMaintenanceWindow] = model.LabelValue(*cluster.PreferredMaintenanceWindow)
-			}
-			if cluster.PubliclyAccessible != nil {
-				commonLabels[rdsLabelClusterPubliclyAccessible] = model.LabelValue(strconv.FormatBool(*cluster.PubliclyAccessible))
-			}
-			if cluster.ReaderEndpoint != nil {
-				commonLabels[rdsLabelClusterReaderEndpoint] = model.LabelValue(*cluster.ReaderEndpoint)
-			}
-			if cluster.ReplicationSourceIdentifier != nil {
-				commonLabels[rdsLabelClusterReplicationSourceIdentifier] = model.LabelValue(*cluster.ReplicationSourceIdentifier)
-			}
-			if cluster.ServerlessV2PlatformVersion != nil {
-				commonLabels[rdsLabelClusterServerlessV2PlatformVersion] = model.LabelValue(*cluster.ServerlessV2PlatformVersion)
-			}
-			if cluster.Status != nil {
-				commonLabels[rdsLabelClusterStatus] = model.LabelValue(*cluster.Status)
-			}
-			if cluster.StorageEncrypted != nil {
-				commonLabels[rdsLabelClusterStorageEncrypted] = model.LabelValue(strconv.FormatBool(*cluster.StorageEncrypted))
-			}
-			if cluster.StorageEncryptionType != "" {
-				commonLabels[rdsLabelClusterStorageEncryptionType] = model.LabelValue(cluster.StorageEncryptionType)
-			}
-			if cluster.StorageThroughput != nil {
-				commonLabels[rdsLabelClusterStorageThroughput] = model.LabelValue(strconv.Itoa(int(*cluster.StorageThroughput)))
-			}
-			if cluster.StorageType != nil {
-				commonLabels[rdsLabelClusterStorageType] = model.LabelValue(*cluster.StorageType)
-			}
-			if cluster.UpgradeRolloutOrder != "" {
-				commonLabels[rdsLabelClusterUpgradeRolloutOrder] = model.LabelValue(cluster.UpgradeRolloutOrder)
-			}
-
-			// Cluster tags
-			for _, tag := range cluster.TagList {
-				if tag.Key != nil && tag.Value != nil {
-					commonLabels[model.LabelName(rdsLabelClusterTag+strutil.SanitizeLabelName(*tag.Key))] = model.LabelValue(*tag.Value)
-				}
-			}
+			commonLabels := rdsClusterLabels(cluster)
 
 			for i, instance := range instances {
 				// The last target takes ownership of commonLabels rather than
@@ -784,261 +569,7 @@ func (d *RDSDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error
 					maps.Copy(labels, commonLabels)
 				}
 
-				// Instance labels
-				if instance.DBInstanceArn != nil {
-					labels[rdsLabelInstanceDBInstanceArn] = model.LabelValue(*instance.DBInstanceArn)
-				}
-				if instance.DBInstanceIdentifier != nil {
-					labels[rdsLabelInstanceDBInstanceIdentifier] = model.LabelValue(*instance.DBInstanceIdentifier)
-					// Set IsClusterWriter based on cluster membership information
-					if isWriter, found := writerMap[*instance.DBInstanceIdentifier]; found {
-						labels[rdsLabelInstanceIsClusterWriter] = model.LabelValue(strconv.FormatBool(isWriter))
-					}
-				}
-				if instance.ActivityStreamEngineNativeAuditFieldsIncluded != nil {
-					labels[rdsLabelInstanceActivityStreamEngineNativeAuditFieldsIncluded] = model.LabelValue(strconv.FormatBool(*instance.ActivityStreamEngineNativeAuditFieldsIncluded))
-				}
-				if instance.ActivityStreamKinesisStreamName != nil {
-					labels[rdsLabelInstanceActivityStreamKinesisStreamName] = model.LabelValue(*instance.ActivityStreamKinesisStreamName)
-				}
-				if instance.ActivityStreamKmsKeyId != nil {
-					labels[rdsLabelInstanceActivityStreamKmsKeyID] = model.LabelValue(*instance.ActivityStreamKmsKeyId)
-				}
-				if instance.ActivityStreamMode != "" {
-					labels[rdsLabelInstanceActivityStreamMode] = model.LabelValue(instance.ActivityStreamMode)
-				}
-				if instance.ActivityStreamPolicyStatus != "" {
-					labels[rdsLabelInstanceActivityStreamPolicyStatus] = model.LabelValue(instance.ActivityStreamPolicyStatus)
-				}
-				if instance.ActivityStreamStatus != "" {
-					labels[rdsLabelInstanceActivityStreamStatus] = model.LabelValue(instance.ActivityStreamStatus)
-				}
-				if instance.AllocatedStorage != nil {
-					labels[rdsLabelInstanceAllocatedStorage] = model.LabelValue(strconv.Itoa(int(*instance.AllocatedStorage)))
-				}
-				if instance.AutoMinorVersionUpgrade != nil {
-					labels[rdsLabelInstanceAutoMinorVersionUpgrade] = model.LabelValue(strconv.FormatBool(*instance.AutoMinorVersionUpgrade))
-				}
-				if instance.AutomaticRestartTime != nil {
-					labels[rdsLabelInstanceAutomaticRestartTime] = model.LabelValue(instance.AutomaticRestartTime.Format(time.RFC3339))
-				}
-				if instance.AutomationMode != "" {
-					labels[rdsLabelInstanceAutomationMode] = model.LabelValue(instance.AutomationMode)
-				}
-				if instance.AvailabilityZone != nil {
-					labels[rdsLabelInstanceAvailabilityZone] = model.LabelValue(*instance.AvailabilityZone)
-				}
-				if instance.AwsBackupRecoveryPointArn != nil {
-					labels[rdsLabelInstanceAwsBackupRecoveryPointArn] = model.LabelValue(*instance.AwsBackupRecoveryPointArn)
-				}
-				if instance.BackupRetentionPeriod != nil {
-					labels[rdsLabelInstanceBackupRetentionPeriod] = model.LabelValue(strconv.Itoa(int(*instance.BackupRetentionPeriod)))
-				}
-				if instance.BackupTarget != nil {
-					labels[rdsLabelInstanceBackupTarget] = model.LabelValue(*instance.BackupTarget)
-				}
-				if instance.CACertificateIdentifier != nil {
-					labels[rdsLabelInstanceCACertificateIdentifier] = model.LabelValue(*instance.CACertificateIdentifier)
-				}
-				if instance.CharacterSetName != nil {
-					labels[rdsLabelInstanceCharacterSetName] = model.LabelValue(*instance.CharacterSetName)
-				}
-				if instance.CopyTagsToSnapshot != nil {
-					labels[rdsLabelInstanceCopyTagsToSnapshot] = model.LabelValue(strconv.FormatBool(*instance.CopyTagsToSnapshot))
-				}
-				if instance.CustomIamInstanceProfile != nil {
-					labels[rdsLabelInstanceCustomIamInstanceProfile] = model.LabelValue(*instance.CustomIamInstanceProfile)
-				}
-				if instance.CustomerOwnedIpEnabled != nil {
-					labels[rdsLabelInstanceCustomerOwnedIPEnabled] = model.LabelValue(strconv.FormatBool(*instance.CustomerOwnedIpEnabled))
-				}
-				if instance.DBClusterIdentifier != nil {
-					labels[rdsLabelInstanceDBClusterIdentifier] = model.LabelValue(*instance.DBClusterIdentifier)
-				}
-				if instance.DBInstanceClass != nil {
-					labels[rdsLabelInstanceDBInstanceClass] = model.LabelValue(*instance.DBInstanceClass)
-				}
-				if instance.DBInstanceStatus != nil {
-					labels[rdsLabelInstanceDBInstanceStatus] = model.LabelValue(*instance.DBInstanceStatus)
-				}
-				if instance.DBName != nil {
-					labels[rdsLabelInstanceDBName] = model.LabelValue(*instance.DBName)
-				}
-				if instance.DbInstancePort != nil {
-					labels[rdsLabelInstanceDBInstancePort] = model.LabelValue(strconv.Itoa(int(*instance.DbInstancePort)))
-				}
-				if instance.DbiResourceId != nil {
-					labels[rdsLabelInstanceDBResourceID] = model.LabelValue(*instance.DbiResourceId)
-				}
-				if instance.DedicatedLogVolume != nil {
-					labels[rdsLabelInstanceDedicatedLogVolume] = model.LabelValue(strconv.FormatBool(*instance.DedicatedLogVolume))
-				}
-				if instance.DeletionProtection != nil {
-					labels[rdsLabelInstanceDeletionProtection] = model.LabelValue(strconv.FormatBool(*instance.DeletionProtection))
-				}
-				if instance.Endpoint != nil {
-					if instance.Endpoint.Address != nil {
-						labels[rdsLabelInstanceEndpointAddress] = model.LabelValue(*instance.Endpoint.Address)
-					}
-					if instance.Endpoint.HostedZoneId != nil {
-						labels[rdsLabelInstanceEndpointHostedZoneID] = model.LabelValue(*instance.Endpoint.HostedZoneId)
-					}
-					if instance.Endpoint.Port != nil {
-						labels[rdsLabelInstanceEndpointPort] = model.LabelValue(strconv.Itoa(int(*instance.Endpoint.Port)))
-					}
-				}
-				if instance.Engine != nil {
-					labels[rdsLabelInstanceEngine] = model.LabelValue(*instance.Engine)
-				}
-				if instance.EngineLifecycleSupport != nil {
-					labels[rdsLabelInstanceEngineLifecycleSupport] = model.LabelValue(*instance.EngineLifecycleSupport)
-				}
-				if instance.EngineVersion != nil {
-					labels[rdsLabelInstanceEngineVersion] = model.LabelValue(*instance.EngineVersion)
-				}
-				if instance.EnhancedMonitoringResourceArn != nil {
-					labels[rdsLabelInstanceEnhancedMonitoringResourceArn] = model.LabelValue(*instance.EnhancedMonitoringResourceArn)
-				}
-				if instance.IAMDatabaseAuthenticationEnabled != nil {
-					labels[rdsLabelInstanceIAMDatabaseAuthenticationEnabled] = model.LabelValue(strconv.FormatBool(*instance.IAMDatabaseAuthenticationEnabled))
-				}
-				if instance.InstanceCreateTime != nil {
-					labels[rdsLabelInstanceInstanceCreateTime] = model.LabelValue(instance.InstanceCreateTime.Format(time.RFC3339))
-				}
-				if instance.Iops != nil {
-					labels[rdsLabelInstanceIops] = model.LabelValue(strconv.Itoa(int(*instance.Iops)))
-				}
-				if instance.IsStorageConfigUpgradeAvailable != nil {
-					labels[rdsLabelInstanceIsStorageConfigUpgradeAvailable] = model.LabelValue(strconv.FormatBool(*instance.IsStorageConfigUpgradeAvailable))
-				}
-				if instance.KmsKeyId != nil {
-					labels[rdsLabelInstanceKMSKeyID] = model.LabelValue(*instance.KmsKeyId)
-				}
-				if instance.LatestRestorableTime != nil {
-					labels[rdsLabelInstanceLatestRestorableTime] = model.LabelValue(instance.LatestRestorableTime.Format(time.RFC3339))
-				}
-				if instance.LicenseModel != nil {
-					labels[rdsLabelInstanceLicenseModel] = model.LabelValue(*instance.LicenseModel)
-				}
-				if instance.ListenerEndpoint != nil {
-					if instance.ListenerEndpoint.Address != nil {
-						labels[rdsLabelInstanceListenerEndpointAddress] = model.LabelValue(*instance.ListenerEndpoint.Address)
-					}
-					if instance.ListenerEndpoint.HostedZoneId != nil {
-						labels[rdsLabelInstanceListenerEndpointHostedZoneID] = model.LabelValue(*instance.ListenerEndpoint.HostedZoneId)
-					}
-					if instance.ListenerEndpoint.Port != nil {
-						labels[rdsLabelInstanceListenerEndpointPort] = model.LabelValue(strconv.Itoa(int(*instance.ListenerEndpoint.Port)))
-					}
-				}
-				if instance.MasterUsername != nil {
-					labels[rdsLabelInstanceMasterUsername] = model.LabelValue(*instance.MasterUsername)
-				}
-				if instance.MaxAllocatedStorage != nil {
-					labels[rdsLabelInstanceMaxAllocatedStorage] = model.LabelValue(strconv.Itoa(int(*instance.MaxAllocatedStorage)))
-				}
-				if instance.MonitoringInterval != nil {
-					labels[rdsLabelInstanceMonitoringInterval] = model.LabelValue(strconv.Itoa(int(*instance.MonitoringInterval)))
-				}
-				if instance.MonitoringRoleArn != nil {
-					labels[rdsLabelInstanceMonitoringRoleArn] = model.LabelValue(*instance.MonitoringRoleArn)
-				}
-				if instance.MultiAZ != nil {
-					labels[rdsLabelInstanceMultiAZ] = model.LabelValue(strconv.FormatBool(*instance.MultiAZ))
-				}
-				if instance.MultiTenant != nil {
-					labels[rdsLabelInstanceMultiTenant] = model.LabelValue(strconv.FormatBool(*instance.MultiTenant))
-				}
-				if instance.NcharCharacterSetName != nil {
-					labels[rdsLabelInstanceNcharCharacterSetName] = model.LabelValue(*instance.NcharCharacterSetName)
-				}
-				if instance.NetworkType != nil {
-					labels[rdsLabelInstanceNetworkType] = model.LabelValue(*instance.NetworkType)
-				}
-				if instance.PercentProgress != nil {
-					labels[rdsLabelInstancePercentProgress] = model.LabelValue(*instance.PercentProgress)
-				}
-				if instance.PerformanceInsightsEnabled != nil {
-					labels[rdsLabelInstancePerformanceInsightsEnabled] = model.LabelValue(strconv.FormatBool(*instance.PerformanceInsightsEnabled))
-				}
-				if instance.PerformanceInsightsKMSKeyId != nil {
-					labels[rdsLabelInstancePerformanceInsightsKMSKeyID] = model.LabelValue(*instance.PerformanceInsightsKMSKeyId)
-				}
-				if instance.PerformanceInsightsRetentionPeriod != nil {
-					labels[rdsLabelInstancePerformanceInsightsRetentionPeriod] = model.LabelValue(strconv.Itoa(int(*instance.PerformanceInsightsRetentionPeriod)))
-				}
-				if instance.PreferredBackupWindow != nil {
-					labels[rdsLabelInstancePreferredBackupWindow] = model.LabelValue(*instance.PreferredBackupWindow)
-				}
-				if instance.PreferredMaintenanceWindow != nil {
-					labels[rdsLabelInstancePreferredMaintenanceWindow] = model.LabelValue(*instance.PreferredMaintenanceWindow)
-				}
-				if instance.PromotionTier != nil {
-					labels[rdsLabelInstancePromotionTier] = model.LabelValue(strconv.Itoa(int(*instance.PromotionTier)))
-				}
-				if instance.PubliclyAccessible != nil {
-					labels[rdsLabelInstancePubliclyAccessible] = model.LabelValue(strconv.FormatBool(*instance.PubliclyAccessible))
-				}
-				if instance.ReadReplicaSourceDBClusterIdentifier != nil {
-					labels[rdsLabelInstanceReadReplicaSourceDBClusterIdentifier] = model.LabelValue(*instance.ReadReplicaSourceDBClusterIdentifier)
-				}
-				if instance.ReadReplicaSourceDBInstanceIdentifier != nil {
-					labels[rdsLabelInstanceReadReplicaSourceDBInstanceIdentifier] = model.LabelValue(*instance.ReadReplicaSourceDBInstanceIdentifier)
-				}
-				if instance.ReplicaMode != "" {
-					labels[rdsLabelInstanceReplicaMode] = model.LabelValue(instance.ReplicaMode)
-				}
-				if instance.ResumeFullAutomationModeTime != nil {
-					labels[rdsLabelInstanceResumeFullAutomationModeTime] = model.LabelValue(instance.ResumeFullAutomationModeTime.Format(time.RFC3339))
-				}
-				if instance.SecondaryAvailabilityZone != nil {
-					labels[rdsLabelInstanceSecondaryAvailabilityZone] = model.LabelValue(*instance.SecondaryAvailabilityZone)
-				}
-				if instance.StorageEncrypted != nil {
-					labels[rdsLabelInstanceStorageEncrypted] = model.LabelValue(strconv.FormatBool(*instance.StorageEncrypted))
-				}
-				if instance.StorageEncryptionType != "" {
-					labels[rdsLabelInstanceStorageEncryptionType] = model.LabelValue(instance.StorageEncryptionType)
-				}
-				if instance.StorageThroughput != nil {
-					labels[rdsLabelInstanceStorageThroughput] = model.LabelValue(strconv.Itoa(int(*instance.StorageThroughput)))
-				}
-				if instance.StorageType != nil {
-					labels[rdsLabelInstanceStorageType] = model.LabelValue(*instance.StorageType)
-				}
-				if instance.StorageVolumeStatus != nil {
-					labels[rdsLabelInstanceStorageVolumeStatus] = model.LabelValue(*instance.StorageVolumeStatus)
-				}
-				if instance.TdeCredentialArn != nil {
-					labels[rdsLabelInstanceTdeCredentialArn] = model.LabelValue(*instance.TdeCredentialArn)
-				}
-				if instance.Timezone != nil {
-					labels[rdsLabelInstanceTimezone] = model.LabelValue(*instance.Timezone)
-				}
-				if instance.UpgradeRolloutOrder != "" {
-					labels[rdsLabelInstanceUpgradeRolloutOrder] = model.LabelValue(instance.UpgradeRolloutOrder)
-				}
-				if instance.DBSubnetGroup != nil && instance.DBSubnetGroup.DBSubnetGroupName != nil {
-					labels[rdsLabelInstanceDBSubnetGroup] = model.LabelValue(*instance.DBSubnetGroup.DBSubnetGroupName)
-				}
-				if instance.DBSystemId != nil {
-					labels[rdsLabelInstanceDBSystemID] = model.LabelValue(*instance.DBSystemId)
-				}
-				if instance.DatabaseInsightsMode != "" {
-					labels[rdsLabelInstanceDatabaseInsightsMode] = model.LabelValue(instance.DatabaseInsightsMode)
-				}
-
-				// Instance tags
-				for _, tag := range instance.TagList {
-					if tag.Key != nil && tag.Value != nil {
-						labels[model.LabelName(rdsLabelInstanceTag+strutil.SanitizeLabelName(*tag.Key))] = model.LabelValue(*tag.Value)
-					}
-				}
-
-				// Set the address label
-				if instance.Endpoint != nil && instance.Endpoint.Address != nil && instance.Endpoint.Port != nil {
-					labels[model.AddressLabel] = model.LabelValue(net.JoinHostPort(*instance.Endpoint.Address, strconv.Itoa(d.cfg.Port)))
-				}
+				rdsAddInstanceLabels(labels, instance, writerMap, d.cfg.Port)
 
 				mu.Lock()
 				tg.Targets = append(tg.Targets, labels)
@@ -1052,4 +583,483 @@ func (d *RDSDiscovery) refresh(ctx context.Context) ([]*targetgroup.Group, error
 		return nil, err
 	}
 	return []*targetgroup.Group{tg}, nil
+}
+
+// rdsClusterLabels returns the meta labels of a DB cluster, including its tags.
+func rdsClusterLabels(cluster types.DBCluster) model.LabelSet {
+	labels := model.LabelSet{}
+
+	// Cluster labels
+	if cluster.DBClusterArn != nil {
+		labels[rdsLabelClusterDBClusterArn] = model.LabelValue(*cluster.DBClusterArn)
+	}
+	if cluster.DBClusterIdentifier != nil {
+		labels[rdsLabelClusterDBClusterIdentifier] = model.LabelValue(*cluster.DBClusterIdentifier)
+	}
+	if cluster.ActivityStreamKinesisStreamName != nil {
+		labels[rdsLabelClusterActivityStreamKinesisStreamName] = model.LabelValue(*cluster.ActivityStreamKinesisStreamName)
+	}
+	if cluster.ActivityStreamKmsKeyId != nil {
+		labels[rdsLabelClusterActivityStreamKMSKeyID] = model.LabelValue(*cluster.ActivityStreamKmsKeyId)
+	}
+	if cluster.ActivityStreamMode != "" {
+		labels[rdsLabelClusterActivityStreamMode] = model.LabelValue(cluster.ActivityStreamMode)
+	}
+	if cluster.ActivityStreamStatus != "" {
+		labels[rdsLabelClusterActivityStreamStatus] = model.LabelValue(cluster.ActivityStreamStatus)
+	}
+	if cluster.AllocatedStorage != nil {
+		labels[rdsLabelClusterAllocatedStorage] = model.LabelValue(strconv.Itoa(int(*cluster.AllocatedStorage)))
+	}
+	if cluster.AutoMinorVersionUpgrade != nil {
+		labels[rdsLabelClusterAutoMinorVersionUpgrade] = model.LabelValue(strconv.FormatBool(*cluster.AutoMinorVersionUpgrade))
+	}
+	if cluster.AutomaticRestartTime != nil {
+		labels[rdsLabelClusterAutomaticRestartTime] = model.LabelValue(cluster.AutomaticRestartTime.Format(time.RFC3339))
+	}
+	if cluster.AwsBackupRecoveryPointArn != nil {
+		labels[rdsLabelClusterAwsBackupRecoveryPointArn] = model.LabelValue(*cluster.AwsBackupRecoveryPointArn)
+	}
+	if cluster.BacktrackConsumedChangeRecords != nil {
+		labels[rdsLabelClusterBacktrackConsumedChangeRecords] = model.LabelValue(strconv.FormatInt(*cluster.BacktrackConsumedChangeRecords, 10))
+	}
+	if cluster.BacktrackWindow != nil {
+		labels[rdsLabelClusterBacktrackWindow] = model.LabelValue(strconv.FormatInt(*cluster.BacktrackWindow, 10))
+	}
+	if cluster.BackupRetentionPeriod != nil {
+		labels[rdsLabelClusterBackupRetentionPeriod] = model.LabelValue(strconv.Itoa(int(*cluster.BackupRetentionPeriod)))
+	}
+	if cluster.Capacity != nil {
+		labels[rdsLabelClusterCapacity] = model.LabelValue(strconv.Itoa(int(*cluster.Capacity)))
+	}
+	if cluster.CharacterSetName != nil {
+		labels[rdsLabelClusterCharacterSetName] = model.LabelValue(*cluster.CharacterSetName)
+	}
+	if cluster.CloneGroupId != nil {
+		labels[rdsLabelClusterCloneGroupID] = model.LabelValue(*cluster.CloneGroupId)
+	}
+	if cluster.ClusterCreateTime != nil {
+		labels[rdsLabelClusterClusterCreateTime] = model.LabelValue(cluster.ClusterCreateTime.Format(time.RFC3339))
+	}
+	if cluster.ClusterScalabilityType != "" {
+		labels[rdsLabelClusterClusterScalabilityType] = model.LabelValue(cluster.ClusterScalabilityType)
+	}
+	if cluster.CopyTagsToSnapshot != nil {
+		labels[rdsLabelClusterCopyTagsToSnapshot] = model.LabelValue(strconv.FormatBool(*cluster.CopyTagsToSnapshot))
+	}
+	if cluster.CrossAccountClone != nil {
+		labels[rdsLabelClusterCrossAccountClone] = model.LabelValue(strconv.FormatBool(*cluster.CrossAccountClone))
+	}
+	if cluster.DBClusterInstanceClass != nil {
+		labels[rdsLabelClusterDBClusterInstanceClass] = model.LabelValue(*cluster.DBClusterInstanceClass)
+	}
+	if cluster.DBClusterParameterGroup != nil {
+		labels[rdsLabelClusterDBClusterParameterGroup] = model.LabelValue(*cluster.DBClusterParameterGroup)
+	}
+	if cluster.DBSubnetGroup != nil {
+		labels[rdsLabelClusterDBSubnetGroup] = model.LabelValue(*cluster.DBSubnetGroup)
+	}
+	if cluster.DBSystemId != nil {
+		labels[rdsLabelClusterDBSystemID] = model.LabelValue(*cluster.DBSystemId)
+	}
+	if cluster.DatabaseInsightsMode != "" {
+		labels[rdsLabelClusterDatabaseInsightsMode] = model.LabelValue(cluster.DatabaseInsightsMode)
+	}
+	if cluster.DatabaseName != nil {
+		labels[rdsLabelClusterDatabaseName] = model.LabelValue(*cluster.DatabaseName)
+	}
+	if cluster.DbClusterResourceId != nil {
+		labels[rdsLabelClusterDBClusterResourceID] = model.LabelValue(*cluster.DbClusterResourceId)
+	}
+	if cluster.DeletionProtection != nil {
+		labels[rdsLabelClusterDeletionProtection] = model.LabelValue(strconv.FormatBool(*cluster.DeletionProtection))
+	}
+	if cluster.EarliestBacktrackTime != nil {
+		labels[rdsLabelClusterEarliestBacktrackTime] = model.LabelValue(cluster.EarliestBacktrackTime.Format(time.RFC3339))
+	}
+	if cluster.EarliestRestorableTime != nil {
+		labels[rdsLabelClusterEarliestRestorableTime] = model.LabelValue(cluster.EarliestRestorableTime.Format(time.RFC3339))
+	}
+	if cluster.Endpoint != nil {
+		labels[rdsLabelClusterEndpoint] = model.LabelValue(*cluster.Endpoint)
+	}
+	if cluster.Engine != nil {
+		labels[rdsLabelClusterEngine] = model.LabelValue(*cluster.Engine)
+	}
+	if cluster.EngineLifecycleSupport != nil {
+		labels[rdsLabelClusterEngineLifecycleSupport] = model.LabelValue(*cluster.EngineLifecycleSupport)
+	}
+	if cluster.EngineMode != nil {
+		labels[rdsLabelClusterEngineMode] = model.LabelValue(*cluster.EngineMode)
+	}
+	if cluster.EngineVersion != nil {
+		labels[rdsLabelClusterEngineVersion] = model.LabelValue(*cluster.EngineVersion)
+	}
+	if cluster.GlobalClusterIdentifier != nil {
+		labels[rdsLabelClusterGlobalClusterIdentifier] = model.LabelValue(*cluster.GlobalClusterIdentifier)
+	}
+	if cluster.GlobalWriteForwardingRequested != nil {
+		labels[rdsLabelClusterGlobalWriteForwardingRequested] = model.LabelValue(strconv.FormatBool(*cluster.GlobalWriteForwardingRequested))
+	}
+	if cluster.GlobalWriteForwardingStatus != "" {
+		labels[rdsLabelClusterGlobalWriteForwardingStatus] = model.LabelValue(cluster.GlobalWriteForwardingStatus)
+	}
+	if cluster.HostedZoneId != nil {
+		labels[rdsLabelClusterHostedZoneID] = model.LabelValue(*cluster.HostedZoneId)
+	}
+	if cluster.HttpEndpointEnabled != nil {
+		labels[rdsLabelClusterHTTPEndpointEnabled] = model.LabelValue(strconv.FormatBool(*cluster.HttpEndpointEnabled))
+	}
+	if cluster.IAMDatabaseAuthenticationEnabled != nil {
+		labels[rdsLabelClusterIAMDatabaseAuthenticationEnabled] = model.LabelValue(strconv.FormatBool(*cluster.IAMDatabaseAuthenticationEnabled))
+	}
+	if cluster.IOOptimizedNextAllowedModificationTime != nil {
+		labels[rdsLabelClusterIOOptimizedNextAllowedModificationTime] = model.LabelValue(cluster.IOOptimizedNextAllowedModificationTime.Format(time.RFC3339))
+	}
+	if cluster.Iops != nil {
+		labels[rdsLabelClusterIops] = model.LabelValue(strconv.Itoa(int(*cluster.Iops)))
+	}
+	if cluster.KmsKeyId != nil {
+		labels[rdsLabelClusterKMSKeyID] = model.LabelValue(*cluster.KmsKeyId)
+	}
+	if cluster.LatestRestorableTime != nil {
+		labels[rdsLabelClusterLatestRestorableTime] = model.LabelValue(cluster.LatestRestorableTime.Format(time.RFC3339))
+	}
+	if cluster.LocalWriteForwardingStatus != "" {
+		labels[rdsLabelClusterLocalWriteForwardingStatus] = model.LabelValue(cluster.LocalWriteForwardingStatus)
+	}
+	if cluster.MasterUsername != nil {
+		labels[rdsLabelClusterMasterUsername] = model.LabelValue(*cluster.MasterUsername)
+	}
+	if cluster.MonitoringInterval != nil {
+		labels[rdsLabelClusterMonitoringInterval] = model.LabelValue(strconv.Itoa(int(*cluster.MonitoringInterval)))
+	}
+	if cluster.MonitoringRoleArn != nil {
+		labels[rdsLabelClusterMonitoringRoleArn] = model.LabelValue(*cluster.MonitoringRoleArn)
+	}
+	if cluster.MultiAZ != nil {
+		labels[rdsLabelClusterMultiAZ] = model.LabelValue(strconv.FormatBool(*cluster.MultiAZ))
+	}
+	if cluster.NetworkType != nil {
+		labels[rdsLabelClusterNetworkType] = model.LabelValue(*cluster.NetworkType)
+	}
+	if cluster.PercentProgress != nil {
+		labels[rdsLabelClusterPercentProgress] = model.LabelValue(*cluster.PercentProgress)
+	}
+	if cluster.PerformanceInsightsEnabled != nil {
+		labels[rdsLabelClusterPerformanceInsightsEnabled] = model.LabelValue(strconv.FormatBool(*cluster.PerformanceInsightsEnabled))
+	}
+	if cluster.PerformanceInsightsKMSKeyId != nil {
+		labels[rdsLabelClusterPerformanceInsightsKMSKeyID] = model.LabelValue(*cluster.PerformanceInsightsKMSKeyId)
+	}
+	if cluster.PerformanceInsightsRetentionPeriod != nil {
+		labels[rdsLabelClusterPerformanceInsightsRetentionPeriod] = model.LabelValue(strconv.Itoa(int(*cluster.PerformanceInsightsRetentionPeriod)))
+	}
+	if cluster.Port != nil {
+		labels[rdsLabelClusterPort] = model.LabelValue(strconv.Itoa(int(*cluster.Port)))
+	}
+	if cluster.PreferredBackupWindow != nil {
+		labels[rdsLabelClusterPreferredBackupWindow] = model.LabelValue(*cluster.PreferredBackupWindow)
+	}
+	if cluster.PreferredMaintenanceWindow != nil {
+		labels[rdsLabelClusterPreferredMaintenanceWindow] = model.LabelValue(*cluster.PreferredMaintenanceWindow)
+	}
+	if cluster.PubliclyAccessible != nil {
+		labels[rdsLabelClusterPubliclyAccessible] = model.LabelValue(strconv.FormatBool(*cluster.PubliclyAccessible))
+	}
+	if cluster.ReaderEndpoint != nil {
+		labels[rdsLabelClusterReaderEndpoint] = model.LabelValue(*cluster.ReaderEndpoint)
+	}
+	if cluster.ReplicationSourceIdentifier != nil {
+		labels[rdsLabelClusterReplicationSourceIdentifier] = model.LabelValue(*cluster.ReplicationSourceIdentifier)
+	}
+	if cluster.ServerlessV2PlatformVersion != nil {
+		labels[rdsLabelClusterServerlessV2PlatformVersion] = model.LabelValue(*cluster.ServerlessV2PlatformVersion)
+	}
+	if cluster.Status != nil {
+		labels[rdsLabelClusterStatus] = model.LabelValue(*cluster.Status)
+	}
+	if cluster.StorageEncrypted != nil {
+		labels[rdsLabelClusterStorageEncrypted] = model.LabelValue(strconv.FormatBool(*cluster.StorageEncrypted))
+	}
+	if cluster.StorageEncryptionType != "" {
+		labels[rdsLabelClusterStorageEncryptionType] = model.LabelValue(cluster.StorageEncryptionType)
+	}
+	if cluster.StorageThroughput != nil {
+		labels[rdsLabelClusterStorageThroughput] = model.LabelValue(strconv.Itoa(int(*cluster.StorageThroughput)))
+	}
+	if cluster.StorageType != nil {
+		labels[rdsLabelClusterStorageType] = model.LabelValue(*cluster.StorageType)
+	}
+	if cluster.UpgradeRolloutOrder != "" {
+		labels[rdsLabelClusterUpgradeRolloutOrder] = model.LabelValue(cluster.UpgradeRolloutOrder)
+	}
+
+	// Cluster tags
+	for _, tag := range cluster.TagList {
+		if tag.Key != nil && tag.Value != nil {
+			labels[model.LabelName(rdsLabelClusterTag+strutil.SanitizeLabelName(*tag.Key))] = model.LabelValue(*tag.Value)
+		}
+	}
+	return labels
+}
+
+// rdsAddInstanceLabels adds the meta labels of a DB instance, its tags and
+// its scrape address to labels.
+func rdsAddInstanceLabels(labels model.LabelSet, instance types.DBInstance, writerMap map[string]bool, port int) {
+	// Instance labels
+	if instance.DBInstanceArn != nil {
+		labels[rdsLabelInstanceDBInstanceArn] = model.LabelValue(*instance.DBInstanceArn)
+	}
+	if instance.DBInstanceIdentifier != nil {
+		labels[rdsLabelInstanceDBInstanceIdentifier] = model.LabelValue(*instance.DBInstanceIdentifier)
+		// Set IsClusterWriter based on cluster membership information
+		if isWriter, found := writerMap[*instance.DBInstanceIdentifier]; found {
+			labels[rdsLabelInstanceIsClusterWriter] = model.LabelValue(strconv.FormatBool(isWriter))
+		}
+	}
+	if instance.ActivityStreamEngineNativeAuditFieldsIncluded != nil {
+		labels[rdsLabelInstanceActivityStreamEngineNativeAuditFieldsIncluded] = model.LabelValue(strconv.FormatBool(*instance.ActivityStreamEngineNativeAuditFieldsIncluded))
+	}
+	if instance.ActivityStreamKinesisStreamName != nil {
+		labels[rdsLabelInstanceActivityStreamKinesisStreamName] = model.LabelValue(*instance.ActivityStreamKinesisStreamName)
+	}
+	if instance.ActivityStreamKmsKeyId != nil {
+		labels[rdsLabelInstanceActivityStreamKmsKeyID] = model.LabelValue(*instance.ActivityStreamKmsKeyId)
+	}
+	if instance.ActivityStreamMode != "" {
+		labels[rdsLabelInstanceActivityStreamMode] = model.LabelValue(instance.ActivityStreamMode)
+	}
+	if instance.ActivityStreamPolicyStatus != "" {
+		labels[rdsLabelInstanceActivityStreamPolicyStatus] = model.LabelValue(instance.ActivityStreamPolicyStatus)
+	}
+	if instance.ActivityStreamStatus != "" {
+		labels[rdsLabelInstanceActivityStreamStatus] = model.LabelValue(instance.ActivityStreamStatus)
+	}
+	if instance.AllocatedStorage != nil {
+		labels[rdsLabelInstanceAllocatedStorage] = model.LabelValue(strconv.Itoa(int(*instance.AllocatedStorage)))
+	}
+	if instance.AutoMinorVersionUpgrade != nil {
+		labels[rdsLabelInstanceAutoMinorVersionUpgrade] = model.LabelValue(strconv.FormatBool(*instance.AutoMinorVersionUpgrade))
+	}
+	if instance.AutomaticRestartTime != nil {
+		labels[rdsLabelInstanceAutomaticRestartTime] = model.LabelValue(instance.AutomaticRestartTime.Format(time.RFC3339))
+	}
+	if instance.AutomationMode != "" {
+		labels[rdsLabelInstanceAutomationMode] = model.LabelValue(instance.AutomationMode)
+	}
+	if instance.AvailabilityZone != nil {
+		labels[rdsLabelInstanceAvailabilityZone] = model.LabelValue(*instance.AvailabilityZone)
+	}
+	if instance.AwsBackupRecoveryPointArn != nil {
+		labels[rdsLabelInstanceAwsBackupRecoveryPointArn] = model.LabelValue(*instance.AwsBackupRecoveryPointArn)
+	}
+	if instance.BackupRetentionPeriod != nil {
+		labels[rdsLabelInstanceBackupRetentionPeriod] = model.LabelValue(strconv.Itoa(int(*instance.BackupRetentionPeriod)))
+	}
+	if instance.BackupTarget != nil {
+		labels[rdsLabelInstanceBackupTarget] = model.LabelValue(*instance.BackupTarget)
+	}
+	if instance.CACertificateIdentifier != nil {
+		labels[rdsLabelInstanceCACertificateIdentifier] = model.LabelValue(*instance.CACertificateIdentifier)
+	}
+	if instance.CharacterSetName != nil {
+		labels[rdsLabelInstanceCharacterSetName] = model.LabelValue(*instance.CharacterSetName)
+	}
+	if instance.CopyTagsToSnapshot != nil {
+		labels[rdsLabelInstanceCopyTagsToSnapshot] = model.LabelValue(strconv.FormatBool(*instance.CopyTagsToSnapshot))
+	}
+	if instance.CustomIamInstanceProfile != nil {
+		labels[rdsLabelInstanceCustomIamInstanceProfile] = model.LabelValue(*instance.CustomIamInstanceProfile)
+	}
+	if instance.CustomerOwnedIpEnabled != nil {
+		labels[rdsLabelInstanceCustomerOwnedIPEnabled] = model.LabelValue(strconv.FormatBool(*instance.CustomerOwnedIpEnabled))
+	}
+	if instance.DBClusterIdentifier != nil {
+		labels[rdsLabelInstanceDBClusterIdentifier] = model.LabelValue(*instance.DBClusterIdentifier)
+	}
+	if instance.DBInstanceClass != nil {
+		labels[rdsLabelInstanceDBInstanceClass] = model.LabelValue(*instance.DBInstanceClass)
+	}
+	if instance.DBInstanceStatus != nil {
+		labels[rdsLabelInstanceDBInstanceStatus] = model.LabelValue(*instance.DBInstanceStatus)
+	}
+	if instance.DBName != nil {
+		labels[rdsLabelInstanceDBName] = model.LabelValue(*instance.DBName)
+	}
+	if instance.DbInstancePort != nil {
+		labels[rdsLabelInstanceDBInstancePort] = model.LabelValue(strconv.Itoa(int(*instance.DbInstancePort)))
+	}
+	if instance.DbiResourceId != nil {
+		labels[rdsLabelInstanceDBResourceID] = model.LabelValue(*instance.DbiResourceId)
+	}
+	if instance.DedicatedLogVolume != nil {
+		labels[rdsLabelInstanceDedicatedLogVolume] = model.LabelValue(strconv.FormatBool(*instance.DedicatedLogVolume))
+	}
+	if instance.DeletionProtection != nil {
+		labels[rdsLabelInstanceDeletionProtection] = model.LabelValue(strconv.FormatBool(*instance.DeletionProtection))
+	}
+	if instance.Endpoint != nil {
+		if instance.Endpoint.Address != nil {
+			labels[rdsLabelInstanceEndpointAddress] = model.LabelValue(*instance.Endpoint.Address)
+		}
+		if instance.Endpoint.HostedZoneId != nil {
+			labels[rdsLabelInstanceEndpointHostedZoneID] = model.LabelValue(*instance.Endpoint.HostedZoneId)
+		}
+		if instance.Endpoint.Port != nil {
+			labels[rdsLabelInstanceEndpointPort] = model.LabelValue(strconv.Itoa(int(*instance.Endpoint.Port)))
+		}
+	}
+	if instance.Engine != nil {
+		labels[rdsLabelInstanceEngine] = model.LabelValue(*instance.Engine)
+	}
+	if instance.EngineLifecycleSupport != nil {
+		labels[rdsLabelInstanceEngineLifecycleSupport] = model.LabelValue(*instance.EngineLifecycleSupport)
+	}
+	if instance.EngineVersion != nil {
+		labels[rdsLabelInstanceEngineVersion] = model.LabelValue(*instance.EngineVersion)
+	}
+	if instance.EnhancedMonitoringResourceArn != nil {
+		labels[rdsLabelInstanceEnhancedMonitoringResourceArn] = model.LabelValue(*instance.EnhancedMonitoringResourceArn)
+	}
+	if instance.IAMDatabaseAuthenticationEnabled != nil {
+		labels[rdsLabelInstanceIAMDatabaseAuthenticationEnabled] = model.LabelValue(strconv.FormatBool(*instance.IAMDatabaseAuthenticationEnabled))
+	}
+	if instance.InstanceCreateTime != nil {
+		labels[rdsLabelInstanceInstanceCreateTime] = model.LabelValue(instance.InstanceCreateTime.Format(time.RFC3339))
+	}
+	if instance.Iops != nil {
+		labels[rdsLabelInstanceIops] = model.LabelValue(strconv.Itoa(int(*instance.Iops)))
+	}
+	if instance.IsStorageConfigUpgradeAvailable != nil {
+		labels[rdsLabelInstanceIsStorageConfigUpgradeAvailable] = model.LabelValue(strconv.FormatBool(*instance.IsStorageConfigUpgradeAvailable))
+	}
+	if instance.KmsKeyId != nil {
+		labels[rdsLabelInstanceKMSKeyID] = model.LabelValue(*instance.KmsKeyId)
+	}
+	if instance.LatestRestorableTime != nil {
+		labels[rdsLabelInstanceLatestRestorableTime] = model.LabelValue(instance.LatestRestorableTime.Format(time.RFC3339))
+	}
+	if instance.LicenseModel != nil {
+		labels[rdsLabelInstanceLicenseModel] = model.LabelValue(*instance.LicenseModel)
+	}
+	if instance.ListenerEndpoint != nil {
+		if instance.ListenerEndpoint.Address != nil {
+			labels[rdsLabelInstanceListenerEndpointAddress] = model.LabelValue(*instance.ListenerEndpoint.Address)
+		}
+		if instance.ListenerEndpoint.HostedZoneId != nil {
+			labels[rdsLabelInstanceListenerEndpointHostedZoneID] = model.LabelValue(*instance.ListenerEndpoint.HostedZoneId)
+		}
+		if instance.ListenerEndpoint.Port != nil {
+			labels[rdsLabelInstanceListenerEndpointPort] = model.LabelValue(strconv.Itoa(int(*instance.ListenerEndpoint.Port)))
+		}
+	}
+	if instance.MasterUsername != nil {
+		labels[rdsLabelInstanceMasterUsername] = model.LabelValue(*instance.MasterUsername)
+	}
+	if instance.MaxAllocatedStorage != nil {
+		labels[rdsLabelInstanceMaxAllocatedStorage] = model.LabelValue(strconv.Itoa(int(*instance.MaxAllocatedStorage)))
+	}
+	if instance.MonitoringInterval != nil {
+		labels[rdsLabelInstanceMonitoringInterval] = model.LabelValue(strconv.Itoa(int(*instance.MonitoringInterval)))
+	}
+	if instance.MonitoringRoleArn != nil {
+		labels[rdsLabelInstanceMonitoringRoleArn] = model.LabelValue(*instance.MonitoringRoleArn)
+	}
+	if instance.MultiAZ != nil {
+		labels[rdsLabelInstanceMultiAZ] = model.LabelValue(strconv.FormatBool(*instance.MultiAZ))
+	}
+	if instance.MultiTenant != nil {
+		labels[rdsLabelInstanceMultiTenant] = model.LabelValue(strconv.FormatBool(*instance.MultiTenant))
+	}
+	if instance.NcharCharacterSetName != nil {
+		labels[rdsLabelInstanceNcharCharacterSetName] = model.LabelValue(*instance.NcharCharacterSetName)
+	}
+	if instance.NetworkType != nil {
+		labels[rdsLabelInstanceNetworkType] = model.LabelValue(*instance.NetworkType)
+	}
+	if instance.PercentProgress != nil {
+		labels[rdsLabelInstancePercentProgress] = model.LabelValue(*instance.PercentProgress)
+	}
+	if instance.PerformanceInsightsEnabled != nil {
+		labels[rdsLabelInstancePerformanceInsightsEnabled] = model.LabelValue(strconv.FormatBool(*instance.PerformanceInsightsEnabled))
+	}
+	if instance.PerformanceInsightsKMSKeyId != nil {
+		labels[rdsLabelInstancePerformanceInsightsKMSKeyID] = model.LabelValue(*instance.PerformanceInsightsKMSKeyId)
+	}
+	if instance.PerformanceInsightsRetentionPeriod != nil {
+		labels[rdsLabelInstancePerformanceInsightsRetentionPeriod] = model.LabelValue(strconv.Itoa(int(*instance.PerformanceInsightsRetentionPeriod)))
+	}
+	if instance.PreferredBackupWindow != nil {
+		labels[rdsLabelInstancePreferredBackupWindow] = model.LabelValue(*instance.PreferredBackupWindow)
+	}
+	if instance.PreferredMaintenanceWindow != nil {
+		labels[rdsLabelInstancePreferredMaintenanceWindow] = model.LabelValue(*instance.PreferredMaintenanceWindow)
+	}
+	if instance.PromotionTier != nil {
+		labels[rdsLabelInstancePromotionTier] = model.LabelValue(strconv.Itoa(int(*instance.PromotionTier)))
+	}
+	if instance.PubliclyAccessible != nil {
+		labels[rdsLabelInstancePubliclyAccessible] = model.LabelValue(strconv.FormatBool(*instance.PubliclyAccessible))
+	}
+	if instance.ReadReplicaSourceDBClusterIdentifier != nil {
+		labels[rdsLabelInstanceReadReplicaSourceDBClusterIdentifier] = model.LabelValue(*instance.ReadReplicaSourceDBClusterIdentifier)
+	}
+	if instance.ReadReplicaSourceDBInstanceIdentifier != nil {
+		labels[rdsLabelInstanceReadReplicaSourceDBInstanceIdentifier] = model.LabelValue(*instance.ReadReplicaSourceDBInstanceIdentifier)
+	}
+	if instance.ReplicaMode != "" {
+		labels[rdsLabelInstanceReplicaMode] = model.LabelValue(instance.ReplicaMode)
+	}
+	if instance.ResumeFullAutomationModeTime != nil {
+		labels[rdsLabelInstanceResumeFullAutomationModeTime] = model.LabelValue(instance.ResumeFullAutomationModeTime.Format(time.RFC3339))
+	}
+	if instance.SecondaryAvailabilityZone != nil {
+		labels[rdsLabelInstanceSecondaryAvailabilityZone] = model.LabelValue(*instance.SecondaryAvailabilityZone)
+	}
+	if instance.StorageEncrypted != nil {
+		labels[rdsLabelInstanceStorageEncrypted] = model.LabelValue(strconv.FormatBool(*instance.StorageEncrypted))
+	}
+	if instance.StorageEncryptionType != "" {
+		labels[rdsLabelInstanceStorageEncryptionType] = model.LabelValue(instance.StorageEncryptionType)
+	}
+	if instance.StorageThroughput != nil {
+		labels[rdsLabelInstanceStorageThroughput] = model.LabelValue(strconv.Itoa(int(*instance.StorageThroughput)))
+	}
+	if instance.StorageType != nil {
+		labels[rdsLabelInstanceStorageType] = model.LabelValue(*instance.StorageType)
+	}
+	if instance.StorageVolumeStatus != nil {
+		labels[rdsLabelInstanceStorageVolumeStatus] = model.LabelValue(*instance.StorageVolumeStatus)
+	}
+	if instance.TdeCredentialArn != nil {
+		labels[rdsLabelInstanceTdeCredentialArn] = model.LabelValue(*instance.TdeCredentialArn)
+	}
+	if instance.Timezone != nil {
+		labels[rdsLabelInstanceTimezone] = model.LabelValue(*instance.Timezone)
+	}
+	if instance.UpgradeRolloutOrder != "" {
+		labels[rdsLabelInstanceUpgradeRolloutOrder] = model.LabelValue(instance.UpgradeRolloutOrder)
+	}
+	if instance.DBSubnetGroup != nil && instance.DBSubnetGroup.DBSubnetGroupName != nil {
+		labels[rdsLabelInstanceDBSubnetGroup] = model.LabelValue(*instance.DBSubnetGroup.DBSubnetGroupName)
+	}
+	if instance.DBSystemId != nil {
+		labels[rdsLabelInstanceDBSystemID] = model.LabelValue(*instance.DBSystemId)
+	}
+	if instance.DatabaseInsightsMode != "" {
+		labels[rdsLabelInstanceDatabaseInsightsMode] = model.LabelValue(instance.DatabaseInsightsMode)
+	}
+
+	// Instance tags
+	for _, tag := range instance.TagList {
+		if tag.Key != nil && tag.Value != nil {
+			labels[model.LabelName(rdsLabelInstanceTag+strutil.SanitizeLabelName(*tag.Key))] = model.LabelValue(*tag.Value)
+		}
+	}
+
+	// Set the address label
+	if instance.Endpoint != nil && instance.Endpoint.Address != nil && instance.Endpoint.Port != nil {
+		labels[model.AddressLabel] = model.LabelValue(net.JoinHostPort(*instance.Endpoint.Address, strconv.Itoa(port)))
+	}
 }
