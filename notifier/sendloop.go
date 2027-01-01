@@ -36,6 +36,8 @@ type sendLoop struct {
 
 	metrics *alertMetrics
 
+	clientMtx sync.RWMutex
+
 	mtx      sync.RWMutex
 	queue    []*Alert
 	hasWork  chan struct{}
@@ -70,6 +72,22 @@ func newSendLoop(
 		hasWork:         make(chan struct{}, 1),
 		stopped:         make(chan struct{}),
 	}
+}
+
+// setClient updates the HTTP client the send loop sends with. It mirrors
+// QueueManager.SetClient in storage/remote: a send loop transferred to a
+// new alertmanagerSet on a configHash match must pick up the client built
+// from the new configuration, in case any secret configuration has changed.
+func (s *sendLoop) setClient(c *http.Client) {
+	s.clientMtx.Lock()
+	defer s.clientMtx.Unlock()
+	s.client = c
+}
+
+func (s *sendLoop) getClient() *http.Client {
+	s.clientMtx.RLock()
+	defer s.clientMtx.RUnlock()
+	return s.client
 }
 
 func (s *sendLoop) add(alerts ...*Alert) {
@@ -235,7 +253,7 @@ func (s *sendLoop) sendAll(alerts []*Alert) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(s.cfg.Timeout))
 	defer cancel()
 
-	if err := s.sendOne(ctx, s.client, s.alertmanagerURL, payload); err != nil {
+	if err := s.sendOne(ctx, s.getClient(), s.alertmanagerURL, payload); err != nil {
 		s.logger.Error("Error sending alerts", "count", len(alerts), "err", err)
 		s.metrics.errors.WithLabelValues(s.alertmanagerURL).Add(float64(len(alerts)))
 		return false

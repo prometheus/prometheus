@@ -172,6 +172,14 @@ func (n *Manager) ApplyConfig(conf *config.Config) error {
 				ams.mtx.Lock()
 				ams.sendLoops = oldAmSet.sendLoops
 				oldAmSet.sendLoops = nil
+				// Update the client of the transferred send loops in case
+				// any secret configuration has changed. configHash cannot
+				// see a secret rotation — every Secret marshals to the same
+				// constant — so a hash match does not prove the transferred
+				// loops' client is the one the new configuration built.
+				for _, loop := range ams.sendLoops {
+					loop.setClient(ams.client)
+				}
 				ams.mtx.Unlock()
 			}
 			oldAmSet.mtx.Unlock()
