@@ -152,13 +152,13 @@ For example if we had a discovery mechanism and it retrieves the following group
 		Targets: []model.LabelSet{
 			{
 				"__address__": "10.11.150.1:7870",
-				"hostname":    "demo-target-1",
-				"test":        "simple-test",
+				"__meta_example_hostname": "demo-target-1",
+				"__meta_example_test":     "simple-test",
 			},
 			{
 				"__address__": "10.11.150.4:7870",
-				"hostname":    "demo-target-2",
-				"test":        "simple-test",
+				"__meta_example_hostname": "demo-target-2",
+				"__meta_example_test":     "simple-test",
 			},
 		},
 		Labels: model.LabelSet{
@@ -170,13 +170,13 @@ For example if we had a discovery mechanism and it retrieves the following group
 		Targets: []model.LabelSet{
 			{
 				"__address__": "10.11.122.11:6001",
-				"hostname":    "demo-postgres-1",
-				"test":        "simple-test",
+				"__meta_example_hostname": "demo-postgres-1",
+				"__meta_example_test":     "simple-test",
 			},
 			{
 				"__address__": "10.11.122.15:6001",
-				"hostname":    "demo-postgres-2",
-				"test":        "simple-test",
+				"__meta_example_hostname": "demo-postgres-2",
+				"__meta_example_test":     "simple-test",
 			},
 		},
 		Labels: model.LabelSet{
@@ -195,8 +195,8 @@ In this case, both the target groups are sent down the channel the first time `R
 	Targets: []model.LabelSet{
 		{
 			"__address__": "10.11.122.11:6001",
-			"hostname":    "demo-postgres-1",
-			"test":        "simple-test",
+			"__meta_example_hostname": "demo-postgres-1",
+			"__meta_example_test":     "simple-test",
 		},
 	},
 	Labels: model.LabelSet{
@@ -230,15 +230,19 @@ type Config interface {
 	// NewDiscoverer returns a Discoverer for the Config
 	// with the given DiscovererOptions.
 	NewDiscoverer(DiscovererOptions) (Discoverer, error)
+
+	// NewDiscovererMetrics returns the metrics used by the service discovery.
+	NewDiscovererMetrics(prometheus.Registerer, RefreshMetricsInstantiator) DiscovererMetrics
 }
 
 type DiscovererOptions struct {
 	Logger *slog.Logger
 
-	// A registerer for the Discoverer's metrics.
-	Registerer prometheus.Registerer
-	
+	Metrics DiscovererMetrics
+
 	HTTPClientOptions []config.HTTPClientOption
+
+	SetName string
 }
 ```
 
@@ -263,7 +267,16 @@ Here are some non-obvious parts of adding service discoveries that need to be ve
 - List the service discovery in both `<scrape_config>` and
   `<alertmanager_config>` in `docs/configuration/configuration.md`.
 
-<!-- TODO: Add best-practices -->
+### Best practices
+
+- Make `Run` return when its context is canceled, and do not close the update
+  channel; its caller owns the channel lifecycle.
+- Send the complete target group for each update. Send a group with no targets
+  when all targets from that source have disappeared.
+- Keep each target group's `Source` stable and unique within the discoverer so
+  the manager can track updates and removals correctly.
+- Implement `NewDiscovererMetrics` for the metrics used by the mechanism, and
+  use the provided logger and discoverer options where applicable.
 
 ### Examples of Service Discovery pull requests
 
