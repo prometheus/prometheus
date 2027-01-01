@@ -4885,6 +4885,42 @@ func TestFloatHistogramReduceResolution(t *testing.T) {
 	}
 }
 
+func TestFloatHistogramKahanAddSpanValidation(t *testing.T) {
+	// h has schema 0; other has schema 1 with spans needing 2 buckets but only 1 provided.
+	h := &FloatHistogram{
+		Schema:          0,
+		Count:           1,
+		Sum:             1,
+		PositiveSpans:   []Span{{Offset: 0, Length: 1}},
+		PositiveBuckets: []float64{1},
+	}
+	other := &FloatHistogram{
+		Schema:          1,
+		Count:           1,
+		Sum:             1,
+		PositiveSpans:   []Span{{Offset: 0, Length: 2}},
+		PositiveBuckets: []float64{1},
+	}
+	origH := h.Copy()
+	origOther := other.Copy()
+
+	updatedC, _, _, err := h.KahanAdd(other, nil)
+	require.ErrorIs(t, err, ErrHistogramSpansBucketsMismatch)
+	require.Nil(t, updatedC)
+	require.Equal(t, origH, h)
+	require.Equal(t, origOther, other)
+
+	// Same check in the reverse direction where h needs resolution reduction.
+	c := other.Copy()
+	origC := c.Copy()
+	updatedC, _, _, err = other.KahanAdd(h, c)
+	require.ErrorIs(t, err, ErrHistogramSpansBucketsMismatch)
+	require.Nil(t, updatedC)
+	require.Equal(t, origOther, other)
+	require.Equal(t, origH, h)
+	require.Equal(t, origC, c)
+}
+
 func TestFloatHistogramTrimBucketsInPlace(t *testing.T) {
 	// Schema 0 native histogram with buckets straddling a trim point of 4.
 	newHist := func() *FloatHistogram {

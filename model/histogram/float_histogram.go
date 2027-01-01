@@ -434,8 +434,13 @@ func (h *FloatHistogram) Add(other *FloatHistogram) (res *FloatHistogram, counte
 // c is a histogram holding the Kahan compensation term. It is modified in-place if non-nil.
 // If c is nil, a new compensation histogram is created inside the function. In this case,
 // the caller must use the returned updatedC, because the original c variable is not modified.
+// An error is returned if the histogram whose resolution needs to be reduced has an invalid
+// bucket layout; in that case, neither histogram is modified.
 func (h *FloatHistogram) KahanAdd(other, c *FloatHistogram) (updatedC *FloatHistogram, counterResetCollision, nhcbBoundsReconciled bool, err error) {
 	if err := h.checkSchemaAndBounds(other); err != nil {
+		return nil, false, false, err
+	}
+	if err := checkSpansForResolutionReduction(h, other); err != nil {
 		return nil, false, false, err
 	}
 
