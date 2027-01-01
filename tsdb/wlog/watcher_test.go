@@ -19,6 +19,8 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -754,6 +756,82 @@ func TestCheckpointSeriesReset(t *testing.T) {
 			require.NoError(t, restartWatcher.Run())
 			for ref, seg := range restartWt.seriesSegmentIndexes {
 				require.GreaterOrEqual(t, seg, cpi, "series %d from segment %d was not garbage collected on Run restart", ref, seg)
+			}
+		})
+	}
+}
+
+// A bad record ends replay of that segment. Any pages already read ahead
+// must be discarded before the next segment is opened.
+func TestWatcher_ReplayDiscardsUnreadPages(t *testing.T) {
+	dir := t.TempDir()
+	wal, err := New(nil, nil, filepath.Join(dir, "wal"), compression.None)
+	require.NoError(t, err)
+
+	var enc record.Encoder
+	bad := []byte{byte(record.Series), 1}
+	stale := enc.Series([]record.RefSeries{{Ref: 1, Labels: labels.FromStrings("__name__", "stale")}}, nil)
+	// Put the stale series on another page within the same read.
+	require.NoError(t, wal.Log(bad, make([]byte, pageSize), stale))
+	_, err = wal.NextSegmentSync()
+	require.NoError(t, err)
+	want := []record.RefSeries{{Ref: 2, Labels: labels.FromStrings("__name__", "next")}}
+	require.NoError(t, wal.Log(enc.Series(want, nil)))
+	_, err = wal.NextSegmentSync()
+	require.NoError(t, err)
+	require.NoError(t, wal.Close())
+
+	dst := newWriteToMock(0)
+	w := NewWatcher(NewWatcherMetrics(nil), nil, nil, "test", dst, dir, false, false, false, nil, -1, false)
+	w.MaxSegment = 1
+	w.SetMetrics()
+	require.NoError(t, w.Run())
+	require.Equal(t, float64(1), prom_testutil.ToFloat64(w.recordDecodeFailsMetric))
+	require.Equal(t, want, dst.seriesStored)
+	require.Equal(t, 1, dst.seriesSegmentIndexes[2])
+}
+
+func BenchmarkWatcherReplay(b *testing.B) {
+	dir := b.TempDir()
+	wal, err := New(nil, nil, filepath.Join(dir, "wal"), compression.Snappy)
+	require.NoError(b, err)
+	var enc record.Encoder
+	series := make([]record.RefSeries, 100)
+	samples := make([]record.RefSample, len(series))
+	for i := range series {
+		ref := chunks.HeadSeriesRef(i + 1)
+		series[i] = record.RefSeries{Ref: ref, Labels: labels.FromStrings("__name__", fmt.Sprintf("metric_%d", i))}
+		samples[i] = record.RefSample{Ref: ref, T: 1234, V: float64(i)}
+	}
+	require.NoError(b, wal.Log(enc.Series(series, nil)))
+	records := slices.Repeat([][]byte{enc.Samples(samples, nil)}, 10000)
+	const segments = 3
+	for range segments {
+		require.NoError(b, wal.Log(records...))
+		_, err := wal.NextSegmentSync()
+		require.NoError(b, err)
+	}
+	require.NoError(b, wal.Close())
+
+	for _, queues := range []int{1, 3, 8} {
+		b.Run(fmt.Sprintf("queues=%d", queues), func(b *testing.B) {
+			metrics := NewWatcherMetrics(nil)
+			readers := NewLiveReaderMetrics(nil)
+			pool := record.NewBuffersPool()
+			b.ReportAllocs()
+			for b.Loop() {
+				var group errgroup.Group
+				for i := range queues {
+					w := NewWatcher(metrics, readers, nil, strconv.Itoa(i), newWriteToMock(0), dir, false, false, false, pool, -1, false)
+					w.MaxSegment = segments - 1 // Stop before the live segment.
+					w.SetMetrics()
+					group.Go(w.Run)
+				}
+				require.NoError(b, group.Wait())
+			}
+			for i := range queues {
+				got := prom_testutil.ToFloat64(metrics.recordsRead.WithLabelValues(strconv.Itoa(i), "samples"))
+				require.Equal(b, float64(b.N*segments*len(records)), got)
 			}
 		})
 	}

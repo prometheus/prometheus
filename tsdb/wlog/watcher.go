@@ -14,11 +14,11 @@
 package wlog
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -369,6 +369,12 @@ func (w *Watcher) Run() error {
 	}
 
 	w.logger.Debug("Tailing WAL", "lastCheckpoint", lastCheckpoint, "checkpointIndex", checkpointIndex, "currentSegment", currentSegment, "lastSegment", lastSegment)
+	// Read completed segments several pages at a time, as in NewSegmentBufReader.
+	// Reuse one buffer per watcher and release it before tailing.
+	var replay *bufio.Reader
+	if currentSegment < lastSegment {
+		replay = bufio.NewReaderSize(nil, 16*pageSize)
+	}
 	for !isClosed(w.quit) {
 		w.currentSegmentMetric.Set(float64(currentSegment))
 		// Without a start segment, segments before the last one are only read for series.
@@ -379,7 +385,10 @@ func (w *Watcher) Run() error {
 		// On start, after reading the existing WAL for series records, we have a pointer to what is the latest segment.
 		// On subsequent calls to this function, currentSegment will have been incremented and we should open that segment.
 		w.logger.Debug("Processing segment", "currentSegment", currentSegment)
-		err := w.watch(currentSegment, currentSegment < lastSegment)
+		if currentSegment == lastSegment {
+			replay = nil
+		}
+		err := w.watch(currentSegment, replay)
 		if err != nil && !errors.Is(err, ErrIgnorable) {
 			return err
 		}
@@ -432,29 +441,26 @@ func (w *Watcher) readAndHandleError(r *LiveReader, segmentNum int, onlySeries b
 	return nil
 }
 
-// Use onlySeries false to indicate that the reader is currently on a segment that is
-// actively being written to. If true, assume it's a full segment and we're
-// replaying it on start to cache the series records.
-func (w *Watcher) watch(segmentNum int, onlySeries bool) error {
+// watch replays a completed segment or tails a live segment when replay is nil.
+func (w *Watcher) watch(segmentNum int, replay *bufio.Reader) error {
 	segment, err := OpenReadSegment(SegmentName(w.walDir, segmentNum))
 	if err != nil {
 		return err
 	}
 	defer segment.Close()
 
-	reader := NewLiveReader(w.logger, w.readerMetrics, segment)
-
-	size := int64(math.MaxInt64)
-	if onlySeries {
-		var err error
-		size, err = getSegmentSize(w.walDir, segmentNum)
+	if replay != nil {
+		size, err := getSegmentSize(w.walDir, segmentNum)
 		if err != nil {
 			return fmt.Errorf("getSegmentSize: %w", err)
 		}
 
-		return w.readAndHandleError(reader, segmentNum, onlySeries, size)
+		replay.Reset(segment)
+		reader := NewLiveReader(w.logger, w.readerMetrics, replay)
+		return w.readAndHandleError(reader, segmentNum, true, size)
 	}
 
+	reader := NewLiveReader(w.logger, w.readerMetrics, segment)
 	checkpointTicker := time.NewTicker(checkpointPeriod)
 	defer checkpointTicker.Stop()
 
@@ -498,14 +504,14 @@ func (w *Watcher) watch(segmentNum int, onlySeries bool) error {
 			}
 
 			if last > segmentNum {
-				return w.readAndHandleError(reader, segmentNum, onlySeries, size)
+				return w.readAndHandleError(reader, segmentNum, false, 0)
 			}
 			continue
 
 		// we haven't read due to a notification in quite some time, try reading anyways
 		case <-readTicker.C:
 			w.logger.Debug("Watcher is reading the WAL due to timeout, haven't received any write notifications recently", "timeout", readTimeout)
-			err := w.readAndHandleError(reader, segmentNum, onlySeries, size)
+			err := w.readAndHandleError(reader, segmentNum, false, 0)
 			if err != nil {
 				return err
 			}
@@ -513,7 +519,7 @@ func (w *Watcher) watch(segmentNum int, onlySeries bool) error {
 			readTicker.Reset(readTimeout)
 
 		case <-w.readNotify:
-			err := w.readAndHandleError(reader, segmentNum, onlySeries, size)
+			err := w.readAndHandleError(reader, segmentNum, false, 0)
 			if err != nil {
 				return err
 			}
