@@ -337,6 +337,20 @@ eval instant at 0m many_side >= on(job) one_side
 eval instant at 0m many_side <= on(job) one_side
   expect fail
 
+# Grouped comparisons filter samples on either side.
+eval instant at 0m many_side >= on(job) group_left one_side
+  many_side{label="bar",job="test"} 1
+
+eval instant at 0m one_side <= on(job) group_right many_side
+  many_side{label="bar",job="test"} 1
+
+# Grouping labels must ensure unique output labels even when every sample is filtered.
+eval instant at 0m many_side > on(job) group_left(label) one_side
+  expect fail msg: multiple matches for labels: grouping labels must ensure unique matches
+
+eval instant at 0m one_side < on(job) group_right(label) many_side
+  expect fail msg: multiple matches for labels: grouping labels must ensure unique matches
+
 # group_left/group_right.
 
 clear
