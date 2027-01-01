@@ -67,7 +67,7 @@ type MetaData struct {
 
 type Tag struct {
 	XMLName xml.Name
-	Content string `xml:",innerxml"`
+	Content string `xml:",chardata"`
 }
 
 type DataCenterInfo struct {
