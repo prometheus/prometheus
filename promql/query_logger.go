@@ -46,6 +46,12 @@ type Entry struct {
 
 const (
 	entrySize int = 1000
+	// maxEntryJSONSize is the space an entry has inside its entrySize slot,
+	// leaving the last byte for the separator Insert appends.
+	maxEntryJSONSize int = entrySize - 1
+	// minEntryJSONSize is the smallest JSON an entry can take: the field
+	// names and the punctuation, plus one digit of timestamp.
+	minEntryJSONSize int = len(`{"query":"","timestamp_sec":0}`)
 )
 
 func parseBrokenJSON(brokenJSON []byte) (string, bool) {
@@ -209,14 +215,36 @@ func _newJSONEntry(query string, timestamp int64, logger *slog.Logger) []byte {
 	return jsonEntry
 }
 
+// newJSONEntry returns the JSON of query, trimmed so that it fits in the
+// maxEntryJSONSize bytes an entry has in the mmapped file.
 func newJSONEntry(query string, logger *slog.Logger) []byte {
 	timestamp := time.Now().Unix()
-	minEntryJSON := _newJSONEntry("", timestamp, logger)
+	// The JSON of a query is never shorter than the query itself, so a query
+	// longer than the room an entry has cannot fit however it encodes. Bound
+	// what gets encoded by that, so neither the encoding here nor the search
+	// below ever works on the whole of a very large query.
+	maxQueryBytes := maxEntryJSONSize - minEntryJSONSize
+	if len(query) <= maxQueryBytes {
+		jsonEntry := _newJSONEntry(query, timestamp, logger)
+		if len(jsonEntry) <= maxEntryJSONSize {
+			return jsonEntry
+		}
+	}
 
-	query = trimStringByBytes(query, entrySize-(len(minEntryJSON)+1))
-	jsonEntry := _newJSONEntry(query, timestamp, logger)
-
-	return jsonEntry
+	// JSON escaping turns one byte of the query into up to six, so the entry
+	// has to be measured once encoded. Binary search the longest prefix of
+	// the query whose entry still fits, starting from the bound above so that
+	// no probe encodes more than one entry's worth of query.
+	lo, hi := 0, min(len(query), maxQueryBytes)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if len(_newJSONEntry(trimStringByBytes(query, mid), timestamp, logger)) <= maxEntryJSONSize {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return _newJSONEntry(trimStringByBytes(query, lo), timestamp, logger)
 }
 
 func (tracker ActiveQueryTracker) generateIndices(maxConcurrent int) {
@@ -241,7 +269,10 @@ func (tracker ActiveQueryTracker) Insert(ctx context.Context, query string) (int
 		entry := newJSONEntry(query, tracker.logger)
 		start, end := i, i+entrySize
 
-		copy(fileBytes[start:], entry)
+		// newJSONEntry keeps the entry within maxEntryJSONSize, so the slot
+		// bound here only backs that up: a longer entry would be truncated
+		// into broken JSON rather than overwrite the next query's record.
+		copy(fileBytes[start:end-1], entry)
 		copy(fileBytes[end-1:], ",")
 		return i, nil
 	case <-ctx.Done():
