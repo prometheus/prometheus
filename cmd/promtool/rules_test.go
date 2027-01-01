@@ -64,12 +64,29 @@ func TestBackfillRuleIntegration(t *testing.T) {
 		expectedSeriesCount int
 		expectedSampleCount int
 		samples             []*model.SampleStream
+		wantErrorCount      int
 	}{
-		{"no samples", 1, defaultBlockDuration, 0, 0, 0, []*model.SampleStream{}},
-		{"run importer once", 1, defaultBlockDuration, 8, 4, 4, []*model.SampleStream{{Metric: model.Metric{"name1": "val1"}, Values: []model.SamplePair{{Timestamp: testTime, Value: testValue}}}}},
-		{"run importer with dup name label", 1, defaultBlockDuration, 8, 4, 4, []*model.SampleStream{{Metric: model.Metric{"__name__": "val1", "name1": "val1"}, Values: []model.SamplePair{{Timestamp: testTime, Value: testValue}}}}},
-		{"one importer twice", 2, defaultBlockDuration, 8, 4, 8, []*model.SampleStream{{Metric: model.Metric{"name1": "val1"}, Values: []model.SamplePair{{Timestamp: testTime, Value: testValue}, {Timestamp: testTime2, Value: testValue2}}}}},
-		{"run importer once with larger blocks", 1, twentyFourHourDuration, 4, 4, 4, []*model.SampleStream{{Metric: model.Metric{"name1": "val1"}, Values: []model.SamplePair{{Timestamp: testTime, Value: testValue}}}}},
+		{"no samples", 1, defaultBlockDuration, 0, 0, 0, []*model.SampleStream{}, 0},
+		{"run importer once", 1, defaultBlockDuration, 8, 4, 4, []*model.SampleStream{{Metric: model.Metric{"name1": "val1"}, Values: []model.SamplePair{{Timestamp: testTime, Value: testValue}}}}, 0},
+		{"run importer with dup name label", 1, defaultBlockDuration, 8, 4, 4, []*model.SampleStream{{Metric: model.Metric{"__name__": "val1", "name1": "val1"}, Values: []model.SamplePair{{Timestamp: testTime, Value: testValue}}}}, 0},
+		{"one importer twice", 2, defaultBlockDuration, 8, 4, 8, []*model.SampleStream{{Metric: model.Metric{"name1": "val1"}, Values: []model.SamplePair{{Timestamp: testTime, Value: testValue}, {Timestamp: testTime2, Value: testValue2}}}}, 0},
+		{"run importer once with larger blocks", 1, twentyFourHourDuration, 4, 4, 4, []*model.SampleStream{{Metric: model.Metric{"name1": "val1"}, Values: []model.SamplePair{{Timestamp: testTime, Value: testValue}}}}, 0},
+		{"native histogram samples return an error", 1, defaultBlockDuration, 0, 0, 0, []*model.SampleStream{{
+			Metric: model.Metric{"name1": "val1"},
+			Histograms: []model.SampleHistogramPair{{
+				Timestamp: testTime,
+				Histogram: &model.SampleHistogram{
+					Count: 1,
+					Sum:   2,
+					Buckets: model.HistogramBuckets{{
+						Boundaries: 1,
+						Lower:      0.5,
+						Upper:      1,
+						Count:      1,
+					}},
+				},
+			}},
+		}}, 4},
 	}
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -114,8 +131,15 @@ func TestBackfillRuleIntegration(t *testing.T) {
 
 				// Backfill all recording rules then check the blocks to confirm the correct data was created.
 				errs = ruleImporter.importAll(ctx)
-				for _, err := range errs {
-					require.NoError(t, err)
+				if tt.wantErrorCount > 0 {
+					require.Len(t, errs, tt.wantErrorCount)
+					for _, err := range errs {
+						require.ErrorContains(t, err, "native histogram")
+					}
+				} else {
+					for _, err := range errs {
+						require.NoError(t, err)
+					}
 				}
 
 				opts := tsdb.DefaultOptions()
@@ -124,6 +148,10 @@ func TestBackfillRuleIntegration(t *testing.T) {
 
 				blocks := db.Blocks()
 				require.Len(t, blocks, (i+1)*tt.expectedBlockCount)
+				if tt.wantErrorCount > 0 {
+					require.NoError(t, db.Close())
+					continue
+				}
 
 				q, err := db.Querier(math.MinInt64, math.MaxInt64)
 				require.NoError(t, err)
