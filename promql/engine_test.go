@@ -45,9 +45,11 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/prometheus/prometheus/util/logging"
 	"github.com/prometheus/prometheus/util/stats"
+	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/prometheus/prometheus/util/testutil"
 )
 
@@ -7491,4 +7493,99 @@ load 1m
 			}
 		})
 	}
+}
+
+// TestNativeHistogramSlidingWindowParity checks that range queries over native
+// histogram windows larger than the initial pooled capacity match instant
+// queries at every step, across stale markers and the smoothed modifier, and
+// under concurrent evaluation.
+func TestNativeHistogramSlidingWindowParity(t *testing.T) {
+	stor := teststorage.New(t)
+	ng := promqltest.NewTestEngine(t, false, 0, promqltest.DefaultMaxSamplesPerQuery)
+
+	app := stor.AppenderV2(context.Background())
+	lbls := labels.FromStrings("__name__", "nh_counter")
+	hists := tsdbutil.GenerateTestHistograms(60)
+	for i, h := range hists {
+		ts := int64(i * 15_000)
+		var err error
+		if i == 30 {
+			_, err = app.Append(0, lbls, 0, ts, math.Float64frombits(value.StaleNaN), nil, nil, storage.AOptions{})
+		} else {
+			_, err = app.Append(0, lbls, 0, ts, 0, h, nil, storage.AOptions{})
+		}
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+
+	const start, end, step = int64(0), int64(900_000), int64(30_000)
+	queries := []string{
+		"rate(nh_counter[5m])",
+		"increase(nh_counter[10m])",
+		"last_over_time(nh_counter[10m])",
+		"histogram_count(rate(nh_counter[10m]))",
+		"nh_counter smoothed",
+	}
+	for _, q := range queries {
+		t.Run(q, func(t *testing.T) {
+			rng, err := ng.NewRangeQuery(context.Background(), stor, nil, q, timestamp.Time(start), timestamp.Time(end), time.Duration(step)*time.Millisecond)
+			require.NoError(t, err)
+			res := rng.Exec(context.Background())
+			require.NoError(t, res.Err)
+			mat, ok := res.Value.(promql.Matrix)
+			require.True(t, ok)
+			require.Len(t, mat, 1)
+
+			floats := make(map[int64]float64, len(mat[0].Floats))
+			for _, p := range mat[0].Floats {
+				floats[p.T] = p.F
+			}
+			histograms := make(map[int64]*histogram.FloatHistogram, len(mat[0].Histograms))
+			for _, p := range mat[0].Histograms {
+				histograms[p.T] = p.H
+			}
+
+			for ts := start; ts <= end; ts += step {
+				inst, err := ng.NewInstantQuery(context.Background(), stor, nil, q, timestamp.Time(ts))
+				require.NoError(t, err)
+				ires := inst.Exec(context.Background())
+				require.NoError(t, ires.Err)
+				vec, ok := ires.Value.(promql.Vector)
+				require.True(t, ok)
+				if len(vec) == 0 {
+					require.NotContains(t, floats, ts, "range query has a float point where instant query has none at %d", ts)
+					require.NotContains(t, histograms, ts, "range query has a histogram point where instant query has none at %d", ts)
+					continue
+				}
+				require.Len(t, vec, 1)
+				if vec[0].H == nil {
+					require.Contains(t, floats, ts)
+					require.Equal(t, vec[0].F, floats[ts], "float mismatch at %d", ts)
+				} else {
+					require.Contains(t, histograms, ts)
+					require.Equal(t, vec[0].H, histograms[ts], "histogram mismatch at %d", ts)
+				}
+			}
+		})
+	}
+
+	t.Run("concurrent", func(t *testing.T) {
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				for range 5 {
+					q, err := ng.NewRangeQuery(context.Background(), stor, nil, "increase(nh_counter[10m])", timestamp.Time(start), timestamp.Time(end), time.Duration(step)*time.Millisecond)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if res := q.Exec(context.Background()); res.Err != nil {
+						t.Error(res.Err)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+	})
 }
