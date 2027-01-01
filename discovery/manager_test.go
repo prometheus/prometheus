@@ -1949,9 +1949,74 @@ func TestGaugeLastUpdateTimestamp(t *testing.T) {
 
 	before := time.Now()
 	<-discoveryManager.SyncCh()
-	after := time.Now()
 
-	ts := client_testutil.ToFloat64(discoveryManager.metrics.LastUpdated.WithLabelValues("prometheus"))
-	require.GreaterOrEqual(t, ts, float64(before.UnixNano())/1e9, "last update timestamp should be >= time before sync")
-	require.LessOrEqual(t, ts, float64(after.UnixNano())/1e9, "last update timestamp should be <= time after sync")
+	// The timestamp is recorded by the sender after successful delivery, so
+	// it may land just after the receive above returns.
+	var ts float64
+	require.Eventually(t, func() bool {
+		ts = client_testutil.ToFloat64(discoveryManager.metrics.LastUpdated.WithLabelValues("prometheus"))
+		return ts >= float64(before.UnixNano())/1e9
+	}, time.Second, 10*time.Millisecond, "last update timestamp should be >= time before sync")
+	require.LessOrEqual(t, ts, float64(time.Now().UnixNano())/1e9, "last update timestamp should not be in the future")
+}
+
+// TestSenderUndeliveredUpdates checks that updates which cannot be delivered
+// because the receiver is not reading do not count as sent, do not update the
+// last-updated timestamp, and are retried with increasing backoff instead of
+// resetting the backoff after every failed attempt.
+func TestSenderUndeliveredUpdates(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+
+		reg := prometheus.NewRegistry()
+		sdMetrics := NewTestMetrics(t, reg)
+
+		discoveryManager := NewManager(ctx, promslog.NewNopLogger(), reg, sdMetrics)
+		require.NotNil(t, discoveryManager)
+		go discoveryManager.Run()
+
+		c := map[string]Configs{
+			"prometheus": {
+				staticConfig("foo:9090"),
+			},
+		}
+		discoveryManager.ApplyConfig(c)
+
+		// Leave SyncCh unread so every delivery attempt fails. With the
+		// default 5s updatert, exponential backoff starting at 100ms allows
+		// only a handful of attempts in 3s; resetting the backoff after
+		// every failed attempt would retry roughly every 100ms instead.
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+
+		require.Equal(t, float64(0), client_testutil.ToFloat64(discoveryManager.metrics.SentUpdates),
+			"undelivered updates must not count as sent")
+		require.Equal(t, float64(0), client_testutil.ToFloat64(discoveryManager.metrics.LastUpdated.WithLabelValues("prometheus")),
+			"last updated timestamp must not move before successful delivery")
+		require.Equal(t, float64(1), client_testutil.ToFloat64(discoveryManager.metrics.DiscoveredTargets.WithLabelValues("prometheus")),
+			"discovered targets should still be reported")
+		delayed := client_testutil.ToFloat64(discoveryManager.metrics.DelayedUpdates)
+		require.GreaterOrEqual(t, delayed, float64(2), "delivery should have been retried")
+		require.LessOrEqual(t, delayed, float64(10),
+			"retry backoff should increase between failed delivery attempts")
+
+		// Once the receiver reads, the pending update is delivered and only
+		// then counted as sent.
+		received := make(chan map[string][]*targetgroup.Group, 1)
+		go func() {
+			received <- <-discoveryManager.SyncCh()
+		}()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+
+		select {
+		case syncedTargets := <-received:
+			require.Len(t, syncedTargets["prometheus"], 1)
+		default:
+			t.Fatal("expected the pending update to be delivered once the receiver reads")
+		}
+		require.Equal(t, float64(1), client_testutil.ToFloat64(discoveryManager.metrics.SentUpdates))
+		require.Greater(t, client_testutil.ToFloat64(discoveryManager.metrics.LastUpdated.WithLabelValues("prometheus")), float64(0))
+	})
 }
