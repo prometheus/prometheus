@@ -107,7 +107,8 @@ http_server_config:
   # List of headers that can be added to HTTP responses.
   [ headers:
     # Set the Content-Security-Policy header to HTTP responses.
-    # Unset if blank.
+    # If blank, only the pages of the web UI have one. It allows the scripts
+    # of the UI and blocks all others.
     [ Content-Security-Policy: <string> ]
     # Set the X-Frame-Options header to HTTP responses.
     # Unset if blank. Accepted values are deny and sameorigin.
