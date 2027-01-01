@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
@@ -841,12 +842,13 @@ func TestNewCredentialManagedIdentity(t *testing.T) {
 
 func TestAzureRefresh(t *testing.T) {
 	tests := []struct {
-		scenario       string
-		vmResp         []armcompute.VirtualMachinesClientListAllResponse
-		vmssResp       []armcompute.VirtualMachineScaleSetsClientListAllResponse
-		vmssvmResp     []armcompute.VirtualMachineScaleSetVMsClientListResponse
-		interfacesResp armnetwork.Interface
-		expectedTG     []*targetgroup.Group
+		scenario        string
+		vmResp          []armcompute.VirtualMachinesClientListAllResponse
+		vmssResp        []armcompute.VirtualMachineScaleSetsClientListAllResponse
+		vmssvmResp      []armcompute.VirtualMachineScaleSetVMsClientListResponse
+		interfacesResp  armnetwork.Interface
+		refreshInterval model.Duration
+		expectedTG      []*targetgroup.Group
 	}{
 		{
 			scenario: "VMs, VMSS and VMSSVMs in Multiple Responses",
@@ -1002,11 +1004,60 @@ func TestAzureRefresh(t *testing.T) {
 				},
 			},
 		},
+		{
+			scenario: "Refresh interval shorter than a second",
+			vmResp: []armcompute.VirtualMachinesClientListAllResponse{
+				{
+					VirtualMachineListResult: armcompute.VirtualMachineListResult{
+						Value: []*armcompute.VirtualMachine{
+							defaultVMWithIDAndName(to.Ptr("/subscriptions/00000000-0000-0000-0000-00000000000/resourceGroups/{resourceGroup}/providers/Microsoft.Compute/virtualMachine/vm1"), to.Ptr("vm1")),
+						},
+					},
+				},
+			},
+			vmssResp: []armcompute.VirtualMachineScaleSetsClientListAllResponse{{}},
+			interfacesResp: armnetwork.Interface{
+				ID: to.Ptr(defaultMockNetworkID),
+				Properties: &armnetwork.InterfacePropertiesFormat{
+					Primary: to.Ptr(true),
+					IPConfigurations: []*armnetwork.InterfaceIPConfiguration{
+						{Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
+							PrivateIPAddress: to.Ptr("10.0.0.1"),
+						}},
+					},
+				},
+			},
+			refreshInterval: model.Duration(100 * time.Millisecond),
+			expectedTG: []*targetgroup.Group{
+				{
+					Targets: []model.LabelSet{
+						{
+							"__address__":                         "10.0.0.1:80",
+							"__meta_azure_machine_computer_name":  "computer_name",
+							"__meta_azure_machine_id":             "/subscriptions/00000000-0000-0000-0000-00000000000/resourceGroups/{resourceGroup}/providers/Microsoft.Compute/virtualMachine/vm1",
+							"__meta_azure_machine_location":       "australiaeast",
+							"__meta_azure_machine_name":           "vm1",
+							"__meta_azure_machine_os_type":        "Linux",
+							"__meta_azure_machine_private_ip":     "10.0.0.1",
+							"__meta_azure_machine_resource_group": "{resourceGroup}",
+							"__meta_azure_machine_size":           "size",
+							"__meta_azure_machine_state":          "running",
+							"__meta_azure_machine_tag_prometheus": "",
+							"__meta_azure_subscription_id":        "",
+							"__meta_azure_tenant_id":              "",
+						},
+					},
+				},
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.scenario, func(t *testing.T) {
 			t.Parallel()
-			azureSDConfig := &DefaultSDConfig
+			azureSDConfig := DefaultSDConfig
+			if tc.refreshInterval != 0 {
+				azureSDConfig.RefreshInterval = tc.refreshInterval
+			}
 
 			azureClient := createMockAzureClient(t, tc.vmResp, tc.vmssResp, tc.vmssvmResp, tc.interfacesResp, nil)
 
@@ -1014,7 +1065,7 @@ func TestAzureRefresh(t *testing.T) {
 			refreshMetrics := discovery.NewRefreshMetrics(reg)
 			metrics := azureSDConfig.NewDiscovererMetrics(reg, refreshMetrics)
 
-			sd, err := NewDiscovery(azureSDConfig, discovery.DiscovererOptions{
+			sd, err := NewDiscovery(&azureSDConfig, discovery.DiscovererOptions{
 				Logger:  nil,
 				Metrics: metrics,
 				SetName: "azure",
