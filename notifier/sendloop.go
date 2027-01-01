@@ -121,17 +121,21 @@ func (s *sendLoop) notifyWork() {
 	}
 }
 
-func (s *sendLoop) stop() {
+// stop stops the send loop. If drain is true and DrainOnShutdown is enabled, queued alerts
+// are sent before it returns, otherwise they are dropped.
+func (s *sendLoop) stop(drain bool) {
 	s.stopOnce.Do(func() {
 		s.logger.Debug("Stopping send loop")
 		close(s.stopped)
 
-		if s.opts.DrainOnShutdown {
+		if drain && s.opts.DrainOnShutdown {
 			s.drainQueue()
 		} else {
 			ql := s.queueLen()
-			s.logger.Warn("Alert notification queue not drained on shutdown, dropping alerts", "count", ql)
-			s.metrics.dropped.WithLabelValues(s.alertmanagerURL).Add(float64(ql))
+			if ql > 0 {
+				s.logger.Warn("Alert notification queue not drained, dropping alerts", "count", ql)
+				s.metrics.dropped.WithLabelValues(s.alertmanagerURL).Add(float64(ql))
+			}
 		}
 
 		s.metrics.latencySummary.DeleteLabelValues(s.alertmanagerURL)
