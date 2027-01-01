@@ -309,3 +309,15 @@ func TestMetricFamiliesToWriteRequestMetadataTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestMetricFamiliesToWriteRequestKeepsUnit(t *testing.T) {
+	t.Parallel()
+
+	mf := map[string]*dto.MetricFamily{
+		"uptime_seconds": {Name: p("uptime_seconds"), Type: p(dto.MetricType_GAUGE), Unit: p("seconds")},
+	}
+	wr, err := MetricFamiliesToWriteRequest(mf, nil)
+	require.NoError(t, err)
+	require.Len(t, wr.Metadata, 1)
+	require.Equal(t, "seconds", wr.Metadata[0].Unit)
+}

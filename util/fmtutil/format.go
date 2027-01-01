@@ -79,6 +79,7 @@ func MetricFamiliesToWriteRequest(mf map[string]*dto.MetricFamily, extraLabels m
 			MetricFamilyName: mf[metricName].GetName(),
 			Type:             prompb.MetricMetadata_MetricType(mtype),
 			Help:             mf[metricName].GetHelp(),
+			Unit:             mf[metricName].GetUnit(),
 		}
 		wr.Metadata = append(wr.Metadata, metadata)
 
