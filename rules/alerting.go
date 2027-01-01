@@ -492,13 +492,14 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 	var numActivePending int
 	// Check if any pending alerts should be removed or fire now. Write out alert timeseries.
 	for fp, a := range r.active {
+		var keepFiring bool
+
 		if _, ok := alerts[fp]; !ok {
 			// There is no firing alerts for this fingerprint. The alert is no
 			// longer firing.
 
 			// Use keepFiringFor value to determine if the alert should keep
 			// firing.
-			var keepFiring bool
 			if a.State == StateFiring && r.keepFiringFor > 0 {
 				if a.KeepFiringSince.IsZero() {
 					a.KeepFiringSince = ts
@@ -540,8 +541,12 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 			a.FiredAt = ts
 		}
 
-		// If the alert is firing and the active time is less than the new hold duration, set the state to pending.
-		if a.State == StateFiring && ts.Sub(a.ActiveAt) < r.holdDuration {
+		// If the alert is firing and the active time is less than the new hold
+		// duration, set the state to pending. An alert which keepFiringFor is
+		// holding up no longer matches anything: demoting it here would drop it
+		// on the next evaluation without it ever being resolved, so the
+		// resolution never reaches Alertmanager.
+		if a.State == StateFiring && !keepFiring && ts.Sub(a.ActiveAt) < r.holdDuration {
 			a.State = StatePending
 			a.FiredAt = time.Time{}
 			a.LastSentAt = time.Time{}
