@@ -2224,7 +2224,7 @@ func (h *FloatHistogram) TrimBuckets(rhs float64, isUpperTrim bool) *FloatHistog
 	}
 
 	// Handle the zero count bucket.
-	if h.ZeroCount > 0 {
+	if h.ZeroCount != 0 {
 		keepCount, bucketMidpoint := computeZeroBucketTrim(h.ZeroBucket(), rhs, hasNegative, hasPositive, isUpperTrim)
 
 		if h.ZeroCount != keepCount {
