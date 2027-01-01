@@ -17,13 +17,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/grafana/regexp"
 	"github.com/prometheus/common/model"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
+	"github.com/prometheus/prometheus/internal/selectcap"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/schema"
@@ -37,14 +42,199 @@ const targetInfo = "target_info"
 // Currently hard coded, so we don't need knowledge of individual info metrics.
 var identifyingLabels = [...]string{"instance", "job"}
 
+// infoPushdownMaxSeries is the most info series that info's lookup of the job and instance values its data label
+// selector matches keeps before narrowing the first argument to them; past it, the first argument is selected whole,
+// and the info series as without the lookup. Detecting overflow pulls one more series, so the lookup reads and
+// charges at most infoPushdownMaxSeries+1 series while pushing at most infoPushdownMaxSeries values: up to 255, the
+// pushed matchers keep TSDB's set matching, which looks up each value's postings, rather than matching every value of
+// the label. 0 turns narrowing off.
+var infoPushdownMaxSeries = 255
+
+// infoPushdownRangeFunctions are the functions of a range vector that info's first argument may apply and still be
+// narrowed: each is evaluated per series, keeping its labels but reserved ones, so job and instance among them.
+var infoPushdownRangeFunctions = map[string]struct{}{
+	"rate": {}, "irate": {}, "increase": {}, "delta": {}, "idelta": {}, "deriv": {}, "changes": {}, "resets": {},
+	"avg_over_time": {}, "min_over_time": {}, "max_over_time": {}, "sum_over_time": {}, "count_over_time": {},
+	"first_over_time": {}, "last_over_time": {}, "present_over_time": {}, "stddev_over_time": {}, "stdvar_over_time": {},
+}
+
+// infoFirstArgumentSelector returns the selector of first, an info call's first argument, if first is a vector
+// selector, or one of infoPushdownRangeFunctions of a matrix selector, inside parentheses and step-invariant wrappers;
+// otherwise nil.
+func infoFirstArgumentSelector(first parser.Expr) *parser.VectorSelector {
+	switch e := unwrapInfoArgument(first).(type) {
+	case *parser.VectorSelector:
+		return e
+	case *parser.Call:
+		if _, ok := infoPushdownRangeFunctions[e.Func.Name]; !ok || len(e.Args) != 1 {
+			return nil
+		}
+		ms, ok := unwrapInfoArgument(e.Args[0]).(*parser.MatrixSelector)
+		if !ok {
+			return nil
+		}
+		vs, _ := ms.VectorSelector.(*parser.VectorSelector)
+		return vs
+	}
+	return nil
+}
+
+func unwrapInfoArgument(e parser.Expr) parser.Expr {
+	for {
+		switch w := e.(type) {
+		case *parser.ParenExpr:
+			e = w.Expr
+		case *parser.StepInvariantExpr:
+			e = w.Expr
+		default:
+			return e
+		}
+	}
+}
+
+// infoPushdownSelector returns the selector of call's first argument if call is an info call whose first argument
+// evalInfo may narrow to the job and instance values of the info series the data label selector matches, otherwise
+// nil. Narrowing must drop only base series info drops anyway, those no such info series joins: so the data label
+// selector must have a matcher not matching the empty string, without which unjoined base series are kept, and the
+// first argument must map each series to one with the same job and instance, which info mustn't pass through as an
+// info series. The matcher must also name values, as =~".+" matches nearly every info series, which would push
+// thousands of values for little.
+func infoPushdownSelector(call *parser.Call) *parser.VectorSelector {
+	if infoPushdownMaxSeries <= 0 || call.Func.Name != "info" || len(call.Args) != 2 {
+		return nil
+	}
+	vs := infoFirstArgumentSelector(call.Args[0])
+	if vs == nil {
+		return nil
+	}
+	name := ""
+	for _, m := range vs.LabelMatchers {
+		if m.Name == model.MetricNameLabel && m.Type == labels.MatchEqual {
+			name = m.Value
+		}
+	}
+	if name == "" {
+		return nil
+	}
+
+	var nameMatchers []*labels.Matcher
+	namesValues := false
+	for _, m := range call.Args[1].(*parser.VectorSelector).LabelMatchers {
+		if m.Name == model.MetricNameLabel {
+			nameMatchers = append(nameMatchers, m)
+			continue
+		}
+		namesValues = namesValues || matcherNamesValues(m)
+	}
+	if !namesValues {
+		return nil
+	}
+	// info passes through, unjoined, the series whose name every effective name matcher matches: here the selector's,
+	// or with delayed name removal off the empty one a range function's output has.
+	effectiveNameMatchers := effectiveInfoNameMatchers(nameMatchers)
+	if matchesAll(effectiveNameMatchers, name) || matchesAll(effectiveNameMatchers, "") {
+		return nil
+	}
+	return vs
+}
+
+// matcherNamesValues reports whether m names a finite set of non-empty values that TSDB resolves via direct postings
+// lookups rather than scanning every value of the label.
+func matcherNamesValues(m *labels.Matcher) bool {
+	switch m.Type {
+	case labels.MatchEqual:
+		return m.Value != ""
+	case labels.MatchRegexp:
+		return m.HasSetMatches() && !m.Matches("")
+	default:
+		return false
+	}
+}
+
+func matchesAll(ms []*labels.Matcher, v string) bool {
+	for _, m := range ms {
+		if !m.Matches(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// deferredSeriesSet selects a selector in an info call's first argument at its first Next, rather than in
+// populateSeries, so that evalInfo can first narrow it to the job and instance values of the info series the data
+// label selector matches. Read before evalInfo has handed it a context, it selects the selector's own matchers under
+// the preparation context, as populateSeries would have.
+type deferredSeriesSet struct {
+	querier  storage.Querier
+	ctx      context.Context
+	hints    *storage.SelectHints
+	selector *parser.VectorSelector
+	extra    []*labels.Matcher
+	empty    bool
+
+	set storage.SeriesSet
+}
+
+// narrow hands the set the evaluation context and the matchers to add to its selector's, or with empty has it select
+// nothing.
+func (d *deferredSeriesSet) narrow(ctx context.Context, extra []*labels.Matcher, empty bool) {
+	d.ctx, d.extra, d.empty = ctx, extra, empty
+}
+
+func (d *deferredSeriesSet) Next() bool {
+	if d.set == nil {
+		d.set = d.selectSeries()
+	}
+	return d.set.Next()
+}
+
+func (d *deferredSeriesSet) selectSeries() storage.SeriesSet {
+	if d.empty {
+		return storage.EmptySeriesSet()
+	}
+	matchers := d.selector.LabelMatchers
+	if len(d.extra) > 0 {
+		// A new slice, as the selector's own are printed for its expansion's span, and a querier may modify them.
+		matchers = slices.Concat(d.selector.LabelMatchers, d.extra)
+	}
+	narrowed := *d.selector
+	narrowed.LabelMatchers = matchers
+	ctx, span := otel.Tracer("").Start(d.ctx, "querierSelect", trace.WithAttributes(
+		attribute.String("selector", narrowed.String()),
+		attribute.Int64("start", d.hints.Start),
+		attribute.Int64("end", d.hints.End),
+	))
+	defer span.End()
+	return d.querier.Select(ctx, false, d.hints, matchers...)
+}
+
+func (d *deferredSeriesSet) At() storage.Series {
+	if d.set == nil {
+		return nil
+	}
+	return d.set.At()
+}
+
+func (d *deferredSeriesSet) Err() error {
+	if d.set == nil {
+		return nil
+	}
+	return d.set.Err()
+}
+
+func (d *deferredSeriesSet) Warnings() annotations.Annotations {
+	if d.set == nil {
+		return nil
+	}
+	return d.set.Warnings()
+}
+
 // evalInfo implements the info PromQL function.
 func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (parser.Value, annotations.Annotations) {
 	// Extract modifiers before evaluating the first argument: evaluating a subquery replaces it
 	// with a materialized matrix selector that no longer carries the modifiers inside it.
 	nodeTimestamp, offset := infoSeriesSelectTimestampAndOffset(args[0])
 
-	val, annots := ev.eval(ctx, args[0])
-	mat := val.(Matrix)
 	// Map from data label name to matchers.
 	dataLabelMatchers := map[string][]*labels.Matcher{}
 	var infoNameMatchers []*labels.Matcher
@@ -60,9 +250,24 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 	} else {
 		infoNameMatchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, targetInfo)}
 	}
+	effectiveNameMatchers := effectiveInfoNameMatchers(infoNameMatchers)
+	selectHints := ev.infoSelectHints(nodeTimestamp, offset)
+
+	var annots annotations.Annotations
+	if vs := infoFirstArgumentSelector(args[0]); vs != nil && vs.Series == nil {
+		if deferred, ok := vs.UnexpandedSeriesSet.(*deferredSeriesSet); ok {
+			// Canceled by the time evalInfo returns, to end a remote read's stream the lookup stopped reading.
+			lookupCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			annots = ev.narrowInfoFirstArgument(ctx, lookupCtx, cancel, deferred, dataLabelMatchers, effectiveNameMatchers, selectHints)
+		}
+	}
+
+	val, ws := ev.eval(ctx, args[0])
+	annots.Merge(ws)
+	mat := val.(Matrix)
 
 	// Don't try to enrich info series.
-	effectiveNameMatchers := effectiveInfoNameMatchers(infoNameMatchers)
 	ignoreSeries := map[uint64]struct{}{}
 	for _, s := range mat {
 		name := s.Metric.Get(model.MetricNameLabel)
@@ -78,7 +283,6 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 		}
 	}
 
-	selectHints := ev.infoSelectHints(nodeTimestamp, offset)
 	infoSeries, ws, err := ev.fetchInfoSeries(ctx, mat, ignoreSeries, dataLabelMatchers, selectHints, nodeTimestamp, offset)
 	if err != nil {
 		ev.error(err)
@@ -88,6 +292,169 @@ func (ev *evaluator) evalInfo(ctx context.Context, args parser.Expressions) (par
 	res, ws := ev.combineWithInfoSeries(ctx, mat, infoSeries, ignoreSeries, dataLabelMatchers)
 	annots.Merge(ws)
 	return res, annots
+}
+
+// narrowInfoFirstArgument looks up the labels of the info series that the data label, name, and direct-lookup
+// identifying matchers from the first argument match, and narrows deferred, the first argument's selector, to the job
+// and instance values they have, handing it evalCtx. The lookup reads labels only, so fetchInfoSeries selects the info
+// series for the join again. If the lookup is incomplete or warns, deferred selects its own matchers. The lookup
+// selects under lookupCtx, a child of evalCtx canceled by cancel, and its error fails the query, as fetchInfoSeries'
+// does: narrowing by part of the info series would drop base series.
+func (ev *evaluator) narrowInfoFirstArgument(evalCtx, lookupCtx context.Context, cancel context.CancelFunc, deferred *deferredSeriesSet, dataLabelMatchers map[string][]*labels.Matcher, nameMatchers []*labels.Matcher, hints storage.SelectHints) annotations.Annotations {
+	maxSeries := infoPushdownMaxSeries
+	if ev.budget != nil && ev.budget.maxSeries > 0 {
+		// Keep the speculative lookup (including its +1 overflow probe) within half the remaining series budget so it
+		// cannot itself trip ErrTooManySeries and leaves at least half the budget (at least 2 series for a minimal
+		// base + join fallback) when it overflows.
+		budgetCap := (ev.budget.maxSeries-ev.budget.series)/2 - 1
+		if budgetCap <= 0 {
+			deferred.narrow(evalCtx, nil, false)
+			return nil
+		}
+		if budgetCap < int64(maxSeries) {
+			maxSeries = int(budgetCap)
+		}
+	}
+
+	// Forward direct-lookup identifying matchers from the first argument so narrow queries (e.g. a single service or
+	// instance) don't scan or sort every info series matching a broad data-label filter. Emit match-alls for any
+	// remaining identifying labels, which fetchInfoSeries' selects always name, so that remote read adds an external
+	// label's matcher here only where it adds one to those (see storage/remote's querier). TSDB ignores them.
+	var (
+		named [len(identifyingLabels)]bool
+		exact [len(identifyingLabels)]bool
+	)
+	matchers := make([]*labels.Matcher, 0, len(identifyingLabels)+len(dataLabelMatchers)+len(nameMatchers))
+	for _, m := range deferred.selector.LabelMatchers {
+		if !matcherNamesValues(m) {
+			continue
+		}
+		for i, name := range identifyingLabels {
+			if m.Name != name {
+				continue
+			}
+			forwarded := m
+			if m.Type == labels.MatchEqual {
+				exact[i] = true
+				// Forward as a quoted regexp so the lookup matches fetchInfoSeries'
+				// remote-read external-label and required-matcher semantics while
+				// keeping TSDB's direct postings lookup via SetMatches.
+				forwarded = labels.MustNewMatcher(labels.MatchRegexp, m.Name, regexp.QuoteMeta(m.Value))
+			}
+			matchers = append(matchers, forwarded)
+			named[i] = true
+			break
+		}
+	}
+	for i, name := range identifyingLabels {
+		if !named[i] {
+			matchers = append(matchers, labels.MustNewMatcher(labels.MatchRegexp, name, ".*"))
+		}
+	}
+	for name, ms := range dataLabelMatchers {
+		if name != model.MetricNameLabel {
+			matchers = append(matchers, ms...)
+		}
+	}
+	matchers = append(matchers, nameMatchers...)
+
+	// Pass maxSeries via context so primary merge queriers (such as TSDB across
+	// head and blocks) can merge up to maxSeries unsorted and stop early on
+	// overflow without sorting all matching head postings first.
+	lookupHints := hints
+	// Only the identifying labels are needed, and the info series are selected again for the join.
+	lookupHints.Func = "series"
+	set := ev.querier.Select(selectcap.WithMaxSeries(lookupCtx, maxSeries), false, &lookupHints, matchers...)
+	var series []storage.Series
+	complete := true
+	for set.Next() {
+		if err := contextDone(lookupCtx, "expression evaluation"); err != nil {
+			ev.error(errWithWarnings{err, set.Warnings()})
+		}
+		ev.samplesStats.IncrementSeries(1)
+		ev.consumeSeries()
+		if len(series) == maxSeries {
+			complete = false
+			break
+		}
+		series = append(series, set.At())
+	}
+	ws := set.Warnings()
+	if err := contextDone(lookupCtx, "expression evaluation"); err != nil {
+		ev.error(errWithWarnings{err, ws})
+	}
+	if err := set.Err(); err != nil {
+		ev.error(errWithWarnings{err, ws})
+	}
+	if !complete {
+		// End a stream without another Next, which would report the cancellation as an error.
+		cancel()
+	}
+	if !complete || len(ws) > 0 {
+		deferred.narrow(evalCtx, nil, false)
+		return ws
+	}
+	extra, empty := infoPushdownMatchers(series, exact)
+	deferred.narrow(evalCtx, extra, empty)
+	return ws
+}
+
+// infoPushdownMatchers returns a matcher of the values of each identifying label every one of series has, leaving out
+// the series with neither label, which join no base series, and whether there are none but those. A label some lack
+// isn't matched, as the base series they join lack it too, and labels marked in skip are omitted because the first
+// argument already has an exact equality matcher on them.
+func infoPushdownMatchers(series []storage.Series, skip [len(identifyingLabels)]bool) ([]*labels.Matcher, bool) {
+	var (
+		values   [len(identifyingLabels)]map[string]struct{}
+		lacking  [len(identifyingLabels)]bool
+		joinable bool
+	)
+	for _, s := range series {
+		lset := s.Labels()
+		var vs [len(identifyingLabels)]string
+		for i, name := range identifyingLabels {
+			vs[i] = lset.Get(name)
+		}
+		if vs == [len(identifyingLabels)]string{} {
+			continue
+		}
+		joinable = true
+		for i, v := range vs {
+			if v == "" {
+				lacking[i] = true
+				continue
+			}
+			if values[i] == nil {
+				values[i] = map[string]struct{}{}
+			}
+			values[i][v] = struct{}{}
+		}
+	}
+	if !joinable {
+		return nil, true
+	}
+	var matchers []*labels.Matcher
+	for i, name := range identifyingLabels {
+		if !lacking[i] && !skip[i] {
+			// Keep regexp matchers even for single values so pushed matchers cannot newly satisfy
+			// remote_read.required_matchers, while TSDB still uses direct postings lookups via SetMatches.
+			matchers = append(matchers, identifyingValuesMatcher(name, values[i]))
+		}
+	}
+	return matchers, false
+}
+
+// identifyingValuesMatcher returns a regexp matcher of the label name's values, quoted, as a value can hold regexp
+// metacharacters, such as an IPv6 instance's brackets.
+func identifyingValuesMatcher(name string, values map[string]struct{}) *labels.Matcher {
+	var sb strings.Builder
+	for i, value := range slices.Sorted(maps.Keys(values)) {
+		if i > 0 {
+			sb.WriteRune('|')
+		}
+		sb.WriteString(regexp.QuoteMeta(value))
+	}
+	return labels.MustNewMatcher(labels.MatchRegexp, name, sb.String())
 }
 
 // effectiveInfoNameMatchers returns the set of __name__ matchers that will
@@ -368,20 +735,7 @@ func infoIdentifyingMatcherSets(mat Matrix, ignoreSeries map[uint64]struct{}) []
 				continue
 			}
 
-			values := make([]string, 0, len(g[i]))
-			for value := range g[i] {
-				values = append(values, value)
-			}
-			slices.Sort(values)
-
-			var sb strings.Builder
-			for i, value := range values {
-				if i > 0 {
-					sb.WriteRune('|')
-				}
-				sb.WriteString(regexp.QuoteMeta(value))
-			}
-			matchers = append(matchers, labels.MustNewMatcher(labels.MatchRegexp, name, sb.String()))
+			matchers = append(matchers, identifyingValuesMatcher(name, g[i]))
 		}
 		matcherSets = append(matcherSets, matchers)
 	}

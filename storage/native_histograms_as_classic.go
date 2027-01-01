@@ -19,6 +19,7 @@ import (
 
 	"github.com/prometheus/common/model"
 
+	"github.com/prometheus/prometheus/internal/selectcap"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -98,6 +99,11 @@ func (q *NativeHistogramsAsClassicQuerier) Select(ctx context.Context, sortSerie
 		return q.Querier.Select(ctx, sortSeries, hints, matchers...)
 	}
 
+	// Converting NHCB series inspects samples and may drop non-NHCB or
+	// non-matching buckets, so an inner MergeQuerier must not truncate or skip
+	// merging based on an outer series cap.
+	ctx = selectcap.WithMaxSeries(ctx, 0)
+
 	metricNameMatcher := &labels.Matcher{Type: labels.MatchEqual, Name: model.MetricNameLabel, Value: baseName}
 
 	classicSet := q.Querier.Select(ctx, sortSeries, hints, matchers...)
@@ -124,7 +130,15 @@ func (q *NativeHistogramsAsClassicQuerier) Select(ctx context.Context, sortSerie
 	}
 
 	matchersWithoutLe = append(matchersWithoutLe, metricNameMatcher, emptyLeMatcher)
-	nhcbSet := q.Querier.Select(ctx, sortSeries, hints, matchersWithoutLe...)
+	nhcbHints := hints
+	if hints != nil && hints.Func == "series" {
+		// Converting NHCB series inspects samples to synthesize classic series,
+		// so clear the labels-only hint on the NHCB select.
+		copied := *hints
+		copied.Func = ""
+		nhcbHints = &copied
+	}
+	nhcbSet := q.Querier.Select(ctx, sortSeries, nhcbHints, matchersWithoutLe...)
 	if nhcbSet.Err() != nil {
 		return nhcbSet
 	}

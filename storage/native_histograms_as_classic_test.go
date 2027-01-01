@@ -25,6 +25,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
+	"github.com/prometheus/prometheus/internal/selectcap"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
@@ -1157,4 +1158,201 @@ func TestNativeHistogramsAsClassicQuerier_WarningPropagation(t *testing.T) {
 		require.NoError(t, ss.Err())
 		require.Equal(t, warn, ss.Warnings())
 	})
+}
+
+func TestNativeHistogramsAsClassicQuerier_SelectWithMaxSeries(t *testing.T) {
+	nhcb := &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           3,
+		Sum:             10.0,
+		CustomValues:    []float64{1.0},
+		PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+		PositiveBuckets: []int64{1, 1},
+	}
+
+	t.Run("histogram suffix clears cap so NHCB series past float series are not dropped", func(t *testing.T) {
+		// Child 0 holds two plain float series exceeding maxSeries=1; child 1 holds
+		// the only NHCB series. Without clearing selectcap, MergeQuerier would
+		// truncate at child 0's float series and nhcbToClassicSeriesSet would yield 0.
+		q0 := &mockQuerier{toReturn: []Series{
+			NewListSeries(labels.FromStrings("__name__", "http_requests", "instance", "a"), []chunks.Sample{fSample{t: 1, f: 1}}),
+			NewListSeries(labels.FromStrings("__name__", "http_requests", "instance", "b"), []chunks.Sample{fSample{t: 1, f: 2}}),
+		}}
+		q1 := &mockQuerier{toReturn: []Series{
+			NewListSeries(labels.FromStrings("__name__", "http_requests", "instance", "c"), []chunks.Sample{hSample{t: 1, h: nhcb}}),
+		}}
+		merged := NewMergeQuerier([]Querier{q0, q1}, nil, ChainedSeriesMerge)
+		q := NewNativeHistogramsAsClassicQuerier(merged)
+
+		ctx := selectcap.WithMaxSeries(t.Context(), 1)
+		ss := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "http_requests_sum"))
+		var converted []labels.Labels
+		for ss.Next() {
+			if ss.At().Labels().Get("__name__") == "http_requests_sum" {
+				converted = append(converted, ss.At().Labels())
+			}
+		}
+		require.NoError(t, ss.Err())
+		testutil.RequireEqual(t, []labels.Labels{
+			labels.FromStrings("__name__", "http_requests_sum", "instance", "c"),
+		}, converted)
+		// Both children were queried sorted (cap cleared) for classicSet and nhcbSet.
+		require.Equal(t, []bool{true, true}, q0.sortedSeriesRequested)
+		require.Equal(t, []bool{true, true}, q1.sortedSeriesRequested)
+	})
+
+	t.Run("non-histogram metric preserves cap", func(t *testing.T) {
+		q0 := &mockQuerier{toReturn: []Series{
+			NewListSeries(labels.FromStrings("__name__", "target_info", "instance", "b"), []chunks.Sample{fSample{t: 1, f: 1}}),
+			NewListSeries(labels.FromStrings("__name__", "target_info", "instance", "a"), []chunks.Sample{fSample{t: 1, f: 1}}),
+		}}
+		q1 := &mockQuerier{toReturn: []Series{
+			NewListSeries(labels.FromStrings("__name__", "target_info", "instance", "c"), []chunks.Sample{fSample{t: 1, f: 1}}),
+		}}
+		merged := NewMergeQuerier([]Querier{q0, q1}, nil, ChainedSeriesMerge)
+		q := NewNativeHistogramsAsClassicQuerier(merged)
+
+		ctx := selectcap.WithMaxSeries(t.Context(), 1)
+		ss := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "target_info"))
+		count := 0
+		for ss.Next() {
+			count++
+		}
+		require.NoError(t, ss.Err())
+		require.Equal(t, 2, count)
+		require.Equal(t, []bool{false}, q0.sortedSeriesRequested)
+		require.Empty(t, q1.sortedSeriesRequested)
+	})
+}
+
+// seriesHintMockQuerier wraps nhcbMockQuerier to record received hints and strip
+// samples when hints.Func == "series", mirroring TSDB's labels-only selects.
+type seriesHintMockQuerier struct {
+	*nhcbMockQuerier
+	receivedHints []*SelectHints
+}
+
+func (m *seriesHintMockQuerier) Select(ctx context.Context, sortSeries bool, hints *SelectHints, matchers ...*labels.Matcher) SeriesSet {
+	if hints != nil {
+		copied := *hints
+		m.receivedHints = append(m.receivedHints, &copied)
+	} else {
+		m.receivedHints = append(m.receivedHints, nil)
+	}
+	ss := m.nhcbMockQuerier.Select(ctx, sortSeries, hints, matchers...)
+	if hints == nil || hints.Func != "series" {
+		return ss
+	}
+	var labelsOnly []Series
+	for ss.Next() {
+		labelsOnly = append(labelsOnly, NewListSeries(ss.At().Labels(), nil))
+	}
+	if err := ss.Err(); err != nil {
+		return ErrSeriesSet(err)
+	}
+	return NewMockSeriesSet(labelsOnly...)
+}
+
+func TestNativeHistogramsAsClassicQuerier_SelectSeriesHint(t *testing.T) {
+	nhcb := &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           3,
+		Sum:             10.0,
+		CustomValues:    []float64{1.0},
+		PositiveSpans:   []histogram.Span{{Offset: 0, Length: 2}},
+		PositiveBuckets: []int64{1, 1},
+	}
+
+	classicSeries := NewListSeries(
+		labels.FromStrings("__name__", "http_requests_count", "instance", "classic"),
+		[]chunks.Sample{fSample{t: 1, f: 5}},
+	)
+	nhcbSeries := NewListSeries(
+		labels.FromStrings("__name__", "http_requests", "instance", "nhcb"),
+		[]chunks.Sample{hSample{t: 1, h: nhcb}},
+	)
+	targetInfoSeries := NewListSeries(
+		labels.FromStrings("__name__", "target_info", "instance", "a"),
+		[]chunks.Sample{fSample{t: 1, f: 1}},
+	)
+
+	for _, tc := range []struct {
+		name              string
+		metricName        string
+		classicSeries     []Series
+		nhcbSeries        []Series
+		passthroughSeries []Series
+		hintFunc          string
+		wantLabels        []labels.Labels
+		wantHintFuncs     []string
+	}{
+		{
+			// Classic series keep Func="series" (skipping samples), while the NHCB
+			// select clears it so conversion can read histogram samples.
+			name:          "histogram suffix clears series hint on NHCB select",
+			metricName:    "http_requests_count",
+			classicSeries: []Series{classicSeries},
+			nhcbSeries:    []Series{nhcbSeries},
+			hintFunc:      "series",
+			wantLabels: []labels.Labels{
+				labels.FromStrings("__name__", "http_requests_count", "instance", "classic"),
+				labels.FromStrings("__name__", "http_requests_count", "instance", "nhcb"),
+			},
+			wantHintFuncs: []string{"series", ""},
+		},
+		{
+			// Non-series hints pass through unchanged to both classic and NHCB selects.
+			name:          "histogram suffix preserves non-series hint",
+			metricName:    "http_requests_count",
+			classicSeries: []Series{classicSeries},
+			nhcbSeries:    []Series{nhcbSeries},
+			hintFunc:      "rate",
+			wantLabels: []labels.Labels{
+				labels.FromStrings("__name__", "http_requests_count", "instance", "classic"),
+				labels.FromStrings("__name__", "http_requests_count", "instance", "nhcb"),
+			},
+			wantHintFuncs: []string{"rate", "rate"},
+		},
+		{
+			// Non-histogram selects bypass conversion and preserve Func="series".
+			name:              "non-histogram metric preserves series hint",
+			metricName:        "target_info",
+			passthroughSeries: []Series{targetInfoSeries},
+			hintFunc:          "series",
+			wantLabels: []labels.Labels{
+				labels.FromStrings("__name__", "target_info", "instance", "a"),
+			},
+			wantHintFuncs: []string{"series"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &seriesHintMockQuerier{
+				nhcbMockQuerier: &nhcbMockQuerier{
+					classicSeries:     tc.classicSeries,
+					nhcbSeries:        tc.nhcbSeries,
+					passthroughSeries: tc.passthroughSeries,
+				},
+			}
+			q := NewNativeHistogramsAsClassicQuerier(mock)
+
+			hints := &SelectHints{Start: 0, End: 10, Func: tc.hintFunc}
+			ss := q.Select(t.Context(), false, hints,
+				labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, tc.metricName))
+			var got []labels.Labels
+			for ss.Next() {
+				got = append(got, ss.At().Labels())
+			}
+			require.NoError(t, ss.Err())
+			testutil.RequireEqual(t, tc.wantLabels, got)
+
+			// Caller hints must not be mutated in place.
+			require.Equal(t, tc.hintFunc, hints.Func)
+
+			wantHints := make([]*SelectHints, len(tc.wantHintFuncs))
+			for i, fn := range tc.wantHintFuncs {
+				wantHints[i] = &SelectHints{Start: 0, End: 10, Func: fn}
+			}
+			require.Equal(t, wantHints, mock.receivedHints)
+		})
+	}
 }

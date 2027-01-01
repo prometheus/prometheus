@@ -419,6 +419,59 @@ func TestBlockQuerier(t *testing.T) {
 	}
 }
 
+// countingChunkReader counts the chunk reads made through it.
+type countingChunkReader struct {
+	ChunkReader
+	calls int
+}
+
+func (cr *countingChunkReader) ChunkOrIterable(meta chunks.Meta) (chunkenc.Chunk, chunkenc.Iterable, error) {
+	cr.calls++
+	return cr.ChunkReader.ChunkOrIterable(meta)
+}
+
+func TestBlockQuerier_SeriesHintSkipsChunks(t *testing.T) {
+	ir, cr, blockMint, blockMaxt := createIdxChkReaders(t, testData)
+	counted := &countingChunkReader{ChunkReader: cr}
+	q := blockQuerier{
+		blockBaseQuerier: &blockBaseQuerier{
+			index:      ir,
+			chunks:     counted,
+			tombstones: tombstones.NewMemTombstones(),
+			mint:       blockMint,
+			maxt:       blockMaxt,
+		},
+	}
+	defer func() { require.NoError(t, q.Close()) }()
+
+	t.Run("labels only", func(t *testing.T) {
+		res := q.Select(context.Background(), false, &storage.SelectHints{Start: blockMint, End: blockMaxt, Func: "series"},
+			labels.MustNewMatcher(labels.MatchRegexp, "a", ".+"))
+
+		var got []labels.Labels
+		for res.Next() {
+			s := res.At()
+			got = append(got, s.Labels())
+			require.Equal(t, chunkenc.ValNone, s.Iterator(nil).Next(), "a series-only select returns no samples")
+		}
+		require.NoError(t, res.Err())
+		testutil.RequireEqual(t, []labels.Labels{
+			labels.FromStrings("a", "a"),
+			labels.FromStrings("a", "a", "b", "b"),
+		}, got)
+		require.Zero(t, counted.calls, "a series-only select reads no chunks")
+	})
+
+	t.Run("no chunk in range", func(t *testing.T) {
+		res := q.Select(context.Background(), false, &storage.SelectHints{Start: 4, End: 4, Func: "series"},
+			labels.MustNewMatcher(labels.MatchRegexp, "a", ".+"))
+
+		require.False(t, res.Next(), "series without a chunk in range are still dropped")
+		require.NoError(t, res.Err())
+		require.Zero(t, counted.calls, "a series-only select reads no chunks")
+	})
+}
+
 func TestBlockBaseQuerier_LabelNamesLimit(t *testing.T) {
 	ix := newMockIndex()
 	ls := labels.FromStrings("aaa", "1", "bbb", "2", "ccc", "3")
