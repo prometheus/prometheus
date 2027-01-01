@@ -108,7 +108,7 @@ func makeTimeseries(wr *prompb.WriteRequest, labels map[string]string, m *dto.Me
 	var err error
 
 	timestamp := m.GetTimestampMs()
-	if timestamp == 0 {
+	if m.TimestampMs == nil {
 		timestamp = time.Now().UnixMilli()
 	}
 

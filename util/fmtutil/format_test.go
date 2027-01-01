@@ -235,6 +235,18 @@ func TestMetricTextToWriteRequestErrorParsingMetricType(t *testing.T) {
 	require.Equal(t, "text format parsing error in line 3: unknown metric type \"info\"", err.Error())
 }
 
+func TestMakeTimeseries_PreservesZeroTimestamp(t *testing.T) {
+	wr := &prompb.WriteRequest{}
+	metric := &dto.Metric{
+		Gauge:       &dto.Gauge{Value: p(1.0)},
+		TimestampMs: p[int64](0),
+	}
+
+	require.NoError(t, makeTimeseries(wr, map[string]string{"__name__": "test_metric"}, metric))
+	require.Len(t, wr.Timeseries, 1)
+	require.Equal(t, int64(0), wr.Timeseries[0].Samples[0].Timestamp)
+}
+
 func TestMakeTimeseries_HistogramInfBucket(t *testing.T) {
 	tests := map[string]*dto.Histogram{
 		"Histogram missing +Inf bucket": {
