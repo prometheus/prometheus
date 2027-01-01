@@ -1,7 +1,6 @@
 import React, { ReactElement, ReactNode, JSX } from "react";
 import ASTNode, {
   VectorSelector,
-  matchType,
   vectorMatchCardinality,
   nodeType,
   StartOrEnd,
@@ -13,7 +12,7 @@ import {
   maybeParenthesizeBinopChild,
   escapeString,
   maybeQuoteLabelName,
-  metricContainsExtendedCharset,
+  getSelectorParts,
 } from "./utils";
 
 export const formatDurationNode = (node: DurationNode): ReactNode => {
@@ -151,16 +150,8 @@ const formatSelector = (
 ): ReactElement => {
   const matchLabels: JSX.Element[] = [];
 
-  // If the metric name contains the new extended charset, we need to escape it
-  // and add it at the beginning of the matchers list in the curly braces.
-  const metricName =
-    node.name ||
-    node.matchers.find(
-      (m) => m.name === "__name__" && m.type === matchType.equal
-    )?.value ||
-    "";
-  const metricExtendedCharset = metricContainsExtendedCharset(metricName);
-  if (metricExtendedCharset) {
+  const { metricName, quoteMetricName, matchers } = getSelectorParts(node);
+  if (quoteMetricName) {
     matchLabels.push(
       <span key="__name__">
         <span className="promql-string">"{escapeString(metricName)}"</span>
@@ -169,23 +160,19 @@ const formatSelector = (
   }
 
   matchLabels.push(
-    ...node.matchers
-      .filter((m) => !(m.name === "__name__" && m.type === matchType.equal))
-      .map((m, i) => (
-        <span key={i}>
-          {(i !== 0 || metricExtendedCharset) && ","}
-          <span className="promql-label-name">
-            {maybeQuoteLabelName(m.name)}
-          </span>
-          {m.type}
-          <span className="promql-string">"{escapeString(m.value)}"</span>
-        </span>
-      ))
+    ...matchers.map((m, i) => (
+      <span key={i}>
+        {(i !== 0 || quoteMetricName) && ","}
+        <span className="promql-label-name">{maybeQuoteLabelName(m.name)}</span>
+        {m.type}
+        <span className="promql-string">"{escapeString(m.value)}"</span>
+      </span>
+    ))
   );
 
   return (
     <>
-      {!metricExtendedCharset && (
+      {!quoteMetricName && (
         <span className="promql-metric-name">{metricName}</span>
       )}
       {matchLabels.length > 0 && (

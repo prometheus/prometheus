@@ -1,7 +1,6 @@
 import { formatPrometheusDuration } from "../lib/formatTime";
 import ASTNode, {
   VectorSelector,
-  matchType,
   vectorMatchCardinality,
   nodeType,
   StartOrEnd,
@@ -12,7 +11,7 @@ import {
   aggregatorsWithParam,
   maybeParenthesizeBinopChild,
   escapeString,
-  metricContainsExtendedCharset,
+  getSelectorParts,
   maybeQuoteLabelName,
 } from "./utils";
 
@@ -59,23 +58,12 @@ const serializeAtAndOffset = (
   }`;
 
 const serializeSelector = (node: VectorSelector | MatrixSelector): string => {
-  const matchers = node.matchers
-    .filter((m) => !(m.name === "__name__" && m.type === matchType.equal))
-    .map(
-      (m) => `${maybeQuoteLabelName(m.name)}${m.type}"${escapeString(m.value)}"`
-    );
-
-  // If the metric name contains the new extended charset, we need to escape it
-  // and add it at the beginning of the matchers list in the curly braces.
-  const metricName =
-    node.name ||
-    node.matchers.find(
-      (m) => m.name === "__name__" && m.type === matchType.equal
-    )?.value ||
-    "";
-  const metricExtendedCharset = metricContainsExtendedCharset(metricName);
-  if (metricExtendedCharset) {
-    matchers.unshift(`"${escapeString(metricName)}"`);
+  const { metricName, quoteMetricName, matchers } = getSelectorParts(node);
+  const labelStrings = matchers.map(
+    (m) => `${maybeQuoteLabelName(m.name)}${m.type}"${escapeString(m.value)}"`
+  );
+  if (quoteMetricName) {
+    labelStrings.unshift(`"${escapeString(metricName)}"`);
   }
 
   let range = "";
@@ -98,7 +86,7 @@ const serializeSelector = (node: VectorSelector | MatrixSelector): string => {
     node.offsetExpr
   );
 
-  return `${!metricExtendedCharset ? metricName : ""}${matchers.length > 0 ? `{${matchers.join(",")}}` : ""}${range}${extendedAttribute}${atAndOffset}`;
+  return `${quoteMetricName ? "" : metricName}${labelStrings.length > 0 ? `{${labelStrings.join(",")}}` : ""}${range}${extendedAttribute}${atAndOffset}`;
 };
 
 const serializeNode = (
