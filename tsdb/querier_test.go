@@ -814,12 +814,20 @@ func (it *mockSampleIterator) At() (int64, float64) {
 	return it.s[it.idx].T(), it.s[it.idx].F()
 }
 
-func (it *mockSampleIterator) AtHistogram(*histogram.Histogram) (int64, *histogram.Histogram) {
-	return it.s[it.idx].T(), it.s[it.idx].H()
+func (it *mockSampleIterator) AtHistogram(h *histogram.Histogram) (int64, *histogram.Histogram) {
+	if h == nil {
+		return it.s[it.idx].T(), it.s[it.idx].H()
+	}
+	it.s[it.idx].H().CopyTo(h)
+	return it.s[it.idx].T(), h
 }
 
-func (it *mockSampleIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
-	return it.s[it.idx].T(), it.s[it.idx].FH()
+func (it *mockSampleIterator) AtFloatHistogram(fh *histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
+	if fh == nil {
+		return it.s[it.idx].T(), it.s[it.idx].FH()
+	}
+	it.s[it.idx].FH().CopyTo(fh)
+	return it.s[it.idx].T(), fh
 }
 
 func (it *mockSampleIterator) AtT() int64 {
@@ -1203,31 +1211,64 @@ func TestPopulateWithTombSeriesIterators(t *testing.T) {
 			name: "histogram chunks with different layouts intersect with deletion intervals",
 			samples: [][]chunks.Sample{
 				{
-					sample{0, 1, 0, tsdbutil.GenerateTestCustomBucketsHistogram(1), nil},
-					sample{0, 2, 0, tsdbutil.GenerateTestCustomBucketsHistogram(2), nil},
-					sample{0, 3, 0, tsdbutil.GenerateTestCustomBucketsHistogram(3), nil},
+					sample{0, 1, 0, tsdbutil.GenerateTestHistogram(1), nil},
+					sample{0, 2, 0, tsdbutil.GenerateTestHistogram(2), nil},
+					sample{0, 3, 0, tsdbutil.GenerateTestHistogram(3), nil},
 				},
 				{
-					sample{0, 7, 0, tsdbutil.GenerateTestHistogram(7), nil},
-					sample{0, 8, 0, tsdbutil.GenerateTestHistogram(8), nil},
-					sample{0, 9, 0, tsdbutil.GenerateTestHistogram(9), nil},
+					sample{0, 7, 0, tsdbutil.GenerateTestCustomBucketsHistogram(7), nil},
+					sample{0, 8, 0, tsdbutil.GenerateTestCustomBucketsHistogram(8), nil},
+					sample{0, 9, 0, tsdbutil.GenerateTestCustomBucketsHistogram(9), nil},
 				},
 			},
 			intervals: tombstones.Intervals{{Mint: 1, Maxt: 1}, {Mint: 7, Maxt: 7}},
 			expected: []chunks.Sample{
-				sample{0, 2, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(2)), nil},
-				sample{0, 3, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(3)), nil},
-				sample{0, 8, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(8)), nil},
-				sample{0, 9, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(9)), nil},
+				sample{0, 2, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(2)), nil},
+				sample{0, 3, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(3)), nil},
+				sample{0, 8, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(8)), nil},
+				sample{0, 9, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(9)), nil},
 			},
 			expectedChks: []chunks.Meta{
 				assureChunkFromSamples(t, []chunks.Sample{
-					sample{0, 2, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(2)), nil},
-					sample{0, 3, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(3)), nil},
+					sample{0, 2, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(2)), nil},
+					sample{0, 3, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(3)), nil},
 				}),
 				assureChunkFromSamples(t, []chunks.Sample{
-					sample{0, 8, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(8)), nil},
-					sample{0, 9, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestHistogram(9)), nil},
+					sample{0, 8, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(8)), nil},
+					sample{0, 9, 0, tsdbutil.SetHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsHistogram(9)), nil},
+				}),
+			},
+			expectedMinMaxTimes: []minMaxTimes{{2, 3}, {8, 9}},
+		},
+		{
+			name: "float histogram chunks with different layouts intersect with deletion intervals",
+			samples: [][]chunks.Sample{
+				{
+					sample{0, 1, 0, nil, tsdbutil.GenerateTestFloatHistogram(1)},
+					sample{0, 2, 0, nil, tsdbutil.GenerateTestFloatHistogram(2)},
+					sample{0, 3, 0, nil, tsdbutil.GenerateTestFloatHistogram(3)},
+				},
+				{
+					sample{0, 7, 0, nil, tsdbutil.GenerateTestCustomBucketsFloatHistogram(7)},
+					sample{0, 8, 0, nil, tsdbutil.GenerateTestCustomBucketsFloatHistogram(8)},
+					sample{0, 9, 0, nil, tsdbutil.GenerateTestCustomBucketsFloatHistogram(9)},
+				},
+			},
+			intervals: tombstones.Intervals{{Mint: 1, Maxt: 1}, {Mint: 7, Maxt: 7}},
+			expected: []chunks.Sample{
+				sample{0, 2, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestFloatHistogram(2))},
+				sample{0, 3, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestFloatHistogram(3))},
+				sample{0, 8, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsFloatHistogram(8))},
+				sample{0, 9, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsFloatHistogram(9))},
+			},
+			expectedChks: []chunks.Meta{
+				assureChunkFromSamples(t, []chunks.Sample{
+					sample{0, 2, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestFloatHistogram(2))},
+					sample{0, 3, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestFloatHistogram(3))},
+				}),
+				assureChunkFromSamples(t, []chunks.Sample{
+					sample{0, 8, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsFloatHistogram(8))},
+					sample{0, 9, 0, nil, tsdbutil.SetFloatHistogramNotCounterReset(tsdbutil.GenerateTestCustomBucketsFloatHistogram(9))},
 				}),
 			},
 			expectedMinMaxTimes: []minMaxTimes{{2, 3}, {8, 9}},
