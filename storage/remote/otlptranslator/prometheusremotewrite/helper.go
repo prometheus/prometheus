@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,6 +61,9 @@ const (
 	spanIDKey            = "span_id"
 	targetMetricName     = "target_info"
 	defaultLookbackDelta = 5 * time.Minute
+	// maxTargetInfoGridBitmapSize is the largest number of target_info grid points
+	// that are tracked in a bitmap, which then takes up to 8 KiB.
+	maxTargetInfoGridBitmapSize = 1 << 16
 )
 
 // reservedLabelNames contains label names that should be filtered from
@@ -557,6 +561,46 @@ func findMinAndMaxTimestamps(metric pmetric.Metric, minTimestamp, maxTimestamp p
 	return minTimestamp, maxTimestamp
 }
 
+// forEachTimestamp calls fn with the timestamp of every data point in resourceMetrics.
+func forEachTimestamp(resourceMetrics pmetric.ResourceMetrics, fn func(pcommon.Timestamp)) {
+	scopeMetricsSlice := resourceMetrics.ScopeMetrics()
+	for i := range scopeMetricsSlice.Len() {
+		metricSlice := scopeMetricsSlice.At(i).Metrics()
+		for j := range metricSlice.Len() {
+			metric := metricSlice.At(j)
+			//exhaustive:enforce
+			switch metric.Type() {
+			case pmetric.MetricTypeGauge:
+				dataPoints := metric.Gauge().DataPoints()
+				for x := 0; x < dataPoints.Len(); x++ {
+					fn(dataPoints.At(x).Timestamp())
+				}
+			case pmetric.MetricTypeSum:
+				dataPoints := metric.Sum().DataPoints()
+				for x := 0; x < dataPoints.Len(); x++ {
+					fn(dataPoints.At(x).Timestamp())
+				}
+			case pmetric.MetricTypeHistogram:
+				dataPoints := metric.Histogram().DataPoints()
+				for x := 0; x < dataPoints.Len(); x++ {
+					fn(dataPoints.At(x).Timestamp())
+				}
+			case pmetric.MetricTypeExponentialHistogram:
+				dataPoints := metric.ExponentialHistogram().DataPoints()
+				for x := 0; x < dataPoints.Len(); x++ {
+					fn(dataPoints.At(x).Timestamp())
+				}
+			case pmetric.MetricTypeSummary:
+				dataPoints := metric.Summary().DataPoints()
+				for x := 0; x < dataPoints.Len(); x++ {
+					fn(dataPoints.At(x).Timestamp())
+				}
+			case pmetric.MetricTypeEmpty:
+			}
+		}
+	}
+}
+
 func (c *PrometheusConverter) addSummaryDataPoints(
 	ctx context.Context,
 	dataPoints pmetric.SummaryDataPointSlice,
@@ -638,10 +682,13 @@ func (c *PrometheusConverter) addLabels(name string, baseLabels labels.Labels, e
 }
 
 // addResourceTargetInfo converts the resource to the target info metric.
-func (c *PrometheusConverter) addResourceTargetInfo(resource pcommon.Resource, settings Settings, earliestTimestamp, latestTimestamp time.Time) error {
+// earliestTimestamp and latestTimestamp are the earliest and latest timestamps
+// of the data points in resourceMetrics.
+func (c *PrometheusConverter) addResourceTargetInfo(resourceMetrics pmetric.ResourceMetrics, settings Settings, earliestTimestamp, latestTimestamp pcommon.Timestamp) error {
 	if settings.DisableTargetInfo {
 		return nil
 	}
+	resource := resourceMetrics.Resource()
 
 	attributes := resource.Attributes()
 	if attributes.Len() == 0 {
@@ -705,51 +752,105 @@ func (c *PrometheusConverter) addResourceTargetInfo(resource pcommon.Resource, s
 		return nil
 	}
 
-	// Generate target_info samples starting at earliestTimestamp and ending at latestTimestamp,
-	// with a sample at every interval between them.
-	// Use an interval corresponding to half of the lookback delta, to ensure that target_info samples are found
-	// for the entirety of the relevant period.
+	// Generate target_info samples on a grid that starts at the earliest timestamp, with
+	// one sample every half lookback delta, plus a final sample at the latest timestamp.
+	// The interval ensures that a target_info sample is found within the lookback delta
+	// at any time a metric sample of the resource is.
+	//
+	// Grid points are only generated when they are within one lookback delta of a
+	// metric sample. A query only finds a metric sample within one lookback delta
+	// after it, and the closest grid point before such a query time is always within
+	// one lookback delta of the sample, so joins with target_info keep working. Grid
+	// points in longer gaps between samples would not be joined with anything, and
+	// skipping them keeps the number of samples proportional to the number of metric
+	// samples rather than to the time range they span.
 	if settings.LookbackDelta == 0 {
 		settings.LookbackDelta = defaultLookbackDelta
 	}
-	interval := settings.LookbackDelta / 2
+	lookback := int64(settings.LookbackDelta)
+	interval := max(lookback/2, 1)
 
 	// Deduplicate target_info samples with the same labelset and timestamp across
 	// multiple resources in the same batch.
 	labelsHash := lbls.Hash()
-
-	var key targetInfoKey
-	for timestamp := earliestTimestamp; timestamp.Before(latestTimestamp); timestamp = timestamp.Add(interval) {
-		timestampMs := timestamp.UnixMilli()
-		key = targetInfoKey{
+	appendSample := func(timestamp int64) error {
+		timestampMs := time.Unix(0, timestamp).UnixMilli()
+		key := targetInfoKey{
 			labelsHash: labelsHash,
 			timestamp:  timestampMs,
 		}
 		if _, exists := c.seenTargetInfo[key]; exists {
 			// Skip duplicate.
-			continue
+			return nil
 		}
-
 		c.seenTargetInfo[key] = struct{}{}
-		_, err = c.appender.Append(0, lbls, 0, timestampMs, 1.0, nil, nil, appOpts)
-		if err != nil {
-			return err
+		_, err := c.appender.Append(0, lbls, 0, timestampMs, 1.0, nil, nil, appOpts)
+		return err
+	}
+
+	// Grid point k is at earliest + k*interval. Only grid points before latest are
+	// generated, as latest gets its own sample. gridRange returns the grid points
+	// within one lookback delta of the data point at timestamp.
+	earliest := int64(earliestTimestamp)
+	latest := int64(latestTimestamp)
+	lastGridIndex := ceilDiv(latest-earliest, interval) - 1
+	gridRange := func(timestamp pcommon.Timestamp) (first, last int64) {
+		offset := int64(timestamp) - earliest
+		return ceilDiv(offset-lookback, interval), min(lastGridIndex, (offset+lookback)/interval)
+	}
+
+	if lastGridIndex < maxTargetInfoGridBitmapSize {
+		// Mark the grid points in a bitmap, which needs no sorting.
+		grid := c.targetInfoGrid[:0]
+		grid = slices.Grow(grid, int(lastGridIndex/64+1))[:lastGridIndex/64+1]
+		clear(grid)
+		forEachTimestamp(resourceMetrics, func(timestamp pcommon.Timestamp) {
+			first, last := gridRange(timestamp)
+			for k := first; k <= last; k++ {
+				grid[k/64] |= 1 << (k % 64)
+			}
+		})
+		c.targetInfoGrid = grid
+		for i, word := range grid {
+			for word != 0 {
+				k := int64(i)*64 + int64(bits.TrailingZeros64(word))
+				word &= word - 1
+				if err := appendSample(earliest + k*interval); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		// The grid is too large for a bitmap, so there must be long gaps between
+		// the data points. Go through their timestamps in order instead.
+		timestamps := c.targetInfoTimestamps[:0]
+		forEachTimestamp(resourceMetrics, func(timestamp pcommon.Timestamp) {
+			timestamps = append(timestamps, timestamp)
+		})
+		slices.Sort(timestamps)
+		c.targetInfoTimestamps = timestamps
+		nextGridIndex := int64(0)
+		for _, timestamp := range timestamps {
+			first, last := gridRange(timestamp)
+			for k := max(first, nextGridIndex); k <= last; k++ {
+				if err := appendSample(earliest + k*interval); err != nil {
+					return err
+				}
+			}
+			nextGridIndex = max(nextGridIndex, last+1)
 		}
 	}
 
-	// Append the final sample at latestTimestamp.
-	finalTimestampMs := latestTimestamp.UnixMilli()
-	key = targetInfoKey{
-		labelsHash: labelsHash,
-		timestamp:  finalTimestampMs,
-	}
-	if _, exists := c.seenTargetInfo[key]; exists {
-		return nil
-	}
+	// Append the final sample at the latest timestamp.
+	return appendSample(latest)
+}
 
-	c.seenTargetInfo[key] = struct{}{}
-	_, err = c.appender.Append(0, lbls, 0, finalTimestampMs, 1.0, nil, nil, appOpts)
-	return err
+// ceilDiv returns n/d rounded up, for d > 0. It returns 0 for n <= 0.
+func ceilDiv(n, d int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	return (n-1)/d + 1
 }
 
 // convertTimeStamp converts OTLP timestamp in ns to timestamp in ms.
