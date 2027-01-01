@@ -1914,8 +1914,9 @@ func (r *Reader) LabelValues(ctx context.Context, name string, hints *storage.La
 // LabelNamesFor returns all the label names for the series referred to by IDs.
 // The names returned are sorted.
 func (r *Reader) LabelNamesFor(ctx context.Context, postings Postings) ([]string, error) {
-	// Gather offsetsMap the name offsetsMap in the symbol table first
+	// Collect distinct name offsets, reusing the scratch slice across series.
 	offsetsMap := make(map[uint32]struct{})
+	var offsets []uint32
 	i := 0
 	for postings.Next() {
 		id := postings.At()
@@ -1933,7 +1934,8 @@ func (r *Reader) LabelNamesFor(ctx context.Context, postings Postings) ([]string
 			return nil, fmt.Errorf("get buffer for series: %w", d.Err())
 		}
 
-		offsets, err := r.dec.LabelNamesOffsetsFor(buf)
+		var err error
+		offsets, err = r.dec.labelNamesOffsetsFor(buf, offsets)
 		if err != nil {
 			return nil, fmt.Errorf("get label name offsets: %w", err)
 		}
@@ -2405,7 +2407,11 @@ func DecodePostingsRaw(d encoding.Decbuf) (int, Postings, error) {
 
 // LabelNamesOffsetsFor decodes the offsets of the name symbols for a given series.
 // They are returned in the same order they're stored, which should be sorted lexicographically.
-func (*Decoder) LabelNamesOffsetsFor(b []byte) ([]uint32, error) {
+func (dec *Decoder) LabelNamesOffsetsFor(b []byte) ([]uint32, error) {
+	return dec.labelNamesOffsetsFor(b, []uint32{})
+}
+
+func (*Decoder) labelNamesOffsetsFor(b []byte, offsets []uint32) ([]uint32, error) {
 	d := encoding.Decbuf{B: b}
 	k := d.Uvarint64()
 	if d.Err() != nil {
@@ -2416,7 +2422,7 @@ func (*Decoder) LabelNamesOffsetsFor(b []byte) ([]uint32, error) {
 		return nil, fmt.Errorf("read series label offsets: %w", encoding.ErrInvalidSize)
 	}
 
-	offsets := make([]uint32, int(k))
+	offsets = slices.Grow(offsets[:0], int(k))[:k]
 	for i := range offsets {
 		offsets[i] = d.Uvarint32()
 		_ = d.Uvarint32() // Skip the label value.
