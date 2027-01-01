@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 
 	"github.com/prometheus/prometheus/model/histogram"
@@ -1025,6 +1026,12 @@ func (it *floatHistogramIterator) Next() ValueType {
 		it.pSpans, it.nSpans = posSpans, negSpans
 		it.customValues = customValues
 		numPBuckets, numNBuckets := countSpans(posSpans), countSpans(negSpans)
+		// On the first sample, each float histogram bucket is encoded as 64 raw bits.
+		maxBuckets := it.br.remainingBits() / 64
+		if numPBuckets < 0 || numNBuckets < 0 || uint64(numPBuckets)+uint64(numNBuckets) > maxBuckets {
+			it.err = io.ErrUnexpectedEOF
+			return ValNone
+		}
 		// Allocate bucket slices as needed, recycling existing slices
 		// in case this iterator was reset and already has slices of a
 		// sufficient capacity.
