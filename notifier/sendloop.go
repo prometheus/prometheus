@@ -255,6 +255,9 @@ func (s *sendLoop) sendOne(ctx context.Context, c *http.Client, url string, b []
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Content-Type", contentTypeJSON)
+	if s.cfg.SigV4Config == nil {
+		req.Header["Idempotency-Key"] = nil
+	}
 	resp, err := s.opts.Do(ctx, c, req)
 	if err != nil {
 		return err
