@@ -141,6 +141,11 @@ var misquoted = []string{
 	`1231`,
 	`'\xF'`,
 	`""12345"`,
+	`"\uD800"`,
+	`"\uDBFF"`,
+	`"\uDC00"`,
+	`"\uDFFF"`,
+	`"\U0000D800"`,
 }
 
 func TestUnquote(t *testing.T) {
