@@ -1458,6 +1458,72 @@ func TestFloatHistogramDetectReset(t *testing.T) {
 			},
 			true,
 		},
+		{
+			"schema decreases and zero threshold increases into the middle of a merged positive bucket",
+			&FloatHistogram{
+				Schema:          1,
+				ZeroThreshold:   0.5,
+				ZeroCount:       2,
+				Count:           12,
+				Sum:             30,
+				PositiveSpans:   []Span{{1, 4}},
+				PositiveBuckets: []float64{1, 2, 3, 4},
+			},
+			&FloatHistogram{
+				Schema:          0,
+				ZeroThreshold:   1.414213562373095, // Upper bound of the first bucket above.
+				ZeroCount:       3,
+				Count:           13,
+				Sum:             33,
+				PositiveSpans:   []Span{{1, 2}},
+				PositiveBuckets: []float64{2, 8},
+			},
+			false,
+		},
+		{
+			"schema decreases and zero threshold increases into the middle of a merged negative bucket",
+			&FloatHistogram{
+				Schema:          1,
+				ZeroThreshold:   0.5,
+				ZeroCount:       2,
+				Count:           12,
+				Sum:             -30,
+				NegativeSpans:   []Span{{1, 4}},
+				NegativeBuckets: []float64{1, 2, 3, 4},
+			},
+			&FloatHistogram{
+				Schema:          0,
+				ZeroThreshold:   1.414213562373095, // Absolute bound of the first bucket above.
+				ZeroCount:       3,
+				Count:           13,
+				Sum:             -33,
+				NegativeSpans:   []Span{{1, 2}},
+				NegativeBuckets: []float64{2, 8},
+			},
+			false,
+		},
+		{
+			"schema decreases, zero threshold increases into the middle of a merged bucket, and that bucket goes down",
+			&FloatHistogram{
+				Schema:          1,
+				ZeroThreshold:   0.5,
+				ZeroCount:       2,
+				Count:           12,
+				Sum:             30,
+				PositiveSpans:   []Span{{1, 4}},
+				PositiveBuckets: []float64{1, 2, 3, 4},
+			},
+			&FloatHistogram{
+				Schema:          0,
+				ZeroThreshold:   1.414213562373095, // Upper bound of the first bucket above.
+				ZeroCount:       3,
+				Count:           13,
+				Sum:             33,
+				PositiveSpans:   []Span{{1, 2}},
+				PositiveBuckets: []float64{1, 9},
+			},
+			true,
+		},
 	}
 
 	for _, c := range cases {
@@ -2591,6 +2657,42 @@ func TestFloatHistogramAdd(t *testing.T) {
 			expErrMsg:                "",
 			expCounterResetCollision: true,
 		},
+		{
+			name: "schema change combined with larger zero threshold inside a merged bucket",
+			in1: &FloatHistogram{
+				Schema:          -1,
+				ZeroThreshold:   2,
+				ZeroCount:       6,
+				Count:           26,
+				Sum:             20,
+				PositiveSpans:   []Span{{1, 2}},
+				PositiveBuckets: []float64{2, 8},
+				NegativeSpans:   []Span{{1, 2}},
+				NegativeBuckets: []float64{2, 8},
+			},
+			in2: &FloatHistogram{
+				Schema:          0,
+				ZeroThreshold:   0.5,
+				ZeroCount:       2,
+				Count:           22,
+				Sum:             15,
+				PositiveSpans:   []Span{{1, 4}},
+				PositiveBuckets: []float64{1, 2, 3, 4},
+				NegativeSpans:   []Span{{1, 4}},
+				NegativeBuckets: []float64{1, 2, 3, 4},
+			},
+			expected: &FloatHistogram{
+				Schema:          -1,
+				ZeroThreshold:   2,
+				ZeroCount:       10,
+				Count:           48,
+				Sum:             35,
+				PositiveSpans:   []Span{{1, 2}},
+				PositiveBuckets: []float64{4, 15},
+				NegativeSpans:   []Span{{1, 2}},
+				NegativeBuckets: []float64{4, 15},
+			},
+		},
 	}
 
 	for _, c := range cases {
@@ -3110,6 +3212,42 @@ func TestFloatHistogramSub(t *testing.T) {
 			},
 			expErrMsg:                "",
 			expCounterResetCollision: true,
+		},
+		{
+			name: "schema change combined with larger zero threshold inside a merged bucket",
+			in1: &FloatHistogram{
+				Schema:          -1,
+				ZeroThreshold:   2,
+				ZeroCount:       6,
+				Count:           26,
+				Sum:             20,
+				PositiveSpans:   []Span{{1, 2}},
+				PositiveBuckets: []float64{2, 8},
+				NegativeSpans:   []Span{{1, 2}},
+				NegativeBuckets: []float64{2, 8},
+			},
+			in2: &FloatHistogram{
+				Schema:          0,
+				ZeroThreshold:   0.5,
+				ZeroCount:       2,
+				Count:           22,
+				Sum:             15,
+				PositiveSpans:   []Span{{1, 4}},
+				PositiveBuckets: []float64{1, 2, 3, 4},
+				NegativeSpans:   []Span{{1, 4}},
+				NegativeBuckets: []float64{1, 2, 3, 4},
+			},
+			expected: &FloatHistogram{
+				Schema:          -1,
+				ZeroThreshold:   2,
+				ZeroCount:       2,
+				Count:           4,
+				Sum:             5,
+				PositiveSpans:   []Span{{1, 2}},
+				PositiveBuckets: []float64{0, 1},
+				NegativeSpans:   []Span{{1, 2}},
+				NegativeBuckets: []float64{0, 1},
+			},
 		},
 	}
 

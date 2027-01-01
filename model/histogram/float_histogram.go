@@ -376,6 +376,7 @@ func (h *FloatHistogram) Add(other *FloatHistogram) (res *FloatHistogram, counte
 	if !h.UsesCustomBuckets() {
 		otherZeroCount, _ := h.reconcileZeroBuckets(other, nil)
 		h.ZeroCount += otherZeroCount
+		other = other.trimForResolutionReduction(h)
 	}
 	h.Count += other.Count
 	h.Sum += other.Sum
@@ -448,6 +449,7 @@ func (h *FloatHistogram) KahanAdd(other, c *FloatHistogram) (updatedC *FloatHist
 		otherZeroCount, otherCZeroCount := h.reconcileZeroBuckets(other, c)
 		h.ZeroCount, c.ZeroCount = kahansum.Inc(otherZeroCount, h.ZeroCount, c.ZeroCount)
 		h.ZeroCount, c.ZeroCount = kahansum.Inc(otherCZeroCount, h.ZeroCount, c.ZeroCount)
+		other = other.trimForResolutionReduction(h)
 	}
 	h.Count, c.Count = kahansum.Inc(other.Count, h.Count, c.Count)
 	h.Sum, c.Sum = kahansum.Inc(other.Sum, h.Sum, c.Sum)
@@ -566,6 +568,7 @@ func (h *FloatHistogram) Sub(other *FloatHistogram) (res *FloatHistogram, counte
 	if !h.UsesCustomBuckets() {
 		otherZeroCount, _ := h.reconcileZeroBuckets(other, nil)
 		h.ZeroCount -= otherZeroCount
+		other = other.trimForResolutionReduction(h)
 	}
 	h.Count -= other.Count
 	h.Sum -= other.Sum
@@ -1156,6 +1159,23 @@ func (h *FloatHistogram) reconcileZeroBuckets(other, c *FloatHistogram) (otherZe
 	return otherZeroCount, otherCZeroCount
 }
 
+// trimForResolutionReduction must be called after target.reconcileZeroBuckets(h, …)
+// and before the buckets of h are merged to the schema of target. The zero
+// threshold of target can be inside a merged bucket. In that case, the original
+// buckets of h within the zero bucket of target, which are already part of the
+// reconciled zero count, must not be included in the merged bucket. This method
+// returns a copy of h without those buckets, or h itself if there is nothing to
+// trim. It never modifies h. Note that the zero count of the copy is not adjusted.
+func (h *FloatHistogram) trimForResolutionReduction(target *FloatHistogram) *FloatHistogram {
+	if h.Schema <= target.Schema || h.ZeroThreshold >= target.ZeroThreshold {
+		return h
+	}
+	trimmed := h.Copy()
+	trimmed.ZeroThreshold = target.ZeroThreshold
+	trimmed.trimBucketsInZeroBucket(nil)
+	return trimmed
+}
+
 // floatBucketIterator is a low-level constructor for bucket iterators.
 //
 // If positive is true, the returned iterator iterates through the positive
@@ -1164,7 +1184,8 @@ func (h *FloatHistogram) reconcileZeroBuckets(other, c *FloatHistogram) (otherZe
 // Only for exponential schemas, if absoluteStartValue is < the lowest absolute
 // value of any upper bucket boundary, the iterator starts with the first bucket.
 // Otherwise, it will skip all buckets with an absolute value of their upper boundary ≤
-// absoluteStartValue. For custom bucket schemas, absoluteStartValue is ignored and
+// absoluteStartValue. This also applies to the original buckets that are merged into a
+// bucket of the targetSchema. For custom bucket schemas, absoluteStartValue is ignored and
 // no buckets are skipped.
 //
 // targetSchema must be ≤ the schema of FloatHistogram (and of course within the
@@ -1233,9 +1254,11 @@ func newReverseFloatBucketIterator(
 type floatBucketIterator struct {
 	baseBucketIterator[float64, float64]
 
-	targetSchema       int32   // targetSchema is the schema to merge to and must be ≤ schema.
-	origIdx            int32   // The bucket index within the original schema.
-	absoluteStartValue float64 // Never return buckets with an upper bound ≤ this value.
+	targetSchema int32 // targetSchema is the schema to merge to and must be ≤ schema.
+	origIdx      int32 // The bucket index within the original schema.
+	// Never return buckets with an upper bound ≤ this value, nor include them in
+	// a merged bucket.
+	absoluteStartValue float64
 
 	boundReachedStartValue bool // Has getBound reached absoluteStartValue already?
 }
@@ -1327,7 +1350,11 @@ func (i *floatBucketIterator) Next() bool {
 				// Do not actually forward to the next bucket, but break out.
 				break mergeLoop
 			}
-			i.currCount += i.buckets[i.bucketsIdx]
+			// absoluteStartValue can be inside the merged bucket. In that case, only
+			// count the original buckets after it.
+			if i.boundReachedStartValue || getBoundExponential(origIdx, i.schema) > i.absoluteStartValue {
+				i.currCount += i.buckets[i.bucketsIdx]
+			}
 			idxInSpan++
 			i.bucketsIdx++
 			i.origIdx, i.spansIdx, i.idxInSpan = origIdx, spansIdx, idxInSpan
