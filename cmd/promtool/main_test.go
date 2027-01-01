@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alecthomas/kingpin/v2"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
@@ -146,6 +147,75 @@ func TestCheckServerStatus(t *testing.T) {
 			// concatenation would request "//-/healthy" here, which the
 			// Prometheus router does not match.
 			require.Equal(t, checkHealth, getRequest().URL.Path)
+		})
+	}
+}
+
+func TestParseServerURL(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		raw        string
+		wantURL    string
+		wantScheme string
+		wantHost   string
+		wantErr    bool
+	}{
+		{name: "host and port", raw: "localhost:9090", wantURL: "http://localhost:9090", wantScheme: "http", wantHost: "localhost:9090"},
+		{name: "ipv4 and port", raw: "127.0.0.1:9090", wantURL: "http://127.0.0.1:9090", wantScheme: "http", wantHost: "127.0.0.1:9090"},
+		{name: "ipv6 and port", raw: "[::1]:9090", wantURL: "http://[::1]:9090", wantScheme: "http", wantHost: "[::1]:9090"},
+		{name: "bare host", raw: "localhost", wantURL: "http://localhost", wantScheme: "http", wantHost: "localhost"},
+		{name: "host port and path", raw: "localhost:9090/prom", wantURL: "http://localhost:9090/prom", wantScheme: "http", wantHost: "localhost:9090"},
+		{name: "explicit http", raw: "http://localhost:9090", wantURL: "http://localhost:9090", wantScheme: "http", wantHost: "localhost:9090"},
+		{name: "explicit https", raw: "https://localhost:9090/api", wantURL: "https://localhost:9090/api", wantScheme: "https", wantHost: "localhost:9090"},
+		{name: "basic auth without scheme", raw: "user:pass@localhost:9090", wantURL: "http://user:pass@localhost:9090", wantScheme: "http", wantHost: "localhost:9090"},
+		{name: "empty", raw: "", wantErr: true},
+		{name: "missing scheme before separator", raw: "://localhost:9090", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			u, err := parseServerURL(tc.raw)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantURL, u.String())
+			require.Equal(t, tc.wantScheme, u.Scheme)
+			require.Equal(t, tc.wantHost, u.Host)
+		})
+	}
+}
+
+func TestServerURLFlag(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantURL string
+	}{
+		{name: "flag host and port", args: []string{"check", "--url=localhost:9090"}, wantURL: "http://localhost:9090"},
+		{name: "flag ipv4 and port", args: []string{"check", "--url=127.0.0.1:9090"}, wantURL: "http://127.0.0.1:9090"},
+		{name: "flag default", args: []string{"check"}, wantURL: "http://localhost:9090"},
+		{name: "arg host and port", args: []string{"query", "localhost:9090"}, wantURL: "http://localhost:9090"},
+		{name: "arg ipv4 and port", args: []string{"query", "127.0.0.1:9090"}, wantURL: "http://127.0.0.1:9090"},
+		{name: "arg explicit https", args: []string{"query", "https://prom.example.com:9090"}, wantURL: "https://prom.example.com:9090"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var serverURL *url.URL
+			app := kingpin.New("promtool", "")
+			checkCmd := app.Command("check", "")
+			serverURLFlag(checkCmd.Flag("url", "").Default("http://localhost:9090"), &serverURL)
+			queryCmd := app.Command("query", "")
+			serverURLFlag(queryCmd.Arg("server", "").Required(), &serverURL)
+
+			_, err := app.Parse(tc.args)
+			require.NoError(t, err)
+			require.NotNil(t, serverURL)
+			require.Equal(t, tc.wantURL, serverURL.String())
 		})
 	}
 }
