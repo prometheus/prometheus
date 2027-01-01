@@ -1313,3 +1313,19 @@ eval instant at 0 histogram_fraction(-Inf, 1, series)
 	expect no_info
 	expect warn msg: PromQL warning: vector contains a mix of classic and native histograms for metric name "series" (1:29)
 	# Should return no results.
+
+clear
+
+# Buckets must stay with their histogram when the other one is missing (0m and 4m)
+# or in conflict with a native histogram (2m).
+load 1m
+  request{zone="a", le="1"}     2 2 2 1 stale
+  request{zone="a", le="+Inf"}  2 2 2 2 stale
+  request{zone="a"}             _ _ {{schema:0 sum:1 count:1 buckets:[1]}} stale
+  request{zone="b", le="1"}     _ 4 4 4 4
+  request{zone="b", le="+Inf"}  _ 8 8 8 8
+
+eval range from 0 to 4m step 1m histogram_quantile(0.5, request)
+  expect warn msg: PromQL warning: vector contains a mix of classic and native histograms for metric name "request" (1:25)
+  {zone="a"} 0.5 0.5 _ 1 _
+  {zone="b"} _ 1 1 1 1

@@ -2649,7 +2649,7 @@ func funcHistogramFraction(vectorVals []Vector, _ Matrix, args parser.Expression
 	upper := vectorVals[1][0].F
 	inVec := vectorVals[2]
 
-	annos := enh.resetHistograms(inVec, args[2])
+	annos := enh.resetHistograms(inVec, args, 2)
 
 	// Deal with the native histograms.
 	for _, sample := range enh.nativeHistogramSamples {
@@ -2700,7 +2700,7 @@ func funcHistogramQuantile(vectorVals []Vector, _ Matrix, args parser.Expression
 	if err := validateQuantile(q, args[0]); err != nil {
 		annos.Add(err)
 	}
-	annos.Merge(enh.resetHistograms(inVec, args[1]))
+	annos.Merge(enh.resetHistograms(inVec, args, 1))
 
 	// Deal with the native histograms.
 	for _, sample := range enh.nativeHistogramSamples {
@@ -2781,7 +2781,7 @@ func funcHistogramQuantiles(vectorVals []Vector, _ Matrix, args parser.Expressio
 		qs = append(qs, q)
 	}
 
-	annos.Merge(enh.resetHistograms(inVec, args[0]))
+	annos.Merge(enh.resetHistograms(inVec, args, 0))
 
 	for _, q := range qs {
 		// Deal with the native histograms.
