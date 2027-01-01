@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -39,6 +40,47 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/annotations"
 )
+
+func TestReadPrometheusLabels(t *testing.T) {
+	t.Parallel()
+	t.Run("distinct ports and duplicate label sets", func(t *testing.T) {
+		input := `{"__name__":"up","instance":"localhost:9090"}
+{"instance":"localhost:9090","__name__":"up"}
+{"__name__":"up","instance":"localhost:9100"}
+{"__name__":"up","instance":"localhost:9200"}`
+		got, err := readPrometheusLabels(strings.NewReader(input), 2)
+		require.NoError(t, err)
+		require.Equal(t, []labels.Labels{
+			labels.FromStrings("__name__", "up", "instance", "localhost:9090"),
+			labels.FromStrings("__name__", "up", "instance", "localhost:9100"),
+		}, got)
+	})
+	t.Run("punctuation and JSON escapes", func(t *testing.T) {
+		input := `{"__name__":"up","instance":"a,b:{\"c\"}\\d"}`
+		got, err := readPrometheusLabels(strings.NewReader(input), 1)
+		require.NoError(t, err)
+		require.Equal(t, []labels.Labels{
+			labels.FromStrings("__name__", "up", "instance", `a,b:{"c"}\d`),
+		}, got)
+	})
+	for _, tc := range []struct{ name, line string }{
+		{"truncated JSON", `{"instance":`},
+		{"blank line", " "},
+		{"null object", "null"},
+		{"null value", `{"instance":null}`},
+		{"numeric value", `{"instance":9090}`},
+	} {
+		t.Run(tc.name+" names its line", func(t *testing.T) {
+			input := `{"instance":"valid"}` + "\n" + tc.line + "\n"
+			_, err := readPrometheusLabels(strings.NewReader(input), 2)
+			require.ErrorContains(t, err, "line 2")
+		})
+	}
+	t.Run("read error", func(t *testing.T) {
+		_, err := readPrometheusLabels(iotest.ErrReader(io.ErrUnexpectedEOF), 1)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+}
 
 func TestGenerateBucket(t *testing.T) {
 	t.Parallel()
