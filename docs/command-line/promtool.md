@@ -636,6 +636,32 @@ Dump data (series+samples or optionally just series) from a TSDB.
 
 
 
+##### `promtool tsdb apply-retention`
+
+[Experimental] Drop series from the blocks of a TSDB according to per-series retention times. Blocks are rewritten in place, so Prometheus must not be running on the database. Please refer to the storage docs for more details.
+
+
+
+###### Flags
+
+| Flag | Description | Default |
+| --- | --- | --- |
+| <code class="text-nowrap">--min-time</code> | Only rewrite blocks starting at or after this timestamp, in milliseconds since the Unix epoch. | `-9223372036854775808` |
+| <code class="text-nowrap">--max-time</code> | Only rewrite blocks ending at or before this timestamp, in milliseconds since the Unix epoch. | `9223372036854775807` |
+
+
+
+
+###### Arguments
+
+| Argument | Description | Default | Required |
+| --- | --- | --- | --- |
+| config file | File with the retention overrides to apply. |  | Yes |
+| db path | Database path (default is data/). | `data/` |  |
+
+
+
+
 ##### `promtool tsdb create-blocks-from`
 
 [Experimental] Import samples from input and produce TSDB blocks. Please refer to the storage docs for more details.
