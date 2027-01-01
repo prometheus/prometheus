@@ -24,6 +24,7 @@ type Codec interface {
 	CanEncode(resp *Response) bool
 
 	// Encode encodes resp, ready for transmission to an API consumer.
+	// The returned byte slice must not reference memory owned by resp, as its underlying resources may be released immediately after Encode returns.
 	Encode(resp *Response) ([]byte, error)
 }
 
