@@ -278,6 +278,142 @@ func TestEndpointsDiscoveryAdd(t *testing.T) {
 	}.Run(t)
 }
 
+func TestEndpointsDiscoveryAddWithNodeMetadata(t *testing.T) {
+	t.Parallel()
+	nodeName := "testnode"
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "testpod",
+			Namespace: "default",
+			UID:       types.UID("deadbeef"),
+		},
+		Spec: v1.PodSpec{
+			NodeName: nodeName,
+			Containers: []v1.Container{
+				{
+					Name:  "c1",
+					Image: "c1:latest",
+					Ports: []v1.ContainerPort{
+						{
+							Name:          "mainport",
+							ContainerPort: 9000,
+							Protocol:      v1.ProtocolTCP,
+						},
+					},
+				},
+				{
+					Name:  "c2",
+					Image: "c2:latest",
+					Ports: []v1.ContainerPort{
+						{
+							Name:          "sideport",
+							ContainerPort: 9001,
+							Protocol:      v1.ProtocolTCP,
+						},
+					},
+				},
+			},
+		},
+		Status: v1.PodStatus{
+			HostIP: "2.3.4.5",
+			PodIP:  "1.2.3.4",
+		},
+	}
+	node := makeNode(nodeName, "", "", map[string]string{"zone": "us-east1"}, nil, nil)
+	n, c := makeDiscoveryWithMetadata(RoleEndpoint, NamespaceDiscovery{}, AttachMetadataConfig{Node: true}, pod, node)
+
+	k8sDiscoveryTest{
+		discovery: n,
+		afterStart: func() {
+			eps := &v1.Endpoints{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "testendpoints",
+					Namespace: "default",
+				},
+				Subsets: []v1.EndpointSubset{
+					{
+						Addresses: []v1.EndpointAddress{
+							{
+								IP:       "4.3.2.1",
+								NodeName: &nodeName,
+								TargetRef: &v1.ObjectReference{
+									Kind:      "Pod",
+									Name:      "testpod",
+									Namespace: "default",
+								},
+							},
+						},
+						Ports: []v1.EndpointPort{
+							{
+								Name:     "testport",
+								Port:     9000,
+								Protocol: v1.ProtocolTCP,
+							},
+						},
+					},
+				},
+			}
+			c.CoreV1().Endpoints(eps.Namespace).Create(context.Background(), eps, metav1.CreateOptions{})
+		},
+		expectedMaxItems: 1,
+		expectedRes: map[string]*targetgroup.Group{
+			"endpoints/default/testendpoints": {
+				Targets: []model.LabelSet{
+					{
+						"__address__":                                    "4.3.2.1:9000",
+						"__meta_kubernetes_endpoint_port_name":           "testport",
+						"__meta_kubernetes_endpoint_port_protocol":       "TCP",
+						"__meta_kubernetes_endpoint_ready":               "true",
+						"__meta_kubernetes_endpoint_node_name":           "testnode",
+						"__meta_kubernetes_endpoint_address_target_kind": "Pod",
+						"__meta_kubernetes_endpoint_address_target_name": "testpod",
+						"__meta_kubernetes_pod_name":                     "testpod",
+						"__meta_kubernetes_pod_ip":                       "1.2.3.4",
+						"__meta_kubernetes_pod_ready":                    "unknown",
+						"__meta_kubernetes_pod_phase":                    "",
+						"__meta_kubernetes_pod_node_name":                "testnode",
+						"__meta_kubernetes_pod_host_ip":                  "2.3.4.5",
+						"__meta_kubernetes_pod_container_name":           "c1",
+						"__meta_kubernetes_pod_container_image":          "c1:latest",
+						"__meta_kubernetes_pod_container_port_name":      "mainport",
+						"__meta_kubernetes_pod_container_port_number":    "9000",
+						"__meta_kubernetes_pod_container_port_protocol":  "TCP",
+						"__meta_kubernetes_pod_uid":                      "deadbeef",
+						"__meta_kubernetes_pod_container_init":           "false",
+						"__meta_kubernetes_node_name":                    "testnode",
+						"__meta_kubernetes_node_label_zone":              "us-east1",
+						"__meta_kubernetes_node_labelpresent_zone":       "true",
+					},
+					{
+						"__address__":                                   "1.2.3.4:9001",
+						"__meta_kubernetes_pod_name":                    "testpod",
+						"__meta_kubernetes_pod_ip":                      "1.2.3.4",
+						"__meta_kubernetes_pod_ready":                   "unknown",
+						"__meta_kubernetes_pod_phase":                   "",
+						"__meta_kubernetes_pod_node_name":               "testnode",
+						"__meta_kubernetes_pod_host_ip":                 "2.3.4.5",
+						"__meta_kubernetes_pod_container_name":          "c2",
+						"__meta_kubernetes_pod_container_image":         "c2:latest",
+						"__meta_kubernetes_pod_container_port_name":     "sideport",
+						"__meta_kubernetes_pod_container_port_number":   "9001",
+						"__meta_kubernetes_pod_container_port_protocol": "TCP",
+						"__meta_kubernetes_pod_uid":                     "deadbeef",
+						"__meta_kubernetes_pod_container_init":          "false",
+						"__meta_kubernetes_node_name":                   "testnode",
+						"__meta_kubernetes_node_label_zone":             "us-east1",
+						"__meta_kubernetes_node_labelpresent_zone":      "true",
+					},
+				},
+				Labels: model.LabelSet{
+					"__meta_kubernetes_endpoints_name": "testendpoints",
+					"__meta_kubernetes_namespace":      "default",
+				},
+				Source: "endpoints/default/testendpoints",
+			},
+		},
+	}.Run(t)
+}
+
 func TestEndpointsDiscoveryDelete(t *testing.T) {
 	t.Parallel()
 	n, c := makeDiscovery(RoleEndpoint, NamespaceDiscovery{}, makeEndpoints("default"))
