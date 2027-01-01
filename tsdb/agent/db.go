@@ -1002,7 +1002,7 @@ func (a *appender) Append(ref storage.SeriesRef, l labels.Labels, t int64, v flo
 	series.Lock()
 	defer series.Unlock()
 
-	if t <= a.minValidTime(series.lastTs) {
+	if a.isOutOfOrder(t, series.lastTs, a.hints != nil && a.hints.DiscardOutOfOrder) {
 		a.metrics.totalOutOfOrderSamples.Inc()
 		return 0, storage.ErrOutOfOrderSample
 	}
@@ -1149,7 +1149,7 @@ func (a *appender) AppendHistogram(ref storage.SeriesRef, l labels.Labels, t int
 	series.Lock()
 	defer series.Unlock()
 
-	if t <= a.minValidTime(series.lastTs) {
+	if a.isOutOfOrder(t, series.lastTs, a.hints != nil && a.hints.DiscardOutOfOrder) {
 		a.metrics.totalOutOfOrderSamples.Inc()
 		return 0, storage.ErrOutOfOrderSample
 	}
@@ -1518,4 +1518,13 @@ func (a *appenderBase) minValidTime(lastTs int64) int64 {
 	}
 
 	return lastTs - a.opts.OutOfOrderTimeWindow
+}
+
+// isOutOfOrder reports whether t is out of order for a series whose latest timestamp is lastTs.
+// When rejectOOO is true, the configured OutOfOrderTimeWindow is ignored.
+func (a *appenderBase) isOutOfOrder(t, lastTs int64, rejectOOO bool) bool {
+	if rejectOOO {
+		return t <= lastTs
+	}
+	return t <= a.minValidTime(lastTs)
 }
