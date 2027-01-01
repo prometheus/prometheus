@@ -81,6 +81,12 @@ func (d *Discovery) refreshServices(ctx context.Context) ([]*targetgroup.Group, 
 		}
 
 		for _, p := range s.Endpoint.VirtualIPs {
+			// Networks that are local to a node, like the host network, have no
+			// virtual IP address.
+			if !p.Addr.IsValid() {
+				continue
+			}
+
 			var added bool
 			ip, _, err := net.ParseCIDR(p.Addr.String())
 			if err != nil {

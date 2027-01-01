@@ -65,6 +65,8 @@ host: %s
 	tg := tgs[0]
 	require.NotNil(t, tg)
 	require.NotNil(t, tg.Targets)
+	// mon_host-exporter is only attached to the host network, so its virtual IP
+	// has no address and it has no target.
 	require.Len(t, tg.Targets, 15)
 
 	for i, lbls := range []model.LabelSet{

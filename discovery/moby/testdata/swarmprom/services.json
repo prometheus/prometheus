@@ -134,6 +134,54 @@
     }
   },
   {
+    "ID": "c4t8n1y6xw0j9kq3m5zr7vhud",
+    "Version": {
+      "Index": 112
+    },
+    "CreatedAt": "2020-06-19T19:15:12.176178796Z",
+    "UpdatedAt": "2020-06-19T19:15:12.190701679Z",
+    "Spec": {
+      "Name": "mon_host-exporter",
+      "Labels": {
+        "com.docker.stack.image": "prom/node-exporter:v1.0.1",
+        "com.docker.stack.namespace": "mon"
+      },
+      "TaskTemplate": {
+        "ContainerSpec": {
+          "Image": "prom/node-exporter:v1.0.1",
+          "Labels": {
+            "com.docker.stack.namespace": "mon"
+          },
+          "Isolation": "default"
+        },
+        "Resources": {},
+        "Networks": [
+          {
+            "Target": "w6zq0c1v8k4n7r2tj5xmyh3eg"
+          }
+        ],
+        "ForceUpdate": 0,
+        "Runtime": "container"
+      },
+      "Mode": {
+        "Global": {}
+      },
+      "EndpointSpec": {
+        "Mode": "vip"
+      }
+    },
+    "Endpoint": {
+      "Spec": {
+        "Mode": "vip"
+      },
+      "VirtualIPs": [
+        {
+          "NetworkID": "w6zq0c1v8k4n7r2tj5xmyh3eg"
+        }
+      ]
+    }
+  },
+  {
     "ID": "9bbq7j55tzzz85k2gg52x73rg",
     "Version": {
       "Index": 116
