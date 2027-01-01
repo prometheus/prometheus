@@ -4210,6 +4210,37 @@ load 1ms
 				},
 			},
 		}, {
+			query: `topk(scalar(metric{job="1"} @ end()), metric_topk)`,
+			start: 10, end: 20, interval: 10,
+			result: promql.Matrix{
+				promql.Series{
+					Floats: []promql.FPoint{{F: 2, T: 10000}, {F: 4, T: 20000}},
+					Metric: lblstopk2,
+				},
+				promql.Series{
+					Floats: []promql.FPoint{{F: 999, T: 10000}, {F: 998, T: 20000}},
+					Metric: lblstopk3,
+				},
+			},
+		}, {
+			query: `topk(scalar(metric{job="1"} @ start()), metric_topk)`,
+			start: 10, end: 20, interval: 10,
+			result: promql.Matrix{
+				promql.Series{
+					Floats: []promql.FPoint{{F: 999, T: 10000}, {F: 998, T: 20000}},
+					Metric: lblstopk3,
+				},
+			},
+		}, {
+			query: `quantile(scalar(metric{job="1"}) / 2, metric @ 20)`,
+			start: 0, end: 20, interval: 10,
+			result: promql.Matrix{
+				promql.Series{
+					Floats: []promql.FPoint{{F: 2, T: 0}, {F: 3, T: 10000}, {F: 4, T: 20000}},
+					Metric: labels.EmptyLabels(),
+				},
+			},
+		}, {
 			// Tests for https://github.com/prometheus/prometheus/issues/8433.
 			// The trick here is that the query range should be > lookback delta.
 			query: `timestamp(metric_timestamp @ 3600)`,
@@ -5625,6 +5656,150 @@ func TestPreprocessExpr(t *testing.T) {
 						},
 					},
 					PosRange: posrange.PositionRange{Start: 0, End: 27},
+				},
+			},
+			{
+				input: "topk(scalar(foo @ end()), bar)",
+				expected: &parser.AggregateExpr{
+					Op: parser.TOPK,
+					Param: &parser.StepInvariantExpr{
+						Expr: &parser.Call{
+							Func: parser.MustGetFunction("scalar"),
+							Args: parser.Expressions{
+								&parser.VectorSelector{
+									Name:       "foo",
+									Timestamp:  makeInt64Pointer(timestamp.FromTime(endTime)),
+									StartOrEnd: parser.END,
+									LabelMatchers: []*labels.Matcher{
+										parser.MustLabelMatcher(labels.MatchEqual, "__name__", "foo"),
+									},
+									PosRange: posrange.PositionRange{
+										Start: 12,
+										End:   23,
+									},
+								},
+							},
+							PosRange: posrange.PositionRange{
+								Start: 5,
+								End:   24,
+							},
+						},
+					},
+					Expr: &parser.VectorSelector{
+						Name: "bar",
+						LabelMatchers: []*labels.Matcher{
+							parser.MustLabelMatcher(labels.MatchEqual, "__name__", "bar"),
+						},
+						PosRange: posrange.PositionRange{
+							Start: 26,
+							End:   29,
+						},
+					},
+					PosRange: posrange.PositionRange{Start: 0, End: 30},
+				},
+			},
+			{
+				input: "quantile(scalar(foo), bar @ 10)",
+				expected: &parser.AggregateExpr{
+					Op: parser.QUANTILE,
+					Param: &parser.Call{
+						Func: parser.MustGetFunction("scalar"),
+						Args: parser.Expressions{
+							&parser.VectorSelector{
+								Name: "foo",
+								LabelMatchers: []*labels.Matcher{
+									parser.MustLabelMatcher(labels.MatchEqual, "__name__", "foo"),
+								},
+								PosRange: posrange.PositionRange{
+									Start: 16,
+									End:   19,
+								},
+							},
+						},
+						PosRange: posrange.PositionRange{
+							Start: 9,
+							End:   20,
+						},
+					},
+					Expr: &parser.StepInvariantExpr{
+						Expr: &parser.VectorSelector{
+							Name:      "bar",
+							Timestamp: makeInt64Pointer(10000),
+							LabelMatchers: []*labels.Matcher{
+								parser.MustLabelMatcher(labels.MatchEqual, "__name__", "bar"),
+							},
+							PosRange: posrange.PositionRange{
+								Start: 22,
+								End:   30,
+							},
+						},
+					},
+					PosRange: posrange.PositionRange{Start: 0, End: 31},
+				},
+			},
+			{
+				input: "topk(scalar(foo @ start()), bar @ 10)",
+				expected: &parser.StepInvariantExpr{
+					Expr: &parser.AggregateExpr{
+						Op: parser.TOPK,
+						Param: &parser.Call{
+							Func: parser.MustGetFunction("scalar"),
+							Args: parser.Expressions{
+								&parser.VectorSelector{
+									Name:       "foo",
+									Timestamp:  makeInt64Pointer(timestamp.FromTime(startTime)),
+									StartOrEnd: parser.START,
+									LabelMatchers: []*labels.Matcher{
+										parser.MustLabelMatcher(labels.MatchEqual, "__name__", "foo"),
+									},
+									PosRange: posrange.PositionRange{
+										Start: 12,
+										End:   25,
+									},
+								},
+							},
+							PosRange: posrange.PositionRange{
+								Start: 5,
+								End:   26,
+							},
+						},
+						Expr: &parser.VectorSelector{
+							Name:      "bar",
+							Timestamp: makeInt64Pointer(10000),
+							LabelMatchers: []*labels.Matcher{
+								parser.MustLabelMatcher(labels.MatchEqual, "__name__", "bar"),
+							},
+							PosRange: posrange.PositionRange{
+								Start: 28,
+								End:   36,
+							},
+						},
+						PosRange: posrange.PositionRange{Start: 0, End: 37},
+					},
+				},
+			},
+			{
+				input: `count_values("val", bar @ 10)`,
+				expected: &parser.StepInvariantExpr{
+					Expr: &parser.AggregateExpr{
+						Op: parser.COUNT_VALUES,
+						Param: &parser.StringLiteral{
+							Val:      "val",
+							PosRange: posrange.PositionRange{Start: 13, End: 18},
+						},
+						Expr: &parser.VectorSelector{
+							Name:      "bar",
+							Timestamp: makeInt64Pointer(10000),
+							LabelMatchers: []*labels.Matcher{
+								parser.MustLabelMatcher(labels.MatchEqual, "__name__", "bar"),
+							},
+							PosRange: posrange.PositionRange{
+								Start: 20,
+								End:   28,
+							},
+						},
+						PosRange: posrange.PositionRange{Start: 0, End: 29},
+					},
 				},
 			},
 		}

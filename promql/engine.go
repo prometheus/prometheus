@@ -5589,7 +5589,21 @@ func preprocessExprHelper(expr parser.Expr, start, end time.Time) (isStepInvaria
 	case *parser.AggregateExpr:
 		unwrapParenExpr(&n.Expr)
 		unwrapParenExpr(&n.Param)
-		return preprocessExprHelper(n.Expr, start, end)
+		isInvariantExpr, shouldWrapExpr := preprocessExprHelper(n.Expr, start, end)
+		if n.Param == nil {
+			return isInvariantExpr, shouldWrapExpr
+		}
+		isInvariantParam, shouldWrapParam := preprocessExprHelper(n.Param, start, end)
+		if isInvariantExpr && isInvariantParam {
+			return true, shouldWrapExpr || shouldWrapParam
+		}
+		if shouldWrapExpr {
+			n.Expr = newStepInvariantExpr(n.Expr)
+		}
+		if shouldWrapParam {
+			n.Param = newStepInvariantExpr(n.Param)
+		}
+		return false, false
 
 	case *parser.BinaryExpr:
 		isInvariantLHS, shouldWrapLHS := preprocessExprHelper(n.LHS, start, end)
