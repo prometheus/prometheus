@@ -22,7 +22,9 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"testing"
@@ -404,4 +406,64 @@ Top 20 metric names by disk usage:
   total (top       20):          357 bytes (70.00%)
   total (all       29):          510 bytes
 	`), "The output of `promtool tsdb analyze --extended` does not contain the metric disk usage info.")
+}
+
+func TestWriteBenchmarkStopProfilingClosesRemainingProfilesOnError(t *testing.T) {
+	dir := t.TempDir()
+
+	cpuFile, err := os.Create(filepath.Join(dir, "cpu.prof"))
+	require.NoError(t, err)
+	require.NoError(t, pprof.StartCPUProfile(cpuFile))
+
+	memFile, err := os.Create(filepath.Join(dir, "mem.prof"))
+	require.NoError(t, err)
+	require.NoError(t, memFile.Close()) // Force WriteTo failure.
+
+	blockFile, err := os.Create(filepath.Join(dir, "block.prof"))
+	require.NoError(t, err)
+
+	mtxFile, err := os.Create(filepath.Join(dir, "mutex.prof"))
+	require.NoError(t, err)
+
+	b := &writeBenchmark{
+		outPath:   dir,
+		cpuprof:   cpuFile,
+		memprof:   memFile,
+		blockprof: blockFile,
+		mtxprof:   mtxFile,
+	}
+
+	err = b.stopProfiling()
+	require.Error(t, err)
+	require.Nil(t, b.cpuprof)
+	require.Nil(t, b.memprof)
+	require.Nil(t, b.blockprof)
+	require.Nil(t, b.mtxprof)
+	require.ErrorIs(t, cpuFile.Close(), os.ErrClosed)
+	require.ErrorIs(t, blockFile.Close(), os.ErrClosed)
+	require.ErrorIs(t, mtxFile.Close(), os.ErrClosed)
+}
+
+func TestWriteBenchmarkStartProfilingCleansUpOnError(t *testing.T) {
+	for _, failFile := range []string{"mem.prof", "block.prof", "mutex.prof"} {
+		t.Run(failFile, func(t *testing.T) {
+			dir := t.TempDir()
+			// Creating a directory at failFile forces os.Create(failFile) to fail.
+			require.NoError(t, os.Mkdir(filepath.Join(dir, failFile), 0o755))
+
+			b := &writeBenchmark{outPath: dir}
+			err := b.startProfiling()
+			require.Error(t, err)
+			require.Nil(t, b.cpuprof)
+			require.Nil(t, b.memprof)
+			require.Nil(t, b.blockprof)
+			require.Nil(t, b.mtxprof)
+
+			if failFile != "mem.prof" {
+				info, statErr := os.Stat(filepath.Join(dir, "mem.prof"))
+				require.NoError(t, statErr)
+				require.Zero(t, info.Size(), "failed startProfiling should not write heap profile data")
+			}
+		})
+	}
 }
