@@ -21,10 +21,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
+	"github.com/prometheus/common/model"
 
+	"github.com/prometheus/prometheus/prompb"
+	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
 	"github.com/prometheus/prometheus/util/fmtutil"
 )
 
@@ -115,14 +119,85 @@ func parseAndPushMetrics(writeAPI *remoteapi.API, messageType remoteapi.WriteMes
 		return false
 	}
 
+	// The payload has to be the message announced by messageType: remoteapi.Write
+	// marshals whatever it is given and only uses messageType for the headers.
+	var msg any = metricsData
+	if messageType == remoteapi.WriteV2MessageType {
+		msg = writeRequestToV2(metricsData)
+	}
+
 	// Use remoteapi.Write which handles marshaling and compression internally.
-	_, err = writeAPI.Write(context.Background(), messageType, remoteapi.WriteModeNone, metricsData)
+	stats, err := writeAPI.Write(context.Background(), messageType, remoteapi.WriteModeNone, msg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "  FAILED:", err)
 		return false
 	}
+	// remoteapi.Write does not know whether the payload was empty, so it accepts
+	// a 2xx response whose Remote Write 2.0 statistics report nothing written.
+	// Check that case the same way as storage/remote/queue_manager.go.
+	// https://prometheus.io/docs/specs/remote_write_spec_2_0/#required-written-response-headers
+	if messageType == remoteapi.WriteV2MessageType && len(metricsData.Timeseries) > 0 && !stats.Async && stats.NoDataWritten() {
+		fmt.Fprintf(os.Stderr, "  FAILED: sent %d series, but the receiver reported that no samples, histograms or exemplars were written\n", len(metricsData.Timeseries))
+		return false
+	}
 
 	return true
+}
+
+// writeRequestToV2 converts a Remote Write 1.0 request built by fmtutil into a
+// Remote Write 2.0 request. It assumes what fmtutil produces: series that carry
+// only float samples, and one metadata entry per metric family.
+func writeRequestToV2(v1 *prompb.WriteRequest) *writev2.Request {
+	metadata := make(map[string]prompb.MetricMetadata, len(v1.Metadata))
+	for _, m := range v1.Metadata {
+		metadata[m.MetricFamilyName] = m
+	}
+
+	symbols := writev2.NewSymbolTable()
+	v2 := &writev2.Request{
+		Timeseries: make([]writev2.TimeSeries, 0, len(v1.Timeseries)),
+	}
+	for _, ts := range v1.Timeseries {
+		var (
+			name string
+			out  = writev2.TimeSeries{
+				LabelsRefs: make([]uint32, 0, 2*len(ts.Labels)),
+				Samples:    make([]writev2.Sample, 0, len(ts.Samples)),
+			}
+		)
+		for _, l := range ts.Labels {
+			if l.Name == model.MetricNameLabel {
+				name = l.Value
+			}
+			out.LabelsRefs = append(out.LabelsRefs, symbols.Symbolize(l.Name), symbols.Symbolize(l.Value))
+		}
+		for _, s := range ts.Samples {
+			out.Samples = append(out.Samples, writev2.Sample{Value: s.Value, Timestamp: s.Timestamp})
+		}
+
+		// Metadata is keyed by metric family, while the series of histograms
+		// and summaries carry a suffix on top of the family name.
+		m, ok := metadata[name]
+		if !ok {
+			for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+				if family, found := strings.CutSuffix(name, suffix); found {
+					m, ok = metadata[family]
+					break
+				}
+			}
+		}
+		if ok {
+			// Both protocol versions use the same numbers for the metric types.
+			out.Metadata = writev2.Metadata{
+				Type:    writev2.Metadata_MetricType(m.Type),
+				HelpRef: symbols.Symbolize(m.Help),
+				UnitRef: symbols.Symbolize(m.Unit),
+			}
+		}
+		v2.Timeseries = append(v2.Timeseries, out)
+	}
+	v2.Symbols = symbols.Symbols()
+	return v2
 }
 
 type setHeadersTransport struct {
