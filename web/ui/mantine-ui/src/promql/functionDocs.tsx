@@ -1821,8 +1821,10 @@ const funcDocs: Record<string, React.ReactNode> = {
 
       <p>
         The <code>info</code> function not only resolves this conflict in favor of the newer series, it also simplifies
-        the syntax because it knows about the available info series and what their identifying labels are. The example
-        query looks like this with the <code>info</code> function:
+        the syntax because it knows about the available info series and what their identifying labels are. When multiple
+        matching series of the same info metric share the newest timestamp, the query fails unless{" "}
+        <code>data-label-selector</code> specifies data labels and those series agree on all of them. The example query
+        looks like this with the <code>info</code> function:
       </p>
 
       <pre>

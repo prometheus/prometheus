@@ -596,7 +596,9 @@ the query above will fail for up to 5m (the lookback delta) because it will find
 match with both the old and the new version of `target_info`.
 
 The `info` function not only resolves this conflict in favor of the newer series, it also simplifies the syntax
-because it knows about the available info series and what their identifying labels are. The example query
+because it knows about the available info series and what their identifying labels are.
+When multiple matching series of the same info metric share the newest timestamp, the query fails
+unless `data-label-selector` specifies data labels and those series agree on all of them. The example query
 looks like this with the `info` function:
 
 ```
