@@ -766,3 +766,62 @@ func BenchmarkHeadAppender_ConcurrentNewSeries(b *testing.B) {
 		}
 	}
 }
+
+// TestHeadAppender_CommitTimeTooOldMetric checks that samples rejected as too old
+// during Commit are counted for every sample type, not only floats.
+func TestHeadAppender_CommitTimeTooOldMetric(t *testing.T) {
+	const minute = int64(60_000)
+	for _, tc := range []struct {
+		typ    string
+		append func(app storage.Appender, lbls labels.Labels, ts int64) error
+	}{
+		{
+			typ: sampleMetricTypeFloat,
+			append: func(app storage.Appender, lbls labels.Labels, ts int64) error {
+				_, err := app.Append(0, lbls, ts, 1)
+				return err
+			},
+		},
+		{
+			typ: sampleMetricTypeHistogram,
+			append: func(app storage.Appender, lbls labels.Labels, ts int64) error {
+				_, err := app.AppendHistogram(0, lbls, ts, tsdbutil.GenerateTestHistogram(1), nil)
+				return err
+			},
+		},
+		{
+			typ: sampleMetricTypeHistogram + "_float",
+			append: func(app storage.Appender, lbls labels.Labels, ts int64) error {
+				_, err := app.AppendHistogram(0, lbls, ts, nil, tsdbutil.GenerateTestFloatHistogram(1))
+				return err
+			},
+		},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			opts := newTestHeadDefaultOptions(DefaultBlockDuration, true)
+			opts.OutOfOrderTimeWindow.Store(10 * minute)
+			h, _ := newTestHeadWithOptions(t, compression.None, opts)
+			lbls := labels.FromStrings("a", "b")
+
+			// Head max time is 100m, so the out-of-order window starts at 90m.
+			app := h.Appender(t.Context())
+			require.NoError(t, tc.append(app, labels.FromStrings("a", "other"), 100*minute))
+			require.NoError(t, tc.append(app, lbls, 50*minute))
+			require.NoError(t, app.Commit())
+
+			// Both samples are in order against the series at append time. At commit,
+			// 80m comes after 95m and is older than the out-of-order window allows.
+			app = h.Appender(t.Context())
+			require.NoError(t, tc.append(app, lbls, 95*minute))
+			require.NoError(t, tc.append(app, lbls, 80*minute))
+			require.NoError(t, app.Commit())
+
+			metricType := sampleMetricTypeFloat
+			if tc.typ != sampleMetricTypeFloat {
+				metricType = sampleMetricTypeHistogram
+			}
+			require.Equal(t, 1.0, prom_testutil.ToFloat64(h.metrics.tooOldSamples.WithLabelValues(metricType)))
+			require.Equal(t, 3.0, prom_testutil.ToFloat64(h.metrics.samplesAppended.WithLabelValues(metricType)))
+		})
+	}
+}
