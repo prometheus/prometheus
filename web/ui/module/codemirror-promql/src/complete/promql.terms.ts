@@ -458,6 +458,12 @@ export const functionIdentifierTerms = [
     type: 'function',
   },
   {
+    label: 'quantile_rank_over_time',
+    detail: 'function',
+    info: 'Return the quantile rank of the latest sample within the range for input series',
+    type: 'function',
+  },
+  {
     label: 'rad',
     detail: 'function',
     info: 'Convert degrees to radians for input series',

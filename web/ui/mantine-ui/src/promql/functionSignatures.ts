@@ -142,6 +142,12 @@ export const functionSignatures: Record<string, Func> = {
     variadic: 0,
     returnType: valueType.vector,
   },
+  quantile_rank_over_time: {
+    name: "quantile_rank_over_time",
+    argTypes: [valueType.matrix],
+    variadic: 0,
+    returnType: valueType.vector,
+  },
   rad: { name: "rad", argTypes: [valueType.vector], variadic: 0, returnType: valueType.vector },
   range: { name: "range", argTypes: [], variadic: 0, returnType: valueType.scalar },
   rate: { name: "rate", argTypes: [valueType.matrix], variadic: 0, returnType: valueType.vector },

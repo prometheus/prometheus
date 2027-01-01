@@ -75,6 +75,7 @@ import {
   PredictLinear,
   PresentOverTime,
   QuantileOverTime,
+  QuantileRankOverTime,
   Rad,
   Range,
   Rate,
@@ -496,6 +497,12 @@ const promqlFunctions: { [key: number]: PromQLFunction } = {
   [QuantileOverTime]: {
     name: 'quantile_over_time',
     argTypes: [ValueType.scalar, ValueType.matrix],
+    variadic: 0,
+    returnType: ValueType.vector,
+  },
+  [QuantileRankOverTime]: {
+    name: 'quantile_rank_over_time',
+    argTypes: [ValueType.matrix],
     variadic: 0,
     returnType: ValueType.vector,
   },
