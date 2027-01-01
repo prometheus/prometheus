@@ -143,8 +143,11 @@ func NewPod(l *slog.Logger, pods cache.SharedIndexInformer, nodes, namespace, re
 
 	if p.withDeploymentMetadata && p.replicaSetInf != nil {
 		fn := func(o any) {
-			rs := o.(*appsv1.ReplicaSet)
-			rsName := namespacedName(rs.Namespace, rs.Name)
+			rsName, err := cache.DeletionHandlingMetaNamespaceKeyFunc(o)
+			if err != nil {
+				l.Error("Error getting ReplicaSet key", "err", err)
+				return
+			}
 			p.enqueuePodsForReplicaSet(rsName)
 		}
 		_, err = p.replicaSetInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -159,8 +162,11 @@ func NewPod(l *slog.Logger, pods cache.SharedIndexInformer, nodes, namespace, re
 
 	if (p.withJobMetadata || p.withCronJobMetadata) && p.jobInf != nil {
 		fn := func(o any) {
-			job := o.(*batchv1.Job)
-			jobName := namespacedName(job.Namespace, job.Name)
+			jobName, err := cache.DeletionHandlingMetaNamespaceKeyFunc(o)
+			if err != nil {
+				l.Error("Error getting Job key", "err", err)
+				return
+			}
 			p.enqueuePodsForJob(jobName)
 		}
 		_, err = p.jobInf.AddEventHandler(cache.ResourceEventHandlerFuncs{

@@ -19,15 +19,27 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/prometheus/prometheus/discovery/targetgroup"
 )
+
+type deleteRecordingInformer struct {
+	cache.SharedInformer
+	deleteHandler cache.ResourceEventHandler
+}
+
+func (r *deleteRecordingInformer) AddEventHandler(handler cache.ResourceEventHandler) (cache.ResourceEventHandlerRegistration, error) {
+	r.deleteHandler = handler
+	return r.SharedInformer.AddEventHandler(handler)
+}
 
 func makeOptionalBool(v bool) *bool {
 	return &v
@@ -366,6 +378,96 @@ func TestPodDiscoveryDelete(t *testing.T) {
 			},
 		},
 	}.Run(t)
+}
+
+func TestPodDiscoveryDeleteTombstones(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                   string
+		ownerName              string
+		withDeploymentMetadata bool
+		withJobMetadata        bool
+	}{
+		{
+			name:                   "replicaset",
+			ownerName:              "test-deployment-rs",
+			withDeploymentMetadata: true,
+		},
+		{
+			name:            "job",
+			ownerName:       "test-job",
+			withJobMetadata: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			indexers := cache.Indexers{
+				replicaSetIndex: func(obj any) ([]string, error) {
+					pod, ok := obj.(*v1.Pod)
+					if !ok {
+						return nil, fmt.Errorf("object is not a pod: %T", obj)
+					}
+					owner := GetControllerOf(pod)
+					if owner == nil || owner.Kind != "ReplicaSet" {
+						return nil, nil
+					}
+					return []string{namespacedName(pod.Namespace, owner.Name)}, nil
+				},
+				jobIndex: func(obj any) ([]string, error) {
+					pod, ok := obj.(*v1.Pod)
+					if !ok {
+						return nil, fmt.Errorf("object is not a pod: %T", obj)
+					}
+					owner := GetControllerOf(pod)
+					if owner == nil || owner.Kind != "Job" {
+						return nil, nil
+					}
+					return []string{namespacedName(pod.Namespace, owner.Name)}, nil
+				},
+			}
+			pods := cache.NewSharedIndexInformer(&cache.ListWatch{}, &v1.Pod{}, 0, indexers)
+			replicaSets := &deleteRecordingInformer{
+				SharedInformer: cache.NewSharedIndexInformer(&cache.ListWatch{}, &appsv1.ReplicaSet{}, 0, cache.Indexers{}),
+			}
+			jobs := &deleteRecordingInformer{
+				SharedInformer: cache.NewSharedIndexInformer(&cache.ListWatch{}, &batchv1.Job{}, 0, cache.Indexers{}),
+			}
+			eventCount := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "test_pod_deletes"}, []string{"role", "event"})
+			p := NewPod(nil, pods, nil, nil, replicaSets, jobs, tc.withDeploymentMetadata, tc.withJobMetadata, false, eventCount)
+
+			pod := makeReplicaSetOwnedPod("default", tc.ownerName, "replicaset-uid")
+			if tc.withJobMetadata {
+				pod = makeJobOwnedPod("default", tc.ownerName, "job-uid")
+			}
+			if err := pods.GetIndexer().Add(pod); err != nil {
+				t.Fatalf("adding pod to indexer: %v", err)
+			}
+
+			handler := jobs.deleteHandler
+			if tc.withDeploymentMetadata {
+				handler = replicaSets.deleteHandler
+			}
+			if handler == nil {
+				t.Fatal("delete handler was not registered")
+			}
+
+			handler.OnDelete(cache.DeletedFinalStateUnknown{Key: namespacedName(pod.Namespace, tc.ownerName)})
+
+			if got := p.queue.Len(); got != 1 {
+				t.Fatalf("queue length = %d, want 1", got)
+			}
+			key, shutdown := p.queue.Get()
+			p.queue.Done(key)
+			if shutdown {
+				t.Fatal("queue unexpectedly shut down")
+			}
+			if want := namespacedName(pod.Namespace, pod.Name); key != want {
+				t.Fatalf("queued key = %q, want %q", key, want)
+			}
+		})
+	}
 }
 
 func TestPodDiscoveryUpdate(t *testing.T) {
