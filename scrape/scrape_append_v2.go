@@ -89,7 +89,15 @@ type scrapeLoopAppenderV2 struct {
 	storage.AppenderV2
 }
 
-var _ scrapeLoopAppendAdapter = &scrapeLoopAppenderV2{}
+var (
+	_ scrapeLoopAppendAdapter     = &scrapeLoopAppenderV2{}
+	_ storage.CommitStatsReporter = &scrapeLoopAppenderV2{}
+)
+
+// CommitStats forwards the underlying appender's commit stats, or returns zero stats if it does not report them.
+func (sl *scrapeLoopAppenderV2) CommitStats() storage.CommitStats {
+	return forwardCommitStats(sl.AppenderV2)
+}
 
 func (sl *scrapeLoopAppenderV2) append(b []byte, contentType string, ts time.Time) (total, added, seriesAdded int, err error) {
 	defTime := timestamp.FromTime(ts)

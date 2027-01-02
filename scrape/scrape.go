@@ -2337,6 +2337,8 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 		}
 		if err != nil {
 			sl.l.Error("Scrape commit failed", "err", err)
+		} else if scrapeErr == nil {
+			sl.reportCommitStats(app)
 		}
 	}()
 
@@ -2415,6 +2417,25 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 	}
 
 	return start
+}
+
+func (sl *scrapeLoop) reportCommitStats(app scrapeLoopAppendAdapter) {
+	reporter, ok := app.(storage.CommitStatsReporter)
+	if !ok {
+		return
+	}
+	stats := reporter.CommitStats()
+	numDuplicates := stats.DiscardedSamples.TotalDifferentValue()
+	if numDuplicates == 0 {
+		return
+	}
+	sl.metrics.targetScrapeSampleDuplicate.Add(float64(numDuplicates))
+	if sl.l.Enabled(sl.appenderCtx, slog.LevelDebug) {
+		for _, d := range stats.DiscardedSamples.SameTimestampDifferentValue {
+			sl.l.Debug("Duplicate sample for timestamp", "series", d.Labels.String(), "num_dropped", d.Count)
+		}
+	}
+	sl.l.Warn("Error on ingesting samples with different value but same timestamp", "num_dropped", numDuplicates)
 }
 
 func (sl *scrapeLoop) setForcedError(err error) {

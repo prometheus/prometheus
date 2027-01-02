@@ -505,12 +505,31 @@ func (app *maxSchemaAppender) AppendHistogram(ref storage.SeriesRef, lset labels
 	return ref, nil
 }
 
+var (
+	_ storage.CommitStatsReporter = &limitAppenderV2{}
+	_ storage.CommitStatsReporter = &timeLimitAppenderV2{}
+	_ storage.CommitStatsReporter = &bucketLimitAppenderV2{}
+	_ storage.CommitStatsReporter = &maxSchemaAppenderV2{}
+)
+
+func forwardCommitStats(app storage.AppenderV2) storage.CommitStats {
+	if s, ok := app.(storage.CommitStatsReporter); ok {
+		return s.CommitStats()
+	}
+	return storage.CommitStats{}
+}
+
 // limitAppenderV2 limits the number of total appended samples in a batch.
 type limitAppenderV2 struct {
 	storage.AppenderV2
 
 	limit int
 	i     int
+}
+
+// CommitStats forwards the underlying appender's commit stats, or returns zero stats if it does not report them.
+func (app *limitAppenderV2) CommitStats() storage.CommitStats {
+	return forwardCommitStats(app.AppenderV2)
 }
 
 func (app *limitAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (storage.SeriesRef, error) {
@@ -531,6 +550,11 @@ type timeLimitAppenderV2 struct {
 	maxTime int64
 }
 
+// CommitStats forwards the underlying appender's commit stats, or returns zero stats if it does not report them.
+func (app *timeLimitAppenderV2) CommitStats() storage.CommitStats {
+	return forwardCommitStats(app.AppenderV2)
+}
+
 func (app *timeLimitAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (storage.SeriesRef, error) {
 	if t > app.maxTime {
 		return 0, storage.ErrOutOfBounds
@@ -544,6 +568,11 @@ type bucketLimitAppenderV2 struct {
 	storage.AppenderV2
 
 	limit int
+}
+
+// CommitStats forwards the underlying appender's commit stats, or returns zero stats if it does not report them.
+func (app *bucketLimitAppenderV2) CommitStats() storage.CommitStats {
+	return forwardCommitStats(app.AppenderV2)
 }
 
 func (app *bucketLimitAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (_ storage.SeriesRef, err error) {
@@ -584,6 +613,11 @@ type maxSchemaAppenderV2 struct {
 	storage.AppenderV2
 
 	maxSchema int32
+}
+
+// CommitStats forwards the underlying appender's commit stats, or returns zero stats if it does not report them.
+func (app *maxSchemaAppenderV2) CommitStats() storage.CommitStats {
+	return forwardCommitStats(app.AppenderV2)
 }
 
 func (app *maxSchemaAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (_ storage.SeriesRef, err error) {
