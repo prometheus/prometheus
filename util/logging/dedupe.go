@@ -73,8 +73,15 @@ func (d *Deduper) Handle(ctx context.Context, r slog.Record) error {
 	}
 
 	d.mtx.Lock()
-	if len(d.seen) < maxEntries {
-		d.seen[line] = time.Now()
+	now := time.Now()
+	if last, ok := d.seen[line]; ok {
+		if now.Sub(last) < d.repeat {
+			d.mtx.Unlock()
+			return nil
+		}
+		d.seen[line] = now
+	} else if len(d.seen) < maxEntries {
+		d.seen[line] = now
 	}
 	d.mtx.Unlock()
 
@@ -118,13 +125,14 @@ func (d *Deduper) run() {
 	ticker := time.NewTicker(garbageCollectEvery)
 	defer ticker.Stop()
 
+	expireAfter := max(d.repeat, expireEntriesAfter)
 	for {
 		select {
 		case <-ticker.C:
 			d.mtx.Lock()
 			now := time.Now()
 			for line, seen := range d.seen {
-				if now.Sub(seen) > expireEntriesAfter {
+				if now.Sub(seen) > expireAfter {
 					delete(d.seen, line)
 				}
 			}
