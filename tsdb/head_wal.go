@@ -224,8 +224,12 @@ func (h *Head) newWALReplayFilter(checkpointDir string, walFrom, walTo, snapIdx,
 			if err != nil {
 				return err
 			}
+			var r io.Reader = rc
+			if h.testWALScanReader != nil {
+				r = h.testWALScanReader(r)
+			}
 			refs := seriesRefBitmap{}
-			if err := markSeriesWithReplayData(wlog.NewReader(rc), mint, refs); err != nil {
+			if err := markSeriesWithReplayData(wlog.NewReader(r), mint, refs); err != nil {
 				return err
 			}
 			mtx.Lock()

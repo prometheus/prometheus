@@ -1097,6 +1097,38 @@ func TestMarkSeriesWithReplayDataReadError(t *testing.T) {
 	require.ErrorIs(t, markSeriesWithReplayData(r, 0, seriesRefBitmap{}), readErr)
 }
 
+func TestHead_ReplayAfterWALScanReadError(t *testing.T) {
+	const minValidTime = 1000
+	opts := newTestHeadDefaultOptions(1000, false)
+	opts.EnableWALReplaySkipSeries = true
+	h, wal := newTestHeadWithOptions(t, compression.None, opts)
+	populateTestWL(t, wal, []any{
+		[]record.RefSeries{
+			{Ref: 1, Labels: labels.FromStrings("a", "old")},
+			{Ref: 2, Labels: labels.FromStrings("a", "live")},
+		},
+		[]record.RefSample{{Ref: 1, T: 500, V: 1}, {Ref: 2, T: 1500, V: 3}},
+	}, nil, false)
+
+	// Fail partway through the first record. Replay reopens the intact segment.
+	var scanned bool
+	h.testWALScanReader = func(r io.Reader) io.Reader {
+		scanned = true
+		return io.MultiReader(io.LimitReader(r, 1), iotest.ErrReader(errors.New("transient WAL read error")))
+	}
+	require.NoError(t, h.Init(minValidTime))
+	require.True(t, scanned)
+
+	// Unfiltered replay creates both series before GC removes the old one.
+	require.Equal(t, 2.0, prom_testutil.ToFloat64(h.metrics.seriesCreated))
+	require.Equal(t, uint64(1), h.NumSeries())
+	q, err := NewBlockQuerier(h, minValidTime, 1500)
+	require.NoError(t, err)
+	require.Equal(t, map[string][]chunks.Sample{
+		`{a="live"}`: {sample{t: 1500, f: 3}},
+	}, query(t, q, labels.MustNewMatcher(labels.MatchEqual, "a", "live")))
+}
+
 // TestHead_ReplaySkipsSeriesWithoutData checks the head after WAL replay of
 // series whose samples are all older than the minimum valid time. With
 // EnableWALReplaySkipSeries, replay does not create such series, and the head,

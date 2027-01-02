@@ -183,6 +183,8 @@ type Head struct {
 	// testBeforeDeletingPostings is invoked by gcSeries after it unlinked the series, and before it deletes
 	// them from the postings, which is slow. Tests use it to pause the eviction there.
 	testBeforeDeletingPostings func()
+	// testWALScanReader wraps the pre-scan reader without affecting WAL replay.
+	testWALScanReader func(io.Reader) io.Reader
 
 	// evictingSeries is the set of series that truncateSeries is removing, or nil if it is not running.
 	// The readers of queries opened while it is set skip the chunks of those series that are removed
