@@ -128,6 +128,14 @@ type Head struct {
 	// Lock order: walSeriesMtx, then the WAL's lock. Never take it while holding a series lock.
 	walSeriesMtx sync.Mutex
 
+	// walCommitOrderMtx orders WAL logging and per-series commit ticket assignment so
+	// concurrent commits apply samples to each memSeries in the same order as the WAL.
+	walCommitOrderMtx sync.Mutex
+	nextCommitEpoch   uint64
+	commitTicketsPool zeropool.Pool[[]seriesCommitTicket]
+	commitSlotPool    zeropool.Pool[[]int32]
+	commitStripes     [256]commitStripe
+
 	wblPinnedSeriesRefsMtx sync.Mutex
 	// Series references that the WBL uses. WAL replay maps each one onto a
 	// series that the head holds under a different reference. The mapping
@@ -188,6 +196,94 @@ type Head struct {
 	// The readers of queries opened while it is set skip the chunks of those series that are removed
 	// before they read them. See headChunkReader.evicting.
 	evictingSeries atomic.Pointer[evictedSeries]
+}
+
+type seriesCommitTicket struct {
+	series    *memSeries
+	ticket    uint64
+	remaining int32
+	ready     bool
+}
+
+type commitStripe struct {
+	once sync.Once
+	mtx  sync.Mutex
+	cond sync.Cond
+}
+
+func (h *Head) commitStripeFor(ref chunks.HeadSeriesRef) *commitStripe {
+	return &h.commitStripes[uint64(ref)%uint64(len(h.commitStripes))]
+}
+
+func (h *Head) getCommitTickets() []seriesCommitTicket {
+	b := h.commitTicketsPool.Get()
+	if b == nil {
+		return make([]seriesCommitTicket, 0, 512)
+	}
+	return b
+}
+
+func (h *Head) putCommitTickets(b []seriesCommitTicket) {
+	if b == nil {
+		return
+	}
+	clear(b)
+	h.commitTicketsPool.Put(b[:0])
+}
+
+func (h *Head) getCommitSlotBuffer(n int) []int32 {
+	b := h.commitSlotPool.Get()
+	if cap(b) < n {
+		return make([]int32, n, max(n, 512))
+	}
+	return b[:n]
+}
+
+func (h *Head) putCommitSlotBuffer(b []int32) {
+	if b == nil {
+		return
+	}
+	h.commitSlotPool.Put(b[:0])
+}
+
+func (h *Head) endWALCommitOrder(a *headAppenderBase) {
+	if a.commitTickets == nil {
+		return
+	}
+	for i := range a.commitTickets {
+		entry := &a.commitTickets[i]
+		if entry.remaining > 0 {
+			h.releaseCommitTicket(entry.series, entry.ticket)
+		}
+	}
+	h.putCommitTickets(a.commitTickets)
+	a.commitTickets = nil
+}
+
+func (h *Head) waitForCommitTurn(s *memSeries, ticket uint64) {
+	expected := ticket - 1
+	if s.commitTicketTail.Load() >= expected {
+		return
+	}
+	stripe := h.commitStripeFor(s.ref)
+	stripe.once.Do(func() { stripe.cond.L = &stripe.mtx })
+	stripe.mtx.Lock()
+	for s.commitTicketTail.Load() < expected {
+		stripe.cond.Wait()
+	}
+	stripe.mtx.Unlock()
+}
+
+func (h *Head) releaseCommitTicket(s *memSeries, ticket uint64) {
+	// Swap provides a full barrier before loading commitTicketHead so we cannot miss a concurrent waiter on TSO/weak architectures.
+	s.commitTicketTail.Swap(ticket)
+	if s.commitTicketHead.Load() > ticket {
+		stripe := h.commitStripeFor(s.ref)
+		stripe.once.Do(func() { stripe.cond.L = &stripe.mtx })
+		stripe.mtx.Lock()
+		stripe.cond.Broadcast()
+		stripe.mtx.Unlock()
+	}
 }
 
 // pendingTombstones coordinates series eviction with the creation of replacement
@@ -3222,6 +3318,16 @@ type memSeries struct {
 	// seriesWALWriting: The WAL batch containing the series record is being prepared or written.
 	// seriesWALLogged: The series record was logged successfully or is not needed.
 	walState stdatomic.Uint32
+
+	// Per-series WAL commit ordering fields.
+	// commitTicketSlot and commitEpoch are only accessed under walCommitOrderMtx.
+	commitTicketSlot int32
+	commitEpoch      uint64
+	// commitTicketHead is written under walCommitOrderMtx and read by releaseCommitTicket.
+	// commitTicketTail is updated via Swap when a commit finishes all ops on this series;
+	// never wait while holding s.Lock().
+	commitTicketHead stdatomic.Uint64
+	commitTicketTail stdatomic.Uint64
 
 	// Immutable chunks on disk that have not yet gone into a block, in order of ascending time stamps.
 	// When compaction runs, chunks get moved into a block and all pointers are shifted like so:
