@@ -5587,7 +5587,7 @@ func TestConcurrentCommitsSurviveRestart(t *testing.T) {
 		withTrackedLeader bool
 	}{
 		{name: "two_concurrent_commits"},
-		{name: "overlapping_tracked_commits", withTrackedLeader: true},
+		{name: "overlapping_concurrent_commits", withTrackedLeader: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -5623,7 +5623,7 @@ func TestConcurrentCommitsSurviveRestart(t *testing.T) {
 
 				var leader storage.Appender
 				if tc.withTrackedLeader {
-					// Keep an unrelated commit in flight so big and small both take the per-series ticket path.
+					// Interleave a third concurrent 2000-series commit across the same window.
 					leader = db.Appender(ctx)
 					for j := range 2000 {
 						_, err := leader.Append(0, labels.FromStrings("__name__", "leader", "j", fmt.Sprint(j)), int64(1000+i), 1)
@@ -5732,7 +5732,7 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 				require.NoError(t, appendHist(app, series, 500, 1))
 				require.NoError(t, app.Commit())
 
-				// Keep an unrelated commit active so stale and next both take the per-series ticket path.
+				// Interleave a third concurrent commit across unrelated series to maximize overlap.
 				leader := db.Appender(ctx)
 				for j := range 2000 {
 					_, err := leader.Append(0, labels.FromStrings("__name__", "leader", "j", fmt.Sprint(j)), int64(1000+i), 1)
@@ -5793,10 +5793,6 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 			h := db.Head()
 
 			targetLbl := labels.FromStrings("__name__", "m_hist_det")
-			fastProbeLbl := labels.FromStrings("__name__", "fast_probe")
-			fastBlockerLbl := labels.FromStrings("__name__", "fast_blocker")
-			holderProbeLbl := labels.FromStrings("__name__", "holder_probe")
-			holderBlockerLbl := labels.FromStrings("__name__", "holder_blocker")
 			staleProbeLbl := labels.FromStrings("__name__", "stale_probe")
 			staleBlockerLbl := labels.FromStrings("__name__", "stale_blocker")
 
@@ -5813,7 +5809,7 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 
 			initApp := db.Appender(ctx)
 			require.NoError(t, appendHist(initApp, targetLbl, 500, 1))
-			for _, l := range []labels.Labels{fastProbeLbl, fastBlockerLbl, holderProbeLbl, holderBlockerLbl, staleProbeLbl, staleBlockerLbl} {
+			for _, l := range []labels.Labels{staleProbeLbl, staleBlockerLbl} {
 				_, err := initApp.Append(0, l, 500, 0)
 				require.NoError(t, err)
 			}
@@ -5838,24 +5834,8 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 			}
 
 			targetSeries := getSeries(targetLbl)
-			fastProbe := getSeries(fastProbeLbl)
-			fastBlocker := getSeries(fastBlockerLbl)
-			holderProbe := getSeries(holderProbeLbl)
-			holderBlocker := getSeries(holderBlockerLbl)
 			staleProbe := getSeries(staleProbeLbl)
 			staleBlocker := getSeries(staleBlockerLbl)
-
-			fastApp := db.Appender(ctx)
-			_, err = fastApp.Append(0, fastProbeLbl, 1000, 1)
-			require.NoError(t, err)
-			_, err = fastApp.Append(0, fastBlockerLbl, 1000, 1)
-			require.NoError(t, err)
-
-			holderApp := db.Appender(ctx)
-			_, err = holderApp.Append(0, holderProbeLbl, 1000, 1)
-			require.NoError(t, err)
-			_, err = holderApp.Append(0, holderBlockerLbl, 1000, 1)
-			require.NoError(t, err)
 
 			staleApp := db.Appender(ctx)
 			_, err = staleApp.Append(0, targetLbl, 1000, staleVal)
@@ -5868,27 +5848,8 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 			nextApp := db.Appender(ctx)
 			require.NoError(t, appendHist(nextApp, targetLbl, 2000, 2))
 
-			// Hold an active tracked commit so both staleApp and nextApp take the per-series ticket path.
-			unlockFast := lockSeries(fastBlocker)
-			fastDone := make(chan error, 1)
-			go func() { fastDone <- fastApp.Commit() }()
-			require.Eventually(t, func() bool {
-				return seriesMaxTime(fastProbe) == 1000
-			}, 5*time.Second, time.Millisecond)
-
-			unlockHolder := lockSeries(holderBlocker)
-			holderDone := make(chan error, 1)
-			go func() { holderDone <- holderApp.Commit() }()
-			require.Eventually(t, func() bool {
-				h.commitOrderMtx.Lock()
-				defer h.commitOrderMtx.Unlock()
-				return h.activeTrackedCommits == 1
-			}, 5*time.Second, time.Millisecond)
-			unlockFast()
-			require.NoError(t, <-fastDone)
-			require.Eventually(t, func() bool {
-				return seriesMaxTime(holderProbe) == 1000
-			}, 5*time.Second, time.Millisecond)
+			baseTicket := targetSeries.commitTicketTail.Load()
+			require.Equal(t, uint64(1), baseTicket)
 
 			// staleApp converts targetLbl's float StaleNaN into b.histograms and blocks before commitHistograms.
 			unlockStale := lockSeries(staleBlocker)
@@ -5898,13 +5859,13 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 				return seriesMaxTime(staleProbe) == 1000
 			}, 5*time.Second, time.Millisecond)
 
-			// nextApp must log after staleApp and block in beginSeriesCommitOp until commitHistograms releases ticket 1.
+			// nextApp must log after staleApp and block in beginSeriesCommitOp until commitHistograms releases baseTicket + 1.
 			nextDone := make(chan error, 1)
 			go func() { nextDone <- nextApp.Commit() }()
 			require.Eventually(t, func() bool {
-				return targetSeries.commitTicketHead.Load() == 2
+				return targetSeries.commitTicketHead.Load() == baseTicket+2
 			}, 5*time.Second, time.Millisecond)
-			require.Zero(t, targetSeries.commitTicketTail.Load())
+			require.Equal(t, baseTicket, targetSeries.commitTicketTail.Load())
 			select {
 			case err := <-nextDone:
 				t.Fatalf("next commit completed early (%v) before staleApp finished commitHistograms", err)
@@ -5912,10 +5873,8 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 			}
 
 			unlockStale()
-			unlockHolder()
 			require.NoError(t, <-staleDone)
 			require.NoError(t, <-nextDone)
-			require.NoError(t, <-holderDone)
 
 			queryTarget := func() (out []string) {
 				q, err := db.Querier(0, 1<<62)
@@ -5950,4 +5909,61 @@ func TestConcurrentStaleMarkerOnHistogramSeries(t *testing.T) {
 			require.Equal(t, before, after)
 		})
 	}
+}
+
+func TestDisjointConcurrentCommitDoesNotWait(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, nil, nil, DefaultOptions(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	db.DisableCompactions()
+	ctx := t.Context()
+	h := db.Head()
+
+	probeLbl := labels.FromStrings("__name__", "probe")
+	blockerLbl := labels.FromStrings("__name__", "blocker")
+	disjointLbl := labels.FromStrings("__name__", "disjoint")
+
+	initApp := db.Appender(ctx)
+	for _, l := range []labels.Labels{probeLbl, blockerLbl, disjointLbl} {
+		_, err := initApp.Append(0, l, 500, 0)
+		require.NoError(t, err)
+	}
+	require.NoError(t, initApp.Commit())
+
+	getSeries := func(l labels.Labels) *memSeries {
+		s := h.series.getByHash(l.Hash(), l)
+		require.NotNil(t, s)
+		return s
+	}
+	probe := getSeries(probeLbl)
+	blocker := getSeries(blockerLbl)
+
+	slowApp := db.Appender(ctx)
+	_, err = slowApp.Append(0, probeLbl, 1000, 1)
+	require.NoError(t, err)
+	_, err = slowApp.Append(0, blockerLbl, 1000, 1)
+	require.NoError(t, err)
+
+	blocker.Lock()
+	var unlockOnce sync.Once
+	unlockBlocker := func() { unlockOnce.Do(blocker.Unlock) }
+	t.Cleanup(unlockBlocker)
+
+	slowDone := make(chan error, 1)
+	go func() { slowDone <- slowApp.Commit() }()
+	require.Eventually(t, func() bool {
+		probe.Lock()
+		defer probe.Unlock()
+		return probe.maxTime() == 1000
+	}, 5*time.Second, time.Millisecond)
+
+	// An overlapping commit on an unrelated series must complete immediately without waiting for slowApp.
+	disjointApp := db.Appender(ctx)
+	_, err = disjointApp.Append(0, disjointLbl, 1000, 42)
+	require.NoError(t, err)
+	require.NoError(t, disjointApp.Commit())
+
+	unlockBlocker()
+	require.NoError(t, <-slowDone)
 }

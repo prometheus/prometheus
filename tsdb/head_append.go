@@ -382,15 +382,19 @@ const (
 // because it is unclear if it is needed at all. (Maybe we will remove metadata
 // records altogether, see issue #15911.)
 type appendBatch struct {
-	floats               []record.RefSample               // New float samples held by this appender.
-	floatSeries          []*memSeries                     // Float series corresponding to the samples held by this appender (using corresponding slice indices - same series may appear more than once).
-	histograms           []record.RefHistogramSample      // New histogram samples held by this appender.
-	histogramSeries      []*memSeries                     // HistogramSamples series corresponding to the samples held by this appender (using corresponding slice indices - same series may appear more than once).
-	floatHistograms      []record.RefFloatHistogramSample // New float histogram samples held by this appender.
-	floatHistogramSeries []*memSeries                     // FloatHistogramSamples series corresponding to the samples held by this appender (using corresponding slice indices - same series may appear more than once).
-	metadata             []record.RefMetadata             // New metadata held by this appender.
-	metadataSeries       []*memSeries                     // Series corresponding to the metadata held by this appender.
-	exemplars            []exemplarWithSeries             // New exemplars held by this appender.
+	floats                    []record.RefSample               // New float samples held by this appender.
+	floatSeries               []*memSeries                     // Float series corresponding to the samples held by this appender (using corresponding slice indices - same series may appear more than once).
+	floatTicketSlots          []int32                          // Dense indices into headAppenderBase.commitTickets for floatSeries.
+	histograms                []record.RefHistogramSample      // New histogram samples held by this appender.
+	histogramSeries           []*memSeries                     // HistogramSamples series corresponding to the samples held by this appender (using corresponding slice indices - same series may appear more than once).
+	histogramTicketSlots      []int32                          // Dense indices into headAppenderBase.commitTickets for histogramSeries.
+	floatHistograms           []record.RefFloatHistogramSample // New float histogram samples held by this appender.
+	floatHistogramSeries      []*memSeries                     // FloatHistogramSamples series corresponding to the samples held by this appender (using corresponding slice indices - same series may appear more than once).
+	floatHistogramTicketSlots []int32                          // Dense indices into headAppenderBase.commitTickets for floatHistogramSeries.
+	metadata                  []record.RefMetadata             // New metadata held by this appender.
+	metadataSeries            []*memSeries                     // Series corresponding to the metadata held by this appender.
+	metadataTicketSlots       []int32                          // Dense indices into headAppenderBase.commitTickets for metadataSeries.
+	exemplars                 []exemplarWithSeries             // New exemplars held by this appender.
 }
 
 // close returns all the slices to the pools in Head and nil's them.
@@ -399,18 +403,26 @@ func (b *appendBatch) close(h *Head) {
 	b.floats = nil
 	h.putSeriesBuffer(b.floatSeries)
 	b.floatSeries = nil
+	h.putCommitSlotBuffer(b.floatTicketSlots)
+	b.floatTicketSlots = nil
 	h.putHistogramBuffer(b.histograms)
 	b.histograms = nil
 	h.putSeriesBuffer(b.histogramSeries)
 	b.histogramSeries = nil
+	h.putCommitSlotBuffer(b.histogramTicketSlots)
+	b.histogramTicketSlots = nil
 	h.putFloatHistogramBuffer(b.floatHistograms)
 	b.floatHistograms = nil
 	h.putSeriesBuffer(b.floatHistogramSeries)
 	b.floatHistogramSeries = nil
+	h.putCommitSlotBuffer(b.floatHistogramTicketSlots)
+	b.floatHistogramTicketSlots = nil
 	h.putMetadataBuffer(b.metadata)
 	b.metadata = nil
 	h.putSeriesBuffer(b.metadataSeries)
 	b.metadataSeries = nil
+	h.putCommitSlotBuffer(b.metadataTicketSlots)
+	b.metadataTicketSlots = nil
 	h.putExemplarBuffer(b.exemplars)
 	b.exemplars = nil
 }
@@ -433,7 +445,7 @@ type headAppenderBase struct {
 	batches                []*appendBatch // Holds all the other data to append. (In regular cases, there should be only one of these.)
 
 	typesInBatch  map[chunks.HeadSeriesRef]sampleType // Which (one) sample type each series holds in the most recent batch.
-	commitTickets map[*memSeries]seriesCommitTicket   // Per-series WAL commit order tickets for the active Commit().
+	commitTickets []seriesCommitTicket                // Per-series WAL commit order tickets for the active Commit().
 
 	appendID, cleanupAppendIDsBelow uint64
 	closed                          bool
@@ -1560,65 +1572,93 @@ func handleAppendableError(err error, appended, oooRejected, oobRejected, tooOld
 	}
 }
 
-// assignCommitTickets allocates per-series commit tickets in WAL order.
+// assignCommitTickets allocates per-series commit tickets in WAL order into a
+// pooled slice without Go map hashing or Head-wide blocking.
 // Must be called with walCommitOrderMtx held.
-func (a *headAppenderBase) assignCommitTickets() map[*memSeries]seriesCommitTicket {
-	tickets := a.head.getCommitTicketMap()
-	assign := func(series []*memSeries) {
-		var prev *memSeries
-		var prevCount int
-		flushPrev := func() {
-			if prev == nil {
-				return
-			}
-			entry := tickets[prev]
-			if entry.ticket == 0 {
-				ticket := prev.commitTicketHead.Load() + 1
-				prev.commitTicketHead.Store(ticket)
-				entry.ticket = ticket
-			}
-			entry.remaining += prevCount
-			tickets[prev] = entry
-		}
-		for _, s := range series {
-			if s == prev {
-				prevCount++
-				continue
-			}
-			flushPrev()
-			prev = s
-			prevCount = 1
-		}
-		flushPrev()
+func (a *headAppenderBase) assignCommitTickets() {
+	h := a.head
+	h.nextCommitEpoch++
+	if h.nextCommitEpoch == 0 {
+		h.nextCommitEpoch = 1
 	}
+	epoch := h.nextCommitEpoch
+	tickets := h.getCommitTickets()
 	for _, b := range a.batches {
-		assign(b.floatSeries)
-		assign(b.histogramSeries)
-		assign(b.floatHistogramSeries)
-		assign(b.metadataSeries)
+		tickets = a.assignBatchCommitSlots(b.floatSeries, &b.floatTicketSlots, epoch, tickets)
+		tickets = a.assignBatchCommitSlots(b.histogramSeries, &b.histogramTicketSlots, epoch, tickets)
+		tickets = a.assignBatchCommitSlots(b.floatHistogramSeries, &b.floatHistogramTicketSlots, epoch, tickets)
+		tickets = a.assignBatchCommitSlots(b.metadataSeries, &b.metadataTicketSlots, epoch, tickets)
 	}
+	if len(tickets) == 0 {
+		h.putCommitTickets(tickets)
+		a.commitTickets = nil
+		return
+	}
+	a.commitTickets = tickets
+}
+
+func (a *headAppenderBase) assignBatchCommitSlots(series []*memSeries, slots *[]int32, epoch uint64, tickets []seriesCommitTicket) []seriesCommitTicket {
+	if len(series) == 0 {
+		return tickets
+	}
+	sSlots := a.head.getCommitSlotBuffer(len(series))
+	var prev *memSeries
+	var prevSlot int32 = -1
+	var prevCount int32
+	for i, s := range series {
+		if s == prev {
+			prevCount++
+			sSlots[i] = prevSlot
+			continue
+		}
+		if prev != nil {
+			tickets[prevSlot].remaining += prevCount
+		}
+		if s.commitEpoch != epoch {
+			s.commitEpoch = epoch
+			prevSlot = int32(len(tickets))
+			s.commitTicketSlot = prevSlot
+			ticket := s.commitTicketHead.Load() + 1
+			s.commitTicketHead.Store(ticket)
+			tickets = append(tickets, seriesCommitTicket{
+				series: s,
+				ticket: ticket,
+			})
+		} else {
+			prevSlot = s.commitTicketSlot
+		}
+		prev = s
+		prevCount = 1
+		sSlots[i] = prevSlot
+	}
+	if prev != nil {
+		tickets[prevSlot].remaining += prevCount
+	}
+	*slots = sSlots
 	return tickets
 }
 
-func (a *headAppenderBase) beginSeriesCommitOp(s *memSeries) {
+func (a *headAppenderBase) beginSeriesCommitOp(slots []int32, i int) int32 {
 	if a.commitTickets == nil {
-		return
+		return -1
 	}
-	if entry, ok := a.commitTickets[s]; ok {
-		a.head.waitForCommitTurn(s, entry.ticket)
+	slot := slots[i]
+	entry := &a.commitTickets[slot]
+	if !entry.ready {
+		a.head.waitForCommitTurn(entry.series, entry.ticket)
+		entry.ready = true
 	}
+	return slot
 }
 
-func (a *headAppenderBase) finishSeriesCommitOp(s *memSeries) {
-	if a.commitTickets == nil {
+func (a *headAppenderBase) finishSeriesCommitOp(slot int32) {
+	if slot < 0 {
 		return
 	}
-	if entry, ok := a.commitTickets[s]; ok {
-		entry.remaining--
-		a.commitTickets[s] = entry
-		if entry.remaining == 0 {
-			a.head.releaseCommitTicket(s, entry.ticket)
-		}
+	entry := &a.commitTickets[slot]
+	entry.remaining--
+	if entry.remaining == 0 {
+		a.head.releaseCommitTicket(entry.series, entry.ticket)
 	}
 }
 
@@ -1647,7 +1687,7 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 
 	for i, s := range b.floats {
 		series = b.floatSeries[i]
-		a.beginSeriesCommitOp(series)
+		slot := a.beginSeriesCommitOp(b.floatTicketSlots, i)
 		series.Lock()
 
 		if value.IsStaleNaN(s.V) {
@@ -1692,6 +1732,9 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 					H:   &histogram.Histogram{Sum: s.V},
 				})
 				b.histogramSeries = append(b.histogramSeries, series)
+				if slot >= 0 {
+					b.histogramTicketSlots = append(b.histogramTicketSlots, slot)
+				}
 				// This sample was counted as a float but is now a histogram.
 				acc.floatsAppended--
 				acc.histogramsAppended++
@@ -1705,6 +1748,9 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 					FH:  &histogram.FloatHistogram{Sum: s.V},
 				})
 				b.floatHistogramSeries = append(b.floatHistogramSeries, series)
+				if slot >= 0 {
+					b.floatHistogramTicketSlots = append(b.floatHistogramTicketSlots, slot)
+				}
 				// This sample was counted as a float but is now a float histogram.
 				acc.floatsAppended--
 				acc.histogramsAppended++
@@ -1797,7 +1843,7 @@ func (a *headAppenderBase) commitFloats(b *appendBatch, acc *appenderCommitConte
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
-		a.finishSeriesCommitOp(series)
+		a.finishSeriesCommitOp(slot)
 	}
 }
 
@@ -1808,7 +1854,7 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 
 	for i, s := range b.histograms {
 		series = b.histogramSeries[i]
-		a.beginSeriesCommitOp(series)
+		slot := a.beginSeriesCommitOp(b.histogramTicketSlots, i)
 		series.Lock()
 
 		// At this point, we could encounter a histogram staleness
@@ -1904,7 +1950,7 @@ func (a *headAppenderBase) commitHistograms(b *appendBatch, acc *appenderCommitC
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
-		a.finishSeriesCommitOp(series)
+		a.finishSeriesCommitOp(slot)
 	}
 }
 
@@ -1915,7 +1961,7 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 
 	for i, s := range b.floatHistograms {
 		series = b.floatHistogramSeries[i]
-		a.beginSeriesCommitOp(series)
+		slot := a.beginSeriesCommitOp(b.floatHistogramTicketSlots, i)
 		series.Lock()
 
 		// At this point, we could encounter a float histogram staleness
@@ -2011,7 +2057,7 @@ func (a *headAppenderBase) commitFloatHistograms(b *appendBatch, acc *appenderCo
 		series.cleanupAppendIDsBelow(a.cleanupAppendIDsBelow)
 		a.releasePendingCommit(series)
 		series.Unlock()
-		a.finishSeriesCommitOp(series)
+		a.finishSeriesCommitOp(slot)
 	}
 }
 
@@ -2023,12 +2069,12 @@ func (a *headAppenderBase) commitMetadata(b *appendBatch) {
 	var series *memSeries
 	for i, m := range b.metadata {
 		series = b.metadataSeries[i]
-		a.beginSeriesCommitOp(series)
+		slot := a.beginSeriesCommitOp(b.metadataTicketSlots, i)
 		series.Lock()
 		series.meta = unique.Make(metadata.Metadata{Type: record.ToMetricType(m.Type), Unit: m.Unit, Help: m.Help})
 		a.releasePendingCommit(series)
 		series.Unlock()
-		a.finishSeriesCommitOp(series)
+		a.finishSeriesCommitOp(slot)
 	}
 }
 
@@ -2096,13 +2142,10 @@ func (a *headAppenderBase) Commit() (err error) {
 			return fmt.Errorf("write to WAL: %w", err)
 		}
 	}
-	tracked, waitFast := h.beginWALCommitOrder(a)
+	a.assignCommitTickets()
 	h.walCommitOrderMtx.Unlock()
 	releaseEncoded()
-	defer h.endWALCommitOrder(a, tracked)
-	if waitFast {
-		h.waitForFastCommits()
-	}
+	defer h.endWALCommitOrder(a)
 
 	if h.writeNotified != nil {
 		h.writeNotified.Notify()

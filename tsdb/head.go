@@ -130,15 +130,11 @@ type Head struct {
 
 	// walCommitOrderMtx orders WAL logging and per-series commit ticket assignment so
 	// concurrent commits apply samples to each memSeries in the same order as the WAL.
-	walCommitOrderMtx    sync.Mutex
-	commitOrderMtx       sync.Mutex
-	commitOrderCondOnce  sync.Once
-	commitOrderCond      sync.Cond
-	activeFastCommits    int
-	activeTrackedCommits int
-	waitingForFast       int
-	commitTicketsPool    zeropool.Pool[map[*memSeries]seriesCommitTicket]
-	commitStripes        [256]commitStripe
+	walCommitOrderMtx sync.Mutex
+	nextCommitEpoch   uint64
+	commitTicketsPool zeropool.Pool[[]seriesCommitTicket]
+	commitSlotPool    zeropool.Pool[[]int32]
+	commitStripes     [256]commitStripe
 
 	wblPinnedSeriesRefsMtx sync.Mutex
 	// Series references that the WBL uses. WAL replay maps each one onto a
@@ -203,8 +199,10 @@ type Head struct {
 }
 
 type seriesCommitTicket struct {
+	series    *memSeries
 	ticket    uint64
-	remaining int
+	remaining int32
+	ready     bool
 }
 
 type commitStripe struct {
@@ -217,69 +215,49 @@ func (h *Head) commitStripeFor(ref chunks.HeadSeriesRef) *commitStripe {
 	return &h.commitStripes[uint64(ref)%uint64(len(h.commitStripes))]
 }
 
-func (h *Head) getCommitTicketMap() map[*memSeries]seriesCommitTicket {
+func (h *Head) getCommitTickets() []seriesCommitTicket {
 	b := h.commitTicketsPool.Get()
 	if b == nil {
-		return make(map[*memSeries]seriesCommitTicket)
+		return make([]seriesCommitTicket, 0, 512)
 	}
 	return b
 }
 
-func (h *Head) putCommitTicketMap(b map[*memSeries]seriesCommitTicket) {
-	clear(b)
-	h.commitTicketsPool.Put(b)
-}
-
-// beginWALCommitOrder registers an in-memory commit after WAL logging while
-// walCommitOrderMtx is held. Uncontended commits run on a fast path without
-// per-series ticket tracking; overlapping commits fall back to per-series tickets
-// and wait for any preceding fast commits before mutating memSeries.
-func (h *Head) beginWALCommitOrder(a *headAppenderBase) (tracked, waitFast bool) {
-	h.commitOrderMtx.Lock()
-	if h.activeFastCommits == 0 && h.activeTrackedCommits == 0 {
-		h.activeFastCommits++
-		h.commitOrderMtx.Unlock()
-		return false, false
-	}
-	waitFast = h.activeFastCommits > 0
-	h.activeTrackedCommits++
-	h.commitOrderMtx.Unlock()
-
-	a.commitTickets = a.assignCommitTickets()
-	return true, waitFast
-}
-
-func (h *Head) waitForFastCommits() {
-	h.commitOrderCondOnce.Do(func() { h.commitOrderCond.L = &h.commitOrderMtx })
-	h.commitOrderMtx.Lock()
-	h.waitingForFast++
-	for h.activeFastCommits > 0 {
-		h.commitOrderCond.Wait()
-	}
-	h.waitingForFast--
-	h.commitOrderMtx.Unlock()
-}
-
-func (h *Head) endWALCommitOrder(a *headAppenderBase, tracked bool) {
-	if tracked {
-		for s, entry := range a.commitTickets {
-			if entry.remaining > 0 {
-				h.releaseCommitTicket(s, entry.ticket)
-			}
-		}
-		h.putCommitTicketMap(a.commitTickets)
-		a.commitTickets = nil
-		h.commitOrderMtx.Lock()
-		h.activeTrackedCommits--
-		h.commitOrderMtx.Unlock()
+func (h *Head) putCommitTickets(b []seriesCommitTicket) {
+	if b == nil {
 		return
 	}
-	h.commitOrderMtx.Lock()
-	h.activeFastCommits--
-	if h.activeFastCommits == 0 && h.waitingForFast > 0 {
-		h.commitOrderCond.Broadcast()
+	clear(b)
+	h.commitTicketsPool.Put(b[:0])
+}
+
+func (h *Head) getCommitSlotBuffer(n int) []int32 {
+	b := h.commitSlotPool.Get()
+	if cap(b) < n {
+		return make([]int32, n, max(n, 512))
 	}
-	h.commitOrderMtx.Unlock()
+	return b[:n]
+}
+
+func (h *Head) putCommitSlotBuffer(b []int32) {
+	if b == nil {
+		return
+	}
+	h.commitSlotPool.Put(b[:0])
+}
+
+func (h *Head) endWALCommitOrder(a *headAppenderBase) {
+	if a.commitTickets == nil {
+		return
+	}
+	for i := range a.commitTickets {
+		entry := &a.commitTickets[i]
+		if entry.remaining > 0 {
+			h.releaseCommitTicket(entry.series, entry.ticket)
+		}
+	}
+	h.putCommitTickets(a.commitTickets)
+	a.commitTickets = nil
 }
 
 func (h *Head) waitForCommitTurn(s *memSeries, ticket uint64) {
@@ -297,7 +275,8 @@ func (h *Head) waitForCommitTurn(s *memSeries, ticket uint64) {
 }
 
 func (h *Head) releaseCommitTicket(s *memSeries, ticket uint64) {
-	s.commitTicketTail.Store(ticket)
+	// Swap provides a full barrier before loading commitTicketHead so we cannot miss a concurrent waiter on TSO/weak architectures.
+	s.commitTicketTail.Swap(ticket)
 	if s.commitTicketHead.Load() > ticket {
 		stripe := h.commitStripeFor(s.ref)
 		stripe.once.Do(func() { stripe.cond.L = &stripe.mtx })
@@ -3340,8 +3319,13 @@ type memSeries struct {
 	// seriesWALLogged: The series record was logged successfully or is not needed.
 	walState stdatomic.Uint32
 
-	// Per-series ticket pair serializing in-memory commit application in WAL order.
-	// Assigned under walCommitOrderMtx; never wait while holding s.Lock().
+	// Per-series WAL commit ordering fields.
+	// commitTicketSlot and commitEpoch are only accessed under walCommitOrderMtx.
+	commitTicketSlot int32
+	commitEpoch      uint64
+	// commitTicketHead is written under walCommitOrderMtx and read by releaseCommitTicket.
+	// commitTicketTail is updated via Swap when a commit finishes all ops on this series;
+	// never wait while holding s.Lock().
 	commitTicketHead stdatomic.Uint64
 	commitTicketTail stdatomic.Uint64
 
