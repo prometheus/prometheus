@@ -7492,3 +7492,223 @@ load 1m
 		})
 	}
 }
+
+func TestStepInvariantBinaryOpEquivalence(t *testing.T) {
+	store := promqltest.LoadedStorage(t, `
+load 1m
+	a{g="1", id="a"} 1 2 3 stale 5
+	a{g="1", id="b"} 10 _ 30 40 NaN
+	a{g="2", id="c"} 100 200 _ 400 500
+	a{g="3", id="d"} _ _ _ 7 8
+	b{g="1", id="a"} 2 4 6 8 10
+	b{g="1", id="b"} 5 5 5 5 NaN
+	b{g="2", id="c"} 10 20 30 40 50
+	b{g="4", id="e"} 9 9 9 9 9
+	info{g="1", extra="x"} 2 2 2 2 2
+	info{g="2", extra="y"} 3 3 3 3 3
+	info{g="4", extra="z"} 4 4 4 4 4
+	dup{g="1", k="1"} 1 1 1 1 1
+	dup{g="1", k="2"} 2 2 2 2 2
+	late{g="1", id="a"} _ 1 2 3 4
+	hist_a{g="1"} {{schema:0 count:2 sum:4 buckets:[1 1]}} {{schema:0 count:4 sum:8 buckets:[2 2]}} _ {{schema:0 count:6 sum:12 buckets:[3 3]}} {{schema:0 count:8 sum:16 buckets:[4 4]}}
+	hist_a{g="2"} {{schema:0 count:1 sum:2 buckets:[1]}} stale {{schema:0 count:3 sum:6 buckets:[3]}} {{schema:0 count:4 sum:8 buckets:[4]}} {{schema:0 count:5 sum:10 buckets:[5]}}
+	hist_b{g="1"} {{schema:0 count:1 sum:1 buckets:[1]}} {{schema:0 count:2 sum:2 buckets:[2]}} {{schema:0 count:3 sum:3 buckets:[3]}} {{schema:0 count:4 sum:4 buckets:[4]}} {{schema:0 count:5 sum:5 buckets:[5]}}
+	hist_b{g="3"} {{schema:0 count:2 sum:2 buckets:[2]}} {{schema:0 count:2 sum:2 buckets:[2]}} {{schema:0 count:2 sum:2 buckets:[2]}} {{schema:0 count:2 sum:2 buckets:[2]}} {{schema:0 count:2 sum:2 buckets:[2]}}
+`)
+	defer store.Close()
+
+	start := time.Unix(0, 0)
+	end := time.Unix(240, 0)
+	step := time.Minute
+
+	for _, delayedNameRemoval := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delayedNameRemoval=%v", delayedNameRemoval), func(t *testing.T) {
+			engine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+				MaxSamples:               100000,
+				Timeout:                  time.Minute,
+				EnableAtModifier:         true,
+				EnableDelayedNameRemoval: delayedNameRemoval,
+				Parser: parser.NewParser(parser.Options{
+					EnableExperimentalFunctions: true,
+					EnableBinopFillModifiers:    true,
+				}),
+			})
+
+			queries := []string{
+				// Set operations with step-invariant RHS.
+				`a and (b @ end())`,
+				`a and on(g) (info @ end())`,
+				`a and ignoring(id) (info @ end())`,
+				`a and topk(2, b @ end())`,
+				`a and (b{g="missing"} @ end())`,
+				`a{g="missing"} and (b @ end())`,
+				`a unless (b @ end())`,
+				`a unless on(g) (info @ end())`,
+				`a unless ignoring(id) (info @ end())`,
+				`a unless (b{g="missing"} @ end())`,
+				`a{g="missing"} unless (b @ end())`,
+				`a or (b @ end())`,
+				`a or on(g) (info @ end())`,
+				`a or (b{g="missing"} @ end())`,
+				// Set operations with step-invariant LHS.
+				`(b @ end()) and a`,
+				`(b{g="missing"} @ end()) and a`,
+				`(b @ end()) unless a`,
+				`(b{g="missing"} @ end()) unless a`,
+				`(b @ end()) or a`,
+				`(b @ start()) or on(g) a`,
+				`(b{g="missing"} @ end()) or a`,
+				`(b @ end()) or a{g="missing"}`,
+				// Vector binops with step-invariant RHS and LHS.
+				`a + (b @ end())`,
+				`(b @ end()) + a`,
+				`a / (b @ end())`,
+				`a > (b @ end())`,
+				`a > bool (b @ end())`,
+				`a == bool (b @ end())`,
+				`a * on(g) group_left(extra) info @ end()`,
+				`(info @ end()) * on(g) group_right(extra) a`,
+				`a + on(g) group_left(extra) fill(0) info @ end()`,
+				`(info @ end()) + on(g) group_right(extra) fill_left(1) a`,
+				`a + on(g) group_left(extra) fill_right(2) info @ end()`,
+				`a + (b{g="missing"} @ end())`,
+				`(b{g="missing"} @ end()) + a`,
+				// Native histograms with step-invariant operands.
+				`hist_a and (hist_b @ end())`,
+				`hist_a unless (hist_b @ end())`,
+				`(hist_b @ end()) or hist_a`,
+				`hist_a or (hist_b @ end())`,
+				`hist_a + (hist_b @ end())`,
+				`(hist_b @ end()) + hist_a`,
+				// Scalar-vector and scalar-scalar with step-invariant operands.
+				`a + scalar(b{g="1", id="a"} @ end())`,
+				`(a @ end()) + time()`,
+				`scalar(b{g="1", id="a"} @ end()) < bool a`,
+				`time() - scalar(b{g="1", id="a"} @ end())`,
+				// Duplicate invariant RHS with empty varying LHS must still short-circuit without error.
+				`a{g="missing"} + on(g) (dup @ end())`,
+				`(dup @ end()) + on(g) group_right a{g="missing"}`,
+				// Function timestamp() over step-invariant subexpression must keep per-step timestamps.
+				`timestamp(abs(b @ 120))`,
+			}
+
+			for _, expr := range queries {
+				t.Run(expr, func(t *testing.T) {
+					rq, err := engine.NewRangeQuery(t.Context(), store, nil, expr, start, end, step)
+					require.NoError(t, err)
+					defer rq.Close()
+					rangeRes := rq.Exec(t.Context())
+					require.NoError(t, rangeRes.Err)
+					gotMat := rangeRes.Value.(promql.Matrix)
+
+					// Build reference matrix by evaluating an instant query at each step.
+					instantExpr := strings.ReplaceAll(expr, "end()", strconv.FormatInt(end.Unix(), 10))
+					instantExpr = strings.ReplaceAll(instantExpr, "start()", strconv.FormatInt(start.Unix(), 10))
+					byHash := make(map[uint64]promql.Series)
+					for ts := start; !ts.After(end); ts = ts.Add(step) {
+						iq, err := engine.NewInstantQuery(t.Context(), store, nil, instantExpr, ts)
+						require.NoError(t, err)
+						res := iq.Exec(t.Context())
+						iq.Close()
+						require.NoError(t, res.Err)
+						switch v := res.Value.(type) {
+						case promql.Vector:
+							for _, s := range v {
+								h := s.Metric.Hash()
+								series, ok := byHash[h]
+								if !ok {
+									series = promql.Series{Metric: s.Metric}
+								}
+								if s.H != nil {
+									series.Histograms = append(series.Histograms, promql.HPoint{T: s.T, H: s.H})
+								} else {
+									series.Floats = append(series.Floats, promql.FPoint{T: s.T, F: s.F})
+								}
+								byHash[h] = series
+							}
+						case promql.Scalar:
+							h := labels.EmptyLabels().Hash()
+							series := byHash[h]
+							series.Floats = append(series.Floats, promql.FPoint{T: v.T, F: v.V})
+							byHash[h] = series
+						default:
+							t.Fatalf("unexpected instant result type %T", res.Value)
+						}
+					}
+
+					wantMat := make(promql.Matrix, 0, len(byHash))
+					for _, s := range byHash {
+						wantMat = append(wantMat, s)
+					}
+					sort.Sort(wantMat)
+					sort.Sort(gotMat)
+
+					require.Len(t, gotMat, len(wantMat))
+					for i := range wantMat {
+						require.Equal(t, wantMat[i].Metric, gotMat[i].Metric)
+						require.Len(t, gotMat[i].Floats, len(wantMat[i].Floats))
+						for j := range wantMat[i].Floats {
+							require.Equal(t, wantMat[i].Floats[j].T, gotMat[i].Floats[j].T)
+							if math.IsNaN(wantMat[i].Floats[j].F) {
+								require.True(t, math.IsNaN(gotMat[i].Floats[j].F))
+							} else {
+								require.Equal(t, wantMat[i].Floats[j].F, gotMat[i].Floats[j].F)
+							}
+						}
+						require.Equal(t, wantMat[i].Histograms, gotMat[i].Histograms)
+					}
+				})
+			}
+
+			// Duplicate-series errors on step-invariant one-side must still be raised accurately.
+			for _, tc := range []struct {
+				expr    string
+				wantErr string
+			}{
+				{
+					expr:    `a + on(g) (dup @ end())`,
+					wantErr: "found duplicate series for the match group {g=\"1\"} on the right hand-side",
+				},
+				{
+					expr:    `late + on(g) (dup @ end())`,
+					wantErr: "found duplicate series for the match group {g=\"1\"} on the right hand-side",
+				},
+				{
+					expr:    `(dup @ end()) + on(g) group_right a`,
+					wantErr: "found duplicate series for the match group {g=\"1\"} on the left hand-side",
+				},
+				{
+					expr:    `(dup @ end()) + on(g) group_right late`,
+					wantErr: "found duplicate series for the match group {g=\"1\"} on the left hand-side",
+				},
+				{
+					expr:    `a{g="missing"} + on(g) fill_right(0) (dup @ end())`,
+					wantErr: "found duplicate series for the match group {g=\"1\"} on the right hand-side",
+				},
+			} {
+				t.Run("error/"+tc.expr, func(t *testing.T) {
+					rq, err := engine.NewRangeQuery(t.Context(), store, nil, tc.expr, start, end, step)
+					require.NoError(t, err)
+					defer rq.Close()
+					res := rq.Exec(t.Context())
+					require.ErrorContains(t, res.Err, tc.wantErr)
+				})
+			}
+
+			// Replicating step-invariant LHS in OR must enforce MaxSamples.
+			t.Run("maxSamples/(b @ end()) or a", func(t *testing.T) {
+				limitedEngine := promqltest.NewTestEngineWithOpts(t, promql.EngineOpts{
+					MaxSamples:               10,
+					Timeout:                  time.Minute,
+					EnableAtModifier:         true,
+					EnableDelayedNameRemoval: delayedNameRemoval,
+				})
+				rq, err := limitedEngine.NewRangeQuery(t.Context(), store, nil, `(b @ end()) or a`, start, end, step)
+				require.NoError(t, err)
+				defer rq.Close()
+				res := rq.Exec(t.Context())
+				require.ErrorIs(t, res.Err, promql.ErrTooManySamples(env))
+			})
+		})
+	}
+}
