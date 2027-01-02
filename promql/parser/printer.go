@@ -482,6 +482,13 @@ func (node *VectorSelector) String() string {
 		writeStringsJoin(b, labelStrings, ",")
 		b.WriteByte('}')
 	}
+	// A parenthesised offset such as (5m) would also take in an arithmetic
+	// operator that follows the selector, so print it before the @, anchored
+	// and smoothed modifiers, which end it.
+	if node.OriginalOffsetExpr != nil {
+		b.WriteString(" offset ")
+		node.OriginalOffsetExpr.writeTo(b)
+	}
 	switch {
 	case node.Timestamp != nil:
 		b.WriteString(" @ ")
@@ -497,10 +504,11 @@ func (node *VectorSelector) String() string {
 	case node.Smoothed:
 		b.WriteString(" smoothed")
 	}
+	// A plain duration offset can't take in a following operator, so it
+	// stays after the modifiers, where it has always been printed.
 	switch {
 	case node.OriginalOffsetExpr != nil:
-		b.WriteString(" offset ")
-		node.OriginalOffsetExpr.writeTo(b)
+		// Printed above.
 	case node.OriginalOffset > time.Duration(0):
 		b.WriteString(" offset ")
 		b.WriteString(model.Duration(node.OriginalOffset).String())

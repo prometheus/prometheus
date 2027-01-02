@@ -155,6 +155,24 @@ func TestBinaryExprPretty(t *testing.T) {
   foo_1`,
 		},
 		{
+			in: `foo offset (5m) @ 100 * 2`,
+			out: `  foo offset (5m) @ 100.000
+*
+  2`,
+		},
+		{
+			in: `foo offset (5m) anchored * 2`,
+			out: `  foo offset (5m) anchored
+*
+  2`,
+		},
+		{
+			in: `foo offset (5m) smoothed / 2`,
+			out: `  foo offset (5m) smoothed
+/
+  2`,
+		},
+		{
 			in: `foo_1 + foo_2 + foo_3`,
 			out: `    foo_1
   +
