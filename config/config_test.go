@@ -768,6 +768,7 @@ var expectedConf = &Config{
 					Region:          "global",
 					Server:          "http://localhost:4646",
 					TagSeparator:    ",",
+					Tags:            []string{"prometheus", "metrics"},
 					HTTPClientConfig: config.HTTPClientConfig{
 						FollowRedirects: true,
 						EnableHTTP2:     true,

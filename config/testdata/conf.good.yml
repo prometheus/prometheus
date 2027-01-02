@@ -256,6 +256,7 @@ scrape_configs:
   - job_name: service-nomad
     nomad_sd_configs:
       - server: 'http://localhost:4646'
+        tags: ['prometheus', 'metrics']
 
   - job_name: service-ec2
     ec2_sd_configs:

@@ -88,7 +88,8 @@ func (m *SDMock) HandleServicesList() {
 				{
 					"ServiceName": "hashicups",
 					"Tags": [
-					"metrics"
+					"metrics",
+					"canary"
 					]
 				}
 				]
@@ -120,6 +121,23 @@ func (m *SDMock) HandleServiceHashiCupsGet() {
 				"Port": 30456,
 				"CreateIndex": 226,
 				"ModifyIndex": 226
+			},
+			{
+				"ID": "_nomad-task-0c7a5e2b-1f6d-4b8e-9a3c-2d4e6f8a0b1c-group-hashicups-hashicups-hashicups_ui",
+				"ServiceName": "hashicups",
+				"Namespace": "default",
+				"NodeID": "d92fdc3c-9c2b-298a-e8f4-c33f3a449f09",
+				"Datacenter": "dc1",
+				"JobID": "dashboard",
+				"AllocID": "0c7a5e2b-1f6d-4b8e-9a3c-2d4e6f8a0b1c",
+				"Tags": [
+				"metrics",
+				"canary"
+				],
+				"Address": "127.0.0.1",
+				"Port": 30457,
+				"CreateIndex": 227,
+				"ModifyIndex": 227
 			}
 		]`,
 		)
@@ -175,34 +193,7 @@ func TestNomadSDRefresh(t *testing.T) {
 	endpoint, err := url.Parse(sdmock.Mock.Endpoint())
 	require.NoError(t, err)
 
-	cfg := DefaultSDConfig
-	cfg.Server = endpoint.String()
-
-	reg := prometheus.NewRegistry()
-	refreshMetrics := discovery.NewRefreshMetrics(reg)
-	metrics := cfg.NewDiscovererMetrics(reg, refreshMetrics)
-	require.NoError(t, metrics.Register())
-	defer metrics.Unregister()
-	defer refreshMetrics.Unregister()
-
-	d, err := NewDiscovery(&cfg, discovery.DiscovererOptions{
-		Logger:  promslog.NewNopLogger(),
-		Metrics: metrics,
-		SetName: "nomad",
-	})
-	require.NoError(t, err)
-
-	tgs, err := d.refresh(context.Background())
-	require.NoError(t, err)
-
-	require.Len(t, tgs, 1)
-
-	tg := tgs[0]
-	require.NotNil(t, tg)
-	require.NotNil(t, tg.Targets)
-	require.Len(t, tg.Targets, 1)
-
-	lbls := model.LabelSet{
+	stable := model.LabelSet{
 		"__address__":                  model.LabelValue("127.0.0.1:30456"),
 		"__meta_nomad_address":         model.LabelValue("127.0.0.1"),
 		"__meta_nomad_dc":              model.LabelValue("dc1"),
@@ -214,5 +205,72 @@ func TestNomadSDRefresh(t *testing.T) {
 		"__meta_nomad_service_port":    model.LabelValue("30456"),
 		"__meta_nomad_tags":            model.LabelValue(",metrics,"),
 	}
-	require.Equal(t, lbls, tg.Targets[0])
+	canary := model.LabelSet{
+		"__address__":                  model.LabelValue("127.0.0.1:30457"),
+		"__meta_nomad_address":         model.LabelValue("127.0.0.1"),
+		"__meta_nomad_dc":              model.LabelValue("dc1"),
+		"__meta_nomad_namespace":       model.LabelValue("default"),
+		"__meta_nomad_node_id":         model.LabelValue("d92fdc3c-9c2b-298a-e8f4-c33f3a449f09"),
+		"__meta_nomad_service":         model.LabelValue("hashicups"),
+		"__meta_nomad_service_address": model.LabelValue("127.0.0.1"),
+		"__meta_nomad_service_id":      model.LabelValue("_nomad-task-0c7a5e2b-1f6d-4b8e-9a3c-2d4e6f8a0b1c-group-hashicups-hashicups-hashicups_ui"),
+		"__meta_nomad_service_port":    model.LabelValue("30457"),
+		"__meta_nomad_tags":            model.LabelValue(",metrics,canary,"),
+	}
+
+	testCases := []struct {
+		name     string
+		tags     []string
+		expected []model.LabelSet
+	}{
+		{
+			name:     "no tags filter",
+			expected: []model.LabelSet{stable, canary},
+		},
+		{
+			name:     "tag shared by all instances",
+			tags:     []string{"metrics"},
+			expected: []model.LabelSet{stable, canary},
+		},
+		{
+			name:     "tags matching a single instance",
+			tags:     []string{"canary", "metrics"},
+			expected: []model.LabelSet{canary},
+		},
+		{
+			name: "tags matching no instance",
+			tags: []string{"metrics", "unknown"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultSDConfig
+			cfg.Server = endpoint.String()
+			cfg.Tags = tc.tags
+
+			reg := prometheus.NewRegistry()
+			refreshMetrics := discovery.NewRefreshMetrics(reg)
+			metrics := cfg.NewDiscovererMetrics(reg, refreshMetrics)
+			require.NoError(t, metrics.Register())
+			defer metrics.Unregister()
+			defer refreshMetrics.Unregister()
+
+			d, err := NewDiscovery(&cfg, discovery.DiscovererOptions{
+				Logger:  promslog.NewNopLogger(),
+				Metrics: metrics,
+				SetName: "nomad",
+			})
+			require.NoError(t, err)
+
+			tgs, err := d.refresh(context.Background())
+			require.NoError(t, err)
+
+			require.Len(t, tgs, 1)
+
+			tg := tgs[0]
+			require.NotNil(t, tg)
+			require.Equal(t, tc.expected, tg.Targets)
+		})
+	}
 }

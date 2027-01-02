@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,8 @@ type SDConfig struct {
 	Region           string                  `yaml:"region"`
 	Server           string                  `yaml:"server"`
 	TagSeparator     string                  `yaml:"tag_separator,omitempty"`
+	// A list of tags used to filter instances of a service. Instances must have all tags in the list.
+	Tags []string `yaml:"tags,omitempty"`
 }
 
 // NewDiscovererMetrics implements discovery.Config.
@@ -116,6 +119,7 @@ type Discovery struct {
 	region          string
 	server          string
 	tagSeparator    string
+	tags            []string
 	metrics         *nomadMetrics
 }
 
@@ -133,6 +137,7 @@ func NewDiscovery(conf *SDConfig, opts discovery.DiscovererOptions) (*Discovery,
 		region:          conf.Region,
 		server:          conf.Server,
 		tagSeparator:    conf.TagSeparator,
+		tags:            conf.Tags,
 		metrics:         m,
 	}
 
@@ -183,6 +188,11 @@ func (d *Discovery) refresh(context.Context) ([]*targetgroup.Group, error) {
 
 	for _, stub := range stubs {
 		for _, service := range stub.Services {
+			// The stub lists the unique tags of all instances of the service, so
+			// services that cannot have a matching instance are skipped early.
+			if !d.hasAllTags(service.Tags) {
+				continue
+			}
 			instances, _, err := d.client.Services().Get(service.ServiceName, opts)
 			if err != nil {
 				d.metrics.failuresCount.Inc()
@@ -190,6 +200,9 @@ func (d *Discovery) refresh(context.Context) ([]*targetgroup.Group, error) {
 			}
 
 			for _, instance := range instances {
+				if !d.hasAllTags(instance.Tags) {
+					continue
+				}
 				labels := model.LabelSet{
 					nomadAddress:        model.LabelValue(instance.Address),
 					nomadDatacenter:     model.LabelValue(instance.Datacenter),
@@ -213,4 +226,15 @@ func (d *Discovery) refresh(context.Context) ([]*targetgroup.Group, error) {
 		}
 	}
 	return []*targetgroup.Group{tg}, nil
+}
+
+// hasAllTags returns whether tags contains all the configured tags. It
+// returns true if no tags are configured.
+func (d *Discovery) hasAllTags(tags []string) bool {
+	for _, tag := range d.tags {
+		if !slices.Contains(tags, tag) {
+			return false
+		}
+	}
+	return true
 }
