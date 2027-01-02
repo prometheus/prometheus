@@ -378,6 +378,35 @@ func TestECSDiscoveryDescribeServices(t *testing.T) {
 			},
 		},
 		{
+			name: "SkipServiceWithoutName",
+			ecsData: &ecsDataStore{
+				region: "us-west-2",
+				services: []ecsTypes.Service{
+					{
+						ServiceArn: strptr("arn:aws:ecs:us-west-2:123456789012:service/test-cluster/web-service"),
+						ClusterArn: strptr("arn:aws:ecs:us-west-2:123456789012:cluster/test-cluster"),
+					},
+					{
+						ServiceName: strptr("api-service"),
+						ServiceArn:  strptr("arn:aws:ecs:us-west-2:123456789012:service/test-cluster/api-service"),
+						ClusterArn:  strptr("arn:aws:ecs:us-west-2:123456789012:cluster/test-cluster"),
+					},
+				},
+			},
+			clusterARN: "arn:aws:ecs:us-west-2:123456789012:cluster/test-cluster",
+			serviceARNs: []string{
+				"arn:aws:ecs:us-west-2:123456789012:service/test-cluster/web-service",
+				"arn:aws:ecs:us-west-2:123456789012:service/test-cluster/api-service",
+			},
+			expected: map[string]ecsTypes.Service{
+				"api-service": {
+					ServiceName: strptr("api-service"),
+					ServiceArn:  strptr("arn:aws:ecs:us-west-2:123456789012:service/test-cluster/api-service"),
+					ClusterArn:  strptr("arn:aws:ecs:us-west-2:123456789012:cluster/test-cluster"),
+				},
+			},
+		},
+		{
 			name: "EmptyServiceList",
 			ecsData: &ecsDataStore{
 				region:   "us-west-2",

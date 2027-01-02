@@ -62,3 +62,17 @@ func TestPoolAdvancesWithFractionalFactor(t *testing.T) {
 	p := New(1, 5, 1.01, makeFunc)
 	require.Equal(t, []int{1, 2, 3, 4, 5}, p.sizes)
 }
+
+func TestPoolRejectsInvertedRange(t *testing.T) {
+	require.Panics(t, func() { New(10, 5, 2, makeFunc) })
+}
+
+func TestPoolCoversMaxSize(t *testing.T) {
+	p := New(1_000, 1_000_000, 3, makeFunc)
+
+	// Assert the bucket table rather than allocations: sync.Pool may drop entries on GC.
+	require.Equal(t, []int{1000, 3000, 9000, 27000, 81000, 243000, 729000, 1000000}, p.sizes)
+	s := p.Get(1_000_000)
+	require.Equal(t, 1_000_000, cap(s.([]int)))
+	p.Put(s)
+}

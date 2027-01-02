@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -268,6 +269,10 @@ func (c *RDSSDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 
 	if c.RequestConcurrency <= 0 {
 		return fmt.Errorf("rds_sd: request_concurrency must be positive, got %d", c.RequestConcurrency)
+	}
+
+	if slices.Contains(c.Filters, nil) {
+		return errors.New("empty or null RDS SD configuration filter")
 	}
 
 	return c.HTTPClientConfig.Validate()

@@ -16,10 +16,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -76,4 +79,80 @@ Loop:
 	if stoppedErr != nil {
 		require.EqualError(t, stoppedErr, "signal: interrupt", "prometheus exit")
 	}
+}
+
+func TestUnixSocketWithExternalURL(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+	t.Parallel()
+
+	// t.TempDir can produce paths exceeding the Unix socket sun_path limit
+	// (104 bytes on macOS, 108 bytes on Linux) when $TMPDIR is long.
+	newSocketPath := func(t *testing.T) string {
+		t.Helper()
+		dir, err := os.MkdirTemp("", "prom-uds-*")
+		require.NoError(t, err)
+		sock := filepath.Join(dir, "s")
+		if len(sock) >= 100 {
+			_ = os.RemoveAll(dir)
+			dir, err = os.MkdirTemp("/tmp", "prom-uds-*")
+			require.NoError(t, err)
+			sock = filepath.Join(dir, "s")
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return sock
+	}
+
+	t.Run("serves ready over unix socket", func(t *testing.T) {
+		t.Parallel()
+		socketPath := newSocketPath(t)
+
+		prom := commandWithLogging(t, nil, promPath,
+			"-test.main",
+			"--config.file="+promConfig,
+			"--storage.tsdb.path="+t.TempDir(),
+			"--web.listen-address=unix://"+socketPath,
+			"--web.external-url=http://example.com/",
+		)
+		require.NoError(t, prom.Start())
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+				},
+			},
+		}
+
+		require.Eventually(t, func() bool {
+			resp, err := client.Get("http://unix/-/ready")
+			if err != nil {
+				return false
+			}
+			resp.Body.Close()
+
+			return resp.StatusCode == http.StatusOK
+		}, readyTimeout, 500*time.Millisecond,
+			"Prometheus didn't become ready on Unix socket in time")
+	})
+
+	t.Run("invalid web config does not leak unix socket", func(t *testing.T) {
+		t.Parallel()
+		socketPath := newSocketPath(t)
+
+		cmd := exec.Command(promPath,
+			"-test.main",
+			"--config.file="+promConfig,
+			"--storage.tsdb.path="+t.TempDir(),
+			"--web.listen-address=unix://"+socketPath,
+			"--web.external-url=http://example.com/",
+			"--web.config.file="+filepath.Join(t.TempDir(), "nonexistent.yml"),
+		)
+		_, err := cmd.CombinedOutput()
+		require.Error(t, err)
+
+		_, statErr := os.Stat(socketPath)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+	})
 }

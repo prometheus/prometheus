@@ -1780,12 +1780,16 @@ func getGlobalURL(u *url.URL, opts GlobalURLOptions) (*url.URL, error) {
 
 	for _, lhr := range LocalhostRepresentations {
 		if host == lhr {
-			_, ownPort, err := net.SplitHostPort(opts.ListenAddress)
-			if err != nil {
-				return u, err
+			isSelf := false
+			if !strings.HasPrefix(opts.ListenAddress, "unix://") {
+				_, ownPort, err := net.SplitHostPort(opts.ListenAddress)
+				if err != nil {
+					return u, err
+				}
+				isSelf = port == ownPort
 			}
 
-			if port == ownPort {
+			if isSelf {
 				// Only in the case where the target is on localhost and its port is
 				// the same as the one we're listening on, we know for sure that
 				// we're monitoring our own process and that we need to change the

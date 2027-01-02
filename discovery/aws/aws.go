@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	awsConfig "github.com/aws/aws-sdk-go-v2/config"
@@ -117,6 +118,11 @@ func (c *SDConfig) UnmarshalYAML(unmarshal func(any) error) error {
 		return err
 	}
 	*c = SDConfig(aux)
+
+	// The role configs below take these filters without their own UnmarshalYAML.
+	if slices.Contains(c.Filters, nil) {
+		return errors.New("empty or null AWS SD configuration filter")
+	}
 
 	switch c.Role {
 	case RoleEC2:

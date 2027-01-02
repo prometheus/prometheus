@@ -37,7 +37,11 @@ if [[ "${current_version}" -gt "${supported_version}" ]] ; then
    exit 1
 fi
 
-readarray -t mod_files < <(git ls-files go.mod go.work '*/go.mod' || find . -type f -name go.mod -or -name go.work)
+# Avoid readarray, which is not available in the Bash 3.2 shipped with macOS.
+mod_files=()
+while IFS= read -r mod_file; do
+  mod_files+=("${mod_file}")
+done < <(git ls-files go.mod go.work '*/go.mod' || find . -type f -name go.mod -or -name go.work)
 
 echo "Checking files ${mod_files[@]}"
 

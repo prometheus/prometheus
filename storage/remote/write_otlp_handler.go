@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/processor"
 	"go.opentelemetry.io/otel/metric/noop"
+	"go.uber.org/atomic"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -115,6 +117,47 @@ func NewOTLPWriteHandler(logger *slog.Logger, reg prometheus.Registerer, appenda
 	return wh
 }
 
+type cachedPromoteResourceAttributes struct {
+	hasResourceConstantLabels bool
+	included                  []string
+	excluded                  []string
+	promoteAll                bool
+	promoteAttrs              []string
+	ignoreAttrs               []string
+	compiled                  *otlptranslator.PromoteResourceAttributes
+}
+
+func (c *cachedPromoteResourceAttributes) matches(otlpCfg config.OTLPConfig) bool {
+	if c == nil {
+		return false
+	}
+	if otlpCfg.ResourceConstantLabels != nil || c.hasResourceConstantLabels {
+		if otlpCfg.ResourceConstantLabels == nil || !c.hasResourceConstantLabels {
+			return false
+		}
+		return slices.Equal(c.included, otlpCfg.ResourceConstantLabels.Included) &&
+			slices.Equal(c.excluded, otlpCfg.ResourceConstantLabels.Excluded)
+	}
+	return c.promoteAll == otlpCfg.PromoteAllResourceAttributes &&
+		slices.Equal(c.promoteAttrs, otlpCfg.PromoteResourceAttributes) &&
+		slices.Equal(c.ignoreAttrs, otlpCfg.IgnoreResourceAttributes)
+}
+
+func newCachedPromoteResourceAttributes(otlpCfg config.OTLPConfig) *cachedPromoteResourceAttributes {
+	c := &cachedPromoteResourceAttributes{
+		promoteAll:   otlpCfg.PromoteAllResourceAttributes,
+		promoteAttrs: slices.Clone(otlpCfg.PromoteResourceAttributes),
+		ignoreAttrs:  slices.Clone(otlpCfg.IgnoreResourceAttributes),
+		compiled:     otlptranslator.NewPromoteResourceAttributes(otlpCfg),
+	}
+	if otlpCfg.ResourceConstantLabels != nil {
+		c.hasResourceConstantLabels = true
+		c.included = slices.Clone(otlpCfg.ResourceConstantLabels.Included)
+		c.excluded = slices.Clone(otlpCfg.ResourceConstantLabels.Excluded)
+	}
+	return c
+}
+
 type rwExporter struct {
 	logger                       *slog.Logger
 	appendable                   storage.AppendableV2
@@ -125,6 +168,16 @@ type rwExporter struct {
 	enableOpenMetricsFloatLabels bool
 	translationWarnings          *prometheus.CounterVec
 	converterPool                sync.Pool
+	promotedAttrs                atomic.Pointer[cachedPromoteResourceAttributes]
+}
+
+func (rw *rwExporter) promoteResourceAttributes(otlpCfg config.OTLPConfig) *otlptranslator.PromoteResourceAttributes {
+	if cached := rw.promotedAttrs.Load(); cached.matches(otlpCfg) {
+		return cached.compiled
+	}
+	next := newCachedPromoteResourceAttributes(otlpCfg)
+	rw.promotedAttrs.Store(next)
+	return next.compiled
 }
 
 func (rw *rwExporter) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) (err error) {
@@ -135,7 +188,7 @@ func (rw *rwExporter) ConsumeMetrics(ctx context.Context, md pmetric.Metrics) (e
 	annots, err := converter.FromMetrics(ctx, md, otlptranslator.Settings{
 		AddMetricSuffixes:                    otlpCfg.TranslationStrategy.ShouldAddSuffixes(),
 		AllowUTF8:                            !otlpCfg.TranslationStrategy.ShouldEscape(),
-		PromoteResourceAttributes:            otlptranslator.NewPromoteResourceAttributes(otlpCfg),
+		PromoteResourceAttributes:            rw.promoteResourceAttributes(otlpCfg),
 		KeepIdentifyingResourceAttributes:    otlpCfg.KeepIdentifyingResourceAttributes,
 		ConvertHistogramsToNHCB:              otlpCfg.ConvertHistogramsToNHCB,
 		PromoteScopeMetadata:                 otlpCfg.PromoteScopeMetadata,

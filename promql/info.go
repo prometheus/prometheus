@@ -406,8 +406,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 
 	infoMetrics := map[string]struct{}{}
 	for _, is := range infoMat {
-		lblMap := is.Metric.Map()
-		infoMetrics[lblMap[model.MetricNameLabel]] = struct{}{}
+		infoMetrics[is.Metric.Get(model.MetricNameLabel)] = struct{}{}
 	}
 	sigfs := make(map[string]func(labels.Labels) string, len(infoMetrics))
 	for name := range infoMetrics {
@@ -452,7 +451,7 @@ func (ev *evaluator) combineWithInfoSeries(ctx context.Context, mat, infoMat Mat
 
 	infoSigs := make(map[uint64]string, len(infoMat))
 	for _, s := range infoMat {
-		name := s.Metric.Map()[model.MetricNameLabel]
+		name := s.Metric.Get(model.MetricNameLabel)
 		infoSigs[s.Metric.Hash()] = sigfs[name](s.Metric)
 	}
 
