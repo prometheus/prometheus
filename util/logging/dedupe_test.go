@@ -15,6 +15,7 @@ package logging
 
 import (
 	"bytes"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -88,4 +89,45 @@ func TestDedupeConcurrent(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() { concurrentWriteFunc() })
+}
+
+func TestDedupeAtMaxEntriesRefreshesExistingEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		d := Dedupe(promslog.New(&promslog.Config{Writer: &buf}), time.Second)
+		dlog := slog.New(d)
+		defer d.Stop()
+
+		for i := range maxEntries {
+			dlog.Info(fmt.Sprintf("msg-%d", i))
+		}
+		buf.Reset()
+
+		// Advance past repeat window while staying before garbage collection.
+		time.Sleep(2 * time.Second)
+		dlog.Info("msg-0")
+		dlog.Info("msg-0")
+		require.Equal(t, 1, strings.Count(buf.String(), "\n"))
+	})
+}
+
+func TestDedupeRepeatLongerThanDefaultExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		d := Dedupe(promslog.New(&promslog.Config{Writer: &buf}), 5*time.Minute)
+		dlog := slog.New(d)
+		defer d.Stop()
+
+		dlog.Info("slow-repeat")
+
+		// Past expireEntriesAfter (1m), still inside the 5m repeat window.
+		time.Sleep(2 * time.Minute)
+		dlog.Info("slow-repeat")
+		require.Equal(t, 1, strings.Count(buf.String(), "\n"))
+
+		// Advance past the 5m repeat window.
+		time.Sleep(4 * time.Minute)
+		dlog.Info("slow-repeat")
+		require.Equal(t, 2, strings.Count(buf.String(), "\n"))
+	})
 }
