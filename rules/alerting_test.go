@@ -1247,3 +1247,158 @@ func TestFiringAlertResetToPendingOnHoldDurationIncrease(t *testing.T) {
 		}
 	}
 }
+
+func TestAlertingRuleLimitKeepsExistingState(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{label="1"} 1
+			metric{label="2"} 1
+	`)
+	t.Cleanup(func() { _ = storage.Close() })
+
+	expr, _ := testParser.ParseExpr(`metric > 0`)
+	rule := NewAlertingRule(
+		"foo", expr, time.Minute, 0,
+		labels.FromStrings("test", "test"),
+		labels.EmptyLabels(), labels.EmptyLabels(), "",
+		true, promslog.NewNopLogger(),
+	)
+	ng := testEngine(t)
+	ctx := context.TODO()
+
+	// First evaluation: both alerts become pending (ActiveAt = t0).
+	_, err := rule.Eval(ctx, 0, time.Unix(0, 0), EngineQueryFunc(ng, storage), nil, 5)
+	require.NoError(t, err)
+	// Second evaluation after holdDuration: both alerts become firing.
+	_, err = rule.Eval(ctx, 0, time.Unix(120, 0), EngineQueryFunc(ng, storage), nil, 5)
+	require.NoError(t, err)
+	before := rule.ActiveAlerts()
+	require.Len(t, before, 2)
+	for _, a := range before {
+		require.Equal(t, StateFiring, a.State)
+		require.Equal(t, time.Unix(0, 0), a.ActiveAt)
+	}
+
+	// An evaluation exceeding the limit must not commit any alert-state changes.
+	_, err = rule.Eval(ctx, 0, time.Unix(180, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.Error(t, err)
+	during := rule.ActiveAlerts()
+	require.Len(t, during, 2)
+	for _, a := range during {
+		require.Equal(t, StateFiring, a.State, "existing firing alert must stay firing after a limit error")
+		require.Equal(t, time.Unix(0, 0), a.ActiveAt, "existing alert ActiveAt must not be reset")
+	}
+
+	// The next normal evaluation must keep the existing firing state.
+	_, err = rule.Eval(ctx, 0, time.Unix(240, 0), EngineQueryFunc(ng, storage), nil, 5)
+	require.NoError(t, err)
+	after := rule.ActiveAlerts()
+	require.Len(t, after, 2)
+	for _, a := range after {
+		require.Equal(t, StateFiring, a.State, "existing firing alert must stay firing after a limit error")
+		require.Equal(t, time.Unix(0, 0), a.ActiveAt, "existing alert ActiveAt must not be reset")
+	}
+}
+
+func TestAlertingRuleLimitKeepsStateOfAlertsMissingFromResult(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{instance="a"} 1 1 0 1 1
+			metric{instance="b"} 0 0 1 0 0
+			metric{instance="c"} 0 0 1 0 0
+	`)
+	t.Cleanup(func() { _ = storage.Close() })
+
+	expr, _ := testParser.ParseExpr(`metric > 0`)
+	rule := NewAlertingRule(
+		"foo", expr, time.Minute, 0,
+		labels.FromStrings("test", "test"),
+		labels.EmptyLabels(), labels.EmptyLabels(), "",
+		true, promslog.NewNopLogger(),
+	)
+	ng := testEngine(t)
+	ctx := context.TODO()
+
+	// t=0: a becomes pending. t=60: a fires and keeps ActiveAt = 0.
+	_, err := rule.Eval(ctx, 0, time.Unix(0, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.NoError(t, err)
+	_, err = rule.Eval(ctx, 0, time.Unix(60, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.NoError(t, err)
+	before := rule.ActiveAlerts()
+	require.Len(t, before, 1)
+	require.Equal(t, StateFiring, before[0].State)
+	require.Equal(t, time.Unix(0, 0), before[0].ActiveAt)
+
+	// t=120: a is absent from the result and the result (b, c) exceeds the limit.
+	// The rejected evaluation must not resolve a or commit b and c.
+	_, err = rule.Eval(ctx, 0, time.Unix(120, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.Error(t, err)
+	during := rule.ActiveAlerts()
+	require.Len(t, during, 1)
+	require.Equal(t, StateFiring, during[0].State, "alert missing from an over-limit result must keep firing")
+	require.Equal(t, time.Unix(0, 0), during[0].ActiveAt, "alert missing from an over-limit result must not restart")
+
+	// t=180: a is back in the result and continues firing with the original ActiveAt.
+	_, err = rule.Eval(ctx, 0, time.Unix(180, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.NoError(t, err)
+	after := rule.ActiveAlerts()
+	require.Len(t, after, 1)
+	require.Equal(t, StateFiring, after[0].State)
+	require.Equal(t, time.Unix(0, 0), after[0].ActiveAt)
+}
+
+func TestAlertingRuleLimitUnblocksAfterKeepFiringFor(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{instance="a"} 1 1 0 0 0 0 0 0 0
+			metric{instance="b"} 0 0 1 1 1 1 1 1 1
+	`)
+	t.Cleanup(func() { _ = storage.Close() })
+
+	expr, _ := testParser.ParseExpr(`metric > 0`)
+	rule := NewAlertingRule(
+		"foo", expr, time.Minute, 5*time.Minute,
+		labels.FromStrings("test", "test"),
+		labels.EmptyLabels(), labels.EmptyLabels(), "",
+		true, promslog.NewNopLogger(),
+	)
+	ng := testEngine(t)
+	ctx := context.TODO()
+
+	// t=0: a is pending, t=60: a fires.
+	_, err := rule.Eval(ctx, 0, time.Unix(0, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.NoError(t, err)
+	_, err = rule.Eval(ctx, 0, time.Unix(60, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.NoError(t, err)
+	firing := rule.ActiveAlerts()
+	require.Len(t, firing, 1)
+	require.Equal(t, StateFiring, firing[0].State)
+	require.Equal(t, "a", firing[0].Labels.Get("instance"))
+
+	// From t=120 a is absent and b is present. While a is still inside
+	// keep_firing_for it counts toward the limit, so b stays rejected.
+	for _, sec := range []int64{120, 180, 240, 300, 360} {
+		_, err = rule.Eval(ctx, 0, time.Unix(sec, 0), EngineQueryFunc(ng, storage), nil, 1)
+		require.Error(t, err, "evaluation at t=%d must stay rejected while a is within keep_firing_for", sec)
+	}
+	blocked := rule.ActiveAlerts()
+	require.Len(t, blocked, 1)
+	require.Equal(t, "a", blocked[0].Labels.Get("instance"), "b must not be committed while the evaluation is rejected")
+
+	// At t=420 keep_firing_for has elapsed since a disappeared at t=120: a
+	// resolves, no longer counts, and the evaluation with only b succeeds.
+	_, err = rule.Eval(ctx, 0, time.Unix(420, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.NoError(t, err, "evaluation must succeed once keep_firing_for elapsed")
+	admitted := rule.ActiveAlerts()
+	require.Len(t, admitted, 1)
+	require.Equal(t, "b", admitted[0].Labels.Get("instance"))
+	require.Equal(t, StatePending, admitted[0].State)
+
+	// b fires on the next evaluation after the hold duration.
+	_, err = rule.Eval(ctx, 0, time.Unix(480, 0), EngineQueryFunc(ng, storage), nil, 1)
+	require.NoError(t, err)
+	fired := rule.ActiveAlerts()
+	require.Len(t, fired, 1)
+	require.Equal(t, "b", fired[0].Labels.Get("instance"))
+	require.Equal(t, StateFiring, fired[0].State, "b must fire once keep_firing_for elapsed")
+}

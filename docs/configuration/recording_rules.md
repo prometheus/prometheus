@@ -156,9 +156,10 @@ See also the
 
 A limit for alerts produced by alerting rules and series produced recording rules
 can be configured per-group. When the limit is exceeded, _all_ series produced
-by the rule are discarded, and if it's an alerting rule, _all_ alerts for
-the rule, active, pending, or inactive, are cleared as well. The event will be
-recorded as an error in the evaluation, and as such no stale markers are
+by the rule are discarded. For an alerting rule, the evaluation is discarded as
+a whole: alerts that are already active or pending keep their state and `for`
+timers, and no new alerts are created by the rejected evaluation. The event will
+be recorded as an error in the evaluation, and as such no stale markers are
 written.
 
 ## Rule query offset
