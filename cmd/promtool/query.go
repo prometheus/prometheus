@@ -161,9 +161,12 @@ func QuerySeries(url *url.URL, roundTripper http.RoundTripper, matchers []string
 
 	// Run query against client.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	val, _, _, err := api.Series(ctx, matchers, stime, etime) // Ignoring warnings and infos for now.
+	val, warn, _, err := api.Series(ctx, matchers, stime, etime)
 	cancel()
 
+	for _, v := range warn {
+		fmt.Fprintln(os.Stderr, "query warning:", v)
+	}
 	if err != nil {
 		return handleAPIError(err)
 	}
@@ -214,14 +217,9 @@ func handleAPIError(err error) int {
 }
 
 func parseStartTimeAndEndTime(start, end string) (time.Time, time.Time, error) {
-	var (
-		minTime = time.Now().Add(-9999 * time.Hour)
-		maxTime = time.Now().Add(9999 * time.Hour)
-		err     error
-	)
-
-	stime := minTime
-	etime := maxTime
+	// The client omits zero times so the server can apply its metadata query defaults.
+	var stime, etime time.Time
+	var err error
 
 	if start != "" {
 		stime, err = parseTime(start)
