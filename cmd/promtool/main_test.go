@@ -88,6 +88,53 @@ func TestQueryRange(t *testing.T) {
 	require.Equal(t, 0, exitCode)
 }
 
+func TestQueryMetadataTimeBounds(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+		want url.Values
+	}{
+		{
+			name: "series without bounds",
+			args: []string{"series"},
+			want: url.Values{"match[]": {"up"}},
+		},
+		{
+			name: "labels with historical end only",
+			args: []string{"labels", "job", "--end=1970-01-02T00:00:00Z"},
+			want: url.Values{"match[]": {"up"}, "end": {"86400"}},
+		},
+		{
+			name: "series with start at epoch",
+			args: []string{"series", "--start=0"},
+			want: url.Values{"match[]": {"up"}, "start": {"0"}},
+		},
+		{
+			name: "series forwards server warnings",
+			args: []string{"series", "--start=0", "--end=60"},
+			want: url.Values{"match[]": {"up"}, "start": {"0"}, "end": {"60"}},
+		},
+		{
+			name: "labels with both bounds",
+			args: []string{"labels", "job", "--start=0", "--end=60"},
+			want: url.Values{"match[]": {"up"}, "start": {"0"}, "end": {"60"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, getRequest := mockServer(http.StatusOK, `{"status":"success","data":[],"warnings":["range warning"]}`)
+			defer s.Close()
+			args := []string{"-test.main", "query", tc.args[0], s.URL, "--match=up"}
+			cmd := exec.CommandContext(t.Context(), promtoolPath, append(args, tc.args[1:]...)...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			require.NoError(t, cmd.Run(), stderr.String())
+			require.Equal(t, tc.want, getRequest().Form)
+			require.Contains(t, stderr.String(), "query warning: range warning")
+		})
+	}
+}
+
 func TestQueryInstant(t *testing.T) {
 	t.Parallel()
 	s, getRequest := mockServer(200, `{"status": "success", "data": {"resultType": "vector", "result": []}}`)
