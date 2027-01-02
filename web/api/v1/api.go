@@ -269,6 +269,9 @@ type API struct {
 	customStatsRenderer bool // See validateStatsParam: a custom StatsRenderer's `stats` vocabulary is not validated.
 	notificationsGetter func() []notifications.Notification
 	notificationsSub    func() (<-chan notifications.Notification, func(), bool)
+	// shutdownCh is closed when the server begins shutting down, so long-lived
+	// streams can exit promptly. Nil if unset.
+	shutdownCh <-chan struct{}
 	// Allows customizing the default mapping
 	overrideErrorCode OverrideErrorCode
 
@@ -2668,6 +2671,12 @@ func (api *API) notifications(w http.ResponseWriter, r *http.Request) {
 	api.respond(w, r, api.notificationsGetter(), nil, "")
 }
 
+// SetShutdownCh registers a channel closed when the server begins shutting
+// down, allowing long-lived streams to terminate promptly.
+func (api *API) SetShutdownCh(ch <-chan struct{}) {
+	api.shutdownCh = ch
+}
+
 func (api *API) notificationsSSE(w http.ResponseWriter, r *http.Request) {
 	httputil.SetCORS(w, api.CORSOrigin, r)
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -2675,7 +2684,7 @@ func (api *API) notificationsSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 
 	// Subscribe to notifications.
-	notifications, unsubscribe, ok := api.notificationsSub()
+	events, unsubscribe, ok := api.notificationsSub()
 	if !ok {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -2695,7 +2704,7 @@ func (api *API) notificationsSSE(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
-		case notification := <-notifications:
+		case notification := <-events:
 			// Marshal the notification to JSON.
 			jsonData, err := json.Marshal(notification)
 			if err != nil {
@@ -2708,6 +2717,14 @@ func (api *API) notificationsSSE(w http.ResponseWriter, r *http.Request) {
 
 			// Flush the response to ensure the data is sent immediately.
 			flusher.Flush()
+
+			// End the stream on shutdown so it does not hold up graceful
+			// shutdown for the full timeout. Finite requests still drain.
+			if notification.Text == notifications.ShuttingDown {
+				return
+			}
+		case <-api.shutdownCh:
+			return
 		case <-r.Context().Done():
 			return
 		}
