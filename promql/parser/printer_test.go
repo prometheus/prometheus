@@ -178,6 +178,18 @@ func TestExprString(t *testing.T) {
 			out: `a + fill (5) b`,
 		},
 		{
+			in:  `requests / fill_left(0) fill_right(-0) budget`,
+			out: `requests / fill_left (0) fill_right (-0) budget`,
+		},
+		{
+			in:  `requests / fill_left(-0) fill_right(0) budget`,
+			out: `requests / fill_left (-0) fill_right (0) budget`,
+		},
+		{
+			in:  `requests / fill_left(-0) fill_right(-0) budget`,
+			out: `requests / fill (-0) budget`,
+		},
+		{
 			in:  `a + on(b) group_left fill(-23) c`,
 			out: `a + on (b) group_left () fill (-23) c`,
 		},

@@ -220,17 +220,16 @@ func (node *BinaryExpr) getMatchingStr() string {
 			matching += b.String()
 		}
 
-		if vm.FillValues.LHS != nil || vm.FillValues.RHS != nil {
-			if vm.FillValues.LHS != nil && vm.FillValues.RHS != nil && *vm.FillValues.LHS == *vm.FillValues.RHS {
-				matching += fmt.Sprintf(" fill (%v)", *vm.FillValues.LHS)
-			} else {
-				if vm.FillValues.LHS != nil {
-					matching += fmt.Sprintf(" fill_left (%v)", *vm.FillValues.LHS)
-				}
-				if vm.FillValues.RHS != nil {
-					matching += fmt.Sprintf(" fill_right (%v)", *vm.FillValues.RHS)
-				}
-			}
+		lhs, rhs := vm.FillValues.LHS, vm.FillValues.RHS
+		// Opposite signed zeros compare equal but can produce different results.
+		if lhs != nil && rhs != nil && *lhs == *rhs && math.Signbit(*lhs) == math.Signbit(*rhs) {
+			return matching + fmt.Sprintf(" fill (%v)", *lhs)
+		}
+		if lhs != nil {
+			matching += fmt.Sprintf(" fill_left (%v)", *lhs)
+		}
+		if rhs != nil {
+			matching += fmt.Sprintf(" fill_right (%v)", *rhs)
 		}
 	}
 	return matching
