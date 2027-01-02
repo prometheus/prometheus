@@ -1708,3 +1708,8 @@ func TestIndexV4Feature(t *testing.T) {
 		})
 	}
 }
+
+func TestTSDBOptionsEnableCommitStats(t *testing.T) {
+	var c flagConfig
+	require.True(t, c.tsdb.ToTSDBOptions().EnableCommitStats)
+}

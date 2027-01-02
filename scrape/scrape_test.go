@@ -9617,6 +9617,225 @@ func testScrapeLoopSeriesAddedDuplicates(t *testing.T, appV2 bool) {
 	require.Equal(t, 4.0, prom_testutil.ToFloat64(sl.metrics.targetScrapeSampleDuplicate))
 }
 
+func TestScrapeLoopCommitStatsDuplicates(t *testing.T) {
+	dropQuantile := []*relabel.Config{
+		{
+			Action: relabel.LabelDrop,
+			Regex:  relabel.MustNewRegexp("quantile"),
+		},
+	}
+
+	t.Run("relabel collisions", func(t *testing.T) {
+		for _, tc := range []struct {
+			name               string
+			body               string
+			enableCommitStats  bool
+			useFanout          bool
+			wantDuplicates     float64
+			wantWarnSubstr     string
+			wantDebugSubstr    string
+			wantStoredFirstVal float64
+		}{
+			{
+				name: "different values across collapsed quantiles",
+				body: strings.Join([]string{
+					`go_gc_duration_seconds{quantile="0"} 1`,
+					`go_gc_duration_seconds{quantile="0.25"} 2`,
+					`go_gc_duration_seconds{quantile="0.5"} 3`,
+					`go_gc_duration_seconds{quantile="0.75"} 4`,
+					`go_gc_duration_seconds{quantile="1"} 5`,
+					"",
+				}, "\n"),
+				enableCommitStats:  true,
+				wantDuplicates:     4,
+				wantWarnSubstr:     `level=WARN msg="Error on ingesting samples with different value but same timestamp" target=http://localhost:9090/metrics num_dropped=4`,
+				wantDebugSubstr:    `level=DEBUG msg="Duplicate sample for timestamp" target=http://localhost:9090/metrics series="{__name__=\"go_gc_duration_seconds\", instance=\"localhost:9090\", job=\"prometheus\"}" num_dropped=4`,
+				wantStoredFirstVal: 1,
+			},
+			{
+				name: "identical values stay quiet",
+				body: strings.Join([]string{
+					`go_gc_duration_seconds{quantile="0"} 1`,
+					`go_gc_duration_seconds{quantile="0.25"} 1`,
+					"",
+				}, "\n"),
+				enableCommitStats:  true,
+				wantDuplicates:     0,
+				wantStoredFirstVal: 1,
+			},
+			{
+				name: "different values through fanout storage",
+				body: strings.Join([]string{
+					`go_gc_duration_seconds{quantile="0"} 10`,
+					`go_gc_duration_seconds{quantile="1"} 20`,
+					"",
+				}, "\n"),
+				enableCommitStats:  true,
+				useFanout:          true,
+				wantDuplicates:     1,
+				wantWarnSubstr:     `level=WARN msg="Error on ingesting samples with different value but same timestamp" target=http://localhost:9090/metrics num_dropped=1`,
+				wantDebugSubstr:    `level=DEBUG msg="Duplicate sample for timestamp" target=http://localhost:9090/metrics series="{__name__=\"go_gc_duration_seconds\", instance=\"localhost:9090\", job=\"prometheus\"}" num_dropped=1`,
+				wantStoredFirstVal: 10,
+			},
+			{
+				name: "commit stats disabled",
+				body: strings.Join([]string{
+					`go_gc_duration_seconds{quantile="0"} 1`,
+					`go_gc_duration_seconds{quantile="1"} 2`,
+					"",
+				}, "\n"),
+				enableCommitStats:  false,
+				wantDuplicates:     0,
+				wantStoredFirstVal: 1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := teststorage.New(t, func(opt *tsdb.Options) {
+					opt.EnableCommitStats = tc.enableCommitStats
+				})
+				var appV2 storage.AppendableV2 = s
+				if tc.useFanout {
+					appV2 = storage.NewFanout(promslog.NewNopLogger(), s)
+				}
+
+				target := NewTarget(
+					labels.FromStrings(
+						model.JobLabel, "prometheus",
+						model.InstanceLabel, "localhost:9090",
+						model.SchemeLabel, "http",
+						model.AddressLabel, "localhost:9090",
+						model.MetricsPathLabel, "/metrics",
+					),
+					&config.ScrapeConfig{
+						Scheme:      "http",
+						MetricsPath: "/metrics",
+					},
+					nil,
+					nil,
+				)
+
+				var logBuf bytes.Buffer
+				logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})).With("target", target)
+
+				sl, scraper := newTestScrapeLoop(t, func(sl *scrapeLoop) {
+					sl.appendableV2 = appV2
+					sl.l = logger
+					sl.fallbackScrapeProtocol = "text/plain"
+					sl.sampleMutator = func(l labels.Labels) labels.Labels {
+						return mutateSampleLabels(l, target, false, dropQuantile)
+					}
+					sl.reportSampleMutator = func(l labels.Labels) labels.Labels {
+						return mutateReportSampleLabels(l, target)
+					}
+				})
+				scraper.scrapeFunc = func(_ context.Context, w io.Writer) error {
+					_, err := io.WriteString(w, tc.body)
+					return err
+				}
+
+				scrapeTime := time.Unix(1000, 0)
+				sl.scrapeAndReport(time.Time{}, scrapeTime, nil)
+				require.NoError(t, scraper.lastError)
+
+				require.Equal(t, tc.wantDuplicates, prom_testutil.ToFloat64(sl.metrics.targetScrapeSampleDuplicate))
+				logs := logBuf.String()
+				if tc.wantWarnSubstr != "" {
+					require.Contains(t, logs, tc.wantWarnSubstr)
+					require.Contains(t, logs, tc.wantDebugSubstr)
+				} else {
+					require.NotContains(t, logs, "level=WARN")
+				}
+
+				q, err := s.Querier(0, math.MaxInt64)
+				require.NoError(t, err)
+				defer q.Close()
+				ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "go_gc_duration_seconds"))
+				require.True(t, ss.Next())
+				it := ss.At().Iterator(nil)
+				require.Equal(t, chunkenc.ValFloat, it.Next())
+				_, v := it.At()
+				require.Equal(t, tc.wantStoredFirstVal, v)
+				require.Equal(t, chunkenc.ValNone, it.Next())
+				require.NoError(t, it.Err())
+				require.False(t, ss.Next())
+				require.NoError(t, ss.Err())
+			})
+		}
+	})
+
+	t.Run("mixed append-time and commit-time duplicates", func(t *testing.T) {
+		s := teststorage.New(t, func(opt *tsdb.Options) {
+			opt.EnableCommitStats = true
+		})
+		target := NewTarget(
+			labels.FromStrings(
+				model.JobLabel, "prometheus",
+				model.InstanceLabel, "localhost:9090",
+				model.SchemeLabel, "http",
+				model.AddressLabel, "localhost:9090",
+				model.MetricsPathLabel, "/metrics",
+			),
+			&config.ScrapeConfig{
+				Scheme:      "http",
+				MetricsPath: "/metrics",
+			},
+			nil,
+			nil,
+		)
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})).With("target", target)
+
+		sl, scraper := newTestScrapeLoop(t, func(sl *scrapeLoop) {
+			sl.appendableV2 = s
+			sl.l = logger
+			sl.fallbackScrapeProtocol = "text/plain"
+			sl.sampleMutator = func(l labels.Labels) labels.Labels {
+				return mutateSampleLabels(l, target, false, dropQuantile)
+			}
+			sl.reportSampleMutator = func(l labels.Labels) labels.Labels {
+				return mutateReportSampleLabels(l, target)
+			}
+		})
+
+		// First line duplicates an identical raw series (caught at Append), while the
+		// quantile lines collapse via metric relabeling (caught at Commit).
+		body := strings.Join([]string{
+			`dup_raw 1`,
+			`dup_raw 2`,
+			`go_gc_duration_seconds{quantile="0"} 10`,
+			`go_gc_duration_seconds{quantile="0.5"} 20`,
+			"",
+		}, "\n")
+		scraper.scrapeFunc = func(_ context.Context, w io.Writer) error {
+			_, err := io.WriteString(w, body)
+			return err
+		}
+
+		sl.scrapeAndReport(time.Time{}, time.Unix(1000, 0), nil)
+		require.NoError(t, scraper.lastError)
+		require.Equal(t, 2.0, prom_testutil.ToFloat64(sl.metrics.targetScrapeSampleDuplicate))
+		require.Equal(t, 2, strings.Count(logBuf.String(), `msg="Error on ingesting samples with different value but same timestamp"`))
+	})
+
+	t.Run("appenderV2 wrappers forward CommitStats", func(t *testing.T) {
+		s := teststorage.New(t, func(opt *tsdb.Options) {
+			opt.EnableCommitStats = true
+		})
+		app := appenderV2WithLimits(s.AppenderV2(t.Context()), 100, 100, 4)
+		lset := labels.FromStrings(model.MetricNameLabel, "dup_metric")
+		_, err := app.Append(0, lset, 0, 1000, 1, nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+		_, err = app.Append(0, lset, 0, 1000, 2, nil, nil, storage.AOptions{})
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+
+		reporter, ok := app.(storage.CommitStatsReporter)
+		require.True(t, ok)
+		require.Equal(t, 1, reporter.CommitStats().DiscardedSamples.TotalDifferentValue())
+	})
+}
+
 // This tests running a full scrape loop and checking that the scrape option
 // `native_histogram_min_bucket_factor` is used correctly.
 func TestNativeHistogramMaxSchemaSet(t *testing.T) {
