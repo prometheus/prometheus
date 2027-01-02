@@ -74,6 +74,7 @@ Perform service discovery for the given job name and report the results, includi
 | Flag | Description | Default |
 | --- | --- | --- |
 | <code class="text-nowrap">--timeout</code> | The time to wait for discovery results. | `30s` |
+| <code class="text-nowrap">--snapshot</code> | Service discovery result mode: union or latest. | `union` |
 
 
 

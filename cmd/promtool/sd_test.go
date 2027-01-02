@@ -79,3 +79,75 @@ func TestSDCheckResult(t *testing.T) {
 
 	testutil.RequireEqual(t, expectedSDCheckResult, getSDCheckResult(targetGroups, scrapeConfig))
 }
+
+func TestLatestTargetGroupSnapshot(t *testing.T) {
+	snapshot := newSDTargetGroupSnapshot()
+
+	first := &targetgroup.Group{
+		Source: "service-a",
+		Targets: []model.LabelSet{
+			{"__address__": "localhost:8080"},
+		},
+	}
+
+	updated := &targetgroup.Group{
+		Source: "service-a",
+		Targets: []model.LabelSet{
+			{"__address__": "localhost:9090"},
+		},
+	}
+
+	other := &targetgroup.Group{
+		Source: "service-a",
+		Targets: []model.LabelSet{
+			{"__address__": "localhost:7070"},
+		},
+	}
+
+	snapshot.Update(0, []*targetgroup.Group{first})
+	snapshot.Update(0, []*targetgroup.Group{updated})
+
+	require.Equal(t, []*targetgroup.Group{updated}, snapshot.Groups())
+
+	snapshot.Update(1, []*targetgroup.Group{other})
+
+	require.ElementsMatch(t,
+		[]*targetgroup.Group{updated, other},
+		snapshot.Groups(),
+	)
+
+	snapshot.Update(0, []*targetgroup.Group{
+		{Source: "service-a"},
+	})
+
+	require.Equal(t, []*targetgroup.Group{other}, snapshot.Groups())
+}
+
+func TestLatestTargetGroupSnapshotOrdering(t *testing.T) {
+	snapshot := newSDTargetGroupSnapshot()
+
+	groupZ := &targetgroup.Group{
+		Source:  "z",
+		Targets: []model.LabelSet{{"__address__": "localhost:9003"}},
+	}
+	groupA2 := &targetgroup.Group{
+		Source:  "a",
+		Targets: []model.LabelSet{{"__address__": "localhost:9002"}},
+	}
+	groupB := &targetgroup.Group{
+		Source:  "b",
+		Targets: []model.LabelSet{{"__address__": "localhost:9001"}},
+	}
+	groupA1 := &targetgroup.Group{
+		Source:  "a",
+		Targets: []model.LabelSet{{"__address__": "localhost:9000"}},
+	}
+
+	snapshot.Update(2, []*targetgroup.Group{groupZ, groupA2})
+	snapshot.Update(1, []*targetgroup.Group{groupB, groupA1})
+
+	require.Equal(t,
+		[]*targetgroup.Group{groupA1, groupB, groupA2, groupZ},
+		snapshot.Groups(),
+	)
+}
