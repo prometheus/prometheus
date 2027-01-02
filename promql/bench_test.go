@@ -391,10 +391,11 @@ func BenchmarkJoinQuery(b *testing.B) {
 	stor.DisableCompactions() // Don't want auto-compaction disrupting timings.
 
 	opts := promql.EngineOpts{
-		Logger:     nil,
-		Reg:        nil,
-		MaxSamples: 50000000,
-		Timeout:    100 * time.Second,
+		Logger:           nil,
+		Reg:              nil,
+		MaxSamples:       50000000,
+		Timeout:          100 * time.Second,
+		EnableAtModifier: true,
 	}
 	engine := promqltest.NewTestEngineWithOpts(b, opts)
 
@@ -428,6 +429,39 @@ func BenchmarkJoinQuery(b *testing.B) {
 		},
 		{
 			expr:  `rpc_request_success_total UNLESS rpc_request_error_total{instance=~"0.*"}`, // 0.* keeps 1/16 of UUID values
+			steps: steps,
+		},
+		// Step-invariant joins (#9368).
+		{
+			expr:  `rpc_request_success_total + (rpc_request_error_total @ end())`,
+			steps: steps,
+		},
+		{
+			expr:  `rpc_request_success_total + ON (job, instance) GROUP_LEFT rpc_request_error_total @ end()`,
+			steps: steps,
+		},
+		{
+			expr:  `(rpc_request_error_total @ end()) + ON (job, instance) GROUP_RIGHT rpc_request_success_total`,
+			steps: steps,
+		},
+		{
+			expr:  `rpc_request_success_total AND (rpc_request_error_total{instance=~"0.*"} @ end())`,
+			steps: steps,
+		},
+		{
+			expr:  `rate(rpc_request_success_total[1m]) AND topk(5, rate(rpc_request_success_total[1h] @ end()))`,
+			steps: steps,
+		},
+		{
+			expr:  `rpc_request_success_total OR (rpc_request_error_total{instance=~"0.*"} @ end())`,
+			steps: steps,
+		},
+		{
+			expr:  `(rpc_request_error_total{instance=~"0.*"} @ end()) OR rpc_request_success_total`,
+			steps: steps,
+		},
+		{
+			expr:  `rpc_request_success_total UNLESS (rpc_request_error_total{instance=~"0.*"} @ end())`,
 			steps: steps,
 		},
 	} {

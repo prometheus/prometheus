@@ -1847,6 +1847,9 @@ type EvalNodeHelper struct {
 	matchedSigsPresent []bool
 	resultMetric       map[string]labels.Labels
 	numSigs            int
+	lhsStepInvariant   bool
+	rhsStepInvariant   bool
+	sigsCached         bool
 
 	// For info series matching.
 	rightStrSigs map[string]Sample
@@ -2068,16 +2071,58 @@ func (enh *EvalNodeHelper) getOrCreateLblsWithQuantile(lbls labels.Labels, quant
 	return cachedLblsWithQuantile
 }
 
+func isStepInvariantVectorOrScalar(e parser.Expr) (*parser.StepInvariantExpr, bool) {
+	si, ok := e.(*parser.StepInvariantExpr)
+	if !ok {
+		return nil, false
+	}
+	switch si.Expr.(type) {
+	case *parser.MatrixSelector, *parser.SubqueryExpr:
+		return nil, false
+	}
+	return si, true
+}
+
+func newJoinSignatureFunc(matching *parser.VectorMatching) func(labels.Labels) string {
+	buf := make([]byte, 0, 1024)
+	names := slices.Clone(matching.MatchingLabels)
+	if matching.On {
+		slices.Sort(names)
+		return func(lset labels.Labels) string {
+			return string(lset.BytesWithLabels(buf, names...))
+		}
+	}
+	names = append([]string{model.MetricNameLabel, model.MetricTypeLabel, model.MetricUnitLabel}, names...)
+	slices.Sort(names)
+	return func(lset labels.Labels) string {
+		return string(lset.BytesWithoutLabels(buf, names...))
+	}
+}
+
+func putMatrixPointSlices(mat Matrix) {
+	for _, s := range mat {
+		putFPointSlice(s.Floats)
+		putHPointSlice(s.Histograms)
+	}
+}
+
 // rangeEval evaluates the given expressions, and then for each step calls
 // the given funcCall with the values computed for each expression at that
 // step. The return value is the combination into time series of all the
 // function call results.
 // The matching (if provided) can be used to prepare the helper
 // for each series, then passed to each call funcCall.
-func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatching, funcCall func([]Vector, Matrix, [][]EvalSeriesHelper, *EvalNodeHelper) (Vector, annotations.Annotations), exprs ...parser.Expr) (Matrix, annotations.Annotations) {
+// When reuseStepInvariant is true, StepInvariantExpr arguments are evaluated
+// once without replicating points across steps; callers must not rely on
+// input Sample.T matching the current step timestamp or mutate input vectors.
+func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatching, reuseStepInvariant bool, funcCall func([]Vector, Matrix, [][]EvalSeriesHelper, *EvalNodeHelper) (Vector, annotations.Annotations), exprs ...parser.Expr) (Matrix, annotations.Annotations) {
 	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
 	matrixes := make([]Matrix, len(exprs))
 	origMatrixes := make([]Matrix, len(exprs))
+	var stepInvariant []bool
+	if reuseStepInvariant {
+		stepInvariant = make([]bool, len(exprs))
+	}
 	originalNumSamples := ev.currentSamples
 	useSignatures := matching != nil
 
@@ -2086,6 +2131,22 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		// Functions will take string arguments from the expressions, not the values.
 		if e == nil || e.Type() == parser.ValueTypeString {
 			continue
+		}
+		if reuseStepInvariant {
+			if si, ok := isStepInvariantVectorOrScalar(e); ok {
+				val, ws := ev.evalStepInvariantOnce(ctx, si)
+				warnings.Merge(ws)
+				mat, ok := val.(Matrix)
+				if !ok {
+					panic(fmt.Errorf("unexpected result in StepInvariantExpr evaluation: %T", e))
+				}
+				// Do not add single-step slices to origMatrixes: returning cap-1 slices
+				// to fPointPool/hPointPool would cause range queries to pull tiny slices
+				// and reallocate repeatedly.
+				matrixes[i] = mat
+				stepInvariant[i] = true
+				continue
+			}
 		}
 		// ev.currentSamples will be updated to the correct value within the ev.eval call.
 		val, ws := ev.eval(ctx, e)
@@ -2109,37 +2170,23 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		}
 	}
 	enh := &EvalNodeHelper{Out: make(Vector, 0, biggestLen), LookbackDelta: ev.lookbackDelta, enableDelayedNameRemoval: ev.enableDelayedNameRemoval}
+	if reuseStepInvariant && len(exprs) == 2 {
+		enh.lhsStepInvariant = stepInvariant[0]
+		enh.rhsStepInvariant = stepInvariant[1]
+	}
 	type seriesAndTimestamp struct {
 		Series
 		ts int64
 	}
 	seriess := make(map[uint64]seriesAndTimestamp, biggestLen) // Output series by series hash.
-	tempNumSamples := ev.currentSamples
 
 	var (
 		seriesHelpers [][]EvalSeriesHelper
-		bufHelpers    [][]EvalSeriesHelper // Buffer updated on each step
+		bufHelpers    [][]EvalSeriesHelper // Buffer updated on each step.
 	)
 
 	if useSignatures {
-		var (
-			// Function to compute the join signature for each series.
-			sigf  func(labels.Labels) string
-			buf   = make([]byte, 0, 1024)
-			names = slices.Clone(matching.MatchingLabels)
-		)
-		if matching.On {
-			slices.Sort(names)
-			sigf = func(lset labels.Labels) string {
-				return string(lset.BytesWithLabels(buf, names...))
-			}
-		} else { // "without"
-			names = append([]string{model.MetricNameLabel, model.MetricTypeLabel, model.MetricUnitLabel}, names...)
-			slices.Sort(names)
-			sigf = func(lset labels.Labels) string {
-				return string(lset.BytesWithoutLabels(buf, names...))
-			}
-		}
+		sigf := newJoinSignatureFunc(matching)
 
 		seriesHelpers = make([][]EvalSeriesHelper, len(exprs))
 		bufHelpers = make([][]EvalSeriesHelper, len(exprs))
@@ -2148,7 +2195,9 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 
 		for i := range exprs {
 			seriesHelpers[i] = make([]EvalSeriesHelper, len(matrixes[i]))
-			bufHelpers[i] = make([]EvalSeriesHelper, len(matrixes[i]))
+			if !reuseStepInvariant || !stepInvariant[i] {
+				bufHelpers[i] = make([]EvalSeriesHelper, len(matrixes[i]))
+			}
 
 			for si, series := range matrixes[i] {
 				strSig := sigf(series.Metric)
@@ -2165,6 +2214,36 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		}
 	}
 
+	// Populate step-invariant input vectors once before the step loop.
+	if reuseStepInvariant {
+		for i := range exprs {
+			if !stepInvariant[i] {
+				continue
+			}
+			for _, series := range matrixes[i] {
+				if len(series.Floats)+len(series.Histograms) != 1 {
+					panic(errors.New("unexpected number of samples"))
+				}
+				if len(series.Floats) > 0 {
+					vectors[i] = append(vectors[i], Sample{Metric: series.Metric, F: series.Floats[0].F, T: ev.startTimestamp, DropName: series.DropName})
+				} else {
+					vectors[i] = append(vectors[i], Sample{Metric: series.Metric, H: series.Histograms[0].H, T: ev.startTimestamp, DropName: series.DropName})
+				}
+			}
+			if useSignatures {
+				bufHelpers[i] = seriesHelpers[i]
+			}
+			// Match gatherVector accounting: count one sample per series (for histograms
+			// only the pointer is copied into the vector, not the whole histogram).
+			ev.currentSamples += len(vectors[i])
+			if ev.currentSamples > ev.maxSamples {
+				ev.error(ErrTooManySamples(env))
+			}
+			ev.samplesStats.UpdatePeak(ev.currentSamples)
+		}
+	}
+	tempNumSamples := ev.currentSamples
+
 	for ts := ev.startTimestamp; ts <= ev.endTimestamp; ts += ev.interval {
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
 			ev.error(err)
@@ -2173,6 +2252,9 @@ func (ev *evaluator) rangeEval(ctx context.Context, matching *parser.VectorMatch
 		ev.currentSamples = tempNumSamples
 		// Gather input vectors for this timestamp.
 		for i := range exprs {
+			if reuseStepInvariant && stepInvariant[i] {
+				continue
+			}
 			var bh []EvalSeriesHelper
 			var sh []EvalSeriesHelper
 			if useSignatures {
@@ -2806,7 +2888,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 				sortedGrouping = append(sortedGrouping, valueLabel.Val)
 				slices.Sort(sortedGrouping)
 			}
-			return ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			return ev.rangeEval(ctx, nil, false, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 				return ev.aggregationCountValues(e, sortedGrouping, valueLabel.Val, v[0], enh)
 			}, e.Expr)
 		}
@@ -2902,7 +2984,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 			// in the callback: rangeEval would then merge the total of the earlier steps again on
 			// each step, and the counts in mergeable annotations, such as the histogram_quantile
 			// forced monotonicity info, would be wrong.
-			mat, ws := ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			mat, ws := ev.rangeEval(ctx, nil, false, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 				return call(v, nil, e.Args, enh)
 			}, e.Args...)
 			return mat, warnings.Merge(ws)
@@ -3248,39 +3330,48 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 
 		switch lt, rt := e.LHS.Type(), e.RHS.Type(); {
 		case lt == parser.ValueTypeScalar && rt == parser.ValueTypeScalar:
-			return ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			return ev.rangeEval(ctx, nil, true, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 				val := scalarBinop(e.Op, v[0][0].F, v[1][0].F)
 				return append(enh.Out, Sample{F: val}), nil
 			}, e.LHS, e.RHS)
 		case lt == parser.ValueTypeVector && rt == parser.ValueTypeVector:
 			switch e.Op {
 			case parser.LAND:
-				return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+				if rhsSI, ok := isStepInvariantVectorOrScalar(e.RHS); ok {
+					return ev.evalStepInvariantRightSetOp(ctx, parser.LAND, e.LHS, rhsSI, e.VectorMatching)
+				}
+				return ev.rangeEval(ctx, e.VectorMatching, true, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 					return ev.VectorAnd(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
 				}, e.LHS, e.RHS)
 			case parser.LOR:
-				return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+				if lhsSI, ok := isStepInvariantVectorOrScalar(e.LHS); ok {
+					return ev.evalStepInvariantLeftOr(ctx, lhsSI, e.RHS, e.VectorMatching)
+				}
+				return ev.rangeEval(ctx, e.VectorMatching, true, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 					return ev.VectorOr(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
 				}, e.LHS, e.RHS)
 			case parser.LUNLESS:
-				return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+				if rhsSI, ok := isStepInvariantVectorOrScalar(e.RHS); ok {
+					return ev.evalStepInvariantRightSetOp(ctx, parser.LUNLESS, e.LHS, rhsSI, e.VectorMatching)
+				}
+				return ev.rangeEval(ctx, e.VectorMatching, true, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 					return ev.VectorUnless(v[0], v[1], e.VectorMatching, sh[0], sh[1], enh), nil
 				}, e.LHS, e.RHS)
 			default:
-				return ev.rangeEval(ctx, e.VectorMatching, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+				return ev.rangeEval(ctx, e.VectorMatching, true, func(v []Vector, _ Matrix, sh [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 					vec, err := ev.VectorBinop(e.Op, v[0], v[1], e.VectorMatching, e.ReturnBool, sh[0], sh[1], enh, e.PositionRange())
 					return vec, handleVectorBinopError(err, e)
 				}, e.LHS, e.RHS)
 			}
 
 		case lt == parser.ValueTypeVector && rt == parser.ValueTypeScalar:
-			return ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			return ev.rangeEval(ctx, nil, true, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 				vec, err := ev.VectorscalarBinop(e.Op, v[0], Scalar{V: v[1][0].F}, false, e.ReturnBool, enh, e.PositionRange())
 				return vec, handleVectorBinopError(err, e)
 			}, e.LHS, e.RHS)
 
 		case lt == parser.ValueTypeScalar && rt == parser.ValueTypeVector:
-			return ev.rangeEval(ctx, nil, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			return ev.rangeEval(ctx, nil, true, func(v []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 				vec, err := ev.VectorscalarBinop(e.Op, v[1], Scalar{V: v[0][0].F}, true, e.ReturnBool, enh, e.PositionRange())
 				return vec, handleVectorBinopError(err, e)
 			}, e.LHS, e.RHS)
@@ -3288,7 +3379,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 
 	case *parser.NumberLiteral:
 		span.SetAttributes(attribute.Float64("value", e.Val))
-		return ev.rangeEval(ctx, nil, func(_ []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+		return ev.rangeEval(ctx, nil, false, func(_ []Vector, _ Matrix, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 			return append(enh.Out, Sample{F: e.Val, Metric: labels.EmptyLabels()}), nil
 		})
 
@@ -3329,32 +3420,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 		ev.samplesStats.MergeSamplesReadFromSubquery(childStats, consumer)
 		return res, ws
 	case *parser.StepInvariantExpr:
-		newEv := &evaluator{
-			startTimestamp:           ev.startTimestamp,
-			endTimestamp:             ev.startTimestamp, // Always a single evaluation.
-			interval:                 ev.interval,
-			currentSamples:           ev.currentSamples,
-			maxSamples:               ev.maxSamples,
-			budget:                   ev.budget,
-			logger:                   ev.logger,
-			lookbackDelta:            ev.lookbackDelta,
-			samplesStats:             ev.samplesStats.NewChild(),
-			noStepSubqueryIntervalFn: ev.noStepSubqueryIntervalFn,
-			enableDelayedNameRemoval: ev.enableDelayedNameRemoval,
-			enableTypeAndUnitLabels:  ev.enableTypeAndUnitLabels,
-			useStartTimestamps:       ev.useStartTimestamps,
-			querier:                  ev.querier,
-		}
-		res, ws := newEv.eval(ctx, e.Expr)
-		ev.currentSamples = newEv.currentSamples
-		ev.samplesStats.UpdatePeakFromSubquery(newEv.samplesStats)
-		ev.samplesStats.MergeSeriesFromSubquery(newEv.samplesStats)
-		for ts, step := ev.startTimestamp, -1; ts <= ev.endTimestamp; ts += ev.interval {
-			step++
-			ev.samplesStats.IncrementSamplesAtStep(step, newEv.samplesStats.TotalSamples)
-		}
-		// Subquery ran once; add SamplesRead once at step 0 (not per outer step).
-		ev.samplesStats.IncrementSamplesReadAtStep(0, newEv.samplesStats.SamplesRead)
+		res, ws := ev.evalStepInvariantOnce(ctx, e)
 		switch e.Expr.(type) {
 		case *parser.MatrixSelector, *parser.SubqueryExpr:
 			// We do not duplicate results for range selectors since result is a matrix
@@ -3369,35 +3435,262 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (val parser.Val
 		if !ok {
 			panic(fmt.Errorf("unexpected result in StepInvariantExpr evaluation: %T", expr))
 		}
-		for i := range mat {
-			if len(mat[i].Floats)+len(mat[i].Histograms) != 1 {
-				panic(errors.New("unexpected number of samples"))
-			}
-			for ts := ev.startTimestamp + ev.interval; ts <= ev.endTimestamp; ts += ev.interval {
-				if len(mat[i].Floats) > 0 {
-					mat[i].Floats = append(mat[i].Floats, FPoint{
-						T: ts,
-						F: mat[i].Floats[0].F,
-					})
-					ev.currentSamples++
-				} else {
-					point := HPoint{
-						T: ts,
-						H: mat[i].Histograms[0].H,
-					}
-					mat[i].Histograms = append(mat[i].Histograms, point)
-					ev.currentSamples += point.size()
-				}
-				if ev.currentSamples > ev.maxSamples {
-					ev.error(ErrTooManySamples(env))
-				}
-			}
-		}
-		ev.samplesStats.UpdatePeak(ev.currentSamples)
-		return res, ws
+		ev.replicateStepInvariantMatrix(mat)
+		return mat, ws
 	}
 
 	panic(fmt.Errorf("unhandled expression of type: %T", expr))
+}
+
+func (ev *evaluator) evalStepInvariantOnce(ctx context.Context, e *parser.StepInvariantExpr) (parser.Value, annotations.Annotations) {
+	newEv := &evaluator{
+		startTimestamp:           ev.startTimestamp,
+		endTimestamp:             ev.startTimestamp, // Always a single evaluation.
+		interval:                 ev.interval,
+		currentSamples:           ev.currentSamples,
+		maxSamples:               ev.maxSamples,
+		budget:                   ev.budget,
+		logger:                   ev.logger,
+		lookbackDelta:            ev.lookbackDelta,
+		samplesStats:             ev.samplesStats.NewChild(),
+		noStepSubqueryIntervalFn: ev.noStepSubqueryIntervalFn,
+		enableDelayedNameRemoval: ev.enableDelayedNameRemoval,
+		enableTypeAndUnitLabels:  ev.enableTypeAndUnitLabels,
+		useStartTimestamps:       ev.useStartTimestamps,
+		querier:                  ev.querier,
+	}
+	res, ws := newEv.eval(ctx, e.Expr)
+	ev.currentSamples = newEv.currentSamples
+	ev.samplesStats.UpdatePeakFromSubquery(newEv.samplesStats)
+	ev.samplesStats.MergeSeriesFromSubquery(newEv.samplesStats)
+	for ts, step := ev.startTimestamp, -1; ts <= ev.endTimestamp; ts += ev.interval {
+		step++
+		ev.samplesStats.IncrementSamplesAtStep(step, newEv.samplesStats.TotalSamples)
+	}
+	// Subquery ran once; add SamplesRead once at step 0 (not per outer step).
+	ev.samplesStats.IncrementSamplesReadAtStep(0, newEv.samplesStats.SamplesRead)
+	return res, ws
+}
+
+func (ev *evaluator) replicateStepInvariantMatrix(mat Matrix) {
+	remaining := 0
+	if ev.endTimestamp > ev.startTimestamp && ev.interval > 0 {
+		remaining = int((ev.endTimestamp - ev.startTimestamp) / ev.interval)
+	}
+	numSteps := remaining + 1
+	for i := range mat {
+		if len(mat[i].Floats)+len(mat[i].Histograms) != 1 {
+			panic(errors.New("unexpected number of samples"))
+		}
+		if remaining == 0 {
+			continue
+		}
+		if len(mat[i].Floats) > 0 {
+			if ev.currentSamples > ev.maxSamples || remaining > ev.maxSamples-ev.currentSamples {
+				ev.error(ErrTooManySamples(env))
+			}
+			f0 := mat[i].Floats[0].F
+			if cap(mat[i].Floats) < numSteps {
+				floats := getFPointSlice(numSteps)
+				floats = slices.Grow(floats, numSteps)
+				floats = append(floats, mat[i].Floats[0])
+				mat[i].Floats = floats
+			}
+			for ts := ev.startTimestamp + ev.interval; ts <= ev.endTimestamp; ts += ev.interval {
+				mat[i].Floats = append(mat[i].Floats, FPoint{
+					T: ts,
+					F: f0,
+				})
+			}
+			ev.currentSamples += remaining
+		} else {
+			hSize := mat[i].Histograms[0].size()
+			if ev.currentSamples > ev.maxSamples || (hSize > 0 && remaining > (ev.maxSamples-ev.currentSamples)/hSize) {
+				ev.error(ErrTooManySamples(env))
+			}
+			h0 := mat[i].Histograms[0].H
+			if cap(mat[i].Histograms) < numSteps {
+				hists := getHPointSlice(numSteps)
+				hists = slices.Grow(hists, numSteps)
+				hists = append(hists, mat[i].Histograms[0])
+				mat[i].Histograms = hists
+			}
+			for ts := ev.startTimestamp + ev.interval; ts <= ev.endTimestamp; ts += ev.interval {
+				mat[i].Histograms = append(mat[i].Histograms, HPoint{
+					T: ts,
+					H: h0,
+				})
+			}
+			ev.currentSamples += remaining * hSize
+		}
+	}
+	ev.samplesStats.UpdatePeak(ev.currentSamples)
+}
+
+// evalStepInvariantRightSetOp evaluates `lhs and rhs` or `lhs unless rhs` when rhs is step-invariant.
+// Because rhs presence is identical across all steps, each series in lhs is either kept or dropped
+// for the entire range without replicating rhs or stepping through every timestamp.
+func (ev *evaluator) evalStepInvariantRightSetOp(ctx context.Context, op parser.ItemType, lhsExpr parser.Expr, rhsExpr *parser.StepInvariantExpr, matching *parser.VectorMatching) (Matrix, annotations.Annotations) {
+	if matching.Card != parser.CardManyToMany {
+		panic("set operations must only use many-to-many matching")
+	}
+	originalNumSamples := ev.currentSamples
+
+	lhsVal, ws := ev.eval(ctx, lhsExpr)
+	lhsMat := lhsVal.(Matrix)
+
+	rhsVal, rhsWS := ev.evalStepInvariantOnce(ctx, rhsExpr)
+	ws.Merge(rhsWS)
+	rhsMat, ok := rhsVal.(Matrix)
+	if !ok {
+		panic(fmt.Errorf("unexpected result in StepInvariantExpr evaluation: %T", rhsExpr))
+	}
+	for i := range rhsMat {
+		if len(rhsMat[i].Floats)+len(rhsMat[i].Histograms) != 1 {
+			panic(errors.New("unexpected number of samples"))
+		}
+	}
+
+	if err := contextDone(ctx, "expression evaluation"); err != nil {
+		ev.error(err)
+	}
+
+	if len(lhsMat) == 0 || (op == parser.LAND && len(rhsMat) == 0) {
+		putMatrixPointSlices(lhsMat)
+		ev.currentSamples = originalNumSamples
+		ev.samplesStats.UpdatePeak(ev.currentSamples)
+		return Matrix{}, ws
+	}
+
+	var rhsSigs map[string]struct{}
+	var sigf func(labels.Labels) string
+	if len(rhsMat) > 0 {
+		sigf = newJoinSignatureFunc(matching)
+		rhsSigs = make(map[string]struct{}, len(rhsMat))
+		for _, s := range rhsMat {
+			rhsSigs[sigf(s.Metric)] = struct{}{}
+		}
+	}
+
+	outIdx := 0
+	for i := range lhsMat {
+		if len(lhsMat[i].Floats) == 0 && len(lhsMat[i].Histograms) == 0 {
+			putFPointSlice(lhsMat[i].Floats)
+			putHPointSlice(lhsMat[i].Histograms)
+			continue
+		}
+		keep := true
+		if len(rhsSigs) > 0 {
+			_, inRHS := rhsSigs[sigf(lhsMat[i].Metric)]
+			if op == parser.LAND {
+				keep = inRHS
+			} else {
+				keep = !inRHS
+			}
+		}
+		if keep {
+			lhsMat[outIdx] = lhsMat[i]
+			outIdx++
+		} else {
+			putFPointSlice(lhsMat[i].Floats)
+			putHPointSlice(lhsMat[i].Histograms)
+		}
+	}
+	clear(lhsMat[outIdx:])
+	lhsMat = lhsMat[:outIdx]
+
+	ev.currentSamples = originalNumSamples + lhsMat.TotalSamples()
+	ev.samplesStats.UpdatePeak(ev.currentSamples)
+	if ev.currentSamples > ev.maxSamples {
+		ev.error(ErrTooManySamples(env))
+	}
+	return lhsMat, ws
+}
+
+// evalStepInvariantLeftOr evaluates `lhs or rhs` when lhs is step-invariant.
+// Because lhs series are present at every step, any rhs series matching an lhs signature
+// is excluded for the entire range while remaining rhs series are kept directly.
+func (ev *evaluator) evalStepInvariantLeftOr(ctx context.Context, lhsExpr *parser.StepInvariantExpr, rhsExpr parser.Expr, matching *parser.VectorMatching) (Matrix, annotations.Annotations) {
+	if matching.Card != parser.CardManyToMany {
+		panic("set operations must only use many-to-many matching")
+	}
+	originalNumSamples := ev.currentSamples
+
+	lhsVal, ws := ev.evalStepInvariantOnce(ctx, lhsExpr)
+	lhsMat, ok := lhsVal.(Matrix)
+	if !ok {
+		panic(fmt.Errorf("unexpected result in StepInvariantExpr evaluation: %T", lhsExpr))
+	}
+	for i := range lhsMat {
+		if len(lhsMat[i].Floats)+len(lhsMat[i].Histograms) != 1 {
+			panic(errors.New("unexpected number of samples"))
+		}
+	}
+
+	rhsVal, rhsWS := ev.eval(ctx, rhsExpr)
+	ws.Merge(rhsWS)
+	rhsMat := rhsVal.(Matrix)
+
+	if err := contextDone(ctx, "expression evaluation"); err != nil {
+		ev.error(err)
+	}
+
+	if ev.startTimestamp > ev.endTimestamp {
+		putMatrixPointSlices(rhsMat)
+		ev.currentSamples = originalNumSamples
+		ev.samplesStats.UpdatePeak(ev.currentSamples)
+		return Matrix{}, ws
+	}
+
+	if len(lhsMat) == 0 {
+		outIdx := 0
+		for i := range rhsMat {
+			if len(rhsMat[i].Floats) == 0 && len(rhsMat[i].Histograms) == 0 {
+				putFPointSlice(rhsMat[i].Floats)
+				putHPointSlice(rhsMat[i].Histograms)
+				continue
+			}
+			rhsMat[outIdx] = rhsMat[i]
+			outIdx++
+		}
+		clear(rhsMat[outIdx:])
+		rhsMat = rhsMat[:outIdx]
+
+		ev.currentSamples = originalNumSamples + rhsMat.TotalSamples()
+		ev.samplesStats.UpdatePeak(ev.currentSamples)
+		if ev.currentSamples > ev.maxSamples {
+			ev.error(ErrTooManySamples(env))
+		}
+		return rhsMat, ws
+	}
+
+	sigf := newJoinSignatureFunc(matching)
+	lhsSigs := make(map[string]struct{}, len(lhsMat))
+	for _, s := range lhsMat {
+		lhsSigs[sigf(s.Metric)] = struct{}{}
+	}
+	ev.replicateStepInvariantMatrix(lhsMat)
+
+	for i := range rhsMat {
+		if len(rhsMat[i].Floats) == 0 && len(rhsMat[i].Histograms) == 0 {
+			putFPointSlice(rhsMat[i].Floats)
+			putHPointSlice(rhsMat[i].Histograms)
+			continue
+		}
+		if _, inLHS := lhsSigs[sigf(rhsMat[i].Metric)]; inLHS {
+			putFPointSlice(rhsMat[i].Floats)
+			putHPointSlice(rhsMat[i].Histograms)
+			continue
+		}
+		lhsMat = append(lhsMat, rhsMat[i])
+	}
+
+	ev.currentSamples = originalNumSamples + lhsMat.TotalSamples()
+	ev.samplesStats.UpdatePeak(ev.currentSamples)
+	if ev.currentSamples > ev.maxSamples {
+		ev.error(ErrTooManySamples(env))
+	}
+	return lhsMat, ws
 }
 
 // reuseOrGetHPointSlices reuses the space from previous slice to create new slice if the former has lots of room.
@@ -4183,39 +4476,53 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 	// For one-to-many, swap sidedness and account for the swap when calculating
 	// values.
 	fillLHS, fillRHS := matching.FillValues.LHS, matching.FillValues.RHS
+	oneSideInvariant := enh.rhsStepInvariant
 	if matching.Card == parser.CardOneToMany {
 		lhs, rhs = rhs, lhs
 		lhsh, rhsh = rhsh, lhsh
 		fillLHS, fillRHS = fillRHS, fillLHS
+		oneSideInvariant = enh.lhsStepInvariant
 	}
 
 	// All samples from the rhs by their join signature ordinal.
-	rightSigs := enh.resetRightSigs()
-	rightSigsPresent := enh.resetSigsPresent()
+	var (
+		rightSigs        []Sample
+		rightSigsPresent []bool
+	)
+	if oneSideInvariant && enh.sigsCached {
+		rightSigs = enh.rightSigs
+		rightSigsPresent = enh.sigsPresent
+	} else {
+		rightSigs = enh.resetRightSigs()
+		rightSigsPresent = enh.resetSigsPresent()
 
-	// Add all rhs samples to a map so we can easily find matches later.
-	for i, rs := range rhs {
-		sigOrd := rhsh[i].sigOrdinal
-		// The rhs is guaranteed to be the 'one' side. Having multiple samples
-		// with the same signature means that the matching is many-to-many.
-		if rightSigsPresent[sigOrd] {
-			duplSample := rightSigs[sigOrd]
-			// oneSide represents which side of the vector represents the 'one' in the many-to-one relationship.
-			oneSide := "right"
-			if matching.Card == parser.CardOneToMany {
-				oneSide = "left"
+		// Add all rhs samples to a map so we can easily find matches later.
+		for i, rs := range rhs {
+			sigOrd := rhsh[i].sigOrdinal
+			// The rhs is guaranteed to be the 'one' side. Having multiple samples
+			// with the same signature means that the matching is many-to-many.
+			if rightSigsPresent[sigOrd] {
+				duplSample := rightSigs[sigOrd]
+				// oneSide represents which side of the vector represents the 'one' in the many-to-one relationship.
+				oneSide := "right"
+				if matching.Card == parser.CardOneToMany {
+					oneSide = "left"
+				}
+				matchedLabels := matchLabels(rs.Metric, matching.On, matching.MatchingLabels...)
+				// Make the error message consistent between runs by ordering the reported series.
+				dupl1, dupl2 := rs.Metric.String(), duplSample.Metric.String()
+				if dupl1 > dupl2 {
+					dupl1, dupl2 = dupl2, dupl1
+				}
+				ev.errorf("found duplicate series for the match group %s on the %s hand-side of the operation: [%s, %s]"+
+					";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, dupl1, dupl2)
 			}
-			matchedLabels := matchLabels(rs.Metric, matching.On, matching.MatchingLabels...)
-			// Make the error message consistent between runs by ordering the reported series.
-			dupl1, dupl2 := rs.Metric.String(), duplSample.Metric.String()
-			if dupl1 > dupl2 {
-				dupl1, dupl2 = dupl2, dupl1
-			}
-			ev.errorf("found duplicate series for the match group %s on the %s hand-side of the operation: [%s, %s]"+
-				";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, dupl1, dupl2)
+			rightSigs[sigOrd] = rs
+			rightSigsPresent[sigOrd] = true
 		}
-		rightSigs[sigOrd] = rs
-		rightSigsPresent[sigOrd] = true
+		if oneSideInvariant {
+			enh.sigsCached = true
+		}
 	}
 
 	var (
